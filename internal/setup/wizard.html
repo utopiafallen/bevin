@@ -96,8 +96,9 @@ let idx = 0;
 // endpoints.
 const PROBE_URL = "/setup/probe-model";
 const EMAIL_TEST_URL = "/setup/test-email";
+const AGENT_MAIL_TEST_URL = "/setup/test-agent-mail"; // the email step's agent-mail subsection tests the draft against it
 const PROFILES_URL = "/setup/profiles";
-let S = { admin: {handle:"",display_name:"",password:""}, server: {base_uri:""}, oauth: {enabled:false, name:"", client_id:"", client_secret:"", auth_url:"", token_url:"", userinfo_url:"", scopes:""}, models: [], modelDraft: {provider:"",base_url:"",api_key:"",model_id:"",display_name:"",max_context:"",context_auto:false,metadata:{reasoning:5,knowledge:5,speed:5},slots:1,profile:"general",enabled:true,auto_disabled:false,lockedTo:null}, editingIndex: -1, editOriginal: null, formError: null, aux: [], sidecars: {qdrant:"",llama_server:"",ffmpeg:""}, auxError: {}, sidecarStatus: null, sandboxStatus: null, email: {enabled:false, smtp_host:"", smtp_port:"", username:"", password:"", from_address:"", from_name:"", use_starttls:true} };
+let S = { admin: {handle:"",display_name:"",password:""}, server: {base_uri:""}, oauth: {enabled:false, name:"", client_id:"", client_secret:"", auth_url:"", token_url:"", userinfo_url:"", scopes:""}, models: [], modelDraft: {provider:"",base_url:"",api_key:"",model_id:"",display_name:"",max_context:"",context_auto:false,metadata:{reasoning:5,knowledge:5,speed:5},slots:1,profile:"general",enabled:true,auto_disabled:false,lockedTo:null}, editingIndex: -1, editOriginal: null, formError: null, aux: [], sidecars: {qdrant:"",llama_server:"",ffmpeg:""}, auxError: {}, sidecarStatus: null, sandboxStatus: null, email: {enabled:false, smtp_host:"", smtp_port:"", username:"", password:"", from_address:"", from_name:"", use_starttls:true}, agent_mail: {enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024} };
 
 // ---- per-step renderers ----
 function renderServer(){ const d=el("div",{},
@@ -358,6 +359,12 @@ function renderEmail(){
   d.append(el("h3",{}, "7. Email notifications (optional)"));
   d.append(el("p",{class:"small"},"bevin can email users and the admin (a task finished, something needs attention, \u2026). Leave it off to skip — you can add it later in Settings. When on, bevin sends through your SMTP server."));
   d.append(renderEmailForm());
+  // The optional AGENT MAIL subsection (same step, second concern): a
+  // mailbox per user on the admin's mail provider, so the agent can send
+  // and receive email as the user's agent, autonomously.
+  d.append(el("h3",{style:"margin-top:1.5rem"},"Agent mail (optional)"));
+  d.append(el("p",{class:"small"},"Give each user's bevin its own mailbox on your mail provider (v1: mailcow). When on, bevin creates one mailbox per user and keeps them current — the agent then sends and receives email on the user's behalf, without the user in the loop. The two sections are independent: you can enable either, both, or neither."));
+  d.append(renderAgentMailForm());
   return d;
 }
 function renderReview(){ const d=el("div",{},el("h3",{}, "8. Review & finish"));
@@ -411,10 +418,17 @@ function stepReady(){
       const st=S.sidecarStatus;
       return !!(st && st.sidecars && st.sidecars.length && st.sidecars.every(s=>s.status==="ready"));
     }
-    case "email": { // optional: off = ready; on = host + a valid port (blank port = the 587 placeholder default, same as the server's validateEmail)
-      if(!S.email.enabled) return true;
-      const port = S.email.smtp_port ? parseInt(S.email.smtp_port, 10) : 587;
-      return (S.email.smtp_host||"").trim() && port>=1 && port<=65535;
+    case "email": { // optional: off = ready; on = host + a valid port (blank port = the 587 placeholder default, same as the server's validateEmail). The agent-mail subsection is gated too: off = ready, on = base URL + domain + an API key (the server's Normalize is the same rule)
+      let ready = true;
+      if(S.email.enabled){
+        const port = S.email.smtp_port ? parseInt(S.email.smtp_port, 10) : 587;
+        ready = !!(S.email.smtp_host||"").trim() && port>=1 && port<=65535;
+      }
+      if(ready && S.agent_mail && S.agent_mail.enabled){
+        const am = S.agent_mail;
+        ready = !!(am.base_url||"").trim() && !!(am.domain||"").trim() && !!(am.api_key||"").trim();
+      }
+      return ready;
     }
     case "review": return true; // the Next button is hidden here (Finish & start) — every prior step was gated
   }
@@ -482,11 +496,14 @@ async function doNext(){
     if (!S.email.from_address && S.email.username) S.email.from_address = S.email.username;
   }
   const emailPayload = Object.assign({}, S.email, { smtp_port: parseInt(S.email.smtp_port, 10) || (S.email.enabled ? 587 : 0) });
+  // Agent mail: parse the numeric fields (the form keeps them as strings).
+  const am = S.agent_mail || {};
+  const agentMailPayload = Object.assign({}, am, { imap_port: parseInt(am.imap_port, 10) || 0, smtp_port: parseInt(am.smtp_port, 10) || 0, poll_interval_seconds: parseInt(am.poll_interval_seconds, 10) || 0, mailbox_quota_mib: parseInt(am.mailbox_quota_mib, 10) || 0 });
   // Aux models: strip the per-draft working state (_models / _lastBase /
   // _detecting) so only the saved config crosses the wire.
   const auxPayload = (S.aux||[]).map(m => { const c = JSON.parse(JSON.stringify(m)); for(const k of Object.keys(c)) if(k.startsWith("_")) delete c[k]; return c; });
   try{
-    await api("POST","/setup/advance",{step, admin:S.admin, server:S.server, oauth:S.oauth, models:S.models, aux:auxPayload, sidecars:S.sidecars, email:emailPayload});
+    await api("POST","/setup/advance",{step, admin:S.admin, server:S.server, oauth:S.oauth, models:S.models, aux:auxPayload, sidecars:S.sidecars, email:emailPayload, agent_mail:agentMailPayload});
     msg("");
     if(step==="review") return;
     idx=Math.min(idx+1, STEPS.length-1); render();

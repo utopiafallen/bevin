@@ -548,3 +548,83 @@ function renderEmailForm(){
   d.append(testRow, testMsg);
   return d;
 }
+
+// renderAgentMailForm — the AGENT MAIL form: a mailbox per user on the
+// admin's mail provider, so the agent can send and receive email as the
+// user's agent (autonomously — distinct from the server's email notifier
+// and from acting on the user's own mailbox). Shown on the setup wizard's
+// email step (as a subsection) and on the admin Email page. State:
+// S.agent_mail. The API key follows the masked-secret pattern (a blank key
+// on save keeps the stored one — the form shows it as a placeholder).
+function renderAgentMailForm(){
+  if(!S.agent_mail){
+    S.agent_mail = { enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024 };
+  }
+  const a = S.agent_mail;
+  const d = el("div",{});
+  const en = el("div",{class:"yesno"});
+  const yesB = el("button",{type:"button", class:a.enabled?"sel":""}, "Yes");
+  const noB = el("button",{type:"button", class:!a.enabled?"sel":""}, "No");
+  yesB.addEventListener("click",()=>{ a.enabled=true; render(); });
+  noB.addEventListener("click",()=>{ a.enabled=false; render(); });
+  en.append(yesB,noB);
+  d.append(field("Enable agent mail", en));
+  if(!a.enabled){
+    d.append(el("p",{class:"small"},"Agent mail is off — no user has a mailbox of their own. When on, bevin creates one mailbox per user on your mail provider (tagged bevin) and keeps them current — the agent then sends and receives email as the user's agent, without the user in the loop. You can add it later in Settings."));
+    return d;
+  }
+  d.append(el("h4",{style:"margin-top:1rem"},"Mail provider (v1: mailcow)"));
+  const prov = el("select",{id:"am_prov"});
+  prov.append(el("option",{value:"mailcow"},"mailcow (mailcow: dockerized REST API)"));
+  if(a.provider === "mailcow"){ prov.value = "mailcow"; }
+  prov.addEventListener("change",()=>{ a.provider=prov.value; });
+  const base = el("input",{id:"am_base", value:a.base_url||"", placeholder:"https://mail.example.com"});
+  base.addEventListener("input",()=>{ a.base_url=base.value; });
+  const key = el("input",{id:"am_key", type:"password", value:a.api_key||"", placeholder:a.has_api_key?"saved — leave blank to keep":"mailcow API key (mailcow UI → Settings → API)"});
+  key.addEventListener("input",()=>{ a.api_key=key.value; });
+  const keyToggle = el("button",{type:"button", class:"pw-toggle"}, "Show");
+  keyToggle.onclick=function(){ const show=key.type==="password"; key.type=show?"text":"password"; keyToggle.textContent=show?"Hide":"Show"; keyToggle.setAttribute("aria-pressed", show?"true":"false"); };
+  const keyWrap = el("div",{class:"pw-wrap"}, key, keyToggle);
+  const domain = el("input",{id:"am_domain", value:a.domain||"", placeholder:"bevin.example.com"});
+  domain.addEventListener("input",()=>{ a.domain=domain.value; });
+  const tpl = el("input",{id:"am_tpl", value:a.local_part_template||"", placeholder:"{handle}"});
+  tpl.addEventListener("input",()=>{ a.local_part_template=tpl.value; });
+  const imapHost = el("input",{id:"am_imaphost", value:a.imap_host||"", placeholder:"blank = the base URL's host"});
+  imapHost.addEventListener("input",()=>{ a.imap_host=imapHost.value; });
+  const imapPort = el("input",{id:"am_imapport", type:"number", min:"1", max:"65535", value:a.imap_port||993});
+  imapPort.addEventListener("input",()=>{ a.imap_port=imapPort.value; });
+  const smtpPort = el("input",{id:"am_smtpport", type:"number", min:"1", max:"65535", value:a.smtp_port||465});
+  smtpPort.addEventListener("input",()=>{ a.smtp_port=smtpPort.value; });
+  const poll = el("input",{id:"am_poll", type:"number", min:"5", max:"86400", value:a.poll_interval_seconds||120});
+  poll.addEventListener("input",()=>{ a.poll_interval_seconds=poll.value; });
+  const quota = el("input",{id:"am_quota", type:"number", min:"1", value:a.mailbox_quota_mib||1024});
+  quota.addEventListener("input",()=>{ a.mailbox_quota_mib=quota.value; });
+  d.append(
+    el("div",{class:"row"}, field("Provider", prov), field("Base URL", base)),
+    el("div",{}, el("label",{}, "API key"), keyWrap),
+    el("div",{class:"row"}, field("Domain", domain), field("Local-part template", tpl)),
+    el("div",{class:"row"}, field("IMAP host", imapHost), field("IMAP port", imapPort), field("SMTP port", smtpPort)),
+    el("div",{class:"row"}, field("Reconcile interval (seconds)", poll), field("Mailbox quota (MiB)", quota)),
+    el("p",{class:"field-help"},"The domain must already exist in the provider with MX/SPF/DKIM/DMARC set up — bevin never creates domains or touches DNS. bevin creates one mailbox per user in that domain (default {handle} → xinli@yourdomain), tagged bevin, and re-checks them on the interval (a new user's box appears on the next pass).")
+  );
+  // Test connection — verify the provider setup AS TYPED (before saving):
+  // the draft goes with the request, the server tests it transiently
+  // (nothing is saved by this — same contract as the SMTP test send).
+  d.append(el("h4",{style:"margin-top:1.2rem"},"Test the connection"));
+  const testBtn = el("button",{class:"primary"},"Test connection");
+  const testMsg = el("p",{class:"testmsg"});
+  testBtn.onclick = async () => {
+    testBtn.setAttribute("disabled",""); testBtn.style.opacity = ".6"; testMsg.textContent = "Checking…"; testMsg.className = "testmsg";
+    const draft = { enabled:true, provider:a.provider, base_url:a.base_url, api_key:a.api_key, domain:a.domain, local_part_template:a.local_part_template, imap_host:a.imap_host, imap_port:parseInt(a.imap_port,10)||0, smtp_port:parseInt(a.smtp_port,10)||0, poll_interval_seconds:parseInt(a.poll_interval_seconds,10)||0, mailbox_quota_mib:parseInt(a.mailbox_quota_mib,10)||0 };
+    try{
+      const r = await api("POST", AGENT_MAIL_TEST_URL, draft);
+      testMsg.textContent = "Connection OK — " + r.provider + " answers and the domain " + r.domain + " exists."; testMsg.className = "testmsg ok";
+    }catch(err){
+      testMsg.textContent = "Connection test failed: " + err.message + " — check the provider settings."; testMsg.className = "testmsg err";
+    }finally{
+      testBtn.removeAttribute("disabled"); testBtn.style.opacity = "";
+    }
+  };
+  d.append(el("div",{class:"form-btns"}, testBtn), testMsg);
+  return d;
+}

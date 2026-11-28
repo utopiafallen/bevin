@@ -186,6 +186,24 @@ func (a *App) adminConfig(w http.ResponseWriter, r *http.Request) {
 			"vapid_public":      cfg.Push.VAPIDPublic,
 			"has_vapid_private": cfg.Push.VAPIDPrivate != "",
 		},
+		// Agent mail (a mailbox per user on the admin's mail provider):
+		// the API key is never returned (only has_api_key — the
+		// masked-secret pattern). The provisioned identities live in the
+		// store, not the config — GET /admin/api/agent-mail lists them.
+		"agent_mail": map[string]any{
+			"enabled":               cfg.AgentMail.Enabled,
+			"configured":            cfg.AgentMail.Configured(),
+			"provider":              cfg.AgentMail.Provider,
+			"base_url":              cfg.AgentMail.BaseURL,
+			"has_api_key":           cfg.AgentMail.APIKey != "",
+			"domain":                cfg.AgentMail.Domain,
+			"local_part_template":   cfg.AgentMail.LocalPartTemplate,
+			"imap_host":             cfg.AgentMail.ImapHost,
+			"imap_port":             cfg.AgentMail.ImapPort,
+			"smtp_port":             cfg.AgentMail.SmtpPort,
+			"poll_interval_seconds": cfg.AgentMail.PollIntervalSeconds,
+			"mailbox_quota_mib":     cfg.AgentMail.MailboxQuotaMiB,
+		},
 		"oauth": map[string]any{
 			"enabled":      cfg.Auth.OAuth.Enabled,
 			"name":         cfg.Auth.OAuth.Name,
@@ -251,21 +269,23 @@ func maskedAux(aux []config.AuxModel) []config.AuxModel {
 }
 
 // adminConfigSave saves a config-area edit from the admin config pages (a
-// subset of {models, aux, email, oauth, tools}; a missing key is unchanged) +
-// hot-reloads the running agent so the change applies without a restart. A
-// blank email password / OAuth client secret / web_search API key / model or
-// aux API key keeps the stored one (the UI is never given the stored secret
-// to echo back).
+// subset of {models, aux, email, oauth, sandbox, tools, push, agent_mail};
+// a missing key is unchanged) + hot-reloads the running agent so the
+// change applies without a restart. A blank email password / OAuth client
+// secret / web_search API key / agent-mail API key / model or aux API key
+// keeps the stored one (the UI is never given the stored secret to echo
+// back).
 func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 	var p struct {
-		Models  *[]config.Model    `json:"models"`
-		Aux     *[]config.AuxModel `json:"aux"`
-		Email   *config.Email      `json:"email"`
-		OAuth   *config.OAuth      `json:"oauth"`
-		Sandbox *config.Sandbox    `json:"sandbox"`
-		Tools   *config.Tools      `json:"tools"`
-		Push    *config.Push       `json:"push"`
-		Server  *struct {
+		Models    *[]config.Model    `json:"models"`
+		Aux       *[]config.AuxModel `json:"aux"`
+		Email     *config.Email      `json:"email"`
+		OAuth     *config.OAuth      `json:"oauth"`
+		Sandbox   *config.Sandbox    `json:"sandbox"`
+		Tools     *config.Tools      `json:"tools"`
+		Push      *config.Push       `json:"push"`
+		AgentMail *config.AgentMail  `json:"agent_mail"`
+		Server    *struct {
 			BaseURI *string `json:"base_uri"`
 		} `json:"server"`
 	}
@@ -277,13 +297,18 @@ func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 	if p.Server != nil {
 		serverBase = p.Server.BaseURI // nil = area present but no key = no change
 	}
-	if p.Models == nil && p.Aux == nil && p.Email == nil && p.OAuth == nil && p.Sandbox == nil && p.Tools == nil && p.Push == nil && serverBase == nil {
+	if p.Models == nil && p.Aux == nil && p.Email == nil && p.OAuth == nil && p.Sandbox == nil && p.Tools == nil && p.Push == nil && p.AgentMail == nil && serverBase == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nothing to save"})
 		return
 	}
 	if p.Email != nil && p.Email.Password == "" {
 		if cur, err := config.Load(a.dataDir); err == nil {
 			p.Email.Password = cur.Email.Password // blank = keep the stored one
+		}
+	}
+	if p.AgentMail != nil && p.AgentMail.APIKey == "" {
+		if cur, err := config.Load(a.dataDir); err == nil {
+			p.AgentMail.APIKey = cur.AgentMail.APIKey // blank = keep the stored one
 		}
 	}
 	if p.OAuth != nil && p.OAuth.ClientSecret == "" {
@@ -338,7 +363,7 @@ func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	oldSandbox := a.liveCfg().Sandbox
-	cfg, err := a.edit.CommitEdit(p.Models, p.Aux, p.Email, p.OAuth, serverBase, p.Sandbox, p.Tools, p.Push)
+	cfg, err := a.edit.CommitEdit(p.Models, p.Aux, p.Email, p.OAuth, serverBase, p.Sandbox, p.Tools, p.Push, p.AgentMail)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -376,7 +401,7 @@ func (a *App) adminPushKeys(w http.ResponseWriter, r *http.Request) {
 	cfg, err := a.edit.CommitEdit(nil, nil, nil, nil, nil, nil, nil, &config.Push{
 		VAPIDPublic:  pub,
 		VAPIDPrivate: priv,
-	})
+	}, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

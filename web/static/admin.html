@@ -95,7 +95,7 @@
   </nav>
   <main class="main" id="main"></main>
 <script>
-let STATUS = null, SIDE = null, ME = null, USERS = null, OAUTH = null, OAUTH_ERR = null, OAUTH_HAS_SECRET = false, BASE_URI = "", TOOLS = null, EMAIL = null, EMAIL_ORIG = null;
+let STATUS = null, SIDE = null, ME = null, USERS = null, OAUTH = null, OAUTH_ERR = null, OAUTH_HAS_SECRET = false, BASE_URI = "", TOOLS = null, EMAIL = null, EMAIL_ORIG = null, AGENT_EMAIL = null, AGENT_EMAIL_ORIG = null, AGENT_MAILBOXES = null;
 let pollTimer = null;
 
 async function j(url, opt) {
@@ -148,14 +148,20 @@ async function loadSide() {
   if (page() === "sidecars") renderSidecars();
 }
 async function loadMail() {
-  // The email page consumes the config read's email area (the prefill
-  // values + has_password — the stored password is never returned). Seed
-  // S.email ONLY on the first load: the shared form's toggle re-renders
-  // call the page's render(), which re-fetches through here, and those
-  // must never clobber in-flight edits.
-  try { EMAIL = (await j("/admin/api/config")).email; } catch (e) { return blocked(e); }
+  // The email page consumes the config read's email + agent_mail areas (the
+  // prefill values + has_* flags — stored secrets are never returned). Seed
+  // S ONLY on the first load: the shared form's toggle re-renders call the
+  // page's render(), which re-fetches through here, and those must never
+  // clobber in-flight edits.
+  try {
+    const d = await j("/admin/api/config");
+    EMAIL = d.email;
+    AGENT_EMAIL = d.agent_mail;
+  } catch (e) { return blocked(e); }
   if (!S.email._loaded) seedEmailFrom(EMAIL);
+  if (!S.agent_mail._loaded) seedAgentMailFrom(AGENT_EMAIL);
   if (page() === "email") renderEmail();
+  loadAgentMailboxes();
 }
 // seedEmailFrom — build the form state from a fetched (saved) config email
 // area. The password is never among them (masked), so the field starts
@@ -177,24 +183,62 @@ function seedEmailFrom(e) {
   };
   EMAIL_ORIG = deepCopy(S.email);
 }
-// saveEmail — persist the email area (a blank password keeps the stored
-// one, server-side). Then re-fetch and re-seed: the saved config is the
-// normalized current state (the server fills blanks — port 587, from_name
-// "bevin", from_address ← username — so the re-fetched values, not the
-// form's, are what "current" and Cancel now mean).
+// seedAgentMailFrom — build the agent-mail form state from a fetched
+// (saved) config agent_mail area (the same masked pattern: a stored API key
+// comes back as has_api_key only, the field starts blank with the
+// keep-hint placeholder). AGENT_EMAIL_ORIG (what Cancel restores) is the
+// saved state, deep-copied.
+function seedAgentMailFrom(a) {
+  a = a || {};
+  S.agent_mail = {
+    enabled: !!a.enabled,
+    provider: a.provider || "mailcow",
+    base_url: a.base_url || "",
+    api_key: "",
+    domain: a.domain || "",
+    local_part_template: a.local_part_template || "{handle}",
+    imap_host: a.imap_host || "",
+    imap_port: a.imap_port ? String(a.imap_port) : "993",
+    smtp_port: a.smtp_port ? String(a.smtp_port) : "465",
+    poll_interval_seconds: a.poll_interval_seconds ? String(a.poll_interval_seconds) : "120",
+    mailbox_quota_mib: a.mailbox_quota_mib ? String(a.mailbox_quota_mib) : "1024",
+    _hasApiKey: !!a.has_api_key,
+    _loaded: true,
+  };
+  AGENT_EMAIL_ORIG = deepCopy(S.agent_mail);
+}
+// saveEmail — persist the email + agent_mail areas (a blank password / API
+// key keeps the stored one, server-side). Then re-fetch and re-seed: the
+// saved config is the normalized current state (the server fills blanks —
+// port 587, from_name "bevin", from_address ← username — so the re-fetched
+// values, not the form's, are what "current" and Cancel now mean).
 async function saveEmail() {
   try {
     const e = Object.assign({}, S.email);
     delete e._hasPassword; delete e._loaded;
-    const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: e }) });
+    const am = agentMailPayload();
+    const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: e, agent_mail: am }) });
     const d = await j("/admin/api/config");
     EMAIL = d.email;
+    AGENT_EMAIL = d.agent_mail;
     seedEmailFrom(EMAIL);
+    seedAgentMailFrom(AGENT_EMAIL);
     renderEmail();
     msg(r.reloaded ? "Saved — the email settings apply immediately." : "Saved (the agent reload failed — restart bevin to apply).", r.reloaded ? "ok" : "err");
   } catch (err) {
     msg("Save failed: " + err.message, "err");
   }
+}
+// agentMailPayload — the form state as the config area (numeric fields
+// parsed, working-state flags stripped).
+function agentMailPayload() {
+  const a = Object.assign({}, S.agent_mail);
+  delete a._hasApiKey; delete a._loaded;
+  a.imap_port = parseInt(a.imap_port, 10) || 0;
+  a.smtp_port = parseInt(a.smtp_port, 10) || 0;
+  a.poll_interval_seconds = parseInt(a.poll_interval_seconds, 10) || 0;
+  a.mailbox_quota_mib = parseInt(a.mailbox_quota_mib, 10) || 0;
+  return a;
 }
 // cancelEmail — the admin panel's addition to the shared form: undo the
 // edits in the form (client-side only — nothing was committed, so there
@@ -202,6 +246,7 @@ async function saveEmail() {
 function cancelEmail() {
   if (!EMAIL_ORIG) return;
   S.email = deepCopy(EMAIL_ORIG);
+  if (AGENT_EMAIL_ORIG) S.agent_mail = deepCopy(AGENT_EMAIL_ORIG);
   renderEmail();
   msg("Changes discarded — showing the saved settings.", "");
 }
@@ -310,8 +355,9 @@ function poolRow(p) {
 // on-demand (hidden by default), and only one form is open at a time.
 const PROBE_URL = "/admin/api/probe-model";
 const EMAIL_TEST_URL = "/admin/api/email/test"; // the Email page's shared form tests the draft against it
+const AGENT_MAIL_TEST_URL = "/admin/api/agent-mail/test"; // the Email page's agent-mail form tests the draft against it
 const PROFILES_URL = "/admin/api/profiles"; // the build's model profile registry (the profile selects' options)
-let S = { models: [], modelDraft: freshModel(), editingIndex: -1, editOriginal: null, formError: null, aux: [], showForm: false, loaded: false, auxDraft: freshAux(), auxEditingIndex: -1, auxEditOriginal: null, auxFormError: null, auxShowForm: false, email: { enabled: false, smtp_host: "", smtp_port: "", username: "", password: "", from_address: "", from_name: "", use_starttls: true } };
+let S = { models: [], modelDraft: freshModel(), editingIndex: -1, editOriginal: null, formError: null, aux: [], showForm: false, loaded: false, auxDraft: freshAux(), auxEditingIndex: -1, auxEditOriginal: null, auxFormError: null, auxShowForm: false, email: { enabled: false, smtp_host: "", smtp_port: "", username: "", password: "", from_address: "", from_name: "", use_starttls: true }, agent_mail: { enabled: false, provider: "mailcow", base_url: "", api_key: "", has_api_key: false, domain: "", local_part_template: "{handle}", imap_host: "", imap_port: "993", smtp_port: "465", poll_interval_seconds: "120", mailbox_quota_mib: "1024", _loaded: false } };
 
 // api — the fetch helper the shared components expect (parsed JSON; throws
 // with the server's error message on a non-2xx).
@@ -778,6 +824,80 @@ function renderEmail() {
   btns.append(cancelBtn, saveBtn);
   c.append(btns);
   m.append(c);
+  m.append(renderAgentMailCard());
+}
+
+// renderAgentMailCard — the admin Email page's agent-mail card: the shared
+// form (renderAgentMailForm) + the provisioned mailbox list (address, last
+// mail, last error, one-time credential reveal). The Save / Cancel buttons
+// live on the SMTP card above (they save BOTH areas — one page, one save).
+function renderAgentMailCard() {
+  const c = document.createElement("div");
+  c.className = "card";
+  c.innerHTML = "<h2>Agent mail</h2>";
+  c.append(elP("A mailbox per user on your mail provider (v1: mailcow): the agent sends and receives email as the user's agent, autonomously. When enabled, bevin creates one mailbox per user (tagged bevin) and keeps them current on the reconcile interval. A save applies immediately — no restart."));
+  if (!AGENT_EMAIL) { c.append(elP("Loading…")); return c; }
+  c.append(renderAgentMailForm());
+  // The stored API key is never returned: when one is set, the field stays
+  // blank with the keep-hint as its placeholder (blank on save keeps the
+  // stored one, server-side — same pattern as the SMTP password above).
+  const key = document.getElementById("am_key");
+  if (key && S.agent_mail._hasApiKey) key.placeholder = "saved — leave blank to keep";
+  c.append(renderAgentMailboxTable());
+  return c;
+}
+// renderAgentMailboxTable — the provisioned identities (from the store, not
+// the config): address + last mail + state, with the admin-only one-time
+// credential reveal (the provider API cannot read passwords back).
+function renderAgentMailboxTable() {
+  const wrap = document.createElement("div");
+  if (!AGENT_MAILBOXES) { wrap.append(elP("Loading…")); return wrap; }
+  if (AGENT_MAILBOXES.error) { wrap.append(elP(AGENT_MAILBOXES.error)); return wrap; }
+  if (!AGENT_MAILBOXES.configured) {
+    wrap.append(elP("Agent mail is off — nothing is provisioned. Enable it above and save; the first reconcile pass creates the mailboxes."));
+    return wrap;
+  }
+  if (!AGENT_MAILBOXES.identities.length) {
+    wrap.append(elP("No mailboxes provisioned yet — the first reconcile pass creates one per user (within one interval of enabling)."));
+    return wrap;
+  }
+  const t = document.createElement("table"); t.className = "q";
+  t.innerHTML = "<tr><th>User</th><th>Address</th><th>Last mail</th><th>State</th><th></th></tr>";
+  for (const id of AGENT_MAILBOXES.identities) {
+    const tr = document.createElement("tr");
+    const state = id.last_error
+      ? "<span class='badge bad' title='" + esc(id.last_error) + "'>error</span>"
+      : "<span class='badge ok'>provisioned</span>";
+    tr.innerHTML = "<td class='kv'>" + esc(id.handle) + "</td><td class='kv'>" + esc(id.address) + "</td><td>" + (id.last_mail_at ? esc(locTime(id.last_mail_at)) : "—") + "</td><td>" + state + "</td><td></td>";
+    const td = tr.lastElementChild;
+    const b = document.createElement("button"); b.className = "row-btn"; b.textContent = "Reveal password";
+    b.onclick = () => revealMailboxPassword(b, id.handle);
+    td.append(b);
+    t.append(tr);
+  }
+  wrap.append(t);
+  wrap.append(elP("The mailcow API cannot read mailbox passwords back — bevin's store is the only copy. “Reveal password” shows one to the admin, once; copy it before the next render. The password works for both IMAP and SMTP."));
+  return wrap;
+}
+async function loadAgentMailboxes() {
+  try { AGENT_MAILBOXES = await j("/admin/api/agent-mail"); } catch (e) { AGENT_MAILBOXES = { error: e.message }; }
+  if (page() === "email") renderEmail();
+}
+async function revealMailboxPassword(btn, handle) {
+  btn.disabled = true; btn.textContent = "…";
+  try {
+    const r = await j("/admin/api/agent-mail/reveal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle }) });
+    const td = btn.parentElement;
+    const inp = document.createElement("input");
+    inp.type = "text"; inp.readOnly = true; inp.value = r.password;
+    inp.style = "font-family:var(--font-mono);font-size:.85rem;margin-top:.3rem;padding:.25rem .5rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);width:220px";
+    td.innerHTML = "";
+    td.append(inp, elP("shown once — copy it now; it cannot be retrieved later"));
+    inp.focus(); inp.select();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = "Reveal password";
+    msg("Reveal failed: " + e.message, "err");
+  }
 }
 
 function renderTools() {

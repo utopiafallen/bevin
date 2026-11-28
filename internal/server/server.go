@@ -87,6 +87,9 @@ type App struct {
 	diskMon *diskMonitor
 	// diskCancel stops the disk monitor's periodic walk.
 	diskCancel context.CancelFunc
+	// agentMailCancel stops the agent-mail control-plane loop (the
+	// mailbox reconciler — stage 1 of agent mail).
+	agentMailCancel context.CancelFunc
 	// events is the per-user nudge hub behind GET /api/me/events
 	// (multi-device sync); built in routes().
 	events *eventHub
@@ -178,6 +181,13 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	diskCtx, diskCancel := context.WithCancel(context.Background())
 	a.diskCancel = diskCancel
 	a.diskMon.Start(diskCtx)
+	// The agent-mail control plane: a mailbox per user, reconciled on the
+	// configured poll interval (inert unless the [agent_mail] section is
+	// configured — the loop re-checks the live config every tick, so an
+	// admin save applies without a restart).
+	amCtx, amCancel := context.WithCancel(context.Background())
+	a.agentMailCancel = amCancel
+	a.startAgentMailLoop(amCtx)
 	return a, nil
 }
 
@@ -191,6 +201,9 @@ func (a *App) Close() {
 	}
 	if a.diskCancel != nil {
 		a.diskCancel()
+	}
+	if a.agentMailCancel != nil {
+		a.agentMailCancel()
 	}
 	a.ag.Close()
 }
@@ -288,6 +301,9 @@ func (a *App) routes() {
 	// carries the public key only (the private key never leaves the
 	// server — the masked-secret pattern).
 	mux.HandleFunc("POST /admin/api/push/keys", a.requireAdmin(a.adminPushKeys))
+	mux.HandleFunc("GET /admin/api/agent-mail", a.requireAdmin(a.adminAgentMailStatus))
+	mux.HandleFunc("POST /admin/api/agent-mail/test", a.requireAdmin(a.adminAgentMailTest))
+	mux.HandleFunc("POST /admin/api/agent-mail/reveal", a.requireAdmin(a.adminAgentMailReveal))
 	// Admin config pages (the setup wizard is first-time only; in normal mode
 	// the admin edits the live config in dedicated pages that reuse the
 	// wizard's form components): the gated entry points + the config APIs

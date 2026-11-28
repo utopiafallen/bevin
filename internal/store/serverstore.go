@@ -81,9 +81,128 @@ CREATE INDEX IF NOT EXISTS idx_sessions_handle ON sessions(handle);
 `
 
 // migrate creates the server schema and applies any numbered migrations this
-// build has pending (none yet for this file — see migrate.go).
+// build has pending.
 func (s *ServerStore) migrate() error {
-	return migrateSchema(s.db, serverSchema, nil, "server.db")
+	return migrateSchema(s.db, serverSchema, serverMigrations, "server.db")
+}
+
+// serverMigrations is the ordered list of numbered steps on top of the flat
+// base (v1) DDL for server.db.
+var serverMigrations = []migration{
+	{
+		// v2 (2026-11-27): agent-mail identities (the AGENT MAIL design):
+		// each user's bevin has its own mailbox on the admin's mail
+		// provider. One row per user: the address + the SMTP/IMAP
+		// credentials bevin generated at provisioning (the provider API
+		// takes client-supplied passwords and never returns one, so bevin
+		// is the only copy). last_mail_at drives the admin UI's recency;
+		// last_error is the reconciler's per-user failure note (a
+		// provisioned row with a non-empty last_error is broken-but-known —
+		// the reconciler retries it every pass). The table lives in
+		// server.db (not the per-user DB): it is a credential + registry
+		// datum, and the reconciler/admin UI walk ALL users without opening
+		// each user's DB.
+		version: 2,
+		up: `
+CREATE TABLE IF NOT EXISTS agent_mail_identities (
+	handle       TEXT PRIMARY KEY REFERENCES users(handle) ON DELETE CASCADE,
+	address      TEXT NOT NULL UNIQUE,
+	display_name TEXT NOT NULL DEFAULT '',
+	smtp_pass    TEXT NOT NULL,
+	imap_pass    TEXT NOT NULL,
+	created_at   TEXT NOT NULL,
+	last_mail_at TEXT NOT NULL DEFAULT '',
+	last_error   TEXT NOT NULL DEFAULT ''
+);
+`,
+	},
+}
+
+// AgentMailIdentity is a provisioned agent-mailbox row.
+type AgentMailIdentity struct {
+	Handle      string `json:"handle"`
+	Address     string `json:"address"`
+	DisplayName string `json:"display_name"`
+	SmtpPass    string `json:"-"` // secret: never in a JSON response (reveal endpoint only)
+	ImapPass    string `json:"-"`
+	CreatedAt   string `json:"created_at"`
+	LastMailAt  string `json:"last_mail_at"`
+	LastError   string `json:"last_error"`
+}
+
+// GetAgentMailIdentity returns the user's agent-mail identity, or (nil, nil)
+// when the user has none provisioned yet.
+func (s *ServerStore) GetAgentMailIdentity(handle string) (*AgentMailIdentity, error) {
+	m := &AgentMailIdentity{}
+	err := s.db.QueryRow(
+		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error
+		 FROM agent_mail_identities WHERE handle = ?`,
+		handle).Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// PutAgentMailIdentity upserts the user's identity (provisioning is
+// idempotent: a re-run refreshes the address/credentials + clears last_error).
+func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
+	_, err := s.db.Exec(
+		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error)
+		 VALUES (?,?,?,?,?,?,?,?)
+		 ON CONFLICT(handle) DO UPDATE SET
+			address = excluded.address,
+			display_name = excluded.display_name,
+			smtp_pass = excluded.smtp_pass,
+			imap_pass = excluded.imap_pass,
+			last_error = ''`,
+		m.Handle, m.Address, m.DisplayName, m.SmtpPass, m.ImapPass, m.CreatedAt, m.LastMailAt, m.LastError)
+	return err
+}
+
+// DeleteAgentMailIdentity removes the row (the mailbox itself is the
+// provider's — deletion here is bevin-side bookkeeping).
+func (s *ServerStore) DeleteAgentMailIdentity(handle string) error {
+	_, err := s.db.Exec(`DELETE FROM agent_mail_identities WHERE handle = ?`, handle)
+	return err
+}
+
+// ListAgentMailIdentities returns every provisioned identity (admin UI + the
+// reconciler's cross-check), handles in ascending order.
+func (s *ServerStore) ListAgentMailIdentities() ([]*AgentMailIdentity, error) {
+	rows, err := s.db.Query(
+		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error
+		 FROM agent_mail_identities ORDER BY handle`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*AgentMailIdentity
+	for rows.Next() {
+		m := &AgentMailIdentity{}
+		if err := rows.Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// SetAgentMailIdentityError records (or clears) the reconciler's per-user
+// failure note. It never touches the credentials — a failed pass must not
+// clobber a working identity.
+func (s *ServerStore) SetAgentMailIdentityError(handle, errMsg string) error {
+	_, err := s.db.Exec(`UPDATE agent_mail_identities SET last_error = ? WHERE handle = ?`, errMsg, handle)
+	return err
+}
+
+// SetAgentMailLastMail stamps the last inbound/outbound mail time (admin UI).
+func (s *ServerStore) SetAgentMailLastMail(handle, at string) error {
+	_, err := s.db.Exec(`UPDATE agent_mail_identities SET last_mail_at = ? WHERE handle = ?`, at, handle)
+	return err
 }
 
 // User is an S1 account row.

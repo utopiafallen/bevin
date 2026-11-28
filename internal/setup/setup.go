@@ -32,14 +32,15 @@ type AdminAnswers struct {
 
 // Answers is the full set of wizard inputs (steps that are not review-only).
 type Answers struct {
-	Admin    AdminAnswers      `json:"admin"`
-	Server   ServerAnswers     `json:"server"`
-	OAuth    config.OAuth      `json:"oauth"`
-	Models   []config.Model    `json:"models"`
-	Aux      []config.AuxModel `json:"aux"`
-	Embedder config.Embedder   `json:"embedder"`
-	Sidecars config.Sidecars   `json:"sidecars"`
-	Email    config.Email      `json:"email"`
+	Admin     AdminAnswers      `json:"admin"`
+	Server    ServerAnswers     `json:"server"`
+	OAuth     config.OAuth      `json:"oauth"`
+	Models    []config.Model    `json:"models"`
+	Aux       []config.AuxModel `json:"aux"`
+	Embedder  config.Embedder   `json:"embedder"`
+	Sidecars  config.Sidecars   `json:"sidecars"`
+	Email     config.Email      `json:"email"`
+	AgentMail config.AgentMail  `json:"agent_mail"`
 }
 
 // sandboxCheckRuntime is the OS container runtime check Finalize gates on
@@ -175,7 +176,10 @@ func (m *Manager) clearStep(step string) {
 	case "sidecars":
 		m.state.Answers.Sidecars = config.Sidecars{}
 	case "email":
+		// The agent-mail subsection lives on the email step — clearing the
+		// step clears both.
 		m.state.Answers.Email = config.Email{}
+		m.state.Answers.AgentMail = config.AgentMail{}
 	}
 }
 
@@ -191,11 +195,12 @@ func (m *Manager) LoadFromConfig() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.state.Answers = Answers{
-		Models:   cfg.Models,
-		Aux:      cfg.Aux,
-		Embedder: cfg.Embedder,
-		Sidecars: cfg.Sidecars,
-		Email:    cfg.Email,
+		Models:    cfg.Models,
+		Aux:       cfg.Aux,
+		Embedder:  cfg.Embedder,
+		Sidecars:  cfg.Sidecars,
+		Email:     cfg.Email,
+		AgentMail: cfg.AgentMail,
 	}
 	return nil
 }
@@ -224,6 +229,7 @@ func (m *Manager) FinalizeEdit(ctx context.Context) (*config.ServerConfig, error
 	cfg.Models = a.Models
 	cfg.Aux = a.Aux
 	cfg.Email = a.Email
+	cfg.AgentMail = a.AgentMail // loaded by LoadFromConfig (preserved in edit mode)
 	// Sidecars are server-managed: use the endpoints the provisioning run
 	// recorded (in edit mode, the already-running sidecars).
 	cfg.Sidecars = m.recordedSidecarsLocked()
@@ -248,7 +254,7 @@ func (m *Manager) FinalizeEdit(ctx context.Context) (*config.ServerConfig, error
 // derived embedder are preserved as-is and a model/email edit is a fast,
 // side-effect-free write. The caller hot-reloads the running agent with the
 // returned config (there is no in-memory wizard state involved).
-func (m *Manager) CommitEdit(models *[]config.Model, aux *[]config.AuxModel, email *config.Email, oauth *config.OAuth, serverBase *string, sandbox *config.Sandbox, tools *config.Tools, push *config.Push) (*config.ServerConfig, error) {
+func (m *Manager) CommitEdit(models *[]config.Model, aux *[]config.AuxModel, email *config.Email, oauth *config.OAuth, serverBase *string, sandbox *config.Sandbox, tools *config.Tools, push *config.Push, agentMail *config.AgentMail) (*config.ServerConfig, error) {
 	cfg, err := config.Load(m.dataDir)
 	if err != nil {
 		return nil, err
@@ -292,6 +298,9 @@ func (m *Manager) CommitEdit(models *[]config.Model, aux *[]config.AuxModel, ema
 	}
 	if push != nil {
 		cfg.Push = *push
+	}
+	if agentMail != nil {
+		cfg.AgentMail = *agentMail // Validate() → AgentMail.Normalize: defaults + checks
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -388,6 +397,21 @@ func (m *Manager) SetEmail(e config.Email) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.state.Answers.Email = e
+	return nil
+}
+
+// SetAgentMail stores the (optional) agent-mail subsection of the email step
+// (a mailbox per user on the admin's mail provider). It is optional: a
+// blank/disabled section means no agent mail (the reconciler is inert). The
+// provider setup is validated here (Normalize) so the review step shows an
+// effective, saveable section — the same validation Finalize/CommitEdit run.
+func (m *Manager) SetAgentMail(am config.AgentMail) error {
+	if err := am.Normalize(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state.Answers.AgentMail = am
 	return nil
 }
 
@@ -545,6 +569,7 @@ func (m *Manager) Finalize(ctx context.Context) (*config.ServerConfig, error) {
 		Models:           a.Models,
 		Aux:              a.Aux,
 		Email:            a.Email,
+		AgentMail:        a.AgentMail, // the email step's optional agent-mail subsection
 		Sidecars:         m.recordedSidecars(),
 		MaxWorkspaceSize: config.DefaultMaxWorkspaceSize,
 	}

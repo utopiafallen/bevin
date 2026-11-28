@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/auth"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/email"
@@ -60,6 +61,7 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/setup/test-sidecar", h.testSidecar)
 	mux.HandleFunc("/setup/probe-model", h.probeModel)
 	mux.HandleFunc("/setup/test-email", h.testEmail)
+	mux.HandleFunc("/setup/test-agent-mail", h.testAgentMail)
 	mux.HandleFunc("/setup/profiles", h.profiles)
 	mux.HandleFunc("/setup/sidecars/start", h.sidecarsStart)
 	mux.HandleFunc("/setup/sidecars/status", h.sidecarsStatus)
@@ -142,14 +144,15 @@ func (h *Handler) state(w http.ResponseWriter, r *http.Request) {
 }
 
 type advancePayload struct {
-	Step     string            `json:"step"`
-	Admin    AdminAnswers      `json:"admin"`
-	Server   ServerAnswers     `json:"server"`
-	OAuth    config.OAuth      `json:"oauth"`
-	Models   []config.Model    `json:"models"`
-	Aux      []config.AuxModel `json:"aux"`
-	Sidecars config.Sidecars   `json:"sidecars"`
-	Email    config.Email      `json:"email"`
+	Step      string            `json:"step"`
+	Admin     AdminAnswers      `json:"admin"`
+	Server    ServerAnswers     `json:"server"`
+	OAuth     config.OAuth      `json:"oauth"`
+	Models    []config.Model    `json:"models"`
+	Aux       []config.AuxModel `json:"aux"`
+	Sidecars  config.Sidecars   `json:"sidecars"`
+	Email     config.Email      `json:"email"`
+	AgentMail config.AgentMail  `json:"agent_mail"` // the email step's optional agent-mail subsection
 }
 
 func (h *Handler) advance(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +215,9 @@ func (h *Handler) advance(w http.ResponseWriter, r *http.Request) {
 		err = nil
 	case "email":
 		err = h.mgr.SetEmail(p.Email)
+		if err == nil {
+			err = h.mgr.SetAgentMail(p.AgentMail) // the optional agent-mail subsection (validated the same way)
+		}
 	case "review":
 		// no state; finalize is a separate call
 	default:
@@ -418,6 +424,41 @@ func (h *Handler) testEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handleTestEmail(w, r, h.mgr)
+}
+
+// testAgentMail verifies a DRAFT agent-mail provider setup (the email step's
+// agent-mail subsection "test connection"): the draft goes with the request
+// (nothing is saved) and the provider's Verify runs against it — the same
+// contract as the admin's /admin/api/agent-mail/test.
+func (h *Handler) testAgentMail(w http.ResponseWriter, r *http.Request) {
+	if !h.gate(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var p config.AgentMail
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&p); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := p.Normalize(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	provider, err := agentmail.New(p)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := provider.Verify(ctx); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "provider": p.Provider, "domain": p.Domain})
 }
 
 // sidecarsStart (setup mode) starts the sidecar provisioning run (idempotent)

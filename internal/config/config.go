@@ -62,6 +62,7 @@ type ServerConfig struct {
 	Sidecars         Sidecars   `toml:"sidecars" json:"sidecars"`
 	Email            Email      `toml:"email" json:"email"`
 	Push             Push       `toml:"push" json:"push"`
+	AgentMail        AgentMail  `toml:"agent_mail" json:"agent_mail"`
 	Sandbox          Sandbox    `toml:"sandbox" json:"sandbox"`
 	NoProgress       NoProgress `toml:"no_progress" json:"no_progress"`
 	Tools            Tools      `toml:"tools" json:"tools"`
@@ -368,6 +369,107 @@ func (p Push) Configured() bool {
 	return strings.TrimSpace(p.VAPIDPublic) != "" && strings.TrimSpace(p.VAPIDPrivate) != ""
 }
 
+// AgentMailProviderMailcow is the v1 agent-mail provider: mailcow: dockerized
+// (REST API, X-API-Key auth).
+const AgentMailProviderMailcow = "mailcow"
+
+// AgentMail is the agent-mail configuration (server.toml [agent_mail]): each
+// user's bevin gets its OWN mailbox on the admin's mail provider, so the
+// agent can send and receive email autonomously on the user's behalf — a
+// different identity from the user's own address, and different from the
+// server's [email] notifier (which sends bevin's system notices through one
+// shared relay).
+//
+// The admin provides a domain that is ALREADY DNS-configured in the provider
+// (MX/SPF/DKIM/DMARC are the admin's responsibility — bevin never manages
+// domains). Bevin's job is everything after that: it creates one mailbox per
+// user inside the domain, keeps the credentials, and (later stages) sends and
+// polls. When Enabled a mailbox is provisioned for EVERY user, automatically.
+type AgentMail struct {
+	Enabled  bool   `toml:"enabled" json:"enabled"`
+	Provider string `toml:"provider" json:"provider"` // v1: "mailcow"
+	BaseURL  string `toml:"base_url" json:"base_url"` // e.g. https://mail.example.com
+	// APIKey is the provider's admin API key (a secret — server.toml is
+	// written 0600; the admin API never returns it, only has_api_key, and a
+	// blank key on save keeps the stored one — the masked-secret pattern).
+	APIKey    string `toml:"api_key" json:"api_key"`
+	HasAPIKey bool   `toml:"-" json:"has_api_key"`
+	// Domain is the admin's bevin domain (already in the provider + DNS).
+	Domain string `toml:"domain" json:"domain"`
+	// LocalPartTemplate renders the mailbox's local part (before the @) from
+	// the user's handle; the only substitution is {handle}. Default
+	// "{handle}" → xinli@bevin.example.com.
+	LocalPartTemplate string `toml:"local_part_template" json:"local_part_template"`
+	// ImapHost/SmtpHost: blank = the base URL's host. ImapPort default 993,
+	// SmtpPort default 465 (implicit TLS).
+	ImapHost string `toml:"imap_host" json:"imap_host"`
+	ImapPort int    `toml:"imap_port" json:"imap_port"`
+	SmtpHost string `toml:"smtp_host" json:"smtp_host"`
+	SmtpPort int    `toml:"smtp_port" json:"smtp_port"`
+	// PollIntervalSeconds is the reconciler/poller cadence (default 120).
+	PollIntervalSeconds int `toml:"poll_interval_seconds" json:"poll_interval_seconds"`
+	// MailboxQuotaMiB is the per-mailbox quota at creation (default 1024).
+	MailboxQuotaMiB int `toml:"mailbox_quota_mib" json:"mailbox_quota_mib"`
+}
+
+// Configured reports whether agent mail can provision: enabled, the v1
+// provider, a base URL, an API key, and a domain. (Normalize enforces the
+// rest — this is the runtime's defensive read of the same state.)
+func (m AgentMail) Configured() bool {
+	return m.Enabled && m.Provider == AgentMailProviderMailcow &&
+		strings.TrimSpace(m.BaseURL) != "" &&
+		strings.TrimSpace(m.APIKey) != "" && strings.TrimSpace(m.Domain) != ""
+}
+
+// Normalize applies the [agent_mail] defaults and validates the section.
+// It runs at load time (ServerConfig.Validate) and on every admin save
+// (CommitEdit), so a section can never drift into a half-configured state
+// that the reconciler would churn on. A DISABLED section may carry stale
+// values (inert — enabling re-validates); an ENABLED one must name a known
+// provider + a base URL + a domain. The API key is checked by Configured at
+// use time, so a key-only mistake surfaces as a readable provider error,
+// not a config refusal.
+func (m *AgentMail) Normalize() error {
+	m.Domain = strings.TrimSpace(m.Domain)
+	m.LocalPartTemplate = strings.TrimSpace(m.LocalPartTemplate)
+	if !m.Enabled {
+		return nil
+	}
+	switch m.Provider {
+	case AgentMailProviderMailcow:
+	case "":
+		return fmt.Errorf("agent_mail: enabled requires a provider (v1: %q)", AgentMailProviderMailcow)
+	default:
+		return fmt.Errorf("agent_mail: unknown provider %q (v1 supports %q)", m.Provider, AgentMailProviderMailcow)
+	}
+	bu, err := url.Parse(m.BaseURL)
+	if err != nil || (bu.Scheme != "http" && bu.Scheme != "https") || bu.Host == "" {
+		return fmt.Errorf("agent_mail: base_url must be an absolute http(s) URL, e.g. https://mail.example.com (got %q)", m.BaseURL)
+	}
+	if m.Domain == "" || strings.ContainsAny(m.Domain, " 	@") || !strings.Contains(m.Domain, ".") {
+		return fmt.Errorf("agent_mail: enabled requires the admin's bevin domain (an already DNS-configured domain in the provider, e.g. bevin.example.com)")
+	}
+	if m.LocalPartTemplate == "" {
+		m.LocalPartTemplate = "{handle}"
+	}
+	if !strings.Contains(m.LocalPartTemplate, "{handle}") {
+		return fmt.Errorf("agent_mail: local_part_template must contain {handle} (got %q)", m.LocalPartTemplate)
+	}
+	if m.ImapPort <= 0 || m.ImapPort > 65535 {
+		m.ImapPort = 993
+	}
+	if m.SmtpPort <= 0 || m.SmtpPort > 65535 {
+		m.SmtpPort = 465
+	}
+	if m.PollIntervalSeconds <= 0 {
+		m.PollIntervalSeconds = 120
+	}
+	if m.MailboxQuotaMiB <= 0 {
+		m.MailboxQuotaMiB = 1024
+	}
+	return nil
+}
+
 // Path is the location of server.toml for a data dir.
 func Path(dir string) string { return filepath.Join(filepath.Clean(dir), ServerFileName) }
 
@@ -491,6 +593,10 @@ func (c *ServerConfig) Validate() error {
 		if c.Email.FromAddress == "" {
 			c.Email.FromAddress = c.Email.Username
 		}
+	}
+	// Agent mail: defaults + validation (see AgentMail.Normalize).
+	if err := c.AgentMail.Normalize(); err != nil {
+		return err
 	}
 	// Tools: the admin's per-tool settings. v1 = web_search (the Exa Search
 	// API): when ENABLED it requires the one known provider ("exa") + a
