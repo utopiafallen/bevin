@@ -31,8 +31,7 @@ import (
 //   - get/mailbox/all lists mailboxes as [{username, domain, ...}] — or
 //     "{}" when the caller manages none (decode accordingly).
 //     get/mailbox/all/{domains} with an UNKNOWN domain returns ALL of the
-//     caller's mailboxes, so the existence check lists once and filters
-//     client-side.
+//     caller's mailboxes, so a pass lists once and diffs client-side.
 //   - get/domain/{name} returns the domain object for an existing domain.
 type Mailcow struct {
 	cfg  config.AgentMail
@@ -74,55 +73,58 @@ func (m *Mailcow) Verify(ctx context.Context) error {
 	return nil
 }
 
-// EnsureIdentity makes the user's mailbox exist and returns its access
-// bundle (the identity + snapshot semantics in the Provider doc).
-func (m *Mailcow) EnsureIdentity(ctx context.Context, ref UserRef, stored *Stored, snapshot map[string]bool) (Identity, error) {
+// Reconcile is mailcow's optimal access pattern: there is no per-address
+// existence endpoint, so the pass lists ONCE (one get/mailbox/all, no
+// matter the user count) and diffs the desired set against it, writing
+// only where something changed. The list is a point-in-time view: an
+// out-of-band delete after the list is caught by the next pass's fresh
+// list; a create after the list hits the object_exists recovery. Per-user
+// failures live on the Outcome; the pass continues.
+func (m *Mailcow) Reconcile(ctx context.Context, desired []Desired) ([]Outcome, error) {
+	outcomes := make([]Outcome, 0, len(desired))
+	if len(desired) == 0 {
+		return outcomes, nil // nothing to diff against — no list call
+	}
+	snapshot, err := m.ListMailboxes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("mailcow: list mailboxes: %w", err)
+	}
+	for _, d := range desired {
+		outcomes = append(outcomes, m.ensureOne(ctx, d, snapshot))
+	}
+	return outcomes, nil
+}
+
+// ensureOne is the per-user reconcile step (create / reset / no-churn).
+// Its failure lives on the Outcome, never as a pass error.
+func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]bool) Outcome {
+	ref := d.Ref
 	local := localPart(m.cfg.LocalPartTemplate, ref.Handle)
 	address := local + "@" + m.cfg.Domain
 
-	// The existence view: the pass's snapshot (one shared list call) when
-	// provided, otherwise a live list (one call — the one-shot path).
-	exists := func() (bool, error) {
-		if snapshot != nil {
-			return snapshot[address], nil
-		}
-		return m.mailboxExists(ctx, address)
-	}
-
 	base := m.identityBase(address)
 	base.Handle = ref.Handle
-	if stored != nil && stored.Address == address && stored.SmtpPass != "" && stored.ImapPass != "" {
-		yes, err := exists()
-		if err != nil {
-			return Identity{}, err
+	if stored := d.Stored; stored != nil && stored.Address == address && stored.SmtpPass != "" && stored.ImapPass != "" {
+		if snapshot[address] {
+			return Outcome{Ref: ref, Identity: mergeStored(base, stored)} // no churn
 		}
-		if yes {
-			return mergeStored(base, stored), nil
-		}
-		// The provider copy is gone (admin deleted it out of band): fall
-		// through and create it fresh (the stored password is dead anyway).
+		// The provider copy is gone (deleted out of band): fall through
+		// and create fresh (the stored password is dead anyway).
 	}
 
 	pass, err := generatePassword()
 	if err != nil {
-		return Identity{}, err
+		return Outcome{Ref: ref, Err: err}
 	}
-	yes, err := exists()
-	if err != nil {
-		return Identity{}, err
-	}
-	if yes {
+	if snapshot[address] {
 		// Exists on the provider side but bevin has no usable credentials:
 		// regenerate (the API cannot read a password back). The reset is the
 		// only way to re-capture the credential.
 		if err := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
 			"items": []string{address},
-			"attr": map[string]any{
-				"password":  pass,
-				"password2": pass,
-			},
+			"attr":  map[string]any{"password": pass, "password2": pass},
 		}); err != nil {
-			return Identity{}, fmt.Errorf("regenerate %s's credentials: %w", address, err)
+			return Outcome{Ref: ref, Err: fmt.Errorf("regenerate %s's credentials: %w", address, err)}
 		}
 	} else {
 		name := ref.DisplayName
@@ -140,24 +142,24 @@ func (m *Mailcow) EnsureIdentity(ctx context.Context, ref UserRef, stored *Store
 			"tags":       []string{"bevin"},
 		})
 		if err != nil {
-			// object_exists can land between the existence check and the
-			// create (a concurrent pass): recover as a reset.
+			// object_exists can land between the list and the create (a
+			// concurrent pass): recover as a reset.
 			if errors.Is(err, errMailcowExists) {
 				if err2 := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
 					"items": []string{address},
 					"attr":  map[string]any{"password": pass, "password2": pass},
 				}); err2 != nil {
-					return Identity{}, fmt.Errorf("create %s: %w (recovery reset: %v)", address, err, err2)
+					return Outcome{Ref: ref, Err: fmt.Errorf("create %s: %w (recovery reset: %v)", address, err, err2)}
 				}
 			} else {
-				return Identity{}, fmt.Errorf("create %s: %w", address, err)
+				return Outcome{Ref: ref, Err: fmt.Errorf("create %s: %w", address, err)}
 			}
 		}
 	}
 	id := base
 	id.SmtpPass = pass
 	id.ImapPass = pass
-	return id, nil
+	return Outcome{Ref: ref, Identity: id, Changed: true}
 }
 
 // Revoke deletes the user's mailbox (all data, provider-side).
@@ -224,7 +226,8 @@ func mergeStored(base Identity, s *Stored) Identity {
 var errMailcowExists = errors.New("object exists")
 
 // ListMailboxes lists the caller's mailboxes once and returns the address
-// set (the reconciler's per-pass snapshot source).
+// set — mailcow's Reconcile diff source (an implementation detail, not on
+// the Provider interface).
 func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]bool, error) {
 	var payload any
 	if err := m.call(ctx, http.MethodGet, "/api/v1/get/mailbox/all", nil, &payload); err != nil {
@@ -245,17 +248,6 @@ func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]bool, error) {
 		}
 	}
 	return set, nil
-}
-
-// mailboxExists is the live (one-shot) existence check — ListMailboxes + a
-// set lookup. The reconciler never calls this: it threads a pass snapshot
-// into EnsureIdentity instead.
-func (m *Mailcow) mailboxExists(ctx context.Context, address string) (bool, error) {
-	set, err := m.ListMailboxes(ctx)
-	if err != nil {
-		return false, err
-	}
-	return set[address], nil
 }
 
 // call performs one API call and decodes the JSON body into out (when

@@ -31,12 +31,13 @@ type fakeMailcow struct {
 	adds       []map[string]any // recorded add/mailbox bodies
 	resetAddrs []string         // edit/mailbox password resets
 	deletes    []string
-	lists      int  // get/mailbox/all calls (the per-pass snapshot cost)
-	failAdd    bool // one-shot: the next add/mailbox answers object_exists
+	lists      int             // get/mailbox/all calls (the per-pass snapshot cost)
+	refuse     map[string]bool // addresses whose add/mailbox the provider refuses (a per-user failure)
+	failAdd    bool            // one-shot: the next add/mailbox answers object_exists
 }
 
 func newFakeMailcow() *fakeMailcow {
-	return &fakeMailcow{key: "test-key", domain: "bevin.test", boxes: map[string]*fakeBox{}, hidden: map[string]bool{}}
+	return &fakeMailcow{key: "test-key", domain: "bevin.test", boxes: map[string]*fakeBox{}, hidden: map[string]bool{}, refuse: map[string]bool{}}
 }
 
 func (f *fakeMailcow) serve(t *testing.T) *httptest.Server {
@@ -93,6 +94,13 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		if exists || fail {
 			fmt.Fprint(w, `{"type":"error","msg":"object_exists"}`)
+			return
+		}
+		f.mu.Lock()
+		_, refused := f.refuse[addr]
+		f.mu.Unlock()
+		if refused {
+			fmt.Fprint(w, `{"type":"error","msg":"quota_exceeded"}`)
 			return
 		}
 		f.mu.Lock()
@@ -239,40 +247,54 @@ func TestVerify(t *testing.T) {
 	}
 }
 
-// ---- EnsureIdentity ----
+// ---- Reconcile ----
 
-func TestEnsureIdentityCreate(t *testing.T) {
+func TestReconcileCreate(t *testing.T) {
 	f := newFakeMailcow()
 	p := testProvider(t, f)
 	ctx := context.Background()
 
-	id, err := p.EnsureIdentity(ctx, UserRef{Handle: "xinli", DisplayName: "Bevin"}, nil, nil)
+	// Two users, no stored copies: both created, ONE list call total (the
+	// pass's diff — not one per user), both Changed.
+	outcomes, err := p.Reconcile(ctx, []Desired{
+		{Ref: UserRef{Handle: "xinli", DisplayName: "Bevin"}},
+		{Ref: UserRef{Handle: "alice", DisplayName: "Alice"}},
+	})
 	if err != nil {
-		t.Fatalf("EnsureIdentity (create): %v", err)
+		t.Fatalf("Reconcile: %v", err)
 	}
-	if id.Address != "xinli@bevin.test" {
-		t.Errorf("address = %q, want xinli@bevin.test", id.Address)
+	if len(outcomes) != 2 {
+		t.Fatalf("outcomes = %d, want 2 (1:1 with the desired set)", len(outcomes))
 	}
-	if id.Handle != "xinli" || id.SmtpUser != id.Address || id.ImapUser != id.Address {
-		t.Errorf("identity wiring wrong: %+v", id)
+	if f.lists != 1 {
+		t.Fatalf("list calls = %d, want 1 (one list + diff, not one per user)", f.lists)
 	}
-	if id.SmtpHost != "127.0.0.1" && !strings.Contains(id.SmtpHost, ":") {
-		t.Errorf("SmtpHost should default to the base URL host: %q", id.SmtpHost)
+	for i, wantAddr := range []string{"xinli@bevin.test", "alice@bevin.test"} {
+		o := outcomes[i]
+		if o.Err != nil {
+			t.Fatalf("outcome %d: %v", i, o.Err)
+		}
+		if o.Identity.Address != wantAddr {
+			t.Errorf("address = %q, want %q", o.Identity.Address, wantAddr)
+		}
+		if !o.Changed {
+			t.Errorf("outcome %d: Changed = false, want true (a create)", i)
+		}
+		if o.Identity.SmtpPass == "" || o.Identity.ImapPass != o.Identity.SmtpPass {
+			t.Errorf("passwords missing or split: %+v", o.Identity)
+		}
+		if o.Identity.SmtpUser != o.Identity.Address || o.Identity.ImapUser != o.Identity.Address {
+			t.Errorf("users should equal the address: %+v", o.Identity)
+		}
 	}
-	if id.SmtpPort != 465 || id.ImapPort != 993 {
-		t.Errorf("ports = %d/%d, want 465/993", id.SmtpPort, id.ImapPort)
-	}
-	if id.SmtpPass == "" || id.ImapPass != id.SmtpPass {
-		t.Errorf("passwords missing or split: %q / %q", id.SmtpPass, id.ImapPass)
-	}
-	if len(f.adds) != 1 {
-		t.Fatalf("add/mailbox calls = %d, want 1", len(f.adds))
+	if len(f.adds) != 2 {
+		t.Fatalf("add/mailbox calls = %d, want 2", len(f.adds))
 	}
 	add := f.adds[0]
 	if add["local_part"] != "xinli" || add["domain"] != "bevin.test" {
 		t.Errorf("add body local_part/domain = %v/%v", add["local_part"], add["domain"])
 	}
-	if add["password"] != add["password2"] || mustString(add["password"]) != id.SmtpPass {
+	if add["password"] != add["password2"] || mustString(add["password"]) != outcomes[0].Identity.SmtpPass {
 		t.Error("add body password mismatch")
 	}
 	if add["quota"] != float64(1024) {
@@ -283,18 +305,34 @@ func TestEnsureIdentityCreate(t *testing.T) {
 		t.Errorf("add body tags = %v, want [bevin]", tags)
 	}
 
-	// Second call with the stored copy: no provider write (no reset churn).
-	stored := &Stored{Address: id.Address, SmtpPass: id.SmtpPass, ImapPass: id.ImapPass}
-	id2, err := p.EnsureIdentity(ctx, UserRef{Handle: "xinli", DisplayName: "Bevin"}, stored, nil)
+	// A second pass with the stored copies: NO-CHURN — zero provider
+	// writes, the stored passwords returned as-is, one list per pass.
+	outcomes2, err := p.Reconcile(ctx, []Desired{
+		{Ref: UserRef{Handle: "xinli", DisplayName: "Bevin"}, Stored: &Stored{
+			Address: outcomes[0].Identity.Address, SmtpPass: outcomes[0].Identity.SmtpPass, ImapPass: outcomes[0].Identity.ImapPass}},
+		{Ref: UserRef{Handle: "alice", DisplayName: "Alice"}, Stored: &Stored{
+			Address: outcomes[1].Identity.Address, SmtpPass: outcomes[1].Identity.SmtpPass, ImapPass: outcomes[1].Identity.ImapPass}},
+	})
 	if err != nil {
-		t.Fatalf("EnsureIdentity (stored): %v", err)
+		t.Fatalf("Reconcile (stored): %v", err)
 	}
-	if id2.SmtpPass != id.SmtpPass || len(f.resetAddrs) != 0 {
-		t.Errorf("stored path must return the stored password without a reset: %+v, resets=%v", id2, f.resetAddrs)
+	for i, o := range outcomes2 {
+		if o.Err != nil {
+			t.Fatalf("stored outcome %d: %v", i, o.Err)
+		}
+		if o.Changed || len(f.resetAddrs) != 0 || len(f.adds) != 2 {
+			t.Errorf("stored path must be churn-free: Changed=%v resets=%v adds=%d", o.Changed, f.resetAddrs, len(f.adds))
+		}
+		if o.Identity.SmtpPass != outcomes[i].Identity.SmtpPass {
+			t.Errorf("stored path must return the stored password: %q", o.Identity.SmtpPass)
+		}
+	}
+	if f.lists != 2 {
+		t.Errorf("two passes = %d list calls, want 2 (one per pass)", f.lists)
 	}
 }
 
-func TestEnsureIdentityReset(t *testing.T) {
+func TestReconcileReset(t *testing.T) {
 	f := newFakeMailcow()
 	f.boxes["xinli@bevin.test"] = &fakeBox{password: "old", name: "Bevin", quota: 1024, active: 1}
 	p := testProvider(t, f)
@@ -302,125 +340,93 @@ func TestEnsureIdentityReset(t *testing.T) {
 
 	// The mailbox exists on the provider side but bevin has no stored copy:
 	// the password must be regenerated through edit/mailbox.
-	id, err := p.EnsureIdentity(ctx, UserRef{Handle: "xinli"}, nil, nil)
+	outcomes, err := p.Reconcile(ctx, []Desired{{Ref: UserRef{Handle: "xinli"}}})
 	if err != nil {
-		t.Fatalf("EnsureIdentity (reset): %v", err)
+		t.Fatalf("Reconcile (reset): %v", err)
+	}
+	o := outcomes[0]
+	if o.Err != nil {
+		t.Fatalf("reset outcome: %v", o.Err)
 	}
 	if len(f.resetAddrs) != 1 || f.resetAddrs[0] != "xinli@bevin.test" {
 		t.Fatalf("reset calls = %v, want one for xinli@bevin.test", f.resetAddrs)
 	}
-	if f.boxes["xinli@bevin.test"].password != id.SmtpPass || id.SmtpPass == "old" {
-		t.Errorf("reset did not land: store=%q id=%q", f.boxes["xinli@bevin.test"].password, id.SmtpPass)
+	if f.boxes["xinli@bevin.test"].password != o.Identity.SmtpPass || o.Identity.SmtpPass == "old" {
+		t.Errorf("reset did not land: store=%q id=%q", f.boxes["xinli@bevin.test"].password, o.Identity.SmtpPass)
 	}
 }
 
-// TestEnsureIdentityCreateRace covers the check/create race: the box is
-// absent from get/mailbox/all (the existence check says "create"), but
-// add/mailbox answers object_exists because a concurrent pass created it
-// between the check and the create. The provider must recover with a
-// password reset, not fail.
-func TestEnsureIdentityCreateRace(t *testing.T) {
+// TestReconcileCreateRace covers the list/create race: the box is absent
+// from the list (the diff says "create"), but add/mailbox answers
+// object_exists because a concurrent pass created it between the list and
+// the create. The provider must recover with a password reset, not fail.
+func TestReconcileCreateRace(t *testing.T) {
 	f := newFakeMailcow()
 	// The race state: the box EXISTS (so edit/mailbox can reset it) but is
-	// absent from the list (so the existence check says "create").
+	// absent from the list (so the diff says "create").
 	f.boxes["ghost@bevin.test"] = &fakeBox{password: "racer", name: "Bevin"}
 	f.hidden["ghost@bevin.test"] = true
 	f.failAdd = true // force the add/mailbox object_exists answer
 	p := testProvider(t, f)
 	ctx := context.Background()
 
-	id, err := p.EnsureIdentity(ctx, UserRef{Handle: "ghost"}, nil, nil)
+	outcomes, err := p.Reconcile(ctx, []Desired{{Ref: UserRef{Handle: "ghost"}}})
 	if err != nil {
-		t.Fatalf("EnsureIdentity (create-race): %v", err)
+		t.Fatalf("Reconcile (create-race): %v", err)
 	}
-	if id.SmtpPass == "racer" || id.SmtpPass == "" {
-		t.Errorf("race recovery must regenerate the password, got %q", id.SmtpPass)
+	o := outcomes[0]
+	if o.Err != nil {
+		t.Fatalf("race outcome: %v", o.Err)
+	}
+	if o.Identity.SmtpPass == "racer" || o.Identity.SmtpPass == "" {
+		t.Errorf("race recovery must regenerate the password, got %q", o.Identity.SmtpPass)
 	}
 	if len(f.resetAddrs) != 1 || f.resetAddrs[0] != "ghost@bevin.test" {
 		t.Errorf("recovery resets = %v, want one for ghost@bevin.test", f.resetAddrs)
 	}
-	if f.boxes["ghost@bevin.test"].password != id.SmtpPass {
+	if f.boxes["ghost@bevin.test"].password != o.Identity.SmtpPass {
 		t.Error("the reset did not land on the provider side")
 	}
 }
 
-func TestEnsureIdentityProviderError(t *testing.T) {
+// TestReconcilePerUserError: one user's mailbox cannot be created → that
+// Outcome carries the error, the pass itself succeeds, and the other
+// users are unaffected (the reconciler records the error per user).
+func TestReconcilePerUserError(t *testing.T) {
+	f := newFakeMailcow()
+	f.refuse["broken@bevin.test"] = true // add/mailbox fails for this address
+	p := testProvider(t, f)
+	ctx := context.Background()
+
+	outcomes, err := p.Reconcile(ctx, []Desired{
+		{Ref: UserRef{Handle: "broken"}},
+		{Ref: UserRef{Handle: "fine"}},
+	})
+	if err != nil {
+		t.Fatalf("a per-user failure must not fail the pass: %v", err)
+	}
+	if len(outcomes) != 2 {
+		t.Fatalf("outcomes = %d, want 2", len(outcomes))
+	}
+	if outcomes[0].Err == nil {
+		t.Fatal("the broken user's Outcome must carry the error")
+	}
+	if outcomes[1].Err != nil || !outcomes[1].Changed || outcomes[1].Identity.Address != "fine@bevin.test" {
+		t.Fatalf("the other user must be unaffected: %+v", outcomes[1])
+	}
+}
+
+// TestReconcilePassError: a dead provider (rejected key) is a PASS-level
+// failure — Reconcile returns the error (no outcomes to apply).
+func TestReconcilePassError(t *testing.T) {
 	f := newFakeMailcow()
 	srv := f.serve(t)
 	defer srv.Close()
 	c := testCfg(srv.URL)
 	c.APIKey = "wrong"
 	p, _ := NewMailcow(c)
-	if _, err := p.EnsureIdentity(context.Background(), UserRef{Handle: "xinli"}, nil, nil); err == nil {
-		t.Fatal("EnsureIdentity with a rejected key must fail")
-	}
-}
-
-// TestEnsureIdentitySnapshot covers the reconciler's per-pass snapshot:
-// one ListMailboxes call replaces the per-user live existence checks —
-// hit/reset/create paths all run on the set with zero additional list
-// calls, and a nil snapshot still takes a live list (the one-shot path).
-func TestEnsureIdentitySnapshot(t *testing.T) {
-	f := newFakeMailcow()
-	f.boxes["xinli@bevin.test"] = &fakeBox{password: "storedpw", name: "Bevin", quota: 1024, active: 1}
-	f.boxes["other@bevin.test"] = &fakeBox{password: "someoneelse", name: "Other", quota: 1024, active: 1}
-	p := testProvider(t, f)
-	ctx := context.Background()
-
-	snap, err := p.ListMailboxes(ctx)
-	if err != nil {
-		t.Fatalf("ListMailboxes: %v", err)
-	}
-	if !snap["xinli@bevin.test"] || !snap["other@bevin.test"] || len(snap) != 2 {
-		t.Fatalf("snapshot = %v, want both addresses", snap)
-	}
-	if f.lists != 1 {
-		t.Fatalf("ListMailboxes cost = %d list calls, want 1", f.lists)
-	}
-
-	// Snapshot hit + stored copy → stored returned, ZERO provider calls.
-	stored := &Stored{Address: "xinli@bevin.test", SmtpPass: "storedpw", ImapPass: "storedpw"}
-	id, err := p.EnsureIdentity(ctx, UserRef{Handle: "xinli"}, stored, snap)
-	if err != nil {
-		t.Fatalf("EnsureIdentity (snapshot hit, stored): %v", err)
-	}
-	if id.SmtpPass != "storedpw" {
-		t.Errorf("stored path must return the stored password: %q", id.SmtpPass)
-	}
-	if f.lists != 1 || len(f.resetAddrs) != 0 || len(f.adds) != 0 {
-		t.Errorf("snapshot hit must be call-free: lists=%d resets=%v adds=%v", f.lists, f.resetAddrs, f.adds)
-	}
-
-	// Snapshot hit + no stored copy → reset (one edit call, no list call).
-	id2, err := p.EnsureIdentity(ctx, UserRef{Handle: "other"}, nil, snap)
-	if err != nil {
-		t.Fatalf("EnsureIdentity (snapshot hit, reset): %v", err)
-	}
-	if len(f.resetAddrs) != 1 || f.resetAddrs[0] != "other@bevin.test" || f.lists != 1 {
-		t.Errorf("reset path = resets %v lists %d, want one reset and still one list", f.resetAddrs, f.lists)
-	}
-	if id2.SmtpPass == "someoneelse" || id2.SmtpPass == "" {
-		t.Errorf("reset must regenerate the password: %q", id2.SmtpPass)
-	}
-
-	// Snapshot miss → create (one add call, no list call).
-	id3, err := p.EnsureIdentity(ctx, UserRef{Handle: "newbie"}, nil, snap)
-	if err != nil {
-		t.Fatalf("EnsureIdentity (snapshot miss, create): %v", err)
-	}
-	if len(f.adds) != 1 || f.lists != 1 {
-		t.Errorf("create path = adds %d lists %d, want one add and still one list", len(f.adds), f.lists)
-	}
-	if id3.Address != "newbie@bevin.test" {
-		t.Errorf("address = %q", id3.Address)
-	}
-
-	// A nil snapshot still takes a live list (the one-shot path).
-	if _, err := p.EnsureIdentity(ctx, UserRef{Handle: "xinli"}, stored, nil); err != nil {
-		t.Fatalf("EnsureIdentity (nil snapshot): %v", err)
-	}
-	if f.lists != 2 {
-		t.Errorf("nil snapshot must take a live list: lists=%d, want 2", f.lists)
+	if _, err := p.Reconcile(context.Background(), []Desired{{Ref: UserRef{Handle: "xinli"}}}); err == nil {
+		t.Fatal("Reconcile with a rejected key must fail at pass level")
 	}
 }
 

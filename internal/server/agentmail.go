@@ -59,15 +59,14 @@ func (a *App) maybeReconcileAgentMail(last *time.Time) {
 // reconcileAgentMail ensures every user's agent mailbox exists on the
 // provider and that bevin's credential cache matches (the admin account is
 // not a user and is skipped). Runs the whole pass under one timeout (a dead
-// provider must not hang the loop); per-user failures are recorded on the
-// identity row (visible in the admin UI) and retried on the next pass.
+// provider must not hang the loop).
 //
-// The pass takes ONE mailbox snapshot (ListMailboxes) and threads it into
-// every EnsureIdentity — the per-user existence check is a set lookup, so
-// a pass costs one provider list call no matter the user count (the
-// snapshot is point-in-time: out-of-band deletes are caught by the next
-// pass's fresh snapshot; after-snapshot creates hit the object_exists
-// recovery).
+// The pass hands the provider the GOAL STATE — every user's desired mailbox
+// plus the stored credential hints — in one Reconcile call, and the
+// provider performs whatever access pattern is optimal for it (for mailcow:
+// one list + diff, so the pass cost is one list call no matter the user
+// count). Per-user failures are recorded on the identity row (visible in
+// the admin UI) and retried on the next pass.
 func (a *App) reconcileAgentMail() {
 	cfg := a.liveCfg().AgentMail
 	if !cfg.Configured() {
@@ -80,62 +79,75 @@ func (a *App) reconcileAgentMail() {
 		log.Printf("agent mail: %v", err)
 		return
 	}
-	snapshot, err := provider.ListMailboxes(ctx)
-	if err != nil {
-		log.Printf("agent mail: list mailboxes: %v", err)
-		return
-	}
 	users, err := a.srv.ListUsers()
 	if err != nil {
 		log.Printf("agent mail: list users: %v", err)
 		return
 	}
+	// The goal state: one Desired per user (admin excluded), carrying the
+	// stored credential hint (the provider's no-churn contract).
+	storedRows := map[string]*store.AgentMailIdentity{}
+	desired := make([]agentmail.Desired, 0, len(users))
 	for _, u := range users {
 		// The admin is not a user: bevin's per-user functionality (agent
 		// mail included) does not extend to the admin account.
 		if u.Role == "admin" {
 			continue
 		}
-		a.ensureUserMailbox(ctx, provider, u, snapshot)
+		d := agentmail.Desired{Ref: agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}}
+		stored, err := a.srv.GetAgentMailIdentity(u.Handle)
+		if err != nil {
+			log.Printf("agent mail: %s: read identity: %v", u.Handle, err) // continue without the hint
+		} else if stored != nil {
+			storedRows[u.Handle] = stored
+			d.Stored = &agentmail.Stored{Address: stored.Address, SmtpPass: stored.SmtpPass, ImapPass: stored.ImapPass}
+		}
+		desired = append(desired, d)
+	}
+	outcomes, err := provider.Reconcile(ctx, desired)
+	if err != nil {
+		// Pass-level failure (the provider could not operate — auth, the
+		// initial list): record on every user, retry on the next pass.
+		log.Printf("agent mail: reconcile: %v", err)
+		for _, d := range desired {
+			if perr := a.srv.SetAgentMailIdentityError(d.Ref.Handle, err.Error()); perr != nil {
+				log.Printf("agent mail: %s: record error: %v", d.Ref.Handle, perr)
+			}
+		}
+		return
+	}
+	for _, o := range outcomes {
+		if o.Err != nil {
+			if perr := a.srv.SetAgentMailIdentityError(o.Ref.Handle, o.Err.Error()); perr != nil {
+				log.Printf("agent mail: %s: record error: %v", o.Ref.Handle, perr)
+			}
+			log.Printf("agent mail: %s: %v", o.Ref.Handle, o.Err)
+			continue
+		}
+		if !o.Changed {
+			continue // stored copy returned as-is — the store row already matches
+		}
+		a.saveAgentMailIdentity(o, storedRows[o.Ref.Handle])
 	}
 }
 
-// ensureUserMailbox is the per-user reconcile step: stored credentials
-// win (no provider churn), otherwise EnsureIdentity creates or resets the
-// mailbox and the fresh identity is cached. snapshot is the pass's mailbox
-// view (see reconcileAgentMail).
-func (a *App) ensureUserMailbox(ctx context.Context, provider agentmail.Provider, u store.User, snapshot map[string]bool) {
-	stored, err := a.srv.GetAgentMailIdentity(u.Handle)
-	if err != nil {
-		log.Printf("agent mail: %s: read identity: %v", u.Handle, err)
-		return
-	}
-	var st *agentmail.Stored
-	if stored != nil {
-		st = &agentmail.Stored{Address: stored.Address, SmtpPass: stored.SmtpPass, ImapPass: stored.ImapPass}
-	}
-	id, err := provider.EnsureIdentity(ctx, agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}, st, snapshot)
-	if err != nil {
-		if perr := a.srv.SetAgentMailIdentityError(u.Handle, err.Error()); perr != nil {
-			log.Printf("agent mail: %s: record error: %v", u.Handle, perr)
-		}
-		log.Printf("agent mail: %s: %v", u.Handle, err)
-		return
-	}
+// saveAgentMailIdentity caches a reconciled identity (preserving the
+// stored row's CreatedAt / LastMailAt — the provider never knows them).
+func (a *App) saveAgentMailIdentity(o agentmail.Outcome, prev *store.AgentMailIdentity) {
 	row := &store.AgentMailIdentity{
-		Handle:      u.Handle,
-		Address:     id.Address,
-		DisplayName: u.DisplayName,
-		SmtpPass:    id.SmtpPass,
-		ImapPass:    id.ImapPass,
+		Handle:      o.Ref.Handle,
+		DisplayName: o.Ref.DisplayName,
+		Address:     o.Identity.Address,
+		SmtpPass:    o.Identity.SmtpPass,
+		ImapPass:    o.Identity.ImapPass,
 		CreatedAt:   nowUTCStr(),
 	}
-	if stored != nil {
-		row.CreatedAt = stored.CreatedAt
-		row.LastMailAt = stored.LastMailAt
+	if prev != nil {
+		row.CreatedAt = prev.CreatedAt
+		row.LastMailAt = prev.LastMailAt
 	}
 	if err := a.srv.PutAgentMailIdentity(row); err != nil {
-		log.Printf("agent mail: %s: save identity: %v", u.Handle, err)
+		log.Printf("agent mail: %s: save identity: %v", o.Ref.Handle, err)
 	}
 }
 

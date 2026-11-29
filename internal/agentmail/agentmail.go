@@ -11,6 +11,23 @@
 // returned Identity names, so the data plane is provider-agnostic. The admin
 // provides a domain that is already DNS-configured in the provider — bevin
 // never manages domains.
+//
+// The interface is shaped by the GOAL STATE, not by any provider's API: the
+// caller hands Reconcile the full desired set (every mailbox that should
+// exist, plus bevin's stored credential hints) and the provider performs
+// whatever access pattern is optimal for it — one list + diff, per-address
+// checks, its own cache. The cost decision belongs to the provider, because
+// only the provider knows what its API makes cheap.
+//
+// What the abstraction assumes of a provider: (1) an admin API for mailbox
+// lifecycle (create / reset / delete, plus enough read access to diff a
+// desired set — however the provider finds that cheapest); (2) bevin-chosen
+// static credentials that authenticate over standard SMTP and IMAP as the
+// mailbox itself. The seam that would force an interface change is the
+// credential model: Identity carries static per-protocol passwords — a
+// provider whose mailboxes authenticate by OAuth/app-password token rather
+// than a static password would extend Identity and the data plane, not the
+// lifecycle methods.
 package agentmail
 
 import (
@@ -58,6 +75,26 @@ type Identity struct {
 	ImapPass string
 }
 
+// Desired is one entry of a Reconcile: a user whose agent mailbox should
+// exist, plus bevin's stored credential hint (nil = no stored copy).
+type Desired struct {
+	Ref    UserRef
+	Stored *Stored
+}
+
+// Outcome is the per-user result of a Reconcile. Outcomes line up 1:1 with
+// the desired set (same order). Err is non-nil when this user failed — a
+// per-user failure does NOT stop the pass (the provider continues, and the
+// caller records the error on that user's identity row). Changed is false
+// when the stored copy was returned as-is (no provider write — the caller
+// can skip the store upsert).
+type Outcome struct {
+	Ref      UserRef
+	Identity Identity // valid when Err == nil
+	Err      error
+	Changed  bool
+}
+
 // Provider is the agent-mail control plane. Implementations must be safe for
 // concurrent use (the reconciler and the send path can call the same
 // provider from different goroutines).
@@ -66,24 +103,16 @@ type Provider interface {
 	// the domain exists in the provider. Read-only. Called by the admin UI's
 	// "test connection" and by the reconciler before a pass.
 	Verify(ctx context.Context) error
-	// ListMailboxes returns the set of mailbox addresses the caller manages
-	// (one provider list call). The reconciler takes ONE snapshot per pass
-	// and threads it into every EnsureIdentity, so a pass costs one list
-	// call instead of one per user (and one payload parse instead of N).
-	ListMailboxes(ctx context.Context) (map[string]bool, error)
-	// EnsureIdentity makes the user's mailbox exist and returns its full
-	// access bundle. Idempotent: existing mailbox + matching stored copy =
-	// the stored credentials returned; existing mailbox without a stored
-	// copy = the password is regenerated; missing mailbox = created.
-	//
-	// snapshot is the pass's ListMailboxes view (see the interface method).
-	// A nil snapshot takes a live existence check — one list call per call,
-	// right for one-shot operations. A non-nil snapshot is a point-in-time
-	// view: a hit is trusted as "existed at snapshot time" (drift — an
-	// out-of-band delete — is caught by the NEXT pass's fresh snapshot),
-	// and a miss goes straight to create; the object_exists recovery
-	// already handles a mailbox created after the snapshot.
-	EnsureIdentity(ctx context.Context, ref UserRef, stored *Stored, snapshot map[string]bool) (Identity, error)
+	// Reconcile makes every desired mailbox exist and returns each user's
+	// access bundle. The caller passes the goal state — the full desired
+	// set plus the stored credential hints — and the provider performs
+	// whatever access pattern is optimal for it (one list + diff, per-
+	// address checks, cached state — the cost decision belongs to the
+	// provider, not the caller). A non-nil returned error is a PASS-LEVEL
+	// failure (the provider could not operate — auth, the initial list):
+	// the caller records it on every desired user and retries next pass.
+	// A per-user failure lives on the Outcome and does not stop the pass.
+	Reconcile(ctx context.Context, desired []Desired) ([]Outcome, error)
 	// Revoke deletes the user's mailbox (all data — provider-side).
 	Revoke(ctx context.Context, ref UserRef) error
 }
