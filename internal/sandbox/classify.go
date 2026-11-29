@@ -11,6 +11,12 @@ import (
 // errors in a few English phrasings, and the native ERROR_* strings vary
 // by locale on the host, so the match is on the message shapes that have
 // actually been observed.
+//
+// ON WINDOWS THESE ARE THE FALLBACK: classify_windows.go runs the typed
+// sentinel check first (errors.Is against hcsshim's ErrComputeSystemDoesNotExist
+// & co — numeric, locale-independent), then these string matches, because
+// the English text below is the host-localized FormatMessage of the same
+// codes and renders in the host language elsewhere.
 
 // isNotFound reports whether an HCS error means "no such compute system"
 // (the caller's reattach/destroy step must treat it as a clean miss, not

@@ -236,7 +236,7 @@ func (b *windowsBackend) Stats(ctx context.Context, handle string) (Stats, error
 	}
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err != nil {
-		if isNotFound(err) {
+		if notFound(err) {
 			return Stats{}, nil
 		}
 		return Stats{}, err
@@ -277,7 +277,7 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 		}
 		c.Close()
 		return Info{handle, StateRunning}, nil
-	} else if !isNotFound(err) {
+	} else if !notFound(err) {
 		return Info{}, fmt.Errorf("looking up the container failed: %w", err)
 	}
 
@@ -640,7 +640,7 @@ func (b *windowsBackend) Stop(_ context.Context, handle string) (Info, error) {
 		// No compute system — only disk state to report.
 		return Info{handle, b.diskState(handle)}, nil
 	}
-	if err := c.Shutdown(); err != nil && !isAlreadyStopped(err) {
+	if err := c.Shutdown(); err != nil && !alreadyStopped(err) {
 		c.Close()
 		return Info{}, fmt.Errorf("shutting down the container failed: %w", err)
 	}
@@ -663,13 +663,13 @@ func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, erro
 	// Destroy the existing compute system (keeping the on-host rwlayer +
 	// data dir intact).
 	if c, err := hcsshim.OpenContainer(id); err == nil {
-		if err := c.Terminate(); err != nil && !isAlreadyStopped(err) {
+		if err := c.Terminate(); err != nil && !alreadyStopped(err) {
 			c.Close()
 			return Info{}, fmt.Errorf("terminating the container for restart failed: %w", err)
 		}
 		_ = c.WaitTimeout(60 * time.Second)
 		c.Close()
-	} else if !isNotFound(err) {
+	} else if !notFound(err) {
 		return Info{}, fmt.Errorf("looking up the container for restart failed: %w", err)
 	}
 	// Recreate + start with the backend's current limits. The read-write
@@ -703,13 +703,13 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 	b.ptySessionsGone(handle)
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err == nil {
-		if err := c.Terminate(); err != nil && !isAlreadyStopped(err) {
+		if err := c.Terminate(); err != nil && !alreadyStopped(err) {
 			c.Close()
 			return fmt.Errorf("terminating the container failed: %w", err)
 		}
 		_ = c.WaitTimeout(60 * time.Second)
 		c.Close()
-	} else if !isNotFound(err) {
+	} else if !notFound(err) {
 		return fmt.Errorf("looking up the container failed: %w", err)
 	}
 	if err := os.RemoveAll(UserSandboxDir(b.dataDir, handle)); err != nil {
