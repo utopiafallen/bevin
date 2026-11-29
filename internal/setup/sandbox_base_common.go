@@ -146,6 +146,21 @@ func layerExtracted(baseDir, id string) bool {
 	return dirIsNonEmpty(filepath.Join(baseDir, id)) && hasLayerComplete(baseDir, id)
 }
 
+// SandboxBaseReady is the exported form of the platform's
+// sandboxBaseReady — normal-mode callers (the server's background
+// re-provisioner) use it to decide whether the base image needs (re)
+// provisioning.
+func SandboxBaseReady(dataDir string) bool { return sandboxBaseReady(dataDir) }
+
+// ProvisionSandboxBase runs ONE (re)provisioning pass — the exported
+// entry for normal mode, where the wizard doesn't drive it: the server
+// calls it from its background re-provisioner when the base image is
+// missing, stale (a bevin upgrade bumped the pin), or in an older on-disk
+// format. It is resumable: a crashed pass continues where it left off.
+func ProvisionSandboxBase(ctx context.Context, dataDir string, progress func(frac float64, detail string)) error {
+	return provisionSandboxBase(ctx, dataDir, progress)
+}
+
 // fileSHA256Hex streams a local file through sha256 (a GB-size blob never
 // loads into memory).
 func fileSHA256Hex(path string) (string, error) {

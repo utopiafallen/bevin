@@ -4,11 +4,21 @@ package setup
 
 // The windows base image: a Windows servercore image pulled from the
 // Microsoft Container Registry (mcr.microsoft.com) — the same images
-// docker desktop pulls for Windows containers. A Hyper-V isolated
-// container is created from the image's read-only layers + a per-user
-// read-write layer, so the setup extracts every layer into its own
-// directory under <data>/sandboxes/base/ and records the layer list in
-// base.json (the HCS Layers config).
+// docker pulls for Windows containers. Microsoft RE-CUT the current
+// servercore tags to the new FILE-BASED (CIM) image format, so a
+// container's rootfs is no longer composed by HCS from extracted layer
+// dirs: each layer is IMPORTED to a CIM (a CimFS layer, FORKED from its
+// parent at import time — the fork chain is what makes the TOP CIM
+// present the whole rootfs stack), and a container runs
+// PROCESS-ISOLATED: the top CIM mounted read-only, a per-container
+// VHDX scratch (the blank.vhdx diff copy) overlaid on it by the UnionFS
+// minifilter. The provisioned base is therefore:
+//
+//	<base>/cim-layers/<id>.cim    each layer's CIM + region/objectid
+//	<base>/<id>/                  each layer's non-CIM files
+//	                               (Hives/, UtilityVM/, layout)
+//	<base>/scratch-template/      blank-base.vhdx + blank.vhdx
+//	<base>/base.json              identity + the layer/cim paths
 //
 // Registry protocol notes (verified against live MCR 2026-11-18):
 //   - MCR serves the public image ANONYMOUSLY (manifest + blob 200
@@ -21,16 +31,18 @@ package setup
 //     (HTTP 200, content-type text/html), which made the token parse
 //     fail with "invalid character '<' looking for beginning of value".
 //     Never hardcode a token URL — only follow the 401 challenge.
-//   - The layers are now GZIP-COMPRESSED (mediaType
+//   - The layers are GZIP-COMPRESSED (mediaType
 //     ...rootfs.diff.tar.gzip; MCR used to serve them uncompressed).
-//     extractTarLayer (sandbox_base_common.go) detects gzip by magic.
+//     importCimLayer detects gzip by magic.
 //
 // NOTE: this path is type-checked by cross-compilation + the shared
-// pieces are unit-tested on linux, but has NOT been exercised
-// end-to-end on a real Windows host yet — the first real windows setup
-// is the integration test.
+// pieces are unit-tested on linux, but the CIM import + scratch VHD
+// steps need the elevated (or admin-equivalent) privileges a Windows
+// setup has — the live host's setup is the integration test.
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -42,6 +54,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+
+	"github.com/Microsoft/go-winio/vhd"
+	"github.com/Microsoft/hcsshim/computestorage"
+	cimlayer "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
+	"golang.org/x/sys/windows"
 
 	"github.com/utopiafallen/bevin/internal/sandbox"
 )
@@ -81,26 +99,33 @@ var manifestAccepts = []string{
 	"application/vnd.oci.image.manifest.v1+json",
 }
 
-// sandboxBaseImage is base.json — the extracted base image layers (in
-// image order, read-only) for the HCS Layers list. Image +
-// ManifestDigest identify WHICH image was provisioned: a base left over
-// from a different image (e.g. after winBaseTag is bumped) must be
-// re-provisioned, so sandboxBaseReady compares the image reference.
+// sandboxBaseImage is base.json — the base image (in image order,
+// read-only) for the HCS config. Image + ManifestDigest identify WHICH
+// image was provisioned: a base left over from a different image (e.g.
+// after winBaseTag is bumped) must be re-provisioned, so
+// sandboxBaseReady compares the image reference. Format names the layer
+// representation on disk: "cim" = the CIM layers (the new file-based
+// Windows container image format) + the scratch VHD template.
+const baseFormatCIM = "cim"
+
 type sandboxBaseImage struct {
 	Image          string             `json:"image"`          // <name>:<tag>, as resolved
 	ManifestDigest string             `json:"manifestDigest"` // the amd64/windows manifest's content digest
+	Format         string             `json:"format"`         // baseFormatCIM
 	Layers         []sandboxBaseLayer `json:"layers"`
 }
 
 type sandboxBaseLayer struct {
 	ID   string `json:"id"`
-	Path string `json:"path"`
+	Path string `json:"path"` // the layer's dir (non-CIM files: Hives/, UtilityVM/, layout)
+	Cim  string `json:"cim"`  // the layer's .cim file (in the shared cim-layers dir)
 }
 
 // sandboxBaseReady reports whether the windows base image is provisioned
-// for the CURRENT image reference — a base.json from a different image
-// (an older bevin, a tag bump, a stale file) is not ready and triggers
-// a re-provision.
+// for the CURRENT image reference in the CURRENT format — a base.json
+// from a different image (an older bevin, a tag bump) or from a
+// different format (the pre-CIM bevin that extracted layers to plain
+// dirs) is not ready and triggers a re-provision.
 func sandboxBaseReady(dataDir string) bool {
 	body, err := os.ReadFile(filepath.Join(sandbox.BaseDir(dataDir), "base.json"))
 	if err != nil {
@@ -110,7 +135,18 @@ func sandboxBaseReady(dataDir string) bool {
 	if json.Unmarshal(body, &bi) != nil {
 		return false
 	}
-	return bi.Image == winBaseImage+":"+winBaseTag && len(bi.Layers) > 0
+	if bi.Image != winBaseImage+":"+winBaseTag || len(bi.Layers) == 0 {
+		return false
+	}
+	if bi.Format != baseFormatCIM {
+		return false
+	}
+	for _, l := range bi.Layers {
+		if _, err := os.Stat(l.Cim); err != nil {
+			return false
+		}
+	}
+	return scratchTemplateReady(sandbox.BaseDir(dataDir))
 }
 
 // provisionSandboxBase pulls the servercore image (manifest → layers —
@@ -146,11 +182,31 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 		return fmt.Errorf("the base image manifest has no layers")
 	}
 
+	// A base left over from the PRE-CIM bevin (layers extracted to
+	// plain dirs, no format field in base.json) is stale in a deeper
+	// sense: the extracted dirs are useless to the CIM flow, so the
+	// WHOLE legacy base is removed before the re-provision (a fresh
+	// download + import).
+	if data, err := os.ReadFile(filepath.Join(baseDir, "base.json")); err == nil {
+		var old sandboxBaseImage
+		if json.Unmarshal(data, &old) == nil && old.Format != baseFormatCIM {
+			for _, l := range old.Layers {
+				id := l.ID
+				os.RemoveAll(filepath.Join(baseDir, id))
+				os.Remove(filepath.Join(baseDir, id+".complete"))
+				os.Remove(filepath.Join(baseDir, id+".blob"))
+			}
+			if progress != nil {
+				progress(0, "a base image in the old (pre-CIM) format was found — re-provisioning to the CIM format")
+			}
+		}
+	}
+
 	// A base left over from a DIFFERENT image (an older bevin, a tag
-	// bump) is stale: its fully-provisioned layer dirs are removed so
+	// bump) is stale: its fully-provisioned layers are removed so
 	// they don't sit around consuming disk (and so base.json never mixes
-	// layers from two images). Only complete-marked dirs not in the new
-	// manifest are touched — partial dirs of THIS image are resume state.
+	// layers from two images). Only complete-marked layers not in the new
+	// manifest are touched — partial state of THIS image is resume state.
 	newIDs := map[string]bool{}
 	for _, l := range manifest.Layers {
 		newIDs[strings.TrimPrefix(l.Digest, "sha256:")] = true
@@ -167,6 +223,7 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 			if _, err := os.Stat(filepath.Join(baseDir, id+".complete")); err == nil {
 				os.RemoveAll(filepath.Join(baseDir, id))
 				os.Remove(filepath.Join(baseDir, id+".complete"))
+				os.Remove(filepath.Join(baseDir, id+".blob"))
 			}
 		}
 	}
@@ -179,19 +236,25 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 	var bi sandboxBaseImage
 	bi.Image = winBaseImage + ":" + winBaseTag
 	bi.ManifestDigest = manifestDigest
+	bi.Format = baseFormatCIM
+	cimDir := filepath.Join(baseDir, "cim-layers")
+	if err := os.MkdirAll(cimDir, 0o755); err != nil {
+		return err
+	}
 	var got int64
 	for i, l := range manifest.Layers {
 		id := strings.TrimPrefix(l.Digest, "sha256:")
 		dest := filepath.Join(baseDir, id)
-		if layerExtracted(baseDir, id) {
-			// Already fully extracted (a resume) — record + keep going.
-			bi.Layers = append(bi.Layers, sandboxBaseLayer{ID: id, Path: dest})
+		cimPath := filepath.Join(cimDir, id+".cim")
+		if layerImported(baseDir, id, cimPath) {
+			// Already fully imported (a resume) — record + keep going.
+			bi.Layers = append(bi.Layers, sandboxBaseLayer{ID: id, Path: dest, Cim: cimPath})
 			got += l.Size
 			continue
 		}
 		blob := filepath.Join(baseDir, id+".blob")
 		// A blob left behind by a run that died between download and
-		// extraction (crash/reboot) is reused when its content matches
+		// import (crash/reboot) is reused when its content matches
 		// the registry digest — that skips re-downloading an already
 		// fetched layer; anything that doesn't verify is re-downloaded.
 		haveBlob := false
@@ -220,32 +283,50 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 				return fmt.Errorf("downloading layer %d (%s): %w", i+1, id, err)
 			}
 		}
-		// Lower layers (already extracted, in image order) — a layer's
-		// hard link may target a file a LOWER layer created (cross-layer
-		// hard links are normal in windows layered images: a role layer
-		// hard-links a GAC file the base layer installed).
-		lowers := make([]string, len(bi.Layers))
-		for j, l := range bi.Layers {
-			lowers[j] = l.Path
+		// Import the layer to a CIM (the runhcs flow: each layer becomes
+		// a CIM FORKED from its parent — the fork chain is what presents
+		// the whole rootfs stack when the TOP CIM is mounted). The layer
+		// dir keeps the non-CIM files (Hives/, UtilityVM/, the layout
+		// marker); the .cim + its region/objectid files live in the
+		// shared cim-layers dir (a CimFS requirement: all of a layer's
+		// CIM files sit together). The parent lists are highest-first
+		// (the immediate parent first), the API's order.
+		parentDirs := make([]string, 0, i)
+		parentCims := make([]string, 0, i)
+		for j := i - 1; j >= 0; j-- {
+			parentDirs = append(parentDirs, bi.Layers[j].Path)
+			parentCims = append(parentCims, bi.Layers[j].Cim)
 		}
-		// Windows registry layers are tar — gzip-compressed today,
-		// uncompressed historically (extractTarLayer detects the magic).
-		if err := extractTarLayer(blob, dest, lowers...); err != nil {
+		if progress != nil {
+			progress(float64(got)/float64(total),
+				fmt.Sprintf("layer %d of %d: importing to CIM", i+1, len(manifest.Layers)))
+		}
+		if err := importCimLayer(ctx, blob, dest, cimPath, parentDirs, parentCims); err != nil {
 			os.Remove(blob)
-			os.RemoveAll(dest) // a PARTIAL extraction must not masquerade as "done" on resume
-			return fmt.Errorf("extracting layer %d (%s): %w", i+1, id, err)
+			os.RemoveAll(dest) // a PARTIAL import must not masquerade as "done" on resume
+			return fmt.Errorf("importing layer %d (%s) to CIM: %w", i+1, id, err)
 		}
 		if err := markLayerComplete(baseDir, id); err != nil {
 			return err
 		}
 		os.Remove(blob)
-		bi.Layers = append(bi.Layers, sandboxBaseLayer{ID: id, Path: dest})
+		bi.Layers = append(bi.Layers, sandboxBaseLayer{ID: id, Path: dest, Cim: cimPath})
 		got += l.Size
 	}
 
 	data, err := json.MarshalIndent(bi, "", "  ")
 	if err != nil {
 		return err
+	}
+	// The scratch VHD template (one empty NTFS base VHD + a
+	// differencing VHD copied per container) — created last: a failed
+	// template run (it needs the privileges the elevated setup has)
+	// must not clobber a fully-imported base that a retry would reuse.
+	if progress != nil {
+		progress(0.98, "creating the scratch VHD template (10 GiB)")
+	}
+	if err := ensureScratchTemplate(ctx, baseDir); err != nil {
+		return fmt.Errorf("creating the scratch VHD template: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(baseDir, "base.json"), data, 0o644); err != nil {
 		return err
@@ -254,6 +335,117 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 		progress(1, "base image ready")
 	}
 	return nil
+}
+
+// scratch VHD template: one empty NTFS base VHD + a differencing VHD
+// on top of it. Every container's scratch is a COPY of the diff VHD
+// (small, fast) named sandbox.vhdx in its wclayer layer folder;
+// activating that folder attaches the VHDX and the layer's mount path
+// is a \\?\Volume{GUID} — the shape the UnionFS overlay filter and the
+// HCS VolumePath field require. The containerd cimfs snapshotter uses
+// the identical design (blank-base.vhdx + blank.vhdx).
+const (
+	scratchTemplateDirName  = "scratch-template"
+	scratchBaseVHDName      = "blank-base.vhdx"
+	scratchDiffVHDName      = "blank.vhdx"
+	scratchVHDSizeInBytes   = 10 * 1024 * 1024 * 1024 // 10 GiB
+	scratchVHDBlockSizeInMB = 1                       // 1 MB (containerd's choice)
+)
+
+// ScratchTemplateDir is where the scratch VHD template lives (under the
+// base image — the backend copies the diff VHD from it per container).
+func ScratchTemplateDir(dataDir string) string {
+	return filepath.Join(sandbox.BaseDir(dataDir), scratchTemplateDirName)
+}
+
+// scratchTemplateReady reports whether the template is present (the diff
+// VHD is the artifact; the base is only needed to create it).
+func scratchTemplateReady(baseDir string) bool {
+	_, err := os.Stat(filepath.Join(baseDir, scratchTemplateDirName, scratchDiffVHDName))
+	return err == nil
+}
+
+// ensureScratchTemplate creates the template when missing (idempotent).
+func ensureScratchTemplate(ctx context.Context, baseDir string) error {
+	tplDir := ScratchTemplateDir(filepath.Dir(baseDir))
+	if scratchTemplateReady(baseDir) {
+		return nil
+	}
+	if err := os.MkdirAll(tplDir, 0o755); err != nil {
+		return err
+	}
+	baseVHD := filepath.Join(tplDir, scratchBaseVHDName)
+	diffVHD := filepath.Join(tplDir, scratchDiffVHDName)
+	if _, err := os.Stat(diffVHD); err == nil {
+		return nil // concurrent run finished it
+	}
+	defer func() {
+		// A failed run leaves no partial template behind.
+		os.RemoveAll(baseVHD)
+		os.RemoveAll(diffVHD)
+	}()
+	// 1. The base: an empty VHD, formatted NTFS (the format step needs
+	// a write access to the disk — the elevated setup provides it).
+	params := &vhd.CreateVirtualDiskParameters{
+		Version: 2,
+		Version2: vhd.CreateVersion2{
+			MaximumSize:      scratchVHDSizeInBytes,
+			BlockSizeInBytes: scratchVHDBlockSizeInMB * 1024 * 1024,
+		},
+	}
+	h, err := vhd.CreateVirtualDisk(baseVHD, vhd.VirtualDiskAccessNone, vhd.CreateVirtualDiskFlagNone, params)
+	if err != nil {
+		return fmt.Errorf("creating the base VHD: %w", err)
+	}
+	ferr := computestorage.FormatWritableLayerVhd(ctx, windows.Handle(h))
+	cerr := syscall.CloseHandle(syscall.Handle(h))
+	if ferr != nil {
+		return fmt.Errorf("formatting the base VHD (NTFS): %w", ferr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("closing the base VHD: %w", cerr)
+	}
+	// 2. The diff VHD copied per container.
+	if err := vhd.CreateDiffVhd(diffVHD, baseVHD, scratchVHDBlockSizeInMB); err != nil {
+		return fmt.Errorf("creating the differencing VHD: %w", err)
+	}
+	return nil
+}
+
+// layerImported reports whether a layer's CIM import is COMPLETE (the
+// resume check: the completion marker AND the .cim file on disk — a
+// marker without the CIM is a crashed/legacy state).
+func layerImported(baseDir, id, cimPath string) bool {
+	if !hasLayerComplete(baseDir, id) {
+		return false
+	}
+	_, err := os.Stat(cimPath)
+	return err == nil
+}
+
+// importCimLayer imports a (possibly gzip-compressed) layer blob to a
+// CIM via the public hcsshim import (the same one the containerd cimfs
+// differ uses). layerPath receives the non-CIM files (Hives/,
+// UtilityVM/, layout); cimPath is the .cim file — its region + objectid
+// files land beside it (the shared cim-layers dir).
+func importCimLayer(ctx context.Context, blob, layerPath, cimPath string, parentLayerPaths, parentLayerCimPaths []string) error {
+	f, err := os.Open(blob)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 1<<20)
+	var r io.Reader = br
+	if magic, _ := br.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		r = gz
+	}
+	_, err = cimlayer.ImportCimLayerFromTar(ctx, r, layerPath, cimPath, parentLayerPaths, parentLayerCimPaths)
+	return err
 }
 
 // registryDo performs a GET against the registry API, following the

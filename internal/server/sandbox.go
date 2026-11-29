@@ -13,6 +13,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/auth"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/sandbox"
+	"github.com/utopiafallen/bevin/internal/setup"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -29,6 +30,61 @@ import (
 // save flow rebuilds the backend, so a directly-set a.sandboxBk would be
 // clobbered before the restart runs).
 var newSandboxBackend = sandbox.New
+
+// startBaseReprovisioner launches (at most one) background goroutine that
+// keeps the base container image provisioned. The setup wizard provisions
+// the base at install time; this is the NORMAL-MODE counterpart for the
+// cases the wizard doesn't see: a bevin upgrade that bumped the image pin,
+// a base image in the old on-disk format (the pre-CIM layer extraction —
+// the MCR re-cut made the old format unusable), or a wiped base dir. It is
+// resumable (a crashed pass continues where it left off) and exits by
+// itself once the base is ready.
+func (a *App) startBaseReprovisioner() {
+	a.cfgMu.Lock()
+	if a.baseProvisioning {
+		a.cfgMu.Unlock()
+		return
+	}
+	a.baseProvisioning = true
+	a.cfgMu.Unlock()
+	go a.baseProvisionLoop()
+}
+
+// baseProvisionLoop is the re-provisioner's body: poll until the base
+// image is ready (exit), waiting for the runtime (the provisioning needs
+// the same elevation as container creation — CIM import, VHD formatting)
+// and retrying failed passes.
+func (a *App) baseProvisionLoop() {
+	var inFlight bool
+	var lastErr error
+	for {
+		if setup.SandboxBaseReady(a.dataDir) {
+			return // the base is provisioned for the current image — done
+		}
+		if inFlight {
+			time.Sleep(30 * time.Second)
+			continue
+		}
+		if a.sandboxBackend() == nil {
+			return // no container API on this platform — no base to provision
+		}
+		if rt := a.sandboxRuntime(context.Background()); !rt.OK {
+			time.Sleep(60 * time.Second)
+			continue // the runtime is not ready yet (elevation, service) — retry
+		}
+		inFlight = true
+		log.Printf("bevin: base container image missing or stale — provisioning in the background")
+		err := setup.ProvisionSandboxBase(context.Background(), a.dataDir, func(frac float64, detail string) {
+			log.Printf("bevin: base image: %3.0f%% %s", frac*100, detail)
+		})
+		inFlight = false
+		if err != nil && err != lastErr {
+			log.Printf("bevin: base image provisioning failed: %v (will retry)", err)
+			lastErr = err
+		}
+		time.Sleep(15 * time.Second)
+	}
+}
 
 // buildSandbox (re)builds the per-user container backend from the config.
 // Per-user containers are mandatory (there is no config off switch — the

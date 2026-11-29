@@ -16,7 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Microsoft/go-winio/pkg/guid"
 	hcsshim "github.com/Microsoft/hcsshim"
+	"github.com/Microsoft/hcsshim/computestorage"
+	"github.com/Microsoft/hcsshim/pkg/cimfs"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -25,36 +28,70 @@ import (
 // The windows backend drives the Host Compute Service (HCS) — the OS's
 // native container API — via hcsshim (Microsoft's Go interface, the same
 // library Moby and containerd use). Each user's environment is a
-// Hyper-V isolated container (a utility VM), created from:
+// PROCESS-ISOLATED CIM container (no utility VM): Microsoft re-cut the
+// current servercore images to the file-based (CIM) format, and the
+// containers that run on hosts without block-CIM support are the
+// process-isolated ones — the top CIM layer mounted read-only, a
+// per-container VHDX scratch overlaid on it by the UnionFS minifilter:
 //
-//   - the read-only BASE image layers (provisioned at setup: a Windows
-//     servercore image extracted under <data>/sandboxes/base/, recorded
-//     in base.json)
-//   - a per-user READ-WRITE layer (<data>/sandboxes/<handle>/rwlayer) —
-//     apps the user installs land here and survive container + bevin
-//     restarts
+//   - the read-only base: each image layer imported to a CIM at setup
+//     (provisioned under <data>/sandboxes/base/, recorded in base.json);
+//     the layers are FORKED from their parents at import, so the TOP CIM
+//     presents the whole rootfs stack on its own
+//   - the per-container RW scratch (<data>/sandboxes/<handle>/scratch):
+//     a copy of the provisioned blank.vhdx diff VHD — apps the user
+//     installs land in it and survive container + bevin restarts
 //   - a mapped directory: the user's data dir → C:\data in the container
+//
+// NOTE: process isolation means no virtual-machine kernel boundary
+// between the container and the host (unlike the older Hyper-V isolated
+// mode) — the isolation is the container's own (no /dev/mem, the
+// Windows kernel enforces process isolation), not a separate kernel.
 const (
 	// hcsServiceName is the Windows service NAME (not the localized display
 	// name, not the hcsshim Go library) of the Hyper-V Host Compute
-	// Service — the service that actually creates the isolated containers.
+	// Service — the service that actually creates the containers.
 	// Its binary is C:\Windows\System32\vmcompute.exe; it is registered
 	// under the name "vmcompute" on every locale (display name "Hyper-V
 	// Host Compute Service" is localized, the service name is not).
 	hcsServiceName = "vmcompute"
 	hcsOwner       = "bevin"   // the Owner field used to find our containers
 	dataMount      = `C:\data` // where the user's data dir is mapped in
+
+	// scratchLayerID is the wclayer layer name for a container's scratch
+	// (its layer folder holds the sandbox.vhdx copy).
+	scratchLayerID = "scratch"
+	scratchVHDName = "sandbox.vhdx"
 )
 
-// baseImage is base.json — the extracted base image layers (in order,
-// read-only) for the HCS Layers list.
+// bevinGUIDNamespace is the RFC 4122 DNS namespace — the V5 base for the
+// per-container GUIDs (the CIM volume, the HCS layer ID). Deterministic
+// per container name: a recreate (bevin restart, Restart) derives the
+// SAME GUIDs and reattaches the same on-host mounts instead of leaking
+// new ones.
+var bevinGUIDNamespace = guid.GUID{
+	Data1: 0x6ba7b810, Data2: 0x9dad, Data3: 0x11d1,
+	Data4: [8]byte{0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8},
+}
+
+// cimVolumePath is where a CIM mounted under a given GUID appears
+// (the CimFS mount point format — \\?\Volume{<guid>}).
+func cimVolumePath(g guid.GUID) string {
+	return `\\?\Volume{` + strings.ToLower(g.String()) + `}\`
+}
+
+// baseImage is base.json — the base image (in order, read-only). Format
+// must be the CIM format the current provisioner writes; the top layer's
+// CIM is the one the backend mounts.
 type baseImage struct {
+	Format string      `json:"format"`
 	Layers []baseLayer `json:"layers"`
 }
 
 type baseLayer struct {
 	ID   string `json:"id"`
-	Path string `json:"path"`
+	Path string `json:"path"` // the layer's dir (non-CIM files)
+	Cim  string `json:"cim"`  // the layer's .cim file
 }
 
 type windowsBackend struct {
@@ -74,13 +111,14 @@ func newWindows(dataDir string, cfg Config) *windowsBackend {
 }
 
 // windowsState is the per-user bookkeeping kept in state.json (next to the
-// rwlayer, mirroring the linux backend). It records the container-storage
+// scratch, mirroring the linux backend). It records the container-storage
 // baseline so the disk-usage cap counts GROWTH over it.
 type windowsState struct {
-	// BaseBytes is the rwlayer size captured at first creation — the
-	// baseline for the disk cap's growth-over-baseline. The rwlayer starts
-	// empty (the base OS lives in the read-only base layers), so this is ~0
-	// at creation and the cap effectively counts the whole rwlayer.
+	// BaseBytes is the scratch size captured at first creation — the
+	// baseline for the disk cap's growth-over-baseline. The scratch VHDX
+	// starts as a small sparse diff (the base OS lives in the read-only
+	// CIM), so the baseline is small at creation and the cap effectively
+	// counts everything the container writes.
 	BaseBytes int64 `json:"base_bytes"`
 }
 
@@ -88,18 +126,19 @@ func (b *windowsBackend) statePath(handle string) string {
 	return filepath.Join(UserSandboxDir(b.dataDir, handle), "state.json")
 }
 
-// captureBaseline records the rwlayer size in state.json, once, at first
+// captureBaseline records the scratch size in state.json, once, at first
 // creation — the baseline for the disk cap's growth-over-baseline.
-// Idempotency is by state.json EXISTENCE, NOT base_bytes != 0: the rwlayer
-// starts empty, so the baseline is legitimately 0 and a "!= 0" guard would
-// re-capture on every re-creation and reset the counter to the current
-// (grown) size. Remove deletes the whole per-user sandbox dir (state.json
-// included), so a Remove+re-create re-captures from scratch (correct).
+// Idempotency is by state.json EXISTENCE, NOT base_bytes != 0: the
+// scratch starts small, so the baseline is legitimately ~0 and a
+// "!= 0" guard would re-capture on every re-creation and reset the
+// counter to the current (grown) size. Remove deletes the whole per-user
+// sandbox dir (state.json included), so a Remove+re-create re-captures
+// from scratch (correct).
 func (b *windowsBackend) captureBaseline(handle string) {
 	if _, err := os.Stat(b.statePath(handle)); err == nil {
 		return // already captured
 	}
-	st := windowsState{BaseBytes: DirSize(b.rwLayerDir(handle))}
+	st := windowsState{BaseBytes: DirSize(b.scratchHomeDir(handle))}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return
@@ -109,23 +148,24 @@ func (b *windowsBackend) captureBaseline(handle string) {
 
 // Runtime reports whether the windows container runtime is ready: bevin
 // elevated (HCS requires admin), the Host Compute Service running, the
-// hypervisor active (Hyper-V isolation). The base container image is a
-// SEPARATE gate (the setup's base provisioning + its Finalize backstop —
-// setup/sandbox.go): folding it into Runtime().OK deadlocks setup,
-// because the base auto-download only starts once the runtime reports
-// ready, and the runtime was never ready until the download had
-// finished. Must be cheap (no container is created or started by it).
+// CimFS image format supported by this Windows build (the process-
+// isolated CIM containers). The base container image is a SEPARATE gate
+// (the setup's base provisioning + the server's background re-provisioner
+// — setup/sandbox.go): folding it into Runtime().OK deadlocks setup,
+// because the base download only starts once the runtime reports ready,
+// and the runtime was never ready until the download had finished. Must
+// be cheap (no container is created or started by it).
 func (b *windowsBackend) Runtime(_ context.Context) Runtime {
 	if !isElevated() {
-		return Runtime{false, "bevin must run as Administrator: the Host Compute Service (which creates the Hyper-V isolated containers) requires it"}
+		return Runtime{false, "bevin must run as Administrator: the Host Compute Service (which creates the containers) requires it"}
 	}
 	if ok, detail := hcsServiceState(); !ok {
 		return Runtime{false, "the Windows Host Compute Service (vmcompute) is not " + detail + " — enable it (services.msc → “Hyper-V Host Compute Service” → Start, set to Automatic)"}
 	}
-	if !cpuHypervisorPresent() {
-		return Runtime{false, "no hypervisor is active — enable the “Hyper-V Platform” Windows feature (Control Panel → Programs → Turn Windows features on or off) and restart the computer"}
+	if !cimfs.IsCimFSSupported() {
+		return Runtime{false, "the CimFS container image format is not supported on this Windows build — update Windows to a build that ships CimFS"}
 	}
-	return Runtime{true, "Host Compute Service running; hypervisor active"}
+	return Runtime{true, "Host Compute Service running; CimFS (process-isolated containers) supported"}
 }
 
 // hcsServiceState queries the Host Compute Service through the service
@@ -176,8 +216,23 @@ func isElevated() bool {
 }
 
 func (b *windowsBackend) containerID(handle string) string { return "bevin-" + handle }
-func (b *windowsBackend) rwLayerDir(handle string) string {
-	return filepath.Join(UserSandboxDir(b.dataDir, handle), "rwlayer")
+
+// scratchHomeDir is the wclayer HomeDir for the container's scratch
+// (the scratch is the layer "scratch" inside it — its folder holds the
+// sandbox.vhdx copy).
+func (b *windowsBackend) scratchHomeDir(handle string) string {
+	return filepath.Join(UserSandboxDir(b.dataDir, handle), "scratch-home")
+}
+
+// scratchLayerDir is the scratch's layer folder (the wclayer path).
+func (b *windowsBackend) scratchLayerDir(handle string) string {
+	return filepath.Join(b.scratchHomeDir(handle), scratchLayerID)
+}
+
+// scratchTemplateVHD is the provisioned differencing VHD every container's
+// scratch is a copy of.
+func (b *windowsBackend) scratchTemplateVHD() string {
+	return filepath.Join(BaseDir(b.dataDir), "scratch-template", "blank.vhdx")
 }
 func (b *windowsBackend) baseJSONPath() string {
 	return filepath.Join(BaseDir(b.dataDir), "base.json")
@@ -192,13 +247,23 @@ func (b *windowsBackend) loadBase() (*baseImage, error) {
 	if err := json.Unmarshal(data, &bi); err != nil {
 		return nil, fmt.Errorf("corrupt base image record: %w", err)
 	}
+	if bi.Format != "cim" {
+		return nil, errors.New("the base image is in the old (pre-CIM) format — it must be re-provisioned (the setup's base step, or the server's automatic re-provision, does that)")
+	}
+	if len(bi.Layers) == 0 {
+		return nil, errors.New("the base image record lists no layers")
+	}
+	top := bi.Layers[len(bi.Layers)-1]
+	if _, err := os.Stat(top.Cim); err != nil {
+		return nil, fmt.Errorf("the base image's top CIM is missing: %w", err)
+	}
 	return &bi, nil
 }
 
 // diskState is the state when HCS reports no such compute system:
 // storage on disk = stopped, otherwise absent.
 func (b *windowsBackend) diskState(handle string) State {
-	if _, err := os.Stat(b.rwLayerDir(handle)); err == nil {
+	if _, err := os.Stat(b.scratchHomeDir(handle)); err == nil {
 		return StateStopped
 	}
 	return StateAbsent
@@ -254,8 +319,9 @@ func (b *windowsBackend) Stats(ctx context.Context, handle string) (Stats, error
 }
 
 // Ensure creates (when needed) and starts the user's container. The
-// compute system is reattached when it still exists (its state lives in
-// the on-host layer folders, so a bevin restart does not lose anything).
+// compute system is reattached when it still exists (its state — the
+// scratch VHDX, the CIM mount, the UnionFS filter — lives on the host,
+// so a bevin restart loses nothing).
 func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error) {
 	id := b.containerID(handle)
 
@@ -281,9 +347,9 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 		return Info{}, fmt.Errorf("looking up the container failed: %w", err)
 	}
 
-	// Create path: build the HCS config (base layers + RW layer + the
-	// data dir mapping) and create + start.
-	cc, err := b.buildConfig(handle)
+	// Create path: assemble the rootfs + build the HCS config (CIM +
+	// UnionFS scratch + the data dir mapping) and create + start.
+	cc, err := b.buildConfig(ctx, handle)
 	if err != nil {
 		return Info{}, err
 	}
@@ -305,8 +371,7 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 }
 
 // startKeepalive launches the infinite-keepalive process that keeps the
-// Hyper-V isolated container alive (an HV container with no guest
-// processes has no reason to stay running).
+// container alive (a container with no guest processes can be reaped).
 func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container) error {
 	pc := &hcsshim.ProcessConfig{
 		CommandLine:      `C:\Windows\System32\cmd.exe /d /c ping 127.0.0.1 -t`,
@@ -321,59 +386,169 @@ func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container
 	return nil
 }
 
-func (b *windowsBackend) buildConfig(handle string) (*hcsshim.ContainerConfig, error) {
+// cimRootfs is the assembled root filesystem of one container (the
+// on-host mounts backing its HCS config). Every field is derivable from
+// the handle (the GUIDs are deterministic), so a teardown after a bevin
+// restart can find the same mounts.
+type cimRootfs struct {
+	scratchHome string    // the scratch's wclayer HomeDir
+	scratchID   string    // the scratch layer's name inside it
+	scratchVol  string    // the activated scratch's \\?\Volume{GUID} ("" = unknown)
+	cimVol      string    // the mounted top CIM's \\?\Volume{GUID}\
+	cimGUID     guid.GUID // the top CIM's mount GUID
+	layerID     string    // the HCS Layers entry ID (a deterministic GUID)
+}
+
+// rootfsFor derives the container's rootfs handles WITHOUT side effects
+// (the teardown path — after a bevin restart the scratchVol is unknown
+// until re-activation, which teardown does not need). guid.NewV5 errors
+// only for a bad namespace; the namespace is a compile-time constant, so
+// the error is unreachable in practice.
+func (b *windowsBackend) rootfsFor(handle string) (*cimRootfs, error) {
+	cimG, err := guid.NewV5(bevinGUIDNamespace, []byte(b.containerID(handle)))
+	if err != nil {
+		return nil, err
+	}
+	layerG, err := guid.NewV5(bevinGUIDNamespace, []byte(b.containerID(handle)+":layer"))
+	if err != nil {
+		return nil, err
+	}
+	return &cimRootfs{
+		scratchHome: b.scratchHomeDir(handle),
+		scratchID:   scratchLayerID,
+		cimVol:      cimVolumePath(cimG),
+		cimGUID:     cimG,
+		layerID:     layerG.String(),
+	}, nil
+}
+
+// setupRootFS assembles the container's root filesystem (IDEMPOTENT — a
+// bevin restart or a Restart re-finds the live on-host mounts instead of
+// recreating them, because every artifact is keyed by the container's
+// deterministic GUID):
+//
+//  1. the per-container scratch: a copy of the provisioned blank.vhdx
+//     diff VHD, in its wclayer layer folder;
+//  2. activating it attaches the VHDX — the layer's mount path is a
+//     \\?\Volume{GUID} (the UnionFS filter and the HCS VolumePath both
+//     require that shape — a folder is not enough);
+//  3. the TOP CIM mounted read-only (its fork chain presents the whole
+//     rootfs stack — no runtime layer merge);
+//  4. the UnionFS minifilter over the scratch volume, composing the CIM's
+//     Files tree (RO) under the scratch (RW);
+//  5. a sanity check that the composed rootfs actually came up.
+func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRootfs, error) {
 	base, err := b.loadBase()
 	if err != nil {
 		return nil, err
 	}
-	rw := b.rwLayerDir(handle)
-	if err := os.MkdirAll(rw, 0o755); err != nil {
+	top := base.Layers[len(base.Layers)-1]
+	rfs, err := b.rootfsFor(handle)
+	if err != nil {
 		return nil, err
 	}
-	// Capture the container-storage baseline (the rwlayer, empty here) for
-	// the disk cap's growth-over-baseline. Best-effort (a failure leaves the
+
+	// 1. The scratch VHDX copy (first creation only — a copy of the
+	// template diff is a few MB until the container writes to it).
+	layerDir := b.scratchLayerDir(handle)
+	if err := os.MkdirAll(layerDir, 0o755); err != nil {
+		return nil, err
+	}
+	sandboxVHD := filepath.Join(layerDir, scratchVHDName)
+	if _, err := os.Stat(sandboxVHD); err != nil {
+		if err := copyFile(sandboxVHD, b.scratchTemplateVHD()); err != nil {
+			return nil, fmt.Errorf("preparing the container's writable scratch failed (the provisioned scratch template is missing or unreadable): %w", err)
+		}
+	}
+
+	// 2. Activate the scratch (idempotent: an already-activated layer
+	// answers GetLayerMountPath; ActivateLayer is the cold path).
+	di := hcsshim.DriverInfo{HomeDir: rfs.scratchHome}
+	scratchVol, err := hcsshim.GetLayerMountPath(di, rfs.scratchID)
+	if err != nil {
+		if aerr := hcsshim.ActivateLayer(di, rfs.scratchID); aerr != nil {
+			return nil, fmt.Errorf("mounting the container's writable scratch failed: %w", aerr)
+		}
+		if scratchVol, err = hcsshim.GetLayerMountPath(di, rfs.scratchID); err != nil {
+			return nil, fmt.Errorf("mounting the container's writable scratch failed: %w", err)
+		}
+	}
+	rfs.scratchVol = scratchVol
+
+	// 3. The top CIM volume (idempotent: a live mount under the same
+	// deterministic GUID is reused).
+	if _, err := os.Stat(rfs.cimVol); err != nil {
+		vol, merr := cimfs.Mount(top.Cim, rfs.cimGUID, 0)
+		if merr != nil {
+			return nil, fmt.Errorf("mounting the base image's CIM failed: %w", merr)
+		}
+		rfs.cimVol = vol
+	}
+
+	// 4. The UnionFS overlay: the top CIM's Files tree (RO) under the
+	// scratch volume (RW). A re-assembly (a Restart) finds the filter
+	// already attached — that error is then tolerated, and the sanity
+	// check below is what actually decides whether the rootfs is up.
+	attachErr := computestorage.AttachOverlayFilter(ctx, rfs.scratchVol, computestorage.LayerData{
+		FilterType: "UnionFS",
+		Layers:     []computestorage.Layer{{Id: rfs.layerID, Path: filepath.Join(rfs.cimVol, "Files")}},
+	})
+
+	// 5. The composed rootfs must present the OS (the CIM's Files carry
+	// the whole Windows tree through the fork chain).
+	if fi, serr := os.Stat(filepath.Join(rfs.scratchVol, "Windows", "System32", "cmd.exe")); serr != nil || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v)", attachErr)
+	}
+	return rfs, nil
+}
+
+// teardownRootFS releases the container's on-host mounts (Remove — the
+// per-user sandbox dir is deleted afterwards). Tolerant: every step can
+// already be gone (a crashed bevin, a host reboot).
+func (b *windowsBackend) teardownRootFS(rfs *cimRootfs) {
+	bg := context.WithoutCancel(context.Background())
+	if rfs.scratchVol != "" {
+		_ = computestorage.DetachOverlayFilter(bg, rfs.scratchVol, "UnionFS")
+	}
+	if rfs.cimVol != "" {
+		_ = cimfs.Unmount(rfs.cimVol)
+	}
+	_ = hcsshim.DeactivateLayer(hcsshim.DriverInfo{HomeDir: rfs.scratchHome}, rfs.scratchID)
+}
+
+// buildConfig assembles the container's rootfs and builds the HCS
+// CREATE config for a PROCESS-ISOLATED CIM container — the v1 HCS doc
+// shape runhcs sends for exactly this case:
+//
+//   - VolumePath = the scratch volume (the UnionFS view: the top CIM
+//     read-only + the per-container VHDX writable) — the container root;
+//   - Layers     = the mounted top CIM volume;
+//   - NO HvPartition / HvRuntime / UtilityVM — there is no virtual
+//     machine (that is what "process-isolated" means).
+func (b *windowsBackend) buildConfig(ctx context.Context, handle string) (*hcsshim.ContainerConfig, error) {
+	rfs, err := b.setupRootFS(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+	// Capture the container-storage baseline (the scratch home) for the
+	// disk cap's growth-over-baseline. Best-effort (a failure leaves the
 	// baseline 0 → the cap counts the whole storage, a safe over-estimate).
 	b.captureBaseline(handle)
 	if err := os.MkdirAll(UserDataDir(b.dataDir, handle), 0o755); err != nil {
 		return nil, err
 	}
-	// The HCS Layers list carries the read-only base layers ONLY — the
-	// container's RW layer is NOT a Layers entry: HCS takes it separately
-	// in LayerFolderPath. (Moby's createWindows does exactly this: it
-	// strips the top-most layer folder into LayerFolderPath and passes
-	// the rest as Layers. The shipped buildConfig appended the RW layer
-	// to Layers instead — the live HCS on this host (Win11 25H2,
-	// 26200.9974) rejects that with "The parameter is incorrect",
-	// reproduced A/B via hcsprobe 2026-11-29.)
-	layers := make([]hcsshim.Layer, 0, len(base.Layers))
-	for _, l := range base.Layers {
-		// HCS wants GUID-format layer IDs (the schema's documented
-		// format, what Moby sends) — the sha256-hex registry digest the
-		// provisioner uses as the dir name becomes a deterministic GUID.
-		layers = append(layers, hcsshim.Layer{ID: hcsshim.NewGUID(l.ID).ToString(), Path: l.Path})
-	}
 	cc := &hcsshim.ContainerConfig{
 		SystemType:              "Container",
 		Name:                    b.containerID(handle),
 		Owner:                   hcsOwner,
-		IgnoreFlushesDuringBoot: true,
-		HvPartition:             true, // Hyper-V isolation: a utility VM per container
 		HostName:                "bevin",
-		LayerFolderPath:         rw, // the per-user RW layer (Moby's field)
-		Layers:                  layers,
+		IgnoreFlushesDuringBoot: true,
+		// HCS wants the volume path WITHOUT a trailing backslash.
+		VolumePath: strings.TrimSuffix(rfs.scratchVol, `\`),
+		Layers:     []hcsshim.Layer{{ID: rfs.layerID, Path: rfs.cimVol}},
 		MappedDirectories: []hcsshim.MappedDir{
 			{HostPath: UserDataDir(b.dataDir, handle), ContainerPath: dataMount},
 		},
-	}
-	// An HvPartition container must name its utility VM image (an
-	// HvPartition config without HvRuntime is "a JSON document that is
-	// invalid" — probed). Moby's rule: the first (lowest) base layer
-	// that carries a UtilityVM subdirectory — the UVM image ships inside
-	// the base image's layers.
-	if uvm, ok := firstUVMImage(layers); ok {
-		cc.HvRuntime = &hcsshim.HvRuntime{ImagePath: uvm}
-	} else {
-		return nil, fmt.Errorf("the base image has no utility VM image (no layer contains a UtilityVM directory) — Hyper-V isolation needs a windows servercore base with an UVM")
 	}
 	if b.cfg.Cores > 0 {
 		cc.ProcessorCount = uint32(b.cfg.Cores)
@@ -384,18 +559,24 @@ func (b *windowsBackend) buildConfig(handle string) (*hcsshim.ContainerConfig, e
 	return cc, nil
 }
 
-// firstUVMImage follows Moby's rule: the first (lowest) base layer that
-// contains a UtilityVM subdirectory is the utility VM image for the
-// Hyper-V partition (MCR servercore images ship the UVM inside the
-// base layers).
-func firstUVMImage(layers []hcsshim.Layer) (string, bool) {
-	for _, l := range layers {
-		p := filepath.Join(l.Path, "UtilityVM")
-		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-			return p, true
-		}
+// copyFile copies src to dst (a fresh file — used for the scratch VHD
+// copy at first container creation).
+func copyFile(dst, src string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
 	}
-	return "", false
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
 }
 
 // ContainerDataDir is where the user's data dir is mapped in.
@@ -691,13 +872,14 @@ func (b *windowsBackend) Stop(_ context.Context, handle string) (Info, error) {
 // CPU/RAM limits. On HCS those are fixed at container creation (a plain
 // stop+start reattaches the existing compute system and keeps its original
 // vCPU/memory), so a limit change requires recreating the compute system.
-// The on-host read-write layer + the user data dir are REUSED (not deleted),
+// The on-host scratch VHDX + the user data dir are REUSED (not deleted),
 // so the user's installed apps + data survive — only in-flight processes are
 // killed (an accepted consequence of a limit change).
 func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, error) {
 	id := b.containerID(handle)
-	// Destroy the existing compute system (keeping the on-host rwlayer +
-	// data dir intact).
+	// Destroy the existing compute system (keeping the on-host scratch +
+	// data dir intact; the CIM mount + UnionFS filter are host state too
+	// and are re-found by setupRootFS's idempotent steps).
 	if c, err := hcsshim.OpenContainer(id); err == nil {
 		if err := c.Terminate(); err != nil && !alreadyStopped(err) {
 			c.Close()
@@ -708,10 +890,10 @@ func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, erro
 	} else if !notFound(err) {
 		return Info{}, fmt.Errorf("looking up the container for restart failed: %w", err)
 	}
-	// Recreate + start with the backend's current limits. The read-write
-	// layer is reused (buildConfig references the same on-host path, so the
+	// Recreate + start with the backend's current limits. The scratch is
+	// reused (setupRootFS re-activates the same on-host layer, so the
 	// user's installed apps survive the recreate).
-	cc, err := b.buildConfig(handle)
+	cc, err := b.buildConfig(ctx, handle)
 	if err != nil {
 		return Info{}, err
 	}
@@ -747,6 +929,12 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 		c.Close()
 	} else if !notFound(err) {
 		return fmt.Errorf("looking up the container failed: %w", err)
+	}
+	// Release the on-host mounts FIRST — an active UnionFS filter, a
+	// mounted CIM volume, or an activated scratch VHD all lock files
+	// inside the per-user dir and would make RemoveAll fail.
+	if rfs, rerr := b.rootfsFor(handle); rerr == nil {
+		b.teardownRootFS(rfs)
 	}
 	if err := os.RemoveAll(UserSandboxDir(b.dataDir, handle)); err != nil {
 		return fmt.Errorf("removing the container storage failed: %w", err)

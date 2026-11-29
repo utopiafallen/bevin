@@ -47,7 +47,7 @@ type userDisk struct {
 // applies from the next scan without a restart.
 type diskMonitor struct {
 	dataDir string
-	capMB   func() int             // live per-user disk cap in MiB (0 = no cap)
+	capMB   func() int              // live per-user disk cap in MiB (0 = no cap)
 	users   func() ([]string, bool) // live user handles (ok=false on a transient store error)
 	// onUnfreeze fires (outside the monitor's lock) when a user transitions
 	// frozen→unfrozen — the host re-dispatches the scheduler (their deferred

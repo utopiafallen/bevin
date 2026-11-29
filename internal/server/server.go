@@ -97,6 +97,10 @@ type App struct {
 	// on first use (apps built by hand in tests get the same defaults).
 	loginLimitOnce sync.Once
 	loginLimiter   *loginLimiter
+	// baseProvisioning marks the base-image re-provisioner goroutine as
+	// started (it exits by itself once the base image is ready; the flag
+	// only stops duplicate launches from config-save rebuilds).
+	baseProvisioning bool
 }
 
 // NewNormal builds the normal-mode app from a loaded config.
@@ -188,6 +192,14 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	amCtx, amCancel := context.WithCancel(context.Background())
 	a.agentMailCancel = amCancel
 	a.startAgentMailLoop(amCtx)
+	// Start the base-image re-provisioner: the normal-mode counterpart of
+	// the setup's base provisioning. It keeps the base container image
+	// provisioned — a bevin upgrade that bumped the image pin, a base in
+	// the old on-disk format (the pre-CIM extraction), or a wiped base
+	// dir triggers a background (re)provision. It never blocks startup
+	// (containers simply can't be created until it is ready) and exits
+	// by itself once the base is ready.
+	a.startBaseReprovisioner()
 	return a, nil
 }
 
