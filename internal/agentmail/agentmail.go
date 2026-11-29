@@ -23,11 +23,14 @@
 // lifecycle (create / reset / delete, plus enough read access to diff a
 // desired set — however the provider finds that cheapest); (2) bevin-chosen
 // static credentials that authenticate over standard SMTP and IMAP as the
-// mailbox itself. The seam that would force an interface change is the
-// credential model: Identity carries static per-protocol passwords — a
-// provider whose mailboxes authenticate by OAuth/app-password token rather
-// than a static password would extend Identity and the data plane, not the
-// lifecycle methods.
+// mailbox itself. Providers whose mailboxes authenticate by OAuth/app-
+// password token are OUT OF SCOPE BY DESIGN (user decision, 2026-11-28):
+// token renewal flows are impractical in a long-running service that acts
+// autonomously — the agent sends mail unattended, and a token expiry with
+// no user present to consent through a browser is a silent failure, not a
+// recoverable one. Such a provider would force an Identity + data-plane
+// extension anyway (a token source with a refresher), and that extension
+// is deliberately not built.
 package agentmail
 
 import (
