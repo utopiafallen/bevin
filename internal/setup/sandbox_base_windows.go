@@ -53,21 +53,20 @@ const (
 	// latest LTSC; a new bevin release bumps this when Microsoft cuts a
 	// new one).
 	//
-	// PINNED TO LTSC2022 (not the latest LTSC, ltsc2025) as of 2026-11-29:
-	// the ltsc2025 image ships the NEW file-based container format (layer
-	// top level = Files/ + UtilityVM/Files + Hives/ registry deltas — no
-	// UVM disk image anywhere), and the live host's HCS (Win11 25H2
-	// 26200.9974) does not consume it: with the config otherwise
-	// Moby-faithful (LayerFolderPath + HvRuntime.ImagePath), every
-	// plausible UVM path (UtilityVM, UtilityVM/Files, either layer) fails
-	// CreateComputeSystem with "The system cannot find the file
-	// specified." (A/B probed on the host, hcsprobe 2026-11-29). The
-	// ltsc2022 image is the CLASSIC format this HCS consumes (OS root at
-	// the layer top level, the UVM as a disk image under
-	// <layer>\UtilityVM). Bump back to ltsc2025 once the host's HCS is
-	// verified to accept the file-based format (re-run the hcsprobe A/B
-	// on the updated host first).
-	winBaseTag = "ltsc2022"
+	// NOTE (2026-11-29, live-host investigation): Microsoft has re-cut ALL
+	// current servercore tags (ltsc2025, ltsc2022, ltsc2019/1809, 20H2,
+	// per-build tags) to the NEW file-based image format (layer top =
+	// Files/ + UtilityVM/Files + Hives/ registry deltas; the UVM is built
+	// as a CIMFS block-CIM VHD from the layer tar — hcsshim pkg/extractuvm).
+	// The classic format (OS root at layer top, UVM as a plain VHDX) is
+	// gone from MCR (its blobs were deleted — BLOB_UNKNOWN). The new
+	// format requires block-CIM OS support that is NOT present on client
+	// Windows 11 25H2 (26200) — hcsshim IsBlockCimWriteSupported() is
+	// false there ("no official build with block CIM support yet"). So NO
+	// current servercore tag can boot on such hosts by any software; the
+	// tag cannot work around an OS capability gap — keep tracking the
+	// latest LTSC here.
+	winBaseTag = "ltsc2025"
 
 	// winBaseUserAgent identifies the client (registries see it; a
 	// default Go UA draws no attention but some network filters treat
