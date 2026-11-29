@@ -450,6 +450,26 @@ type AgentMail struct {
 	PollIntervalSeconds int `toml:"poll_interval_seconds" json:"poll_interval_seconds"`
 	// MailboxQuotaMiB is the per-mailbox quota at creation (default 1024).
 	MailboxQuotaMiB int `toml:"mailbox_quota_mib" json:"mailbox_quota_mib"`
+	// Send pacing (the send gate — one SMTP session at a time, domain-
+	// wide; the shared resource is the domain's sending reputation, not
+	// any single mailbox):
+	//
+	// SendIntervalSeconds is the minimum space between two completed
+	// sends, across ALL users and conversations (default 5 — a burst of
+	// N sends leaves the domain as a paced stream, not a flood). 0 = no
+	// enforced spacing (still serialized).
+	SendIntervalSeconds int `toml:"send_interval_seconds" json:"send_interval_seconds"`
+	// RecipientCooldownSeconds: after a successful send, another send to
+	// the SAME recipient within this window is throttled (a structured
+	// result back to the model, no SMTP — the anti-repeat-spam guard).
+	// Default 60. 0 disables.
+	RecipientCooldownSeconds int `toml:"recipient_cooldown_seconds" json:"recipient_cooldown_seconds"`
+	// SendCapPerWindow: the max successful sends per conversation within
+	// SendWindowSeconds (the runaway guard — a looping task conversation
+	// gets a budget and a structured "stop and report" result). Default
+	// 5 per SendWindowSeconds (default 600).
+	SendCapPerWindow  int `toml:"send_cap_per_window" json:"send_cap_per_window"`
+	SendWindowSeconds int `toml:"send_window_seconds" json:"send_window_seconds"`
 }
 
 // Configured reports whether agent mail can provision: enabled, the v1
@@ -506,6 +526,18 @@ func (m *AgentMail) Normalize() error {
 	}
 	if m.MailboxQuotaMiB <= 0 {
 		m.MailboxQuotaMiB = 1024
+	}
+	if m.SendIntervalSeconds < 0 {
+		m.SendIntervalSeconds = 5
+	}
+	if m.RecipientCooldownSeconds < 0 {
+		m.RecipientCooldownSeconds = 60
+	}
+	if m.SendCapPerWindow <= 0 {
+		m.SendCapPerWindow = 5
+	}
+	if m.SendWindowSeconds <= 0 {
+		m.SendWindowSeconds = 600
 	}
 	return nil
 }

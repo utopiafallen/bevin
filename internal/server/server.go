@@ -88,8 +88,13 @@ type App struct {
 	// diskCancel stops the disk monitor's periodic walk.
 	diskCancel context.CancelFunc
 	// agentMailCancel stops the agent-mail control-plane loop (the
-	// mailbox reconciler — stage 1 of agent mail).
+	// mailbox reconciler — stage 1 of agent mail). The SEND GATE
+	// (sendG/sendGOnce — one SMTP session at a time, domain-wide pacing)
+	// is lazy: built on first send, not at construction (the tests build
+	// App directly).
 	agentMailCancel context.CancelFunc
+	sendG           *sendGate
+	sendGOnce       sync.Once
 	// events is the per-user nudge hub behind GET /api/me/events
 	// (multi-device sync); built in routes().
 	events *eventHub

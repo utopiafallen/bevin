@@ -204,6 +204,10 @@ function seedAgentMailFrom(a) {
     mailbox_quota_mib: a.mailbox_quota_mib ? String(a.mailbox_quota_mib) : "1024",
     _hasApiKey: !!a.has_api_key,
     _loaded: true,
+    send_interval_seconds: a.send_interval_seconds != null ? String(a.send_interval_seconds) : "5",
+    recipient_cooldown_seconds: a.recipient_cooldown_seconds != null ? String(a.recipient_cooldown_seconds) : "60",
+    send_cap_per_window: a.send_cap_per_window ? String(a.send_cap_per_window) : "5",
+    send_window_seconds: a.send_window_seconds ? String(a.send_window_seconds) : "600",
   };
   AGENT_EMAIL_ORIG = deepCopy(S.agent_mail);
 }
@@ -238,6 +242,10 @@ function agentMailPayload() {
   a.smtp_port = parseInt(a.smtp_port, 10) || 0;
   a.poll_interval_seconds = parseInt(a.poll_interval_seconds, 10) || 0;
   a.mailbox_quota_mib = parseInt(a.mailbox_quota_mib, 10) || 0;
+  a.send_interval_seconds = parseInt(a.send_interval_seconds, 10) || 0;
+  a.recipient_cooldown_seconds = parseInt(a.recipient_cooldown_seconds, 10) || 0;
+  a.send_cap_per_window = parseInt(a.send_cap_per_window, 10) || 0;
+  a.send_window_seconds = parseInt(a.send_window_seconds, 10) || 0;
   return a;
 }
 // cancelEmail — the admin panel's addition to the shared form: undo the

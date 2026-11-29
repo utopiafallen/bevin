@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/agentmail"
@@ -87,7 +88,11 @@ func (a *App) reconcileAgentMail() {
 		return
 	}
 	// The goal state: one Desired per user (admin excluded), carrying the
-	// stored credential hint (the provider's no-churn contract).
+	// stored credential hint (the provider's no-churn contract). The
+	// display name is disambiguated on collision (the provider registers
+	// it as the mailbox name — GAL and provider admin UI stay
+	// distinguishable when two users share a name).
+	dups := duplicateDisplayNames(users)
 	storedRows := map[string]*store.AgentMailIdentity{}
 	desired := make([]agentmail.Desired, 0, len(users))
 	for _, u := range users {
@@ -96,7 +101,7 @@ func (a *App) reconcileAgentMail() {
 		if u.Role == "admin" {
 			continue
 		}
-		d := agentmail.Desired{Ref: agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}}
+		d := agentmail.Desired{Ref: agentmail.UserRef{Handle: u.Handle, DisplayName: mailboxNameFor(&u, dups)}}
 		stored, err := a.srv.GetAgentMailIdentity(u.Handle)
 		if err != nil {
 			log.Printf("agent mail: %s: read identity: %v", u.Handle, err) // continue without the hint
@@ -232,6 +237,122 @@ func (a *App) adminAgentMailTest(w http.ResponseWriter, r *http.Request) {
 
 // ---- the send path (stage 2: the data plane behind send_agent_mail) ----
 
+// sendGate is the domain-wide SEND GATE: the one place that decides WHEN
+// and WHETHER an agent-mail message may leave the domain. It exists
+// because the shared resource is the DOMAIN's sending reputation (all
+// users' agent mailboxes sit in one domain), not any single mailbox:
+//
+//   - SERIALIZATION — the lock is held across the whole SMTP session:
+//     exactly one send is in flight at a time, ever. A single assistant
+//     message can request up to 10 tool calls, and a user's conversations
+//     (and other users') run in parallel — without the gate those would
+//     be concurrent SMTP sessions from one domain, the exact traffic
+//     shape that gets a domain flagged as a spam bot.
+//   - SPACING — at least SendIntervalSeconds between two completed
+//     sends (domain-wide), so a burst leaves the domain as a paced
+//     stream, not a flood.
+//   - RECIPIENT COOLDOWN — a repeat send to the same recipient within
+//     RecipientCooldownSeconds is throttled (a structured result to the
+//     model, no SMTP) — the anti-repeat-spam guard.
+//   - CONVERSATION BUDGET — at most SendCapPerWindow successful sends
+//     per conversation within the sliding SendWindowSeconds window — the
+//     runaway guard (a looping task conversation gets a budget and a
+//     "stop and report to the user" result).
+//
+// Only SUCCESSFUL sends advance the gate state (a failure or a rejection
+// consumes nothing — a transient SMTP error stays retryable, a rejected
+// call stays budgeted). The state is in-memory (a restart clears the
+// cooldowns — a bounded, documented exposure).
+type sendGate struct {
+	mu         sync.Mutex
+	nextSendAt time.Time              // the earliest moment the next send may start (domain spacing)
+	recipient  map[string]time.Time   // lower-cased recipient -> last successful send (cooldown)
+	window     map[string][]time.Time // conversation key -> successful-send timestamps (budget)
+}
+
+func newSendGate() *sendGate {
+	return &sendGate{
+		recipient: map[string]time.Time{},
+		window:    map[string][]time.Time{},
+	}
+}
+
+// sendGateState returns the app's send gate (lazy — App is also built
+// directly by the tests, which never run NewNormal's init).
+func (a *App) sendGateState() *sendGate {
+	a.sendGOnce.Do(func() { a.sendG = newSendGate() })
+	return a.sendG
+}
+
+// gatedSend runs one send through the domain-wide gate: budget check,
+// cooldown check, the spacing wait (context-aware — a canceled turn
+// abandons its queue place), the serialized SMTP session, and the state
+// advance on success. Rejections are model-facing errors (the tool
+// passes them through as results).
+func (a *App) gatedSend(ctx context.Context, cfg config.AgentMail, handle, convID, to string, send func() error) error {
+	g := a.sendGateState()
+	convKey := convID
+	if convKey == "" {
+		convKey = handle // a turn without a conversation (defensive) is budgeted per user
+	}
+	recipient := strings.ToLower(strings.TrimSpace(to))
+	window := time.Duration(cfg.SendWindowSeconds) * time.Second
+	cooldown := time.Duration(cfg.RecipientCooldownSeconds) * time.Second
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	// (1) The conversation budget (a sliding window of successful sends).
+	// A cap of 0/absent means unlimited (the raw config path — the tests
+	// set the struct directly; Normalize supplies the default in the
+	// loaded config).
+	if cfg.SendCapPerWindow > 0 {
+		stamps := g.window[convKey]
+		keep := stamps[:0]
+		for _, ts := range stamps {
+			if now.Sub(ts) <= window {
+				keep = append(keep, ts)
+			}
+		}
+		if len(keep) >= cfg.SendCapPerWindow {
+			g.window[convKey] = keep
+			return fmt.Errorf("this conversation has reached its send budget (%d emails per %d minutes) — stop sending email; tell the user in the conversation what you intended to send", cfg.SendCapPerWindow, int(window.Minutes()))
+		}
+	}
+	// (2) The per-recipient cooldown (the anti-repeat-spam guard).
+	if last, ok := g.recipient[recipient]; ok {
+		if d := now.Sub(last); cooldown > 0 && d < cooldown {
+			return fmt.Errorf("%s already received a message %ds ago (the per-recipient cooldown is %ds) — do not resend; if there is something to add, say it in the conversation instead", to, int(d.Seconds()), int(cooldown.Seconds()))
+		}
+	}
+	// (3) The domain spacing: wait the caller's turn (context-aware).
+	if wait := time.Until(g.nextSendAt); wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("the send was canceled while waiting its turn in the send queue: %w", ctx.Err())
+		}
+	}
+	// (4) The send — the lock is held across the WHOLE session, so no
+	// two SMTP sessions ever overlap (one email at a time, domain-wide).
+	err := send()
+	if err != nil {
+		return err
+	}
+	// (5) Only success advances the state (and prunes the stale entries).
+	now = time.Now()
+	g.nextSendAt = now.Add(time.Duration(cfg.SendIntervalSeconds) * time.Second)
+	g.recipient[recipient] = now
+	g.window[convKey] = append(g.window[convKey], now)
+	for r, ts := range g.recipient {
+		if cooldown > 0 && now.Sub(ts) > cooldown {
+			delete(g.recipient, r)
+		}
+	}
+	return nil
+}
+
 // sendAgentMail is the server-installed send path for the send_agent_mail
 // tool (wired in NewNormal as a.ag.SendAgentMail): the live-config read,
 // the identity lookup, the 1-element Reconcile for a missing mailbox, and
@@ -267,7 +388,15 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 		if err != nil {
 			return "", err
 		}
-		ref := agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}
+		// The display name is disambiguated on collision, same as the
+		// reconciler (the provider registers it as the mailbox name).
+		// A user-list hiccup degrades to the plain name — sending must
+		// not block on a name-collision computation.
+		dups := map[string]bool{}
+		if users, err := a.srv.ListUsers(); err == nil {
+			dups = duplicateDisplayNames(users)
+		}
+		ref := agentmail.UserRef{Handle: u.Handle, DisplayName: mailboxNameFor(u, dups)}
 		outcomes, err := provider.Reconcile(ctx, []agentmail.Desired{{Ref: ref}})
 		if err != nil {
 			return "", fmt.Errorf("provision the agent mailbox: %w", err)
@@ -299,22 +428,33 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 		SmtpUser: id.Address,
 		SmtpPass: id.SmtpPass,
 	}
-	fromName := displayNameOrHandle(u.DisplayName, u.Handle) + "'s bevin"
+	// The From display name, unique even when two users share a display
+	// name (the handle disambiguates — it is unique by construction).
+	// Computed per send, so a rename or a newcomer with the same name
+	// takes effect on the very next send. A user-list hiccup degrades to
+	// the plain name — sending must not block on the collision math.
+	dups := map[string]bool{}
+	if users, err := a.srv.ListUsers(); err == nil {
+		dups = duplicateDisplayNames(users)
+	}
+	fromName := senderNameFor(u, dups)
 	mid := agentmail.UnstampedMessageID(cfg.Domain)
 	html := agentmail.RenderHTML(bodyMarkdown)
 	if convID != "" {
 		mid = agentmail.StampedMessageID(convID, cfg.Domain)
 		html = agentmail.WithConversationStamp(html, convID)
 	}
-	if err := agentmail.SendAs(ctx, identity, agentmail.Message{
-		To:        to,
-		Subject:   subject,
-		Plain:     bodyMarkdown,
-		HTML:      html,
-		MessageID: mid,
-		FromName:  fromName,
+	if err := a.gatedSend(ctx, cfg, handle, convID, to, func() error {
+		return agentmail.SendAs(ctx, identity, agentmail.Message{
+			To:        to,
+			Subject:   subject,
+			Plain:     bodyMarkdown,
+			HTML:      html,
+			MessageID: mid,
+			FromName:  fromName,
+		})
 	}); err != nil {
-		return "", fmt.Errorf("send: %w", err)
+		return "", err
 	}
 	// Record the send (best-effort — the mail has gone out either way).
 	if row, err := a.srv.GetAgentMailIdentity(handle); err == nil && row != nil {
@@ -326,13 +466,67 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 	return id.Address, nil
 }
 
-// displayNameOrHandle falls back to the handle for a blank display name
-// (the From name is "<display>'s bevin").
-func displayNameOrHandle(display, handle string) string {
-	if d := strings.TrimSpace(display); d != "" {
-		return d
+// ---- sender-name uniqueness ----
+//
+// The From display name is "<display>'s bevin" — friendly, but display
+// names collide (two users named "John Smith"). The ADDRESS is always
+// unique (the handle is the local part), but most clients show the name
+// and hide the address. So on a display-name collision the name carries
+// the handle: "John Smith (john2)'s bevin". The handle is unique by
+// construction, so the rendered name is unique too. The admin is not a
+// user (no mailbox, cannot send) and does not count toward collisions.
+// Blank display names never collide: they render as the (unique) handle.
+
+// duplicateDisplayNames returns the set of handles whose (trimmed,
+// case-insensitive) display name is shared with at least one other user.
+func duplicateDisplayNames(users []store.User) map[string]bool {
+	counts := map[string]int{}
+	for _, u := range users {
+		if u.Role == "admin" {
+			continue
+		}
+		if d := strings.ToLower(strings.TrimSpace(u.DisplayName)); d != "" {
+			counts[d]++
+		}
 	}
-	return handle
+	dups := map[string]bool{}
+	for _, u := range users {
+		if u.Role == "admin" {
+			continue
+		}
+		if d := strings.ToLower(strings.TrimSpace(u.DisplayName)); d != "" && counts[d] > 1 {
+			dups[u.Handle] = true
+		}
+	}
+	return dups
+}
+
+// senderNameFor renders the From display name: "<display>'s bevin", with
+// the handle appended when the display name is shared (so it is unique).
+func senderNameFor(u *store.User, dups map[string]bool) string {
+	name := strings.TrimSpace(u.DisplayName)
+	if name == "" {
+		name = u.Handle
+	}
+	if dups[u.Handle] {
+		name = fmt.Sprintf("%s (%s)", name, u.Handle)
+	}
+	return name + "'s bevin"
+}
+
+// mailboxNameFor is the mailbox display name the provider registers (the
+// GAL + the provider's admin UI) — the disambiguated display name, or
+// blank for a user without one (the provider then falls back to the
+// handle).
+func mailboxNameFor(u *store.User, dups map[string]bool) string {
+	name := strings.TrimSpace(u.DisplayName)
+	if name == "" {
+		return ""
+	}
+	if dups[u.Handle] {
+		return fmt.Sprintf("%s (%s)", name, u.Handle)
+	}
+	return name
 }
 
 // adminAgentMailReveal is the admin-only one-time credential reveal (the

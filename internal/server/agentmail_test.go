@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/config"
@@ -25,12 +26,13 @@ type fakeProviderMailcow struct {
 	key    string
 	domain string
 	boxes  map[string]string // address -> password
+	names  map[string]string // address -> registered display name
 	adds   int
 	lists  int
 }
 
 func newFakeProviderMailcow() *fakeProviderMailcow {
-	return &fakeProviderMailcow{key: "k1", domain: "agentmail.test", boxes: map[string]string{}}
+	return &fakeProviderMailcow{key: "k1", domain: "agentmail.test", boxes: map[string]string{}, names: map[string]string{}}
 }
 
 func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
@@ -47,7 +49,7 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			list := make([]map[string]any, 0, len(f.boxes))
 			for addr, pass := range f.boxes {
 				_ = pass
-				list = append(list, map[string]any{"username": addr, "domain": f.domain})
+				list = append(list, map[string]any{"username": addr, "domain": f.domain, "name": f.names[addr]})
 			}
 			f.mu.Unlock()
 			if len(list) == 0 {
@@ -73,6 +75,7 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 				return
 			}
 			f.boxes[addr] = fmt.Sprintf("%v", body["password"])
+			f.names[addr] = fmt.Sprintf("%v", body["name"])
 			f.adds++
 			f.mu.Unlock()
 			fmt.Fprint(w, `{"type":"success"}`)
@@ -87,6 +90,9 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			for _, addr := range body.Items {
 				if _, exists := f.boxes[addr]; exists {
 					f.boxes[addr] = fmt.Sprintf("%v", body.Attr["password"])
+					if n, hasName := body.Attr["name"]; hasName && fmt.Sprintf("%v", n) != "" {
+						f.names[addr] = fmt.Sprintf("%v", n)
+					}
 					ok = true
 				}
 			}
@@ -281,13 +287,18 @@ func TestAgentMailAdminEndpoints(t *testing.T) {
 // fakeSendSMTP is a minimal SMTP fake for the server-level send tests:
 // AUTH PLAIN (net/smtp sends the credentials on the same line), MAIL/
 // RCPT, DATA capture, QUIT. Plain — no TLS (the tests use a non-465
-// port, so the plain-dial path runs).
+// port, so the plain-dial path runs). The session start/end times let
+// the send-gate tests assert on overlap and spacing.
 type fakeSendSMTP struct {
-	mu       sync.Mutex
-	host     string
-	port     int
-	data     string
-	sessions int
+	mu         sync.Mutex
+	host       string
+	port       int
+	data       string
+	sessions   int
+	starts     []time.Time // per completed session, parallel to the count
+	ends       []time.Time // per completed session
+	refusals   int         // RCPT refusals issued (a relay failure mid-session)
+	refuseRcpt bool        // RCPT TO: gets 550 (a relay failure mid-session)
 }
 
 func startFakeSendSMTP(t *testing.T) *fakeSendSMTP {
@@ -316,6 +327,7 @@ func startFakeSendSMTP(t *testing.T) *fakeSendSMTP {
 func (s *fakeSendSMTP) serveConn(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
+	start := time.Now()
 	fmt.Fprintln(c, "220 fake ESMTP")
 	for {
 		line, err := r.ReadString('\n')
@@ -332,6 +344,16 @@ func (s *fakeSendSMTP) serveConn(c net.Conn) {
 		case strings.HasPrefix(ucmd, "MAIL FROM:"):
 			fmt.Fprintln(c, "250 2.1.0 OK")
 		case strings.HasPrefix(ucmd, "RCPT TO:"):
+			s.mu.Lock()
+			refuse := s.refuseRcpt
+			if refuse {
+				s.refusals++
+			}
+			s.mu.Unlock()
+			if refuse {
+				fmt.Fprintln(c, "550 5.7.1 relay disabled for this recipient")
+				continue
+			}
 			fmt.Fprintln(c, "250 2.1.5 OK")
 		case ucmd == "DATA":
 			fmt.Fprintln(c, "354 End data with <CR><LF>.<CR><LF>")
@@ -349,6 +371,8 @@ func (s *fakeSendSMTP) serveConn(c net.Conn) {
 			s.mu.Lock()
 			s.data = msg.String()
 			s.sessions++
+			s.starts = append(s.starts, start)
+			s.ends = append(s.ends, time.Now())
 			s.mu.Unlock()
 			fmt.Fprintln(c, "250 2.0.0 Accepted")
 		case ucmd == "QUIT":
@@ -512,5 +536,335 @@ func TestAgentMailSendNotConfigured(t *testing.T) {
 	smtp.mu.Unlock()
 	if boxes != 0 || lists != 0 || sessions != 0 {
 		t.Errorf("a disabled section must touch neither provider nor SMTP (boxes=%d lists=%d sessions=%d)", boxes, lists, sessions)
+	}
+}
+
+// ---- the send gate (one email at a time, repeat throttling) ----
+//
+// The shared resource is the domain's sending reputation, not any single
+// mailbox — these tests pin the gate's guarantees against a real SMTP
+// socket (the fake records each session's start/end times).
+
+func gateTestConfig(t *testing.T, apiURL string, smtp *fakeSendSMTP, interval, cooldown, cap, window int) config.AgentMail {
+	t.Helper()
+	am := sendTestConfig(t, apiURL, smtp)
+	am.SendIntervalSeconds = interval
+	am.RecipientCooldownSeconds = cooldown
+	am.SendCapPerWindow = cap
+	am.SendWindowSeconds = window
+	return am
+}
+
+// seedSendIdentity pre-provisions the user's agent mailbox in the store
+// so the gate tests exercise the send path only (on-demand provisioning
+// is covered by TestAgentMailSend). The SMTP host/port/user come from
+// the config (SmtpHostFor/SmtpPortFor); the fake accepts any AUTH PLAIN
+// credentials.
+func seedSendIdentity(t *testing.T, srv *store.ServerStore) {
+	t.Helper()
+	if err := srv.PutAgentMailIdentity(&store.AgentMailIdentity{
+		Handle: "dave", Address: "dave@agentmail.test", DisplayName: "Dave",
+		SmtpPass: "pw", ImapPass: "pw",
+	}); err != nil {
+		t.Fatalf("seed identity: %v", err)
+	}
+}
+
+// TestSendGateOneAtATime — two parallel sends (the shape of parallel
+// conversations and of a 10-tool-call assistant message): exactly ONE
+// SMTP session is in flight at a time — the sessions never overlap.
+func TestSendGateOneAtATime(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, gateTestConfig(t, api.URL, smtp, 0, 0, 0, 600))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedSendIdentity(t, srvStore)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = a.sendAgentMail(context.Background(), "dave", fmt.Sprintf("conv%02d", i), fmt.Sprintf("r%d@example.com", i), "s", "b")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("send %d: %v", i, err)
+		}
+	}
+	smtp.mu.Lock()
+	defer smtp.mu.Unlock()
+	if smtp.sessions != 2 || len(smtp.starts) != 2 {
+		t.Fatalf("the fake SMTP saw %d sessions (want 2)", smtp.sessions)
+	}
+	i, j := 0, 1
+	if smtp.starts[1].Before(smtp.starts[0]) {
+		i, j = 1, 0
+	}
+	if smtp.starts[j].Before(smtp.ends[i]) {
+		t.Errorf("the SMTP sessions overlap (%v .. %v) over (%v .. %v) — more than one email was in flight", smtp.starts[i], smtp.ends[i], smtp.starts[j], smtp.ends[j])
+	}
+}
+
+// TestSendGateSpacing — the domain-wide minimum space: with a 2s
+// interval, the second send's session starts no earlier than 2s after
+// the first completed.
+func TestSendGateSpacing(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, gateTestConfig(t, api.URL, smtp, 2, 0, 0, 600))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedSendIdentity(t, srvStore)
+	t0 := time.Now()
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "r1@example.com", "s", "b"); err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "r2@example.com", "s", "b"); err != nil {
+		t.Fatalf("second send: %v", err)
+	}
+	if d := time.Since(t0); d < 2*time.Second {
+		t.Errorf("two sends completed in %v — the 2s domain spacing was not enforced", d)
+	}
+	smtp.mu.Lock()
+	defer smtp.mu.Unlock()
+	if smtp.sessions != 2 {
+		t.Fatalf("the fake SMTP saw %d sessions (want 2)", smtp.sessions)
+	}
+	if d := smtp.starts[1].Sub(smtp.ends[0]); d < 2*time.Second {
+		t.Errorf("the second session started only %v after the first completed (want >= 2s)", d)
+	}
+}
+
+// TestSendGateRecipientCooldown — a repeat send to the same recipient
+// within the cooldown is throttled (a structured result, no SMTP); the
+// cooldown is per-recipient (case-insensitive) and does not block other
+// recipients.
+func TestSendGateRecipientCooldown(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, gateTestConfig(t, api.URL, smtp, 0, 60, 0, 600))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedSendIdentity(t, srvStore)
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "s", "b"); err != nil {
+		t.Fatalf("first send to bob: %v", err)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "bob@example.com", "again", "b"); err == nil || !strings.Contains(err.Error(), "already received") {
+		t.Errorf("the repeat send to bob must be throttled with the cooldown message, got: %v", err)
+	}
+	// The recipient key is case-insensitive (the address part always is).
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convC", "Bob@Example.com", "once more", "b"); err == nil || !strings.Contains(err.Error(), "already received") {
+		t.Errorf("the mixed-case repeat must hit the same cooldown, got: %v", err)
+	}
+	// A different recipient is unaffected.
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convD", "carol@example.com", "s", "b"); err != nil {
+		t.Errorf("the send to carol must not be affected by bob's cooldown: %v", err)
+	}
+	smtp.mu.Lock()
+	sessions := smtp.sessions
+	smtp.mu.Unlock()
+	if sessions != 2 {
+		t.Errorf("the fake SMTP saw %d sessions, want 2 (bob x1, carol x1)", sessions)
+	}
+}
+
+// TestSendGateConversationBudget — the per-conversation sliding-window
+// cap: a conversation gets a budget and a structured "stop and report"
+// result when it exhausts it; other conversations are unaffected.
+func TestSendGateConversationBudget(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, gateTestConfig(t, api.URL, smtp, 0, 0, 2, 600))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedSendIdentity(t, srvStore)
+	for i, conv := range []string{"convA", "convA"} {
+		if _, err := a.sendAgentMail(context.Background(), "dave", conv, fmt.Sprintf("r%d@example.com", i), "s", "b"); err != nil {
+			t.Fatalf("send %d to convA: %v", i, err)
+		}
+	}
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "r9@example.com", "over budget", "b"); err == nil || !strings.Contains(err.Error(), "send budget") {
+		t.Errorf("the third send from convA must hit the budget, got: %v", err)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "r10@example.com", "s", "b"); err != nil {
+		t.Errorf("a different conversation must have its own budget: %v", err)
+	}
+	smtp.mu.Lock()
+	sessions := smtp.sessions
+	smtp.mu.Unlock()
+	if sessions != 3 {
+		t.Errorf("the fake SMTP saw %d sessions, want 3 (convA x2, convB x1)", sessions)
+	}
+}
+
+// TestSendGateFailuresConsumeNothing — a FAILED send (the relay refuses)
+// advances no gate state: the same conversation and recipient can retry
+// once the relay is healthy, and the one successful send consumes the
+// (cap-of-1) budget.
+func TestSendGateFailuresConsumeNothing(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, gateTestConfig(t, api.URL, smtp, 0, 0, 1, 600))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedSendIdentity(t, srvStore)
+	smtp.mu.Lock()
+	smtp.refuseRcpt = true
+	smtp.mu.Unlock()
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "s", "b"); err == nil {
+		t.Fatal("the refused send must fail")
+	}
+	smtp.mu.Lock()
+	smtp.refuseRcpt = false
+	smtp.mu.Unlock()
+	// The retry succeeds: the failure consumed neither the budget nor the
+	// cooldown.
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "retry", "b"); err != nil {
+		t.Fatalf("the retry after a relay failure must succeed (failures consume nothing): %v", err)
+	}
+	// And the one success now IS the budget.
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "carol@example.com", "over", "b"); err == nil || !strings.Contains(err.Error(), "send budget") {
+		t.Errorf("the third send must hit the (cap-1) budget, got: %v", err)
+	}
+	smtp.mu.Lock()
+	sessions, refusals := smtp.sessions, smtp.refusals
+	smtp.mu.Unlock()
+	// The refused attempt reached the relay (one RCPT refusal) but never
+	// delivered (no DATA); only the retry completed a session.
+	if refusals != 1 || sessions != 1 {
+		t.Errorf("the fake SMTP saw %d refusals and %d completed sessions, want 1 refusal + 1 session", refusals, sessions)
+	}
+}
+
+// ---- sender-name uniqueness ----
+
+func TestDuplicateNameHelpers(t *testing.T) {
+	users := []store.User{
+		{Handle: "admin", DisplayName: "John Smith", Role: "admin"}, // the admin is not a user
+		{Handle: "john1", DisplayName: "John Smith", Role: "user"},
+		{Handle: "john2", DisplayName: "john smith", Role: "user"}, // case-insensitive collision
+		{Handle: "jane", DisplayName: "Jane Doe", Role: "user"},    // unique
+		{Handle: "blank", DisplayName: "  ", Role: "user"},         // blank never collides
+	}
+	dups := duplicateDisplayNames(users)
+	if !dups["john1"] || !dups["john2"] {
+		t.Errorf("the two John Smiths (any case) must both be flagged, got %v", dups)
+	}
+	if dups["jane"] || dups["blank"] || dups["admin"] {
+		t.Errorf("jane/blank/admin must not be flagged, got %v", dups)
+	}
+	if got := senderNameFor(&users[1], dups); got != "John Smith (john1)'s bevin" {
+		t.Errorf("senderNameFor(john1) = %q", got)
+	}
+	if got := senderNameFor(&users[3], dups); got != "Jane Doe's bevin" {
+		t.Errorf("senderNameFor(jane) = %q", got)
+	}
+	if got := senderNameFor(&users[4], dups); got != "blank's bevin" {
+		t.Errorf("senderNameFor(blank display) = %q (the handle stands in)", got)
+	}
+	if got := mailboxNameFor(&users[0], dups); got != "John Smith" {
+		t.Errorf("mailboxNameFor(admin) = %q, want \"John Smith\" (the admin is excluded from collisions by the CALLERS — the helper just renders what it's given)", got)
+	}
+	if got := mailboxNameFor(&users[4], dups); got != "" {
+		t.Errorf("mailboxNameFor(blank display) = %q, want \"\" (the provider falls back to the handle)", got)
+	}
+}
+
+// TestAgentMailDuplicateNames — two users sharing a display name: the
+// From name (what the recipient sees) and the provider-registered
+// mailbox name both carry the handle. The collision set is computed per
+// send and per pass, so a newcomer with the same name is disambiguated
+// on the very next send, and the provider-side name is refreshed when
+// it drifts.
+func TestAgentMailDuplicateNames(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, sendTestConfig(t, api.URL, smtp))
+	if _, err := srvStore.CreateUser("john1", "John Smith", "user"); err != nil {
+		t.Fatal(err)
+	}
+	a.reconcileAgentMail()
+	f.mu.Lock()
+	name1 := f.names["john1@agentmail.test"]
+	f.mu.Unlock()
+	if name1 != "John Smith" {
+		t.Errorf("the undisputed mailbox name = %q, want \"John Smith\"", name1)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r1@example.com", "s", "b"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	smtp.mu.Lock()
+	data := smtp.data
+	smtp.mu.Unlock()
+	if !strings.Contains(data, `From: "John Smith's bevin" <john1@agentmail.test>`) {
+		t.Errorf("the unique-name From header is wrong in:\n%s", data)
+	}
+	// A second user with the SAME name arrives (plus one with a unique
+	// name).
+	if _, err := srvStore.CreateUser("john2", "John Smith", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srvStore.CreateUser("jane", "Jane Doe", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r2@example.com", "s", "b"); err != nil {
+		t.Fatalf("second send: %v", err)
+	}
+	smtp.mu.Lock()
+	data = smtp.data
+	smtp.mu.Unlock()
+	if !strings.Contains(data, `From: "John Smith (john1)'s bevin" <john1@agentmail.test>`) {
+		t.Errorf("the colliding-name From header is wrong in:\n%s", data)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "jane", "convB", "r3@example.com", "s", "b"); err != nil {
+		t.Fatalf("jane's send: %v", err)
+	}
+	smtp.mu.Lock()
+	data = smtp.data
+	smtp.mu.Unlock()
+	if !strings.Contains(data, `From: "Jane Doe's bevin" <jane@agentmail.test>`) {
+		t.Errorf("jane's From must stay undecorated:\n%s", data)
+	}
+	// The next pass creates the new mailboxes with disambiguated names
+	// and refreshes john1's registered name (the drift).
+	a.reconcileAgentMail()
+	f.mu.Lock()
+	names := map[string]string{}
+	for k, v := range f.names {
+		names[k] = v
+	}
+	f.mu.Unlock()
+	if names["john1@agentmail.test"] != "John Smith (john1)" {
+		t.Errorf("john1's mailbox name = %q, want \"John Smith (john1)\" (refreshed on drift)", names["john1@agentmail.test"])
+	}
+	if names["john2@agentmail.test"] != "John Smith (john2)" {
+		t.Errorf("john2's mailbox name = %q, want \"John Smith (john2)\"", names["john2@agentmail.test"])
+	}
+	if names["jane@agentmail.test"] != "Jane Doe" {
+		t.Errorf("jane's mailbox name = %q, want \"Jane Doe\"", names["jane@agentmail.test"])
 	}
 }

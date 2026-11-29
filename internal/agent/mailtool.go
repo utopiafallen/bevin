@@ -95,7 +95,10 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 		convID := conversationFromContext(ctx)
 		fromAddr, err := a.sendAgentMail(ctx, handle, convID, p.To, p.Subject, p.Body)
 		if err != nil {
-			return fmt.Sprintf("sending the email failed: %v. Do not retry the same call more than once — if it fails again, tell the user the send failed and why.", err), nil
+			// The error text is model-facing and self-contained (the send
+			// gate's rejections — cooldown, budget — carry their own
+			// "do not resend / stop and report" guidance).
+			return fmt.Sprintf("send_agent_mail: %v", err), nil
 		}
 		res := fmt.Sprintf("Sent an email to %s from %s (subject: %q).", p.To, fromAddr, p.Subject)
 		if convID != "" {

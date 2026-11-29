@@ -93,7 +93,7 @@ func TestAgentMailEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a failed send must be a result, not an error: %v", err)
 	}
-	if !strings.Contains(res, "failed") {
+	if !strings.Contains(res, "send_agent_mail") {
 		t.Errorf("the failure result should say the send failed: %.200s", res)
 	}
 }
