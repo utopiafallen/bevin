@@ -337,21 +337,43 @@ func (b *windowsBackend) buildConfig(handle string) (*hcsshim.ContainerConfig, e
 	if err := os.MkdirAll(UserDataDir(b.dataDir, handle), 0o755); err != nil {
 		return nil, err
 	}
-	layers := make([]hcsshim.Layer, 0, len(base.Layers)+1)
+	// The HCS Layers list carries the read-only base layers ONLY — the
+	// container's RW layer is NOT a Layers entry: HCS takes it separately
+	// in LayerFolderPath. (Moby's createWindows does exactly this: it
+	// strips the top-most layer folder into LayerFolderPath and passes
+	// the rest as Layers. The shipped buildConfig appended the RW layer
+	// to Layers instead — the live HCS on this host (Win11 25H2,
+	// 26200.9974) rejects that with "The parameter is incorrect",
+	// reproduced A/B via hcsprobe 2026-11-29.)
+	layers := make([]hcsshim.Layer, 0, len(base.Layers))
 	for _, l := range base.Layers {
-		layers = append(layers, hcsshim.Layer{ID: l.ID, Path: l.Path})
+		// HCS wants GUID-format layer IDs (the schema's documented
+		// format, what Moby sends) — the sha256-hex registry digest the
+		// provisioner uses as the dir name becomes a deterministic GUID.
+		layers = append(layers, hcsshim.Layer{ID: hcsshim.NewGUID(l.ID).ToString(), Path: l.Path})
 	}
-	layers = append(layers, hcsshim.Layer{ID: b.containerID(handle), Path: rw})
 	cc := &hcsshim.ContainerConfig{
-		SystemType:  "Container",
-		Name:        b.containerID(handle),
-		Owner:       hcsOwner,
-		HvPartition: true, // Hyper-V isolation: a utility VM per container
-		HostName:    "bevin",
-		Layers:      layers,
+		SystemType:              "Container",
+		Name:                    b.containerID(handle),
+		Owner:                   hcsOwner,
+		IgnoreFlushesDuringBoot: true,
+		HvPartition:             true, // Hyper-V isolation: a utility VM per container
+		HostName:                "bevin",
+		LayerFolderPath:         rw, // the per-user RW layer (Moby's field)
+		Layers:                  layers,
 		MappedDirectories: []hcsshim.MappedDir{
 			{HostPath: UserDataDir(b.dataDir, handle), ContainerPath: dataMount},
 		},
+	}
+	// An HvPartition container must name its utility VM image (an
+	// HvPartition config without HvRuntime is "a JSON document that is
+	// invalid" — probed). Moby's rule: the first (lowest) base layer
+	// that carries a UtilityVM subdirectory — the UVM image ships inside
+	// the base image's layers.
+	if uvm, ok := firstUVMImage(layers); ok {
+		cc.HvRuntime = &hcsshim.HvRuntime{ImagePath: uvm}
+	} else {
+		return nil, fmt.Errorf("the base image has no utility VM image (no layer contains a UtilityVM directory) — Hyper-V isolation needs a windows servercore base with an UVM")
 	}
 	if b.cfg.Cores > 0 {
 		cc.ProcessorCount = uint32(b.cfg.Cores)
@@ -360,6 +382,20 @@ func (b *windowsBackend) buildConfig(handle string) (*hcsshim.ContainerConfig, e
 		cc.MemoryMaximumInMB = int64(b.cfg.MemoryMB)
 	}
 	return cc, nil
+}
+
+// firstUVMImage follows Moby's rule: the first (lowest) base layer that
+// contains a UtilityVM subdirectory is the utility VM image for the
+// Hyper-V partition (MCR servercore images ship the UVM inside the
+// base layers).
+func firstUVMImage(layers []hcsshim.Layer) (string, bool) {
+	for _, l := range layers {
+		p := filepath.Join(l.Path, "UtilityVM")
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 // ContainerDataDir is where the user's data dir is mapped in.

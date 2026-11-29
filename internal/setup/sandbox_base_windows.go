@@ -49,10 +49,25 @@ import (
 const (
 	winBaseRegistry = "https://mcr.microsoft.com"
 	winBaseImage    = "windows/servercore"
-	// winBaseTag is the latest Windows Server LTSC line (user directive:
-	// track the latest LTSC; a new bevin release bumps this when
-	// Microsoft cuts a new one). ltsc2025 = Windows Server 2025.
-	winBaseTag = "ltsc2025"
+	// winBaseTag is a Windows Server LTSC line (user directive: track the
+	// latest LTSC; a new bevin release bumps this when Microsoft cuts a
+	// new one).
+	//
+	// PINNED TO LTSC2022 (not the latest LTSC, ltsc2025) as of 2026-11-29:
+	// the ltsc2025 image ships the NEW file-based container format (layer
+	// top level = Files/ + UtilityVM/Files + Hives/ registry deltas — no
+	// UVM disk image anywhere), and the live host's HCS (Win11 25H2
+	// 26200.9974) does not consume it: with the config otherwise
+	// Moby-faithful (LayerFolderPath + HvRuntime.ImagePath), every
+	// plausible UVM path (UtilityVM, UtilityVM/Files, either layer) fails
+	// CreateComputeSystem with "The system cannot find the file
+	// specified." (A/B probed on the host, hcsprobe 2026-11-29). The
+	// ltsc2022 image is the CLASSIC format this HCS consumes (OS root at
+	// the layer top level, the UVM as a disk image under
+	// <layer>\UtilityVM). Bump back to ltsc2025 once the host's HCS is
+	// verified to accept the file-based format (re-run the hcsprobe A/B
+	// on the updated host first).
+	winBaseTag = "ltsc2022"
 
 	// winBaseUserAgent identifies the client (registries see it; a
 	// default Go UA draws no attention but some network filters treat
@@ -68,9 +83,14 @@ var manifestAccepts = []string{
 }
 
 // sandboxBaseImage is base.json — the extracted base image layers (in
-// image order, read-only) for the HCS Layers list.
+// image order, read-only) for the HCS Layers list. Image +
+// ManifestDigest identify WHICH image was provisioned: a base left over
+// from a different image (e.g. after winBaseTag is bumped) must be
+// re-provisioned, so sandboxBaseReady compares the image reference.
 type sandboxBaseImage struct {
-	Layers []sandboxBaseLayer `json:"layers"`
+	Image          string             `json:"image"`          // <name>:<tag>, as resolved
+	ManifestDigest string             `json:"manifestDigest"` // the amd64/windows manifest's content digest
+	Layers         []sandboxBaseLayer `json:"layers"`
 }
 
 type sandboxBaseLayer struct {
@@ -78,10 +98,20 @@ type sandboxBaseLayer struct {
 	Path string `json:"path"`
 }
 
-// sandboxBaseReady reports whether the windows base image is provisioned.
+// sandboxBaseReady reports whether the windows base image is provisioned
+// for the CURRENT image reference — a base.json from a different image
+// (an older bevin, a tag bump, a stale file) is not ready and triggers
+// a re-provision.
 func sandboxBaseReady(dataDir string) bool {
-	_, err := os.Stat(filepath.Join(sandbox.BaseDir(dataDir), "base.json"))
-	return err == nil
+	body, err := os.ReadFile(filepath.Join(sandbox.BaseDir(dataDir), "base.json"))
+	if err != nil {
+		return false
+	}
+	var bi sandboxBaseImage
+	if json.Unmarshal(body, &bi) != nil {
+		return false
+	}
+	return bi.Image == winBaseImage+":"+winBaseTag && len(bi.Layers) > 0
 }
 
 // provisionSandboxBase pulls the servercore image (manifest → layers —
@@ -117,12 +147,39 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 		return fmt.Errorf("the base image manifest has no layers")
 	}
 
+	// A base left over from a DIFFERENT image (an older bevin, a tag
+	// bump) is stale: its fully-provisioned layer dirs are removed so
+	// they don't sit around consuming disk (and so base.json never mixes
+	// layers from two images). Only complete-marked dirs not in the new
+	// manifest are touched — partial dirs of THIS image are resume state.
+	newIDs := map[string]bool{}
+	for _, l := range manifest.Layers {
+		newIDs[strings.TrimPrefix(l.Digest, "sha256:")] = true
+	}
+	if ents, err := os.ReadDir(baseDir); err == nil {
+		for _, e := range ents {
+			if !e.IsDir() {
+				continue
+			}
+			id := e.Name()
+			if newIDs[id] {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(baseDir, id+".complete")); err == nil {
+				os.RemoveAll(filepath.Join(baseDir, id))
+				os.Remove(filepath.Join(baseDir, id+".complete"))
+			}
+		}
+	}
+
 	var total int64
 	for _, l := range manifest.Layers {
 		total += l.Size
 	}
 
 	var bi sandboxBaseImage
+	bi.Image = winBaseImage + ":" + winBaseTag
+	bi.ManifestDigest = manifestDigest
 	var got int64
 	for i, l := range manifest.Layers {
 		id := strings.TrimPrefix(l.Digest, "sha256:")
