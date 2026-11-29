@@ -1,14 +1,18 @@
 package server
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -268,6 +272,245 @@ func TestAgentMailAdminEndpoints(t *testing.T) {
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequest(http.MethodPost, "/admin/api/agent-mail/test", bad))
 	if w.Code != http.StatusBadGateway {
-		t.Errorf("test (bad key): code = %d body=%s", w.Code, w.Body.String())
+		t.Errorf("test (bad key): code = %d", w.Code)
+	}
+}
+
+// ---- the send path (stage 2) ----
+
+// fakeSendSMTP is a minimal SMTP fake for the server-level send tests:
+// AUTH PLAIN (net/smtp sends the credentials on the same line), MAIL/
+// RCPT, DATA capture, QUIT. Plain — no TLS (the tests use a non-465
+// port, so the plain-dial path runs).
+type fakeSendSMTP struct {
+	mu       sync.Mutex
+	host     string
+	port     int
+	data     string
+	sessions int
+}
+
+func startFakeSendSMTP(t *testing.T) *fakeSendSMTP {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	fmt.Sscanf(portStr, "%d", &port)
+	s := &fakeSendSMTP{host: host, port: port}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serveConn(conn)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return s
+}
+
+func (s *fakeSendSMTP) serveConn(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	fmt.Fprintln(c, "220 fake ESMTP")
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimSpace(line)
+		ucmd := strings.ToUpper(cmd)
+		switch {
+		case strings.HasPrefix(ucmd, "EHLO"), strings.HasPrefix(ucmd, "HELO"):
+			fmt.Fprint(c, "250-fake\r\n250-AUTH PLAIN\r\n250 OK\r\n")
+		case strings.HasPrefix(ucmd, "AUTH PLAIN"):
+			fmt.Fprintln(c, "235 2.7.0 Authentication successful")
+		case strings.HasPrefix(ucmd, "MAIL FROM:"):
+			fmt.Fprintln(c, "250 2.1.0 OK")
+		case strings.HasPrefix(ucmd, "RCPT TO:"):
+			fmt.Fprintln(c, "250 2.1.5 OK")
+		case ucmd == "DATA":
+			fmt.Fprintln(c, "354 End data with <CR><LF>.<CR><LF>")
+			var msg strings.Builder
+			for {
+				mline, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if mline == ".\r\n" || mline == ".\n" {
+					break
+				}
+				msg.WriteString(mline)
+			}
+			s.mu.Lock()
+			s.data = msg.String()
+			s.sessions++
+			s.mu.Unlock()
+			fmt.Fprintln(c, "250 2.0.0 Accepted")
+		case ucmd == "QUIT":
+			fmt.Fprintln(c, "221 Bye")
+			return
+		default:
+			fmt.Fprintln(c, "250 OK")
+		}
+	}
+}
+
+func sendTestConfig(t *testing.T, apiURL string, smtp *fakeSendSMTP) config.AgentMail {
+	t.Helper()
+	return config.AgentMail{
+		Enabled: true, Provider: "mailcow", BaseURL: apiURL, APIKey: "k1",
+		Domain: "agentmail.test", LocalPartTemplate: "{handle}",
+		ImapPort: 993, SmtpPort: smtp.port, SmtpHost: smtp.host,
+		PollIntervalSeconds: 120, MailboxQuotaMiB: 1024,
+	}
+}
+
+// TestAgentMailSend — the send path end to end: a user with NO mailbox
+// yet (the reconciler has not run) sends — the 1-element Reconcile
+// provisions on demand, the message goes out over SMTP with the stamped
+// headers, and the store row is saved with LastMailAt. A second send
+// rides the stored identity with ZERO provider calls.
+func TestAgentMailSend(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, sendTestConfig(t, api.URL, smtp))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	conv := "0123456789abcdef01234567"
+	from, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "First note", "Hello **there**")
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if from != "dave@agentmail.test" {
+		t.Errorf("from = %q, want dave@agentmail.test", from)
+	}
+	smtp.mu.Lock()
+	data := smtp.data
+	sessions := smtp.sessions
+	smtp.mu.Unlock()
+	if sessions != 1 {
+		t.Fatalf("the fake SMTP received %d messages, want 1", sessions)
+	}
+	// The send identity: "<display>'s bevin" from the agent mailbox,
+	// replies to the agent itself.
+	if !strings.Contains(data, `From: "Dave's bevin" <dave@agentmail.test>`) {
+		t.Errorf("From header missing/wrong in:\n%s", data)
+	}
+	if !strings.Contains(data, "Reply-To: <dave@agentmail.test>") {
+		t.Errorf("Reply-To missing (the reply goes to the agent):%s", data)
+	}
+	// The Message-ID stamps the conversation (stage 3's routing source).
+	i := strings.Index(data, "Message-ID: ")
+	if i < 0 {
+		t.Fatalf("Message-ID missing in:\n%s", data)
+	}
+	mid := data[i+len("Message-ID: "):]
+	if j := strings.IndexAny(mid, "\r\n"); j >= 0 {
+		mid = mid[:j]
+	}
+	if got, ok := agentmail.ConvIDFromMessage(mid); !ok || got != conv {
+		t.Errorf("Message-ID %q does not parse back to the conversation (got %q, %v)", mid, got, ok)
+	}
+	if !strings.Contains(data, agentmail.ConvCommentPrefix+conv) {
+		t.Error("the HTML part must carry the conversation comment fallback")
+	}
+	if !strings.Contains(data, "<strong>there</strong>") {
+		t.Error("the HTML part must carry the rendered markdown")
+	}
+	// On-demand provisioning: the first send created the mailbox (and
+	// cost exactly one provider list call).
+	f.mu.Lock()
+	boxes, lists := len(f.boxes), f.lists
+	f.mu.Unlock()
+	if boxes != 1 || lists != 1 {
+		t.Errorf("on-demand provisioning made boxes=%d lists=%d, want 1/1", boxes, lists)
+	}
+	// The store row: credentials + the send recorded.
+	id, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == nil || id.SmtpPass == "" {
+		t.Fatalf("no stored identity after the send: %+v", id)
+	}
+	if id.LastMailAt == "" {
+		t.Error("LastMailAt must be set after a send")
+	}
+
+	// Second send: the stored identity is used — ZERO provider calls.
+	if _, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "Again", "body"); err != nil {
+		t.Fatalf("second send: %v", err)
+	}
+	f.mu.Lock()
+	boxes2, lists2 := len(f.boxes), f.lists
+	f.mu.Unlock()
+	smtp.mu.Lock()
+	sessions2 := smtp.sessions
+	smtp.mu.Unlock()
+	if boxes2 != 1 || lists2 != 1 {
+		t.Errorf("the second send churned the provider (boxes=%d lists=%d, want 1/1)", boxes2, lists2)
+	}
+	if sessions2 != 2 {
+		t.Errorf("the fake SMTP received %d messages total, want 2", sessions2)
+	}
+}
+
+// TestAgentMailSendAdminRejected — the admin is not a user: the send path
+// rejects the admin account (no mailbox exists for it, none may be
+// created).
+func TestAgentMailSendAdminRejected(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, sendTestConfig(t, api.URL, smtp))
+	conv := "0123456789abcdef01234567"
+	_, err := a.sendAgentMail(context.Background(), "admin", conv, "ext@example.com", "s", "b")
+	if err == nil || !strings.Contains(err.Error(), "admin") {
+		t.Fatalf("the admin send must be rejected naming the admin-account rule, got: %v", err)
+	}
+	f.mu.Lock()
+	boxes, lists := len(f.boxes), f.lists
+	f.mu.Unlock()
+	smtp.mu.Lock()
+	sessions := smtp.sessions
+	smtp.mu.Unlock()
+	if boxes != 0 || lists != 0 || sessions != 0 {
+		t.Errorf("the admin rejection must touch neither provider nor SMTP (boxes=%d lists=%d sessions=%d)", boxes, lists, sessions)
+	}
+	if id, _ := srvStore.GetAgentMailIdentity("admin"); id != nil {
+		t.Errorf("the admin must not get an identity row: %+v", id)
+	}
+}
+
+// TestAgentMailSendNotConfigured — a disabled section: the send path
+// reports it and dials nothing.
+func TestAgentMailSendNotConfigured(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	am := sendTestConfig(t, api.URL, smtp)
+	am.Enabled = false
+	a, _ := testAppWithAgentMail(t, am)
+	if _, err := a.sendAgentMail(context.Background(), "admin", "conv", "x@example.com", "s", "b"); err == nil {
+		t.Fatal("a send with the section disabled must fail")
+	}
+	f.mu.Lock()
+	boxes, lists := len(f.boxes), f.lists
+	f.mu.Unlock()
+	smtp.mu.Lock()
+	sessions := smtp.sessions
+	smtp.mu.Unlock()
+	if boxes != 0 || lists != 0 || sessions != 0 {
+		t.Errorf("a disabled section must touch neither provider nor SMTP (boxes=%d lists=%d sessions=%d)", boxes, lists, sessions)
 	}
 }

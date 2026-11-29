@@ -206,6 +206,10 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// admin save applies without a restart).
 	amCtx, amCancel := context.WithCancel(context.Background())
 	a.agentMailCancel = amCancel
+	// The send path (stage 2): the send_agent_mail tool's executor rides
+	// this (the server owns the live-config read, the identity store, and
+	// the provider — the agent package stays store-free).
+	a.ag.SendAgentMail = a.sendAgentMail
 	a.startAgentMailLoop(amCtx)
 	// Start the base-image re-provisioner: the normal-mode counterpart of
 	// the setup's base provisioning. It keeps the base container image

@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/agentmail"
@@ -226,6 +228,111 @@ func (a *App) adminAgentMailTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "provider": target.Provider, "domain": target.Domain})
+}
+
+// ---- the send path (stage 2: the data plane behind send_agent_mail) ----
+
+// sendAgentMail is the server-installed send path for the send_agent_mail
+// tool (wired in NewNormal as a.ag.SendAgentMail): the live-config read,
+// the identity lookup, the 1-element Reconcile for a missing mailbox, and
+// the SMTP send (internal/agentmail's data plane — provider-agnostic).
+// Returns the from address (the tool's result text) and an error the tool
+// reports to the model. Runs on the turn's goroutine under the turn's
+// context — a dead SMTP relay must not hang the turn.
+func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bodyMarkdown string) (string, error) {
+	cfg := a.liveCfg().AgentMail
+	if !cfg.Configured() {
+		return "", fmt.Errorf("agent mail is not configured on this server")
+	}
+	u, err := a.srv.GetUser(handle)
+	if err != nil {
+		return "", fmt.Errorf("look up the user: %w", err)
+	}
+	// The admin is not a user: per-user functionality (agent mail
+	// included) does not extend to the admin account — the reconciler
+	// never provisions it a mailbox, and the send path says so plainly.
+	if u == nil || u.Role == "admin" {
+		return "", fmt.Errorf("agent mail is not available for this account (the admin account has no agent mailbox)")
+	}
+	id, err := a.srv.GetAgentMailIdentity(handle)
+	if err != nil {
+		return "", fmt.Errorf("read the agent mailbox identity: %w", err)
+	}
+	// A missing (or passwordless) identity is ensured on demand: a
+	// 1-element Reconcile — the provider's no-churn contract means a
+	// mailbox the reconciler already provisioned costs one list call and
+	// returns the stored credentials as-is.
+	if id == nil || id.SmtpPass == "" {
+		provider, err := agentmail.New(cfg)
+		if err != nil {
+			return "", err
+		}
+		ref := agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}
+		outcomes, err := provider.Reconcile(ctx, []agentmail.Desired{{Ref: ref}})
+		if err != nil {
+			return "", fmt.Errorf("provision the agent mailbox: %w", err)
+		}
+		if len(outcomes) != 1 || outcomes[0].Err != nil {
+			if len(outcomes) == 1 {
+				return "", fmt.Errorf("provision the agent mailbox: %w", outcomes[0].Err)
+			}
+			return "", fmt.Errorf("provision the agent mailbox: the provider returned no outcome")
+		}
+		if outcomes[0].Changed {
+			a.saveAgentMailIdentity(outcomes[0], id)
+			id, err = a.srv.GetAgentMailIdentity(handle)
+			if err != nil {
+				return "", fmt.Errorf("read the agent mailbox identity after provisioning: %w", err)
+			}
+		}
+		if id == nil || id.SmtpPass == "" {
+			return "", fmt.Errorf("the agent mailbox could not be provisioned (no credentials)")
+		}
+	}
+	// The send identity: the stored address + credentials, the config's
+	// hosts/ports (blank hosts resolve to the base URL's host).
+	identity := agentmail.Identity{
+		Handle:   u.Handle,
+		Address:  id.Address,
+		SmtpHost: agentmail.SmtpHostFor(cfg),
+		SmtpPort: agentmail.SmtpPortFor(cfg),
+		SmtpUser: id.Address,
+		SmtpPass: id.SmtpPass,
+	}
+	fromName := displayNameOrHandle(u.DisplayName, u.Handle) + "'s bevin"
+	mid := agentmail.UnstampedMessageID(cfg.Domain)
+	html := agentmail.RenderHTML(bodyMarkdown)
+	if convID != "" {
+		mid = agentmail.StampedMessageID(convID, cfg.Domain)
+		html = agentmail.WithConversationStamp(html, convID)
+	}
+	if err := agentmail.SendAs(ctx, identity, agentmail.Message{
+		To:        to,
+		Subject:   subject,
+		Plain:     bodyMarkdown,
+		HTML:      html,
+		MessageID: mid,
+		FromName:  fromName,
+	}); err != nil {
+		return "", fmt.Errorf("send: %w", err)
+	}
+	// Record the send (best-effort — the mail has gone out either way).
+	if row, err := a.srv.GetAgentMailIdentity(handle); err == nil && row != nil {
+		row.LastMailAt = nowUTCStr()
+		if perr := a.srv.PutAgentMailIdentity(row); perr != nil {
+			log.Printf("agent mail: %s: record last mail: %v", handle, perr)
+		}
+	}
+	return id.Address, nil
+}
+
+// displayNameOrHandle falls back to the handle for a blank display name
+// (the From name is "<display>'s bevin").
+func displayNameOrHandle(display, handle string) string {
+	if d := strings.TrimSpace(display); d != "" {
+		return d
+	}
+	return handle
 }
 
 // adminAgentMailReveal is the admin-only one-time credential reveal (the

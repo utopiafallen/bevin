@@ -170,7 +170,11 @@ func (s *ServerStore) GetAgentMailIdentity(handle string) (*AgentMailIdentity, e
 }
 
 // PutAgentMailIdentity upserts the user's identity (provisioning is
-// idempotent: a re-run refreshes the address/credentials + clears last_error).
+// idempotent: a re-run refreshes the address/credentials + clears
+// last_error). created_at survives an update (the first provisioning
+// stamp is immutable); last_mail_at does NOT (the send path writes it
+// after each successful send, and the reconciler's save preserves the
+// stored row's value through the same field).
 func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
 	_, err := s.db.Exec(
 		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error)
@@ -180,6 +184,7 @@ func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
 			display_name = excluded.display_name,
 			smtp_pass = excluded.smtp_pass,
 			imap_pass = excluded.imap_pass,
+			last_mail_at = excluded.last_mail_at,
 			last_error = ''`,
 		m.Handle, m.Address, m.DisplayName, m.SmtpPass, m.ImapPass, m.CreatedAt, m.LastMailAt, m.LastError)
 	return err

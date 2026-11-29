@@ -193,25 +193,13 @@ func (m *Mailcow) identityBase(address string) Identity {
 // smtpHostOrDefault resolves a blank SMTP host to the base URL's host (the
 // config layer leaves the hosts blank by design — one address, two ports).
 func smtpHostOrDefault(c config.AgentMail) string {
-	if c.SmtpHost != "" {
-		return c.SmtpHost
-	}
-	if u, err := url.Parse(c.BaseURL); err == nil {
-		return u.Host
-	}
-	return c.BaseURL
+	return SmtpHostFor(c)
 }
 
 // ImapHostOrDefault is the ImapHost accessor with the same blank-defaults-to-
 // base-host rule (kept on the provider side; the config field stays raw).
 func (m *Mailcow) ImapHostOrDefault() string {
-	if m.cfg.ImapHost != "" {
-		return m.cfg.ImapHost
-	}
-	if u, err := url.Parse(m.cfg.BaseURL); err == nil {
-		return u.Host
-	}
-	return m.cfg.BaseURL
+	return ImapHostFor(m.cfg)
 }
 
 // mergeStored overlays stored credentials onto the config-derived base.

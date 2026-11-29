@@ -147,6 +147,15 @@ type Agent struct {
 	// non-blocking, best-effort.
 	CronNotify func(handle, title, body string)
 
+	// SendAgentMail, if set, sends one agent-mail message for the user
+	// (agent mail stage 2): the server's data plane (the live-config
+	// read, the identity lookup, the 1-element Reconcile for a missing
+	// mailbox, and the SMTP send). Wired by the server (the notify-hook
+	// same pattern); nil in a server that has not installed it (the
+	// send_agent_mail tool then reports the wiring gap as a result).
+	// (fromAddr, error).
+	SendAgentMail func(ctx context.Context, handle, convID, to, subject, bodyMarkdown string) (string, error)
+
 	cfgMu sync.Mutex // guards reads/writes of cfg.Models (the auto-disable state)
 }
 
@@ -207,6 +216,14 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 	// not-enabled result (the design log's GEO GROUNDING section).
 	if err := registerGeo(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register geo tools: %w", err)
+	}
+	// send_agent_mail (agent mail stage 2): the agent sends email
+	// autonomously as the user's agent. Registered unconditionally like
+	// web_search — a turn offers it only while the live config has an
+	// agent-mail provider configured (the wireTools filter), and the
+	// actual send rides the server-installed SendAgentMail path.
+	if err := registerAgentMailTool(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register send_agent_mail: %w", err)
 	}
 	if err := registerReportProgress(a.tools); err != nil {
 		return nil, fmt.Errorf("register report_progress: %w", err)
@@ -361,6 +378,7 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provi
 	// a pure struct (no I/O at construction), so building it here per
 	// turn is the live-config discipline of the other filters.
 	geoCaps := a.geoCapabilities()
+	mailOn := a.agentMailState().Configured()
 	list := a.tools.Wire()
 	var ownerTaskID *string
 	curationConv := false
@@ -384,6 +402,13 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provi
 			continue
 		}
 		if isGeoToolName(t.Name) && (geoCaps == nil || !geoCaps[t.Name]) {
+			continue
+		}
+		// send_agent_mail (agent mail stage 2): offered only while the
+		// live config has an agent-mail provider configured — same
+		// live-config pattern as web_search / image_analyze (an admin
+		// save applies from the next turn, no restart).
+		if !mailOn && t.Name == "send_agent_mail" {
 			continue
 		}
 		if ownerTaskID == nil && t.Name == "advance_task" {
