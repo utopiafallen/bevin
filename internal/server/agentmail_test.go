@@ -125,6 +125,15 @@ func TestAgentMailReconcile(t *testing.T) {
 
 	a.reconcileAgentMail()
 
+	// The pass costs exactly ONE provider list call (the pass snapshot) —
+	// not one per user.
+	f.mu.Lock()
+	listsPass1 := f.lists
+	f.mu.Unlock()
+	if listsPass1 != 1 {
+		t.Fatalf("first pass made %d list calls, want exactly 1 (the snapshot, not one per user)", listsPass1)
+	}
+
 	// Every user gets a mailbox — EXCEPT the admin: the admin is not a
 	// user, and per-user functionality does not extend to it. testApp
 	// creates "admin", plus alice + bob here.
@@ -156,16 +165,21 @@ func TestAgentMailReconcile(t *testing.T) {
 		t.Error("the store's password does not match the provider's")
 	}
 
-	// A second pass is a no-op (stored credentials win — no provider write).
+	// A second pass is a no-op (stored credentials win — no provider write),
+	// and costs exactly one more list call (the fresh snapshot).
 	f.mu.Lock()
 	addsBefore := f.adds
 	f.mu.Unlock()
 	a.reconcileAgentMail()
 	f.mu.Lock()
 	addsAfter := f.adds
+	listsPass2 := f.lists
 	f.mu.Unlock()
 	if addsAfter != addsBefore {
 		t.Errorf("second pass created mailboxes (adds %d -> %d)", addsBefore, addsAfter)
+	}
+	if listsPass2 != 2 {
+		t.Errorf("two passes made %d list calls, want 2 (one per pass)", listsPass2)
 	}
 }
 

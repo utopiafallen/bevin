@@ -75,19 +75,28 @@ func (m *Mailcow) Verify(ctx context.Context) error {
 }
 
 // EnsureIdentity makes the user's mailbox exist and returns its access
-// bundle (the identity semantics in the Provider doc).
-func (m *Mailcow) EnsureIdentity(ctx context.Context, ref UserRef, stored *Stored) (Identity, error) {
+// bundle (the identity + snapshot semantics in the Provider doc).
+func (m *Mailcow) EnsureIdentity(ctx context.Context, ref UserRef, stored *Stored, snapshot map[string]bool) (Identity, error) {
 	local := localPart(m.cfg.LocalPartTemplate, ref.Handle)
 	address := local + "@" + m.cfg.Domain
+
+	// The existence view: the pass's snapshot (one shared list call) when
+	// provided, otherwise a live list (one call — the one-shot path).
+	exists := func() (bool, error) {
+		if snapshot != nil {
+			return snapshot[address], nil
+		}
+		return m.mailboxExists(ctx, address)
+	}
 
 	base := m.identityBase(address)
 	base.Handle = ref.Handle
 	if stored != nil && stored.Address == address && stored.SmtpPass != "" && stored.ImapPass != "" {
-		exists, err := m.mailboxExists(ctx, address)
+		yes, err := exists()
 		if err != nil {
 			return Identity{}, err
 		}
-		if exists {
+		if yes {
 			return mergeStored(base, stored), nil
 		}
 		// The provider copy is gone (admin deleted it out of band): fall
@@ -98,11 +107,11 @@ func (m *Mailcow) EnsureIdentity(ctx context.Context, ref UserRef, stored *Store
 	if err != nil {
 		return Identity{}, err
 	}
-	exists, err := m.mailboxExists(ctx, address)
+	yes, err := exists()
 	if err != nil {
 		return Identity{}, err
 	}
-	if exists {
+	if yes {
 		// Exists on the provider side but bevin has no usable credentials:
 		// regenerate (the API cannot read a password back). The reset is the
 		// only way to re-capture the credential.
@@ -214,28 +223,39 @@ func mergeStored(base Identity, s *Stored) Identity {
 // concurrent-create recovery in EnsureIdentity).
 var errMailcowExists = errors.New("object exists")
 
-// mailboxExists lists the caller's mailboxes and filters client-side (the
-// per-domain list endpoint answers an unknown domain with ALL of the
-// caller's mailboxes — a footgun, not an answer).
-func (m *Mailcow) mailboxExists(ctx context.Context, address string) (bool, error) {
+// ListMailboxes lists the caller's mailboxes once and returns the address
+// set (the reconciler's per-pass snapshot source).
+func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]bool, error) {
 	var payload any
 	if err := m.call(ctx, http.MethodGet, "/api/v1/get/mailbox/all", nil, &payload); err != nil {
-		return false, err
+		return nil, err
 	}
+	set := map[string]bool{}
 	list, ok := payload.([]any)
 	if !ok {
-		return false, nil // "{}" — the caller manages no mailboxes
+		return set, nil // "{}" — the caller manages no mailboxes
 	}
 	for _, item := range list {
 		mb, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		if mb["username"] == address {
-			return true, nil
+		if addr, ok := mb["username"].(string); ok {
+			set[addr] = true
 		}
 	}
-	return false, nil
+	return set, nil
+}
+
+// mailboxExists is the live (one-shot) existence check — ListMailboxes + a
+// set lookup. The reconciler never calls this: it threads a pass snapshot
+// into EnsureIdentity instead.
+func (m *Mailcow) mailboxExists(ctx context.Context, address string) (bool, error) {
+	set, err := m.ListMailboxes(ctx)
+	if err != nil {
+		return false, err
+	}
+	return set[address], nil
 }
 
 // call performs one API call and decodes the JSON body into out (when

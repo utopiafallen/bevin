@@ -66,11 +66,24 @@ type Provider interface {
 	// the domain exists in the provider. Read-only. Called by the admin UI's
 	// "test connection" and by the reconciler before a pass.
 	Verify(ctx context.Context) error
+	// ListMailboxes returns the set of mailbox addresses the caller manages
+	// (one provider list call). The reconciler takes ONE snapshot per pass
+	// and threads it into every EnsureIdentity, so a pass costs one list
+	// call instead of one per user (and one payload parse instead of N).
+	ListMailboxes(ctx context.Context) (map[string]bool, error)
 	// EnsureIdentity makes the user's mailbox exist and returns its full
 	// access bundle. Idempotent: existing mailbox + matching stored copy =
 	// the stored credentials returned; existing mailbox without a stored
 	// copy = the password is regenerated; missing mailbox = created.
-	EnsureIdentity(ctx context.Context, ref UserRef, stored *Stored) (Identity, error)
+	//
+	// snapshot is the pass's ListMailboxes view (see the interface method).
+	// A nil snapshot takes a live existence check — one list call per call,
+	// right for one-shot operations. A non-nil snapshot is a point-in-time
+	// view: a hit is trusted as "existed at snapshot time" (drift — an
+	// out-of-band delete — is caught by the NEXT pass's fresh snapshot),
+	// and a miss goes straight to create; the object_exists recovery
+	// already handles a mailbox created after the snapshot.
+	EnsureIdentity(ctx context.Context, ref UserRef, stored *Stored, snapshot map[string]bool) (Identity, error)
 	// Revoke deletes the user's mailbox (all data — provider-side).
 	Revoke(ctx context.Context, ref UserRef) error
 }

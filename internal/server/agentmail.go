@@ -61,6 +61,13 @@ func (a *App) maybeReconcileAgentMail(last *time.Time) {
 // not a user and is skipped). Runs the whole pass under one timeout (a dead
 // provider must not hang the loop); per-user failures are recorded on the
 // identity row (visible in the admin UI) and retried on the next pass.
+//
+// The pass takes ONE mailbox snapshot (ListMailboxes) and threads it into
+// every EnsureIdentity — the per-user existence check is a set lookup, so
+// a pass costs one provider list call no matter the user count (the
+// snapshot is point-in-time: out-of-band deletes are caught by the next
+// pass's fresh snapshot; after-snapshot creates hit the object_exists
+// recovery).
 func (a *App) reconcileAgentMail() {
 	cfg := a.liveCfg().AgentMail
 	if !cfg.Configured() {
@@ -71,6 +78,11 @@ func (a *App) reconcileAgentMail() {
 	provider, err := agentmail.New(cfg)
 	if err != nil {
 		log.Printf("agent mail: %v", err)
+		return
+	}
+	snapshot, err := provider.ListMailboxes(ctx)
+	if err != nil {
+		log.Printf("agent mail: list mailboxes: %v", err)
 		return
 	}
 	users, err := a.srv.ListUsers()
@@ -84,14 +96,15 @@ func (a *App) reconcileAgentMail() {
 		if u.Role == "admin" {
 			continue
 		}
-		a.ensureUserMailbox(ctx, provider, u)
+		a.ensureUserMailbox(ctx, provider, u, snapshot)
 	}
 }
 
 // ensureUserMailbox is the per-user reconcile step: stored credentials
 // win (no provider churn), otherwise EnsureIdentity creates or resets the
-// mailbox and the fresh identity is cached.
-func (a *App) ensureUserMailbox(ctx context.Context, provider agentmail.Provider, u store.User) {
+// mailbox and the fresh identity is cached. snapshot is the pass's mailbox
+// view (see reconcileAgentMail).
+func (a *App) ensureUserMailbox(ctx context.Context, provider agentmail.Provider, u store.User, snapshot map[string]bool) {
 	stored, err := a.srv.GetAgentMailIdentity(u.Handle)
 	if err != nil {
 		log.Printf("agent mail: %s: read identity: %v", u.Handle, err)
@@ -101,7 +114,7 @@ func (a *App) ensureUserMailbox(ctx context.Context, provider agentmail.Provider
 	if stored != nil {
 		st = &agentmail.Stored{Address: stored.Address, SmtpPass: stored.SmtpPass, ImapPass: stored.ImapPass}
 	}
-	id, err := provider.EnsureIdentity(ctx, agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}, st)
+	id, err := provider.EnsureIdentity(ctx, agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}, st, snapshot)
 	if err != nil {
 		if perr := a.srv.SetAgentMailIdentityError(u.Handle, err.Error()); perr != nil {
 			log.Printf("agent mail: %s: record error: %v", u.Handle, perr)
