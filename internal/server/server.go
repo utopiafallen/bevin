@@ -143,6 +143,15 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.NotifyTaskTerminal = func(handle, taskTitle, convID, state, summary string) {
 		a.pushSend(handle, "Task \""+taskTitle+"\" is "+state, firstLineOf(summary, 120), convID, "task")
 	}
+	// The cron system's `notify` action (design log: CRON — actions): a
+	// fired job's title + body (already bound from the hook's context)
+	// over the SAME fan-out as the task-terminal pushes — the
+	// subscription list is the gate (a no-op when the user has no
+	// subscribed devices). convID empty: a system-style notification
+	// that deep-links the app root.
+	a.ag.CronNotify = func(handle, title, body string) {
+		a.pushSend(handle, title, firstLineOf(body, 120), "", "system")
+	}
 	// Start the sidecar supervisor: it ensures the loopback sidecars (Qdrant,
 	// the llama-server embedder, ffmpeg) are up at boot (re-launching any that
 	// are down after a bevin restart or machine reboot) and respawns any that

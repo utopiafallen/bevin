@@ -1,0 +1,375 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The cron system (design log: CRON — SCHEDULED JOBS WITH DETERMINISTIC
+// HOOKS): per-user scheduled jobs, each a schedule (interval cadence) + a
+// hook (a Starlark script that observes and decides — returning
+// {fire, context, reason}) + a declared action (task | notify | log).
+//
+// The store is the durable record: the job row (definition + clock state)
+// and the append-only run audit. Runtime state (in-flight instances,
+// compiled hooks) is in-memory by design — a restart clears it, exactly
+// like the task system (boot catch-up + the hook's own store-level guards
+// cover the gap).
+//
+// Clock values are unix SECONDS (int64): comparable in SQL, exact. The
+// store's RFC3339Nano display timestamps (nowUTC) do NOT compare
+// lexicographically once the fractional-second width varies, so the cron
+// tables deliberately use ints for every clock column.
+
+// CronJob is a cron_jobs row.
+type CronJob struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Owner         string `json:"owner"` // "system" | "user"
+	Enabled       bool   `json:"enabled"`
+	ScheduleKind  string `json:"schedule_kind"`  // v1: "interval"
+	ScheduleValue string `json:"schedule_value"` // v1: "1m", "30m", "1h", "1d"
+	// HookSource is the Starlark script ("" = always fire). The script
+	// defines main(state) and returns a dict: {"fire": bool, "context":
+	// <value>, "reason": str}.
+	HookSource   string `json:"hook_source"`
+	ActionKind   string `json:"action_kind"` // "task" | "notify" | "log"
+	ActionConfig string `json:"action_config"`
+	// Clock state (unix seconds; NULL until first use).
+	LastFiredAt *int64 `json:"last_fired_at,omitempty"`
+	LastRunAt   *int64 `json:"last_run_at,omitempty"`
+	LastStatus  string `json:"last_status,omitempty"` // fired | skipped-running | error
+	LastReason  string `json:"last_reason,omitempty"`
+	NextDueAt   int64  `json:"next_due_at"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+// CronRun is a cron_runs row (the append-only audit + the "since last
+// run" record: the hook's context payload is kept for debugging — "what
+// did the hook hand the task?").
+type CronRun struct {
+	ID         int64  `json:"id"`
+	JobID      string `json:"job_id"`
+	TickAt     int64  `json:"tick_at"`
+	Fired      bool   `json:"fired"`
+	Status     string `json:"status"` // fired | skipped-running | error
+	Reason     string `json:"reason"`
+	TaskID     string `json:"task_id,omitempty"` // task actions
+	Context    string `json:"context,omitempty"` // the hook's context payload (JSON, capped)
+	StartedAt  *int64 `json:"started_at,omitempty"`
+	FinishedAt *int64 `json:"finished_at,omitempty"`
+}
+
+const cronJobCols = `id, name, owner, enabled, schedule_kind, schedule_value, hook_source, action_kind, action_config, last_fired_at, last_run_at, last_status, last_reason, next_due_at, created_at, updated_at`
+
+func scanCronJob(rs interface{ Scan(...any) error }, j *CronJob) error {
+	var enabled int
+	var lastFired, lastRun *int64
+	err := rs.Scan(&j.ID, &j.Name, &j.Owner, &enabled, &j.ScheduleKind, &j.ScheduleValue,
+		&j.HookSource, &j.ActionKind, &j.ActionConfig, &lastFired, &lastRun,
+		&j.LastStatus, &j.LastReason, &j.NextDueAt, &j.CreatedAt, &j.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	j.Enabled = enabled == 1
+	j.LastFiredAt = lastFired
+	j.LastRunAt = lastRun
+	return nil
+}
+
+// CronPeriod parses a job's schedule into its duration. v1 kind: interval
+// with a Go-duration value ("30s", "5m", "2h") plus a day unit ("1d" —
+// Go's ParseDuration has no "d", so an integral N+"d" expands to N*24h).
+// The cron-expression kind is a v2 follow-up (design log: CRON).
+func CronPeriod(kind, value string) (time.Duration, error) {
+	if kind != "interval" {
+		return 0, fmt.Errorf("unknown cron schedule kind %q (v1: interval)", kind)
+	}
+	if num, isDay := strings.CutSuffix(value, "d"); isDay {
+		n, err := strconv.ParseInt(num, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cron schedule %q: %w", value, err)
+		}
+		if n <= 0 {
+			return 0, fmt.Errorf("cron schedule %q: the period must be positive", value)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("cron schedule %q: %w", value, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("cron schedule %q: the period must be positive", value)
+	}
+	return d, nil
+}
+
+// UpsertCronJob inserts the job, or — for a row that exists — replaces
+// ONLY the code-defined definition fields (name, owner, schedule, hook,
+// action) of a SYSTEM-owned job: this is the boot built-in sync (a
+// drifted system row is overwritten; its clock state — last_*, next_due_at
+// — survives, so a restart never loses where the job is in its period).
+// A USER-owned row is never clobbered: the definition fields of an
+// existing user job are left as-is (v1 has no user creation path; the
+// rule exists so the follow-up can't footgun).
+func (s *UserStore) UpsertCronJob(j CronJob) error {
+	now := time.Now().Unix()
+	if j.CreatedAt == 0 {
+		j.CreatedAt = now
+	}
+	j.UpdatedAt = now
+	_, err := s.db.Exec(`
+		INSERT INTO cron_jobs (`+cronJobCols+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			owner = excluded.owner,
+			enabled = excluded.enabled,
+			schedule_kind = excluded.schedule_kind,
+			schedule_value = excluded.schedule_value,
+			hook_source = excluded.hook_source,
+			action_kind = excluded.action_kind,
+			action_config = excluded.action_config,
+			updated_at = excluded.updated_at
+		WHERE owner = 'system'`,
+		j.ID, j.Name, j.Owner, boolInt(j.Enabled), j.ScheduleKind, j.ScheduleValue,
+		j.HookSource, j.ActionKind, j.ActionConfig, j.LastFiredAt, j.LastRunAt,
+		j.LastStatus, j.LastReason, j.NextDueAt, j.CreatedAt, j.UpdatedAt)
+	return err
+}
+
+// GetCronJob returns the job, or ErrNotFound.
+func (s *UserStore) GetCronJob(id string) (*CronJob, error) {
+	row := s.db.QueryRow(`SELECT `+cronJobCols+` FROM cron_jobs WHERE id = ?`, id)
+	j := &CronJob{}
+	if err := scanCronJob(row, j); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return j, nil
+}
+
+// ListCronJobs lists all of the user's jobs (order by name; the UI /
+// tests' view). v1: every job — system built-ins included.
+func (s *UserStore) ListCronJobs() ([]*CronJob, error) {
+	rows, err := s.db.Query(`SELECT ` + cronJobCols + ` FROM cron_jobs ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*CronJob
+	for rows.Next() {
+		j := &CronJob{}
+		if err := scanCronJob(rows, j); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// ListDueCronJobs returns the enabled jobs whose next_due_at is at or
+// before now (unix seconds) — the tick query. A job stays "due" until the
+// engine advances it (fires, skips, or errors): the engine's in-flight
+// mark, not the row, is what stops a second tick from re-evaluating a
+// running instance.
+func (s *UserStore) ListDueCronJobs(now int64) ([]*CronJob, error) {
+	rows, err := s.db.Query(`SELECT `+cronJobCols+` FROM cron_jobs WHERE enabled = 1 AND next_due_at <= ?`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*CronJob
+	for rows.Next() {
+		j := &CronJob{}
+		if err := scanCronJob(rows, j); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// AdvanceCronJob records a tick's outcome and moves the clock:
+// last_run_at/last_status/last_reason are set and next_due_at becomes
+// nextDue (a FULL period from the tick — fired, skipped-while-running,
+// and error alike all consume the tick, so a job never queues behind
+// itself and a persistent hook error retries at the job's own cadence).
+func (s *UserStore) AdvanceCronJob(id string, tickAt int64, status, reason string, nextDue int64) error {
+	res, err := s.db.Exec(`
+		UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_reason = ?, next_due_at = ?, updated_at = ?
+		WHERE id = ?`, tickAt, status, reason, nextDue, tickAt, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RecordCronFire stamps the job's last_fired_at (fired ticks only — a
+// skip/error leaves the previous fire standing).
+func (s *UserStore) RecordCronFire(id string, firedAt int64) error {
+	res, err := s.db.Exec(`UPDATE cron_jobs SET last_fired_at = ?, updated_at = ? WHERE id = ?`, firedAt, firedAt, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetCronJobEnabled flips a job's enabled flag (paused jobs are never due;
+// their next_due_at stands — on re-enable the next tick fires, which is
+// the fire-once-catch-up semantics for a pause).
+func (s *UserStore) SetCronJobEnabled(id string, enabled bool) error {
+	res, err := s.db.Exec(`UPDATE cron_jobs SET enabled = ?, updated_at = ? WHERE id = ?`,
+		boolInt(enabled), time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteCronJob removes the job and its run history.
+func (s *UserStore) DeleteCronJob(id string) error {
+	res, err := s.db.Exec(`DELETE FROM cron_jobs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	_, err = s.db.Exec(`DELETE FROM cron_runs WHERE job_id = ?`, id)
+	return err
+}
+
+// AppendCronRun adds an audit row. Context is the hook's payload as JSON
+// (already size-capped by the engine).
+func (s *UserStore) AppendCronRun(r CronRun) error {
+	_, err := s.db.Exec(`
+		INSERT INTO cron_runs (job_id, tick_at, fired, status, reason, task_id, context, started_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.JobID, r.TickAt, boolInt(r.Fired), r.Status, r.Reason, orEmpty(r.TaskID),
+		r.Context, r.StartedAt, r.FinishedAt)
+	return err
+}
+
+// ListCronRuns returns a job's audit, newest first, capped at limit.
+func (s *UserStore) ListCronRuns(jobID string, limit int) ([]*CronRun, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT id, job_id, tick_at, fired, status, reason, task_id, context, started_at, finished_at
+		FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?`, jobID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*CronRun
+	for rows.Next() {
+		r := &CronRun{}
+		var fired int
+		var taskID sql.NullString
+		var started, finished *int64
+		if err := rows.Scan(&r.ID, &r.JobID, &r.TickAt, &fired, &r.Status, &r.Reason, &taskID, &r.Context, &started, &finished); err != nil {
+			return nil, err
+		}
+		r.Fired = fired == 1
+		r.TaskID = taskID.String
+		r.StartedAt = started
+		r.FinishedAt = finished
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// LastFiredCronRun returns the job's most recent FIRED run row — the
+// hook's context payload is the "since last run" state the engine hands
+// the next hook as state.last_context — or ErrNotFound (never fired).
+func (s *UserStore) LastFiredCronRun(jobID string) (*CronRun, error) {
+	row := s.db.QueryRow(`SELECT id, job_id, tick_at, fired, status, reason, task_id, context, started_at, finished_at
+		FROM cron_runs WHERE job_id = ? AND fired = 1 ORDER BY id DESC LIMIT 1`, jobID)
+	return scanOneCronRun(row)
+}
+
+// FinishCronRun closes the job's open fired run row (a task action's
+// row — open from spawn until a due tick observes the task's settle; the
+// stamp is that observation, within one period of the actual settle).
+func (s *UserStore) FinishCronRun(jobID string, finishedAt int64) error {
+	_, err := s.db.Exec(`
+		UPDATE cron_runs SET finished_at = ?
+		WHERE job_id = ? AND finished_at IS NULL
+		AND id = (SELECT id FROM cron_runs WHERE job_id = ? AND finished_at IS NULL ORDER BY id DESC LIMIT 1)`,
+		finishedAt, jobID, jobID)
+	return err
+}
+
+func scanOneCronRun(row interface{ Scan(...any) error }) (*CronRun, error) {
+	r := &CronRun{}
+	var fired int
+	var taskID sql.NullString
+	var started, finished *int64
+	if err := row.Scan(&r.ID, &r.JobID, &r.TickAt, &fired, &r.Status, &r.Reason, &taskID, &r.Context, &started, &finished); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	r.Fired = fired == 1
+	r.TaskID = taskID.String
+	r.StartedAt = started
+	r.FinishedAt = finished
+	return r, nil
+}
+
+// PruneCronRuns keeps the most recent keep rows for the job (the audit is
+// unbounded otherwise — a 1-minute job appends ~1.4k rows a day).
+// Opportunistic: the engine calls it after appends, not on a schedule.
+func (s *UserStore) PruneCronRuns(jobID string, keep int) error {
+	if keep <= 0 {
+		keep = 200
+	}
+	_, err := s.db.Exec(`
+		DELETE FROM cron_runs WHERE job_id = ? AND id NOT IN
+		(SELECT id FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?)`, jobID, jobID, keep)
+	return err
+}
+
+// EncodeCronContext caps a hook's context payload for the audit (and the
+// task prompt): JSON-marshal it, and over the cap keep a marker + the
+// head, so a runaway hook can neither bloat the store nor the prompt.
+func EncodeCronContext(v any, capBytes int) string {
+	if v == nil {
+		return ""
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	if len(b) <= capBytes {
+		return string(b)
+	}
+	return string(b[:capBytes]) + "...(truncated)"
+}
+
+func orEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

@@ -1,0 +1,617 @@
+// The cron engine (design log: CRON — SCHEDULED JOBS WITH DETERMINISTIC
+// HOOKS): the schedule layer.
+//
+// A job = schedule (interval cadence) + hook (a Starlark script that
+// observes and decides, returning {fire, context, reason}) + a declared
+// action (task | notify | log). The tick loop is a cheap background
+// goroutine (NOT the model scheduler — zero model work per tick): it
+// walks the users dir (ReadDir only), asks each user store for the
+// enabled jobs whose next_due_at <= now (one indexed query), and
+// evaluates each due job.
+//
+// Instance semantics (user-specified): SKIP-WHILE-RUNNING — cron jobs do
+// not queue behind themselves. An "instance" is the hook evaluation + the
+// action it fires; if a previous instance is still running when the next
+// tick is due, the new firing is skipped ENTIRELY (no hook, no action) and
+// the tick is consumed (next_due_at advances a full period from the tick —
+// also the fire-once catch-up: a job overdue after a downtime gets exactly
+// one evaluation, not a burst). In-flight state is in-memory by design
+// (a restart clears it, exactly like the task system's in-memory running
+// map — the hook's own store-level guards, e.g. curation_active, cover the
+// gap).
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+const (
+	// cronTickInterval: the poll cadence of the due query. The smallest
+	// job period v1 ships is 1m, so a 1 s poll bounds a fire to <=1 s
+	// late; the query is one indexed SELECT per user store.
+	cronTickInterval = time.Second
+	// cronHookTimeoutMin: the floor on a hook's wall-clock timeout (the
+	// design log's auto-scale rule is max(period, floor) — a hook longer
+	// than the period would delay the next instance, so the period is
+	// the natural bound; the floor keeps a 1 s test job from getting a
+	// 1 s hook budget).
+	cronHookTimeoutMin = 10 * time.Second
+	// cronRunHistory: the audit rows kept per job (a 1-minute job
+	// appends ~1.4k rows a day — pruned opportunistically after appends).
+	cronRunHistory = 200
+	// cronContextCap: the hook context payload's size cap for the audit
+	// row AND the task prompt (a runaway hook must not bloat either).
+	cronContextCap = 4096
+)
+
+// cronSystem is the Agent's schedule layer.
+type cronSystem struct {
+	a *Agent
+
+	mu       sync.Mutex
+	inFlight map[string]string // jobID -> taskID (task actions only; notify/log clear immediately)
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+	// tickMu is single-flight: the 1 s ticker and the synchronous callers
+	// (the boot catch-up, the tests' force-due helper) must never evaluate
+	// due jobs concurrently (two ticks racing a due job would double-fire
+	// it — the in-flight mark is set only after the evaluation starts).
+	tickMu sync.Mutex
+}
+
+func newCronSystem(a *Agent) *cronSystem {
+	return &cronSystem{a: a, inFlight: map[string]string{}, stopCh: make(chan struct{}), doneCh: make(chan struct{})}
+}
+
+// run is the tick loop: one indexed due-query per user store every
+// second. It never blocks startup (started as a goroutine after the
+// boot catch-up tick) and is stopped by stop() on Agent.Close.
+func (cs *cronSystem) run() {
+	defer close(cs.doneCh)
+	ticker := time.NewTicker(cronTickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-cs.stopCh:
+			return
+		case <-ticker.C:
+			cs.tick()
+		}
+	}
+}
+
+// stop halts the tick loop (Agent.Close — a closing store must not be
+// queried mid-tick).
+func (cs *cronSystem) stop() {
+	select {
+	case <-cs.stopCh:
+	default:
+		close(cs.stopCh)
+	}
+	<-cs.doneCh
+}
+
+// tick evaluates every due job of every user (the boot catch-up is this
+// exact pass, called once synchronously from New). Single-flight via
+// tickMu (see the field).
+func (cs *cronSystem) tick() {
+	cs.tickMu.Lock()
+	defer cs.tickMu.Unlock()
+	now := time.Now().Unix()
+	entries, err := os.ReadDir(filepath.Join(cs.a.dataDir, "users"))
+	if err != nil {
+		return // no users dir yet (a fresh install)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		handle := e.Name()
+		us, err := cs.a.userStore(handle)
+		if err != nil {
+			continue
+		}
+		jobs, err := us.ListDueCronJobs(now)
+		if err != nil {
+			continue
+		}
+		for _, j := range jobs {
+			cs.evaluate(handle, us, j, now)
+		}
+	}
+}
+
+// evaluate runs one due job's instance: the skip-while-running guard,
+// the hook (trigger + pre-action context provider), and the declared
+// action. Every path consumes the tick (next_due_at = now + period) and
+// leaves an audit row — a job never queues behind itself, and a
+// persistent hook error retries at the job's own cadence.
+func (cs *cronSystem) evaluate(handle string, us *store.UserStore, j *store.CronJob, now int64) {
+	period, perr := store.CronPeriod(j.ScheduleKind, j.ScheduleValue)
+	nextDue := now + int64(period.Seconds())
+	// record appends the audit row, moves the clock, and prunes the
+	// history (best-effort — the tick outcome always lands).
+	record := func(status string, fired bool, reason, taskID, contextJSON string, finishedAt int64) {
+		started := now
+		_ = us.AppendCronRun(store.CronRun{
+			JobID: j.ID, TickAt: now, Fired: fired, Status: status,
+			Reason: reason, TaskID: taskID, Context: contextJSON,
+			StartedAt: &started, FinishedAt: &finishedAt,
+		})
+		_ = us.AdvanceCronJob(j.ID, now, status, reason, nextDue)
+		_ = us.PruneCronRuns(j.ID, cronRunHistory)
+	}
+	if perr != nil {
+		record("error", false, "schedule: "+perr.Error(), "", "", now)
+		return
+	}
+	// Skip-while-running (the locked instance semantics): if the previous
+	// instance is still live, this tick is skipped ENTIRELY. A task
+	// action's instance lives until the task settles — observed here at
+	// tick time (one row read, only for due jobs that are in flight): a
+	// settled task clears the mark AND closes the instance's open audit
+	// row, and this tick proceeds to a fresh evaluation (spawn as soon
+	// as one finishes and there is still new work — at most one running,
+	// re-checked every period).
+	if taskID, ok := cs.inFlightTaskID(j.ID); ok {
+		if t, err := us.GetTask(taskID); err == nil && isTerminalTaskState(t.State) {
+			cs.clearInFlight(j.ID, taskID)
+			_ = us.FinishCronRun(j.ID, now)
+		} else {
+			record("skipped-running", false, "previous instance still running (task "+taskID+")", "", "", now)
+			return
+		}
+	}
+	// The hook: ONE script for the "complex checks" and the pre-action
+	// context (fetch → filter → decide → hand the state forward). An
+	// empty hook source = always fire (a plain periodic action).
+	var res *hookResult
+	if strings.TrimSpace(j.HookSource) == "" {
+		res = &hookResult{Fire: true}
+	} else {
+		timeout := time.Duration(period)
+		if timeout < cronHookTimeoutMin {
+			timeout = cronHookTimeoutMin
+		}
+		r, err := evalHook(j.HookSource, cs.a.newHookEnv(handle), cronState(j, now, cs.lastFiredContext(us, j.ID)), timeout)
+		if err != nil {
+			record("error", false, err.Error(), "", "", now)
+			return
+		}
+		res = r
+	}
+	if !res.Fire {
+		record("skipped", false, res.Reason, "", store.EncodeCronContext(res.Context, cronContextCap), now)
+		return
+	}
+	// The declared action (the ONLY effect a hook can have).
+	taskID, aerr := cs.runAction(handle, us, j, res)
+	ctxJSON := store.EncodeCronContext(res.Context, cronContextCap)
+	if aerr != nil {
+		record("error", true, "action: "+aerr.Error(), "", ctxJSON, now)
+		return
+	}
+	if taskID != "" {
+		// The instance is now live until the task settles (observed at
+		// the next due tick — see the guard above). The audit row stays
+		// OPEN (finished_at NULL) until that observation.
+		cs.setInFlight(j.ID, taskID)
+		started := now
+		_ = us.AppendCronRun(store.CronRun{
+			JobID: j.ID, TickAt: now, Fired: true, Status: "fired",
+			Reason: res.Reason, TaskID: taskID, Context: ctxJSON,
+			StartedAt: &started,
+		})
+	} else {
+		record("fired", true, res.Reason, "", ctxJSON, now)
+	}
+	_ = us.RecordCronFire(j.ID, now)
+	_ = us.AdvanceCronJob(j.ID, now, "fired", res.Reason, nextDue)
+	_ = us.PruneCronRuns(j.ID, cronRunHistory)
+}
+
+// cronState is the state dict a hook's main(state) receives: the job's
+// identity + its clock state + the last fired run's context (the
+// "since last run" record — a hook tracking an external source anchors
+// on state.last_context, the way the bug-tracker hook anchors on its
+// last scan).
+func cronState(j *store.CronJob, now int64, lastContext any) map[string]any {
+	return map[string]any{
+		"job_id":        j.ID,
+		"name":          j.Name,
+		"owner":         j.Owner,
+		"now":           now,
+		"last_run_at":   nullOrNone(j.LastRunAt),
+		"last_status":   j.LastStatus,
+		"last_reason":   j.LastReason,
+		"last_fired_at": nullOrNone(j.LastFiredAt),
+		"last_context":  lastContext,
+	}
+}
+
+func nullOrNone(p *int64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// lastFiredContext decodes the job's most recent fired run's context
+// payload (the hook's state handoff, kept in the audit — design log:
+// cron_runs is the "since last run" source).
+func (cs *cronSystem) lastFiredContext(us *store.UserStore, jobID string) any {
+	run, err := us.LastFiredCronRun(jobID)
+	if err != nil || run == nil || run.Context == "" {
+		return nil
+	}
+	var v any
+	if json.Unmarshal([]byte(run.Context), &v) != nil {
+		return nil
+	}
+	return v
+}
+
+// ---- actions ------------------------------------------------------------
+
+// runAction executes a fired job's declared action. The hook's context
+// binds into the action_config per the design log's Context binding
+// rule: a string field that is exactly "context.<dot.path>" resolves to
+// the VALUE (for non-string fields like task mem_start/mem_end), and
+// string fields additionally take textual {{context.path}} substitution
+// (the task description — the bug list lands in the agent's hand, zero
+// gathering turns). Returns the spawned task id (task actions — the
+// in-flight mark) or "" (notify/log — instant).
+func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.CronJob, res *hookResult) (string, error) {
+	switch j.ActionKind {
+	case "task":
+		var cfg struct {
+			Title       string `json:"title"`
+			Description string `json:"description"`
+			Model       string `json:"model"`
+			OriginConv  string `json:"origin_conv_id"`
+			MemStart    any    `json:"mem_start"`
+			MemEnd      any    `json:"mem_end"`
+		}
+		if err := json.Unmarshal([]byte(j.ActionConfig), &cfg); err != nil {
+			return "", fmt.Errorf("task action config: %w", err)
+		}
+		title, err := substContextString(cfg.Title, res.Context)
+		if err != nil {
+			return "", err
+		}
+		description, err := substContextString(cfg.Description, res.Context)
+		if err != nil {
+			return "", err
+		}
+		model, err := resolveContextString(cfg.Model, res.Context)
+		if err != nil {
+			return "", err
+		}
+		origin, err := resolveContextString(cfg.OriginConv, res.Context)
+		if err != nil {
+			return "", err
+		}
+		memStart, err := resolveContextValue(cfg.MemStart, res.Context)
+		if err != nil {
+			return "", err
+		}
+		memEnd, err := resolveContextValue(cfg.MemEnd, res.Context)
+		if err != nil {
+			return "", err
+		}
+		spec := TaskSpec{Title: title, Description: description, Model: model, OriginConvID: origin}
+		if ms, ok := toInt64ContextValue(memStart); ok {
+			spec.MemStart = ms
+		}
+		if me, ok := toInt64ContextValue(memEnd); ok {
+			spec.MemEnd = me
+		}
+		task, err := cs.a.SpawnTask(context.Background(), handle, spec)
+		if err != nil {
+			return "", err
+		}
+		return task.ID, nil
+	case "notify":
+		var cfg struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		}
+		if err := json.Unmarshal([]byte(j.ActionConfig), &cfg); err != nil {
+			return "", fmt.Errorf("notify action config: %w", err)
+		}
+		title, err := substContextString(cfg.Title, res.Context)
+		if err != nil {
+			return "", err
+		}
+		body, err := substContextString(cfg.Body, res.Context)
+		if err != nil {
+			return "", err
+		}
+		if cs.a.CronNotify == nil {
+			return "", errors.New("notify actions need the server's push wiring (CronNotify)")
+		}
+		cs.a.CronNotify(handle, title, body)
+		return "", nil
+	case "log":
+		var cfg struct {
+			Path string `json:"path"`
+		}
+		if j.ActionConfig != "" {
+			if err := json.Unmarshal([]byte(j.ActionConfig), &cfg); err != nil {
+				return "", fmt.Errorf("log action config: %w", err)
+			}
+		}
+		p := cfg.Path
+		if p == "" {
+			p = "cron/" + j.ID + ".log"
+		}
+		full, err := cs.userPath(handle, p)
+		if err != nil {
+			return "", err
+		}
+		line := fmt.Sprintf("%s job=%q reason=%s context=%s\n",
+			time.Now().UTC().Format(time.RFC3339), j.Name, res.Reason,
+			store.EncodeCronContext(res.Context, cronContextCap))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return "", err
+		}
+		f, err := os.OpenFile(full, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		if _, err := f.WriteString(line); err != nil {
+			return "", err
+		}
+		return "", nil
+	default:
+		return "", fmt.Errorf("unknown action kind %q", j.ActionKind)
+	}
+}
+
+// userPath confines an action's file path to the user's data dir (the
+// same containment rule as the hook's fs capabilities — a cron action
+// writing arbitrary host paths is not a declared action).
+func (cs *cronSystem) userPath(handle, p string) (string, error) {
+	root := filepath.Join(cs.a.dataDir, "users", handle)
+	clean := filepath.Clean(filepath.Join(root, p))
+	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q is outside the user's data dir", p)
+	}
+	return clean, nil
+}
+
+// ---- context binding -----------------------------------------------------
+
+// resolveContextValue resolves a non-string action_config field: a
+// literal (a number, e.g. a fixed mem_start) or the string form
+// "context.<dot.path>" — a VALUE binding (the resolved value keeps its
+// JSON type).
+func resolveContextValue(v any, ctx map[string]any) (any, error) {
+	s, ok := v.(string)
+	if !ok {
+		return v, nil
+	}
+	if !strings.HasPrefix(s, "context.") {
+		return nil, fmt.Errorf("context binding must be a number or %q (got %q)", "context.<path>", s)
+	}
+	return contextPath(s[len("context."):], ctx)
+}
+
+// resolveContextString resolves a string action_config field: a literal
+// string or "context.<dot.path>" (the value's string form — numbers
+// render as numbers, structs/lists as JSON).
+func resolveContextString(s string, ctx map[string]any) (string, error) {
+	if s == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(s, "context.") {
+		v, err := contextPath(s[len("context."):], ctx)
+		if err != nil {
+			return "", err
+		}
+		return stringForm(v), nil
+	}
+	return s, nil
+}
+
+// substContextString applies textual {{context.path}} substitution
+// inside a string field (the design log's task-description binding —
+// the filtered bug list rides the prompt verbatim).
+func substContextString(s string, ctx map[string]any) (string, error) {
+	if !strings.Contains(s, "{{context.") {
+		return s, nil
+	}
+	out := s
+	for {
+		start := strings.Index(out, "{{context.")
+		if start < 0 {
+			return out, nil
+		}
+		rest := out[start:]
+		end := strings.Index(rest, "}}")
+		if end < 0 {
+			return "", fmt.Errorf("unterminated {{context...}} in %q", s)
+		}
+		path := rest[len("{{context."):end]
+		v, err := contextPath(path, ctx)
+		if err != nil {
+			return "", err
+		}
+		out = out[:start] + stringForm(v) + out[start+end+2:]
+	}
+}
+
+// contextPath walks a dot path against the hook's context dict.
+func contextPath(path string, ctx map[string]any) (any, error) {
+	var cur any = ctx
+	for _, p := range strings.Split(path, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("context path %q: %q is not a dict", path, p)
+		}
+		cur, ok = m[p]
+		if !ok {
+			return nil, fmt.Errorf("context path %q: missing key %q", path, p)
+		}
+	}
+	return cur, nil
+}
+
+// toInt64ContextValue accepts the int64 literals a hook returns AND the
+// whole float64s a value becomes after the JSON round-trip through
+// state.last_context (JSON has no int type — a hook's anchored ids come
+// back as floats on the second and later runs).
+func toInt64ContextValue(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if n == math.Trunc(n) {
+			return int64(n), true
+		}
+	}
+	return 0, false
+}
+
+// stringForm renders a context value for text: strings verbatim, whole
+// floats as integers, everything else as JSON.
+func stringForm(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case float64:
+		if v == math.Trunc(v) {
+			return strconv.FormatInt(int64(v), 10)
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
+// ---- in-flight -----------------------------------------------------------
+
+func (cs *cronSystem) inFlightTaskID(jobID string) (string, bool) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	t, ok := cs.inFlight[jobID]
+	return t, ok
+}
+
+func (cs *cronSystem) setInFlight(jobID, taskID string) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.inFlight[jobID] = taskID
+}
+
+// clearInFlight clears the mark only if it still names THIS task (a
+// newer instance may have taken the slot in the meantime).
+func (cs *cronSystem) clearInFlight(jobID, taskID string) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.inFlight[jobID] == taskID {
+		delete(cs.inFlight, jobID)
+	}
+}
+
+// isTerminalTaskState: a settled task (the in-flight instance is over).
+func isTerminalTaskState(state string) bool {
+	return state == "done" || state == "blocked" || state == "canceled"
+}
+
+// ---- built-ins -----------------------------------------------------------
+
+// curationCronJob is built-in #1 (design log: CRON — Built-in #1): memory
+// curation on a 1-minute schedule, REPLACING the old instant trigger
+// (curation.go's maybeSpawnCuration — removed). The threshold (10) lives
+// in the hook source — policy in the script. The accepted behavioral
+// change: the old trigger's curator-own-writes exclusion becomes the
+// curation_active guard + the threshold (a re-pass can only happen if
+// the curator's output grew the store by >= 10 net-new memories, which
+// the curation prompt forbids).
+const curationCronJobID = "memory-curation"
+
+const curationCronHook = `def main(state):
+    if bevin.curation_active("memory curation"):
+        return {"fire": False, "reason": "curation already queued or running"}
+    wm = bevin.curation_watermark("memory curation")
+    end = bevin.max_memory_id()
+    if end - wm < 10:
+        return {"fire": False, "reason": "growth below threshold"}
+    return {"fire": True,
+            "context": {"mem_start": wm + 1, "mem_end": end},
+            "reason": "growth " + str(end - wm) + " past watermark"}
+`
+
+// curationCronJobDef builds the built-in's row definition (the clock
+// fields are zero on first insert — the job is due on the first tick —
+// and SURVIVE re-syncs: UpsertCronJob only overwrites a system row's
+// definition fields).
+func curationCronJobDef() store.CronJob {
+	cfg, _ := json.Marshal(map[string]any{
+		"title":       CurationTaskTitle,
+		"description": curationDescriptionTemplate,
+		"mem_start":   "context.mem_start",
+		"mem_end":     "context.mem_end",
+	})
+	return store.CronJob{
+		ID:            curationCronJobID,
+		Name:          CurationTaskTitle,
+		Owner:         "system",
+		Enabled:       true,
+		ScheduleKind:  "interval",
+		ScheduleValue: "1m",
+		HookSource:    curationCronHook,
+		ActionKind:    "task",
+		ActionConfig:  string(cfg),
+		NextDueAt:     0,
+	}
+}
+
+// syncBuiltins upserts the code-defined built-ins into every user store
+// (boot — New calls this before the catch-up tick). A system row's
+// drifted definition is overwritten; its clock state survives. User
+// rows are never touched.
+func (cs *cronSystem) syncBuiltins() {
+	entries, err := os.ReadDir(filepath.Join(cs.a.dataDir, "users"))
+	if err != nil {
+		return // no users dir yet (a fresh install)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		us, err := cs.a.userStore(e.Name())
+		if err != nil {
+			continue
+		}
+		cs.syncBuiltinsFor(us)
+	}
+}
+
+// syncBuiltinsFor is the per-store sync — also called from userStore on
+// first open, so a user created mid-session gets the built-ins without
+// a restart.
+func (cs *cronSystem) syncBuiltinsFor(us *store.UserStore) {
+	_ = us.UpsertCronJob(curationCronJobDef())
+}

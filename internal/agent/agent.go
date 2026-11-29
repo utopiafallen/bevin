@@ -79,6 +79,15 @@ type Agent struct {
 	// per-model slot pools (see tasks.go).
 	tasks *taskSystem
 
+	// crons is the cron system (design log: CRON): the per-user scheduled
+	// jobs — schedule (interval cadence) + hook (a Starlark script that
+	// observes and decides, returning {fire, context, reason}) + a
+	// declared action (task | notify | log). The tick loop is a cheap
+	// background goroutine (1 s poll of the indexed due query — zero
+	// model work); in-flight instances are in-memory (skip-while-running:
+	// a job never queues behind itself). See cronsystem.go.
+	crons *cronSystem
+
 	// ptySessions is the task-bound pty session tracker (the design log's
 	// WS2 contract: a pty session's lifetime is bound to its task — task
 	// end, whatever the outcome, ends the sessions). conversation id →
@@ -120,6 +129,15 @@ type Agent struct {
 	// initiated it). Same contract as the nudges: the caller's goroutine,
 	// non-blocking, concurrency-safe, best-effort.
 	NotifyTaskTerminal func(handle, taskTitle, convID, state, summary string)
+
+	// CronNotify, if set, is the cron system's `notify` action delivery
+	// (design log: CRON — actions): the job fired with a title + body
+	// (already bound from the hook's context). The server wires it to
+	// the push fan-out (the same pattern as NotifyTaskTerminal — the
+	// subscription list is the gate; a no-op when the user has no
+	// subscribed devices). Same contract: the caller's goroutine,
+	// non-blocking, best-effort.
+	CronNotify func(handle, title, body string)
 
 	cfgMu sync.Mutex // guards reads/writes of cfg.Models (the auto-disable state)
 }
@@ -256,6 +274,16 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 	// in-memory by design — see tasks.go).
 	a.tasks = newTaskSystem(a)
 	a.tasks.resetStaleOnBoot()
+	// The cron system (design log: CRON): sync the code-defined built-ins
+	// into every user store, run ONE synchronous boot tick (the fire-once
+	// catch-up — a job overdue after a downtime gets exactly one
+	// evaluation, not a burst; its hook's "since last value" gate absorbs
+	// the gap), then start the periodic tick loop. AFTER the task reset,
+	// so boot-reset todo tasks are visible to the hook guards.
+	a.crons = newCronSystem(a)
+	a.crons.syncBuiltins()
+	a.crons.tick()
+	go a.crons.run()
 	return a, nil
 }
 
@@ -749,6 +777,9 @@ func isContextOverflow(err error) bool {
 // browser (the server-shutdown cleanup trigger — a browser child must not
 // outlive the server).
 func (a *Agent) Close() {
+	if a.crons != nil {
+		a.crons.stop() // stop the tick loop BEFORE closing the stores
+	}
 	if a.browserMgr != nil {
 		a.browserMgr.Close()
 	}
@@ -781,6 +812,12 @@ func (a *Agent) userStore(handle string) (*store.UserStore, error) {
 		}
 	}
 	a.users[handle] = us
+	// The cron built-ins sync into a store on FIRST open (boot's
+	// syncBuiltins covers the users that exist already; this covers a
+	// user created mid-session — no restart for the built-ins).
+	if a.crons != nil {
+		a.crons.syncBuiltinsFor(us)
+	}
 	return us, nil
 }
 

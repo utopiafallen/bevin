@@ -172,19 +172,67 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v12 (2026-11-28): conversations.kv_cache_backend — the base URL
-		// of the llama backend that holds this conversation's KV cache file
+		// v12 (2026-11-28): conversations.kv_cache_backend — the base URL of
+		// the llama backend that holds this conversation's KV cache file
 		// (bevin-side explicit KV management; design log: TIER 2 COOPERATIVE
 		// YIELD + BEVIN-SIDE KV SAVE-RULE SIMPLIFICATION). The file
 		// (cache_conv_<id>.bin) lives on the backend that last saved it;
-		// model resolution (a display name with several providers) prefers
-		// a provider on the holder so the conversation's next model call
-		// loads its cache and prefills only the delta instead of a full
-		// prefill. '' = no holder recorded (new conversation, a
-		// non-llama model, or a stale tracking that was cleared).
+		// model resolution (a display name served by several providers)
+		// prefers a provider on the holder, so the conversation's next
+		// model call loads the cache and prefills only the delta instead of
+		// the full prefix. '' = no holder recorded (new conversation,
+		// non-llama model, or a cleared stale tracking).
 		version: 12,
 		up: `
 		ALTER TABLE conversations ADD COLUMN kv_cache_backend TEXT NOT NULL DEFAULT '';
+		`,
+	},
+	{
+		// v13 (2026-11-28): the cron system (design log: CRON — SCHEDULED
+		// JOBS WITH DETERMINISTIC HOOKS). cron_jobs: a scheduled job =
+		// schedule (interval cadence) + hook (a Starlark script that
+		// observes and decides, returning {fire, context, reason}) +
+		// action (task | notify | log). Clock values are unix seconds
+		// (comparable; RFC3339Nano strings are display timestamps and do
+		// not compare lexicographically once the fractional width varies).
+		// next_due_at drives the tick query; skip-while-running advances it
+		// a full period so a job never queues behind itself. cron_runs: the
+		// append-only audit (fired | skipped-running | error) and the
+		// "since last run" record (the hook's context payload).
+		version: 13,
+		up: `
+		CREATE TABLE cron_jobs (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			owner TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			schedule_kind TEXT NOT NULL,
+			schedule_value TEXT NOT NULL,
+			hook_source TEXT NOT NULL DEFAULT '',
+			action_kind TEXT NOT NULL,
+			action_config TEXT NOT NULL DEFAULT '',
+			last_fired_at INTEGER,
+			last_run_at INTEGER,
+			last_status TEXT,
+			last_reason TEXT,
+			next_due_at INTEGER NOT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);
+		CREATE INDEX idx_cron_jobs_due ON cron_jobs(enabled, next_due_at);
+		CREATE TABLE cron_runs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			job_id TEXT NOT NULL,
+			tick_at INTEGER NOT NULL,
+			fired INTEGER NOT NULL,
+			status TEXT NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			task_id TEXT,
+			context TEXT NOT NULL DEFAULT '',
+			started_at INTEGER,
+			finished_at INTEGER
+		);
+		CREATE INDEX idx_cron_runs_job ON cron_runs(job_id, id);
 		`,
 	},
 }

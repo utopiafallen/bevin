@@ -1,0 +1,585 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"go.starlark.net/starlark"
+	"go.starlark.net/starlarkstruct"
+
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+// The hook runner (design log: CRON — the hook language: Starlark).
+//
+// A job's hook is a Starlark script — a strict subset of Python 3 — that
+// defines main(state) and returns a dict:
+//
+//	{"fire": bool, "reason": str, "context": <value>}
+//
+// Why Starlark (over Rust/WASM, CEL/expr, Lua): it is maximally LLM-fluent
+// (a Python dialect — the agent may read AND author hooks), it runs in a
+// pure-Go interpreter (no standard runtime, no cgo, cross-compiles), and it
+// is sandboxed BY CONSTRUCTION: the language has no I/O, no os, no
+// subprocess, no threads, no reflection, no importable stdlib. The only
+// callables are pure value builtins and the host-provided `bevin` module
+// below — "the script can only call functions the runtime provides" is the
+// default, not a filter to maintain. It is deterministic by design (no
+// random, no clock, no concurrency unless the host provides them).
+//
+// The safety invariant: the hook OBSERVES AND DECIDES; it never acts. The
+// only effect of returning fire=True is that the job's DECLARED action
+// runs through the existing dispatch (task → the task system, notify →
+// web push, log → a file). Nothing in the `bevin` module can spawn,
+// execute, write, or mutate.
+
+// hookResult is a hook's return value, decoded to Go types (context is
+// ready for JSON — the audit row and the action's context binding).
+type hookResult struct {
+	Fire    bool
+	Reason  string
+	Context map[string]any
+}
+
+// hookEnv is the capability surface a hook can call (READ-ONLY — see the
+// package doc). The Agent implements it per user (bound to their store +
+// the data dir); tests use a stub.
+type hookEnv interface {
+	// now() — unix seconds; the ONLY time source a hook sees.
+	Now() int64
+	// Store reads (the user's own store).
+	MaxMemoryID() (int64, error)
+	CurationWatermark(title string) (int64, error)
+	CurationActive(title string) (bool, error)
+	TaskCount(state string) (int, error)
+	// Model pool load: busy slots + queued jobs for the model (0 = no pool
+	// seen yet).
+	ModelQueueLen(model string) int
+	// Bounded external reads.
+	HTTPGet(url string) (status int, body string, err error)
+	HTTPJSON(url string) (any, error)
+	// Bounded fs reads (within the data dir).
+	FileRead(path string) (string, error)
+	FileMtime(path string) (int64, error)
+	DirList(path, pattern string) ([]string, error)
+	// Filesystem headroom for the data dir's volume (0 = unknown).
+	DiskFreePct() int
+}
+
+// int64Val / strVal: one-line Starlark value constructors shared by the
+// capability builtins and the context converters.
+func int64Val(n int64) starlark.Value { return starlark.MakeInt64(n) }
+func strVal(s string) starlark.Value  { return starlark.String(s) }
+
+// bevinModule builds the `bevin` Starlark module for an env: every
+// capability as a dot-accessible function. Argument checking is per
+// builtin (arity + types); every failure is an error the hook runner
+// reports (a capability error = a hook error = the tick is an error row).
+func bevinModule(env hookEnv) starlark.Value {
+	// oneArg / zeroArg keep the arity boilerplate out of every builtin.
+	// (Current starlark-go Builtin signature: the thread rides along for
+	// interrupt awareness; args/kwargs are Tuples.)
+	type builtinFn func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error)
+	zeroArg := func(name string, f func() (starlark.Value, error)) builtinFn {
+		return func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			if len(args) != 0 || len(kwargs) != 0 {
+				return nil, fmt.Errorf("%s takes no arguments", name)
+			}
+			return f()
+		}
+	}
+	oneStr := func(name, arg string, f func(string) (starlark.Value, error)) builtinFn {
+		return func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			if len(args) != 1 || len(kwargs) != 0 {
+				return nil, fmt.Errorf("%s takes exactly one argument (%s)", name, arg)
+			}
+			s, ok := args[0].(starlark.String)
+			if !ok {
+				return nil, fmt.Errorf("%s: %s must be a string", name, arg)
+			}
+			return f(string(s))
+		}
+	}
+
+	methods := map[string]starlark.Value{
+		"now": starlark.NewBuiltin("bevin.now", zeroArg("bevin.now", func() (starlark.Value, error) {
+			return int64Val(env.Now()), nil
+		})),
+		"max_memory_id": starlark.NewBuiltin("bevin.max_memory_id", zeroArg("bevin.max_memory_id", func() (starlark.Value, error) {
+			n, err := env.MaxMemoryID()
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(n), nil
+		})),
+		"curation_watermark": starlark.NewBuiltin("bevin.curation_watermark", oneStr("bevin.curation_watermark", "title", func(title string) (starlark.Value, error) {
+			n, err := env.CurationWatermark(title)
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(n), nil
+		})),
+		"curation_active": starlark.NewBuiltin("bevin.curation_active", oneStr("bevin.curation_active", "title", func(title string) (starlark.Value, error) {
+			b, err := env.CurationActive(title)
+			if err != nil {
+				return nil, err
+			}
+			return starlark.Bool(b), nil
+		})),
+		"task_count": starlark.NewBuiltin("bevin.task_count", oneStr("bevin.task_count", "state", func(state string) (starlark.Value, error) {
+			n, err := env.TaskCount(state)
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(int64(n)), nil
+		})),
+		"model_queue_len": starlark.NewBuiltin("bevin.model_queue_len", oneStr("bevin.model_queue_len", "model", func(model string) (starlark.Value, error) {
+			return int64Val(int64(env.ModelQueueLen(model))), nil
+		})),
+		"http_get": starlark.NewBuiltin("bevin.http_get", oneStr("bevin.http_get", "url", func(url string) (starlark.Value, error) {
+			status, body, err := env.HTTPGet(url)
+			if err != nil {
+				return nil, err
+			}
+			return &starlarkstruct.Module{Name: "response", Members: starlark.StringDict{
+				"status": int64Val(int64(status)),
+				"body":   strVal(body),
+			}}, nil
+		})),
+		"http_json": starlark.NewBuiltin("bevin.http_json", oneStr("bevin.http_json", "url", func(url string) (starlark.Value, error) {
+			v, err := env.HTTPJSON(url)
+			if err != nil {
+				return nil, err
+			}
+			return goToStarlark(v)
+		})),
+		"file_read": starlark.NewBuiltin("bevin.file_read", oneStr("bevin.file_read", "path", func(path string) (starlark.Value, error) {
+			b, err := env.FileRead(path)
+			if err != nil {
+				return nil, err
+			}
+			return strVal(b), nil
+		})),
+		"file_mtime": starlark.NewBuiltin("bevin.file_mtime", oneStr("bevin.file_mtime", "path", func(path string) (starlark.Value, error) {
+			n, err := env.FileMtime(path)
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(n), nil
+		})),
+		"dir_list": starlark.NewBuiltin("bevin.dir_list", func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			_ = thread
+			_ = b
+			if len(args) != 2 || len(kwargs) != 0 {
+				return nil, errors.New("bevin.dir_list takes exactly two arguments (path, pattern)")
+			}
+			p, ok1 := args[0].(starlark.String)
+			g, ok2 := args[1].(starlark.String)
+			if !ok1 || !ok2 {
+				return nil, errors.New("bevin.dir_list: path and pattern must be strings")
+			}
+			names, err := env.DirList(string(p), string(g))
+			if err != nil {
+				return nil, err
+			}
+			elems := make([]starlark.Value, 0, len(names))
+			for _, n := range names {
+				elems = append(elems, strVal(n))
+			}
+			return starlark.NewList(elems), nil
+		}),
+		"disk_free_pct": starlark.NewBuiltin("bevin.disk_free_pct", zeroArg("bevin.disk_free_pct", func() (starlark.Value, error) {
+			return int64Val(int64(env.DiskFreePct())), nil
+		})),
+	}
+	return &starlarkstruct.Module{Name: "bevin", Members: starlark.StringDict(methods)}
+}
+
+// goToStarlark converts a JSON-shaped Go value (from an HTTP JSON parse or
+// a context binding) to a Starlark value: map/slice/string/float/bool/nil.
+func goToStarlark(v any) (starlark.Value, error) {
+	switch v := v.(type) {
+	case nil:
+		return starlark.None, nil
+	case bool:
+		return starlark.Bool(v), nil
+	case int:
+		return int64Val(int64(v)), nil
+	case int64:
+		return int64Val(v), nil
+	case float64:
+		return starlark.Float(v), nil
+	case string:
+		return starlark.String(v), nil
+	case []any:
+		elems := make([]starlark.Value, 0, len(v))
+		for _, e := range v {
+			sv, err := goToStarlark(e)
+			if err != nil {
+				return nil, err
+			}
+			elems = append(elems, sv)
+		}
+		return starlark.NewList(elems), nil
+	case map[string]any:
+		d := starlark.NewDict(len(v))
+		for k, e := range v {
+			sv, err := goToStarlark(e)
+			if err != nil {
+				return nil, err
+			}
+			if err := d.SetKey(starlark.String(k), sv); err != nil {
+				return nil, err
+			}
+		}
+		return d, nil
+	default:
+		return nil, fmt.Errorf("cannot convert %T to a Starlark value", v)
+	}
+}
+
+// starlarkToGo converts a hook's context value to Go types (JSON-ready).
+// The hook's context is what rides to the task prompt and the audit row,
+// so only JSON-shaped types are allowed — a stray builtin or module in a
+// context is an error, not a silent "null".
+func starlarkToGo(v starlark.Value) (any, error) {
+	switch v := v.(type) {
+	case starlark.NoneType:
+		return nil, nil
+	case starlark.Bool:
+		return bool(v), nil
+	case starlark.Int:
+		n, ok := v.Int64()
+		if !ok {
+			return nil, fmt.Errorf("context int out of range: %s", v)
+		}
+		return n, nil
+	case starlark.Float:
+		return float64(v), nil
+	case starlark.String:
+		return string(v), nil
+	case *starlark.Dict:
+		out := make(map[string]any, v.Len())
+		for _, kv := range v.Items() {
+			key, ok := kv[0].(starlark.String)
+			if !ok {
+				return nil, fmt.Errorf("context dict keys must be strings (got %s)", kv[0].Type())
+			}
+			ev, err := starlarkToGo(kv[1])
+			if err != nil {
+				return nil, err
+			}
+			out[string(key)] = ev
+		}
+		return out, nil
+	case *starlark.List:
+		out := make([]any, v.Len())
+		for i := 0; i < v.Len(); i++ {
+			ev, err := starlarkToGo(v.Index(i))
+			if err != nil {
+				return nil, err
+			}
+			out[i] = ev
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("context value of unsupported type %s", v.Type())
+	}
+}
+
+// errHookTimeout is the sentinel for a hook that hit its wall-clock
+// timeout (the job's period — design log: a hook longer than the period
+// would delay the next instance, so it is skipped rather than allowed).
+var errHookTimeout = errors.New("hook timed out")
+
+// evalHook runs a hook source with two bounds: a step budget (starlark-go's
+// built-in metering — a busy loop dies in a fraction of a second) and the
+// wall-clock timeout (the job's period — the design log's auto-scale rule).
+// The script runs on its own goroutine with its own Starlark thread; on
+// timeout the thread is CANCELED (starlark-go's Cancel is safe from any
+// goroutine; a hook blocked in a host builtin is bounded by that
+// builtin's own deadline, e.g. the http timeout). state is the job's
+// clock state (job_id, last_fired_at, last_run_at, last_status).
+//
+// The source is parsed per evaluation: hooks are small and ticks are
+// rare, so a compile cache is not worth the extra API surface (the
+// compiled-program API is the one part of starlark-go that churns).
+func evalHook(source string, env hookEnv, state map[string]any, timeout time.Duration) (*hookResult, error) {
+	thread := &starlark.Thread{Name: "cron-hook"}
+	thread.SetMaxExecutionSteps(hookMaxSteps)
+	type outcome struct {
+		v   starlark.Value
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var o outcome
+		stateVal, err := goToStarlark(state)
+		if err != nil {
+			o.err = err
+			done <- o
+			return
+		}
+		globals, err := starlark.ExecFile(thread, "hook.star", source, starlark.StringDict{
+			"bevin": bevinModule(env),
+		})
+		if err != nil {
+			o.err = err
+		} else {
+			main, ok := globals["main"]
+			if !ok {
+				o.err = errors.New("hook must define main(state)")
+			} else if fn, ok := main.(*starlark.Function); !ok {
+				o.err = errors.New("hook main must be a function")
+			} else {
+				o.v, o.err = starlark.Call(thread, fn, starlark.Tuple{stateVal}, nil)
+			}
+		}
+		done <- o
+	}()
+
+	var o outcome
+	select {
+	case o = <-done:
+	case <-time.After(timeout):
+		thread.Cancel(fmt.Sprintf("hook timed out after %s", timeout))
+		<-done // let the goroutine finish (its result is the cancel error)
+		return nil, fmt.Errorf("%w after %s", errHookTimeout, timeout)
+	}
+	if o.err != nil {
+		return nil, o.err
+	}
+	d, ok := o.v.(*starlark.Dict)
+	if !ok {
+		return nil, errors.New("hook main must return a dict {fire, reason, context}")
+	}
+	res := &hookResult{}
+	if v, ok, err := d.Get(starlark.String("fire")); err != nil {
+		return nil, err
+	} else if ok {
+		if b, ok := v.(starlark.Bool); !ok {
+			return nil, errors.New("hook result: fire must be a bool")
+		} else {
+			res.Fire = bool(b)
+		}
+	}
+	if v, ok, err := d.Get(starlark.String("reason")); err != nil {
+		return nil, err
+	} else if ok {
+		if s, ok := v.(starlark.String); !ok {
+			return nil, errors.New("hook result: reason must be a string")
+		} else {
+			res.Reason = string(s)
+		}
+	}
+	if v, ok, err := d.Get(starlark.String("context")); err != nil {
+		return nil, err
+	} else if ok {
+		cv, err := starlarkToGo(v)
+		if err != nil {
+			return nil, fmt.Errorf("hook result: context: %w", err)
+		}
+		if m, ok := cv.(map[string]any); ok {
+			res.Context = m
+		} else if cv != nil {
+			return nil, errors.New("hook result: context must be a dict (or omitted)")
+		}
+	}
+	return res, nil
+}
+
+// ---- the Agent's hookEnv implementation -------------------------------
+
+// cronHookEnv binds the capability surface to one user (their store + the
+// data dir). Read-only, bounded, best-effort: a capability error is a hook
+// error (the tick is recorded and the job retries at its own cadence).
+type cronHookEnv struct {
+	a       *Agent
+	handle  string
+	dataDir string
+}
+
+// http bounds: the probe is a READ with a hard time + size cap (network in
+// a per-minute loop must be bounded — design log: CRON).
+const (
+	hookHTTPTimeout = 30 * time.Second
+	hookHTTPMaxBody = 1 << 20 // 1 MiB
+	// hookMaxSteps: the thread's abstract-step budget (starlark-go's built-in
+	// metering). Real hooks run in thousands to low millions of steps; the
+	// budget is a generous ceiling that kills a true busy loop within
+	// fractions of a second — the CPU bound a wall-clock timeout alone
+	// can't give (a stuck script would otherwise leak its goroutine).
+	hookMaxSteps = 50_000_000
+)
+
+func (a *Agent) newHookEnv(handle string) *cronHookEnv {
+	return &cronHookEnv{a: a, handle: handle, dataDir: a.dataDir}
+}
+
+func (e *cronHookEnv) userStore() (*store.UserStore, error) {
+	return e.a.userStore(e.handle)
+}
+
+func (e *cronHookEnv) Now() int64 { return time.Now().Unix() }
+
+func (e *cronHookEnv) MaxMemoryID() (int64, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return 0, err
+	}
+	return us.MaxMemoryID()
+}
+
+func (e *cronHookEnv) CurationWatermark(title string) (int64, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return 0, err
+	}
+	return us.CurationWatermark(title)
+}
+
+func (e *cronHookEnv) CurationActive(title string) (bool, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return false, err
+	}
+	return us.HasActiveCuration(title)
+}
+
+func (e *cronHookEnv) TaskCount(state string) (int, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return 0, err
+	}
+	tasks, err := us.ListTasks()
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, t := range tasks {
+		if state == "" || t.State == state {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (e *cronHookEnv) ModelQueueLen(model string) int {
+	l := e.a.sched.Load()
+	p, ok := l[model]
+	if !ok {
+		return 0
+	}
+	return p.Busy + len(p.Waiting)
+}
+
+func (e *cronHookEnv) httpDo(url string) (int, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hookHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, hookHTTPMaxBody+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(body) > hookHTTPMaxBody {
+		return resp.StatusCode, nil, fmt.Errorf("response body exceeds the %d byte hook cap", hookHTTPMaxBody)
+	}
+	return resp.StatusCode, body, nil
+}
+
+func (e *cronHookEnv) HTTPGet(url string) (int, string, error) {
+	status, body, err := e.httpDo(url)
+	if err != nil {
+		return status, "", err
+	}
+	return status, string(body), nil
+}
+
+func (e *cronHookEnv) HTTPJSON(url string) (any, error) {
+	_, body, err := e.httpDo(url)
+	if err != nil {
+		return nil, err
+	}
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return nil, fmt.Errorf("response is not JSON: %w", err)
+	}
+	return v, nil
+}
+
+// dataFilePath confers the fs capability's root: paths must resolve inside
+// the agent's data dir (a hook reading arbitrary host paths is not a
+// read-only capability).
+func (e *cronHookEnv) dataFilePath(p string) (string, error) {
+	clean := filepath.Clean(filepath.Join(e.dataDir, p))
+	root := filepath.Clean(e.dataDir)
+	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q is outside the data dir", p)
+	}
+	return clean, nil
+}
+
+func (e *cronHookEnv) FileRead(p string) (string, error) {
+	full, err := e.dataFilePath(p)
+	if err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > hookHTTPMaxBody {
+		return "", fmt.Errorf("file %q exceeds the %d byte hook cap", p, hookHTTPMaxBody)
+	}
+	return string(b), nil
+}
+
+func (e *cronHookEnv) FileMtime(p string) (int64, error) {
+	full, err := e.dataFilePath(p)
+	if err != nil {
+		return 0, err
+	}
+	st, err := os.Stat(full)
+	if err != nil {
+		return 0, err
+	}
+	return st.ModTime().Unix(), nil
+}
+
+func (e *cronHookEnv) DirList(p, pattern string) ([]string, error) {
+	full, err := e.dataFilePath(p)
+	if err != nil {
+		return nil, err
+	}
+	matches, err := filepath.Glob(filepath.Join(full, pattern))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, strings.TrimPrefix(m, full+string(filepath.Separator)))
+	}
+	return out, nil
+}
+
+// DiskFreePct: free space for the data dir's volume, 0 = unknown (a hook
+// comparing it treats 0 as "not above any threshold" — a best-effort
+// metric, not a contract). Platform-specific in disk_unix.go /
+// disk_other.go (the syscall statfs surface differs per OS).
+func (e *cronHookEnv) DiskFreePct() int { return diskFreePct(e.dataDir) }
