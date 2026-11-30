@@ -190,7 +190,7 @@ func TestPushSendDeliversAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a.pushSend("admin", "The label", "first line", "c1", "turn")
+	a.pushSend("admin", "The label", "first line", "c1", "", "turn")
 	waitPush(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -219,7 +219,7 @@ func TestPushSendDeliversAndPrunes(t *testing.T) {
 	mu.Lock()
 	code = 410
 	mu.Unlock()
-	a.pushSend("admin", "again", "body", "c1", "turn")
+	a.pushSend("admin", "again", "body", "c1", "", "turn")
 	waitPush(t, func() bool {
 		subs, _ := us.ListPushSubscriptions()
 		return len(subs) == 0
@@ -238,7 +238,7 @@ func TestPushSendUnconfiguredNoop(t *testing.T) {
 
 	us, _ := a.ag.UserStoreFor("admin")
 	_ = us.AddPushSubscription(storeSub(fake.URL + "/sub1"))
-	a.pushSend("admin", "T", "B", "c1", "turn")
+	a.pushSend("admin", "T", "B", "c1", "", "turn")
 	time.Sleep(150 * time.Millisecond) // let a (buggy) send have time to arrive
 	if atomic.LoadInt32(&hits) != 0 {
 		t.Fatalf("unconfigured push sent %d times", hits)

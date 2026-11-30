@@ -32,8 +32,8 @@ type CronJob struct {
 	Name          string `json:"name"`
 	Owner         string `json:"owner"` // "system" | "user"
 	Enabled       bool   `json:"enabled"`
-	ScheduleKind  string `json:"schedule_kind"`  // v1: "interval"
-	ScheduleValue string `json:"schedule_value"` // v1: "1m", "30m", "1h", "1d"
+	ScheduleKind  string `json:"schedule_kind"`  // "interval" | "at"
+	ScheduleValue string `json:"schedule_value"` // interval: duration / "Nd"; at: RFC3339 or unix seconds
 	// HookSource is the Starlark script ("" = always fire). The script
 	// defines main(state) and returns a dict: {"fire": bool, "context":
 	// <value>, "reason": str}.
@@ -43,7 +43,7 @@ type CronJob struct {
 	// Clock state (unix seconds; NULL until first use).
 	LastFiredAt *int64 `json:"last_fired_at,omitempty"`
 	LastRunAt   *int64 `json:"last_run_at,omitempty"`
-	LastStatus  string `json:"last_status,omitempty"` // fired | skipped-running | error
+	LastStatus  string `json:"last_status,omitempty"` // fired | skipped | skipped-running | error
 	LastReason  string `json:"last_reason,omitempty"`
 	NextDueAt   int64  `json:"next_due_at"`
 	CreatedAt   int64  `json:"created_at"`
@@ -58,12 +58,16 @@ type CronRun struct {
 	JobID      string `json:"job_id"`
 	TickAt     int64  `json:"tick_at"`
 	Fired      bool   `json:"fired"`
-	Status     string `json:"status"` // fired | skipped-running | error
+	Status     string `json:"status"` // fired | skipped | skipped-running | error
 	Reason     string `json:"reason"`
 	TaskID     string `json:"task_id,omitempty"` // task actions
 	Context    string `json:"context,omitempty"` // the hook's context payload (JSON, capped)
 	StartedAt  *int64 `json:"started_at,omitempty"`
 	FinishedAt *int64 `json:"finished_at,omitempty"`
+	// TaskConvID is the run's task conversation (the board's per-run
+	// transcript link) — populated by the agent's JobDetail (the store
+	// leaves it empty; it's a presentation join, not audit data).
+	TaskConvID *string `json:"task_conversation_id,omitempty"`
 }
 
 const cronJobCols = `id, name, owner, enabled, schedule_kind, schedule_value, hook_source, action_kind, action_config, last_fired_at, last_run_at, last_status, last_reason, next_due_at, created_at, updated_at`
@@ -131,13 +135,13 @@ func CronAt(value string) (int64, error) {
 }
 
 // UpsertCronJob inserts the job, or — for a row that exists — replaces
-// ONLY the code-defined definition fields (name, owner, schedule, hook,
-// action) of a SYSTEM-owned job: this is the boot built-in sync (a
-// drifted system row is overwritten; its clock state — last_*, next_due_at
-// — survives, so a restart never loses where the job is in its period).
+// the code-defined DEFINITION fields (name, schedule, hook, action) of a
+// SYSTEM-owned job: this is the boot built-in sync (a drifted system row
+// is overwritten; its state — enabled, last_*, next_due_at — survives, so
+// a restart never loses where the job is in its period AND a user's
+// pause of a built-in survives the restart).
 // A USER-owned row is never clobbered: the definition fields of an
-// existing user job are left as-is (v1 has no user creation path; the
-// rule exists so the follow-up can't footgun).
+// existing user job are left as-is (the agent's cron tools own them).
 func (s *UserStore) UpsertCronJob(j CronJob) error {
 	now := time.Now().Unix()
 	if j.CreatedAt == 0 {
@@ -149,8 +153,6 @@ func (s *UserStore) UpsertCronJob(j CronJob) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
-			owner = excluded.owner,
-			enabled = excluded.enabled,
 			schedule_kind = excluded.schedule_kind,
 			schedule_value = excluded.schedule_value,
 			hook_source = excluded.hook_source,
@@ -162,6 +164,54 @@ func (s *UserStore) UpsertCronJob(j CronJob) error {
 		j.HookSource, j.ActionKind, j.ActionConfig, j.LastFiredAt, j.LastRunAt,
 		j.LastStatus, j.LastReason, j.NextDueAt, j.CreatedAt, j.UpdatedAt)
 	return err
+}
+
+// UpdateCronJobDefinition replaces a USER-owned job's definition fields
+// (name, schedule, hook, action) — the cron_update tool's path. State
+// (enabled) and the clock (last_*, next_due_at) are untouched; the
+// caller re-arms the clock (SetCronJobNextDue) when the schedule itself
+// changed.
+func (s *UserStore) UpdateCronJobDefinition(id, name, scheduleKind, scheduleValue, hookSource, actionKind, actionConfig string) error {
+	res, err := s.db.Exec(`
+		UPDATE cron_jobs SET name = ?, schedule_kind = ?, schedule_value = ?, hook_source = ?,
+			action_kind = ?, action_config = ?, updated_at = ?
+		WHERE id = ? AND owner = 'user'`,
+		name, scheduleKind, scheduleValue, hookSource, actionKind, actionConfig,
+		time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetCronJobNextDue moves a job's next-due instant — the cron_update
+// clock re-arm (schedule changed: interval -> due now, at -> due at the
+// new target).
+func (s *UserStore) SetCronJobNextDue(id string, nextDueAt int64) error {
+	res, err := s.db.Exec(`UPDATE cron_jobs SET next_due_at = ?, updated_at = ? WHERE id = ?`,
+		nextDueAt, time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// JobForTask returns the job that spawned a task — the newest run row
+// that names it (the task->job link: job-framed notifications, the
+// board's origin badge). ErrNotFound when the task has no cron origin.
+func (s *UserStore) JobForTask(taskID string) (string, error) {
+	var jobID string
+	err := s.db.QueryRow(`SELECT job_id FROM cron_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1`, taskID).Scan(&jobID)
+	if err != nil {
+		return "", err
+	}
+	return jobID, nil
 }
 
 // GetCronJob returns the job, or ErrNotFound.

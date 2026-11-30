@@ -120,7 +120,7 @@ func TestTaskSpawnRunsAndCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "nightly review", Description: "Review the day's conversations.", OriginConvID: origin,
 		Model: "m2",
 	})
@@ -176,7 +176,7 @@ func TestTaskSpawnRunsAndCompletes(t *testing.T) {
 		t.Fatalf("origin has %d messages, want 1 (the completion summary)", len(omsgs))
 	}
 	s := omsgs[0]
-	if s.Role != roleAssistant || !contains(s.Content, "Task \"nightly review\" is complete:") || !contains(s.Content, "ships on Fridays") {
+	if s.Role != roleAssistant || !contains(s.Content, "Job \"nightly review\" is complete:") || !contains(s.Content, "ships on Fridays") {
 		t.Fatalf("origin message = %+v, want the framed completion summary", s)
 	}
 }
@@ -196,7 +196,7 @@ func TestTaskNoOriginStaysLocal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "local chore", Description: "Do the local chore.",
 	})
 	if err != nil {
@@ -249,7 +249,7 @@ func TestTaskQueuedCancel(t *testing.T) {
 
 	// Explicit target m1: with the default any-model rule the task would
 	// pick the idle m2 pool and never queue behind the interactive turn.
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "queued behind the busy slot", Description: "never reaches the model",
 		Model: "m1",
 	})
@@ -299,7 +299,7 @@ func TestTaskRunningCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "the long one", Description: "a long job", OriginConvID: origin,
 	})
 	if err != nil {
@@ -330,6 +330,16 @@ func TestTaskRunningCancel(t *testing.T) {
 	}
 	waitTaskState(t, a, "u1", task.ID, "canceled")
 	close(gp.gate) // release the blocked call; the turn unwinds
+	// The settle's final writes land on its goroutine (the canceled-path
+	// TransitionTask and friends) — wait for the run to leave the
+	// live-run registry (its deferred removal runs on return, after the
+	// settle's writes), so teardown can't race them.
+	waitFor(t, func() bool {
+		a.tasks.mu.Lock()
+		_, live := a.tasks.running[task.ID]
+		a.tasks.mu.Unlock()
+		return !live
+	}, "the canceled run to settle")
 
 	// The partial transcript is the audit trail (the work message survived).
 	msgs, err := us.ListMessages(*tk.ConversationID)
@@ -356,7 +366,7 @@ func TestTaskFailureBlocked(t *testing.T) {
 	defer a.Close()
 	a.providers["m1"] = errProvider{err: errors.New("model exploded")}
 
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "doomed", Description: "the model is down",
 	})
 	if err != nil {
@@ -372,7 +382,7 @@ func TestTaskFailureBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := msgs[len(msgs)-1]
-	if last.Role != roleAssistant || !contains(last.Content, "Task failed:") || !contains(last.Content, "model exploded") {
+	if last.Role != roleAssistant || !contains(last.Content, "The run failed:") || !contains(last.Content, "model exploded") {
 		t.Fatalf("card status (last message) = %+v, want the failure recorded", last)
 	}
 }
@@ -428,7 +438,7 @@ func TestTaskModelDefaultIgnoresOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "no target", Description: "runs on any available model.", OriginConvID: origin,
 	})
 	if err != nil {
@@ -453,16 +463,16 @@ func TestTaskModelDefaultIgnoresOrigin(t *testing.T) {
 func TestTaskSpawnValidation(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
-	if _, err := a.SpawnTask(context.Background(), "u1", TaskSpec{Title: "", Description: "x"}); err == nil {
+	if _, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "", Description: "x"}); err == nil {
 		t.Fatal("empty title accepted")
 	}
-	if _, err := a.SpawnTask(context.Background(), "u1", TaskSpec{Title: "t", Description: ""}); err == nil {
+	if _, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "t", Description: ""}); err == nil {
 		t.Fatal("empty description accepted")
 	}
-	if _, err := a.SpawnTask(context.Background(), "u1", TaskSpec{Title: "t", Description: "x", OriginConvID: "no-such-conversation"}); err == nil {
+	if _, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "t", Description: "x", OriginConvID: "no-such-conversation"}); err == nil {
 		t.Fatal("unknown origin conversation accepted")
 	}
-	if _, err := a.SpawnTask(context.Background(), "u1", TaskSpec{Title: "t", Description: "x", Model: "no-such-model"}); err == nil {
+	if _, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "t", Description: "x", Model: "no-such-model"}); err == nil {
 		t.Fatal("unknown model target accepted")
 	}
 }
@@ -535,7 +545,7 @@ func TestTaskAdvanceBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "fetch the archive", Description: "Pull the archive export.", OriginConvID: origin,
 	})
 	if err != nil {
@@ -555,7 +565,7 @@ func TestTaskAdvanceBlocked(t *testing.T) {
 		t.Fatalf("origin has %d messages, want 1 (the blocked summary)", len(omsgs))
 	}
 	s := omsgs[0]
-	if s.Role != roleAssistant || !contains(s.Content, `Task "fetch the archive" is blocked:`) ||
+	if s.Role != roleAssistant || !contains(s.Content, `Job "fetch the archive" is blocked:`) ||
 		!contains(s.Content, "the archive API key is not configured") ||
 		!contains(s.Content, "I could not finish") {
 		t.Fatalf("origin message = %+v, want the blocked summary (framing + note + reply)", s)
@@ -578,7 +588,7 @@ func TestTaskAdvanceDone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "pull the archive", Description: "Pull the archive export.", OriginConvID: origin,
 	})
 	if err != nil {
@@ -598,7 +608,7 @@ func TestTaskAdvanceDone(t *testing.T) {
 		t.Fatalf("origin has %d messages, want 1", len(omsgs))
 	}
 	s := omsgs[0]
-	if !contains(s.Content, `Task "pull the archive" is complete:`) || !contains(s.Content, "archived 12 items") || !contains(s.Content, "12 items stored") {
+	if !contains(s.Content, `Job "pull the archive" is complete:`) || !contains(s.Content, "archived 12 items") || !contains(s.Content, "12 items stored") {
 		t.Fatalf("origin message = %+v, want the complete summary (note + reply)", s)
 	}
 }
@@ -615,7 +625,7 @@ func TestTaskAdvanceIgnoredOnInfraError(t *testing.T) {
 	}
 	a.providers["m1"] = p
 
-	task, err := a.SpawnTask(context.Background(), "u1", TaskSpec{
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "half done", Description: "the model dies on the second call",
 	})
 	if err != nil {
@@ -631,7 +641,7 @@ func TestTaskAdvanceIgnoredOnInfraError(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := msgs[len(msgs)-1]
-	if last.Role != roleAssistant || !contains(last.Content, "Task failed:") {
+	if last.Role != roleAssistant || !contains(last.Content, "The run failed:") {
 		t.Fatalf("card status (last message) = %+v, want the failure recorded (the done report must not win)", last)
 	}
 }

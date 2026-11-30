@@ -470,12 +470,14 @@ func (s *UserStore) ListMessagesPaged(convID string, limit, beforeSeq int) ([]Me
 }
 
 // MaxDisplaySeq returns the highest seq among the conversation's displayable
-// rows (user/assistant/summary) — 0 when it has none. The multi-device
-// stream handler snapshots it BEFORE a turn so the done event can carry the
-// rows the turn persisted.
+// rows (user/assistant/summary) — -1 when it has none. The seq space starts
+// at 0 (AppendMessage's COALESCE(MAX(seq), -1) + 1), so a turn into a fresh
+// conversation must snapshot -1: a "no rows yet" of 0 would make the turn's
+// seq-0 row invisible to DisplaySeqsAfter, and the client's optimistic rows
+// would tag out of alignment (a duplicate user bubble on the first send).
 func (s *UserStore) MaxDisplaySeq(convID string) (int, error) {
 	var seq int
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary')`, convID).Scan(&seq)
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), -1) FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary')`, convID).Scan(&seq)
 	return seq, err
 }
 

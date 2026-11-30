@@ -102,7 +102,7 @@ self.addEventListener("fetch", (event) => {
 // aes128gcm content encoding). The BROWSER decrypts it with the
 // device's subscription keys before delivering it (the spec's standard
 // encodings are UA-decrypted), so the handler just parses the JSON:
-// {conv_id, title, body, kind}.
+// {conv_id, job_id, title, body, kind}.
 
 // The visibility gate: if the app is open AND visible on this device,
 // its /api/me/events channel is already updating the UI live — a push
@@ -134,7 +134,14 @@ self.addEventListener("push", (e) => {
         // Same tag = the newest turn replaces the previous one (no
         // stack of "turn complete" notifications per tool loop).
         tag: "bevin-" + (payload.conv_id || payload.kind || "system"),
-        data: { url: payload.conv_id ? "/?conv=" + payload.conv_id : "/" },
+        // The deep link is one-shot and the APP decides what to do with
+        // it (never the SW, never a kind branch): job news deep-links the
+        // Jobs board with the job focused (?job= — job news never opens
+        // the run's hidden conversation directly); chat news deep-links
+        // the conversation (?conv=).
+        data: {
+          url: payload.job_id ? "/?job=" + payload.job_id : (payload.conv_id ? "/?conv=" + payload.conv_id : "/")
+        },
       });
     })()
   );

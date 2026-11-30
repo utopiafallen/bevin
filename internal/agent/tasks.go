@@ -91,17 +91,19 @@ func (ts *taskSystem) takeTerminalIntent(convID string) (terminalIntent, bool) {
 	return in, ok
 }
 
-// SpawnTask creates the task row and dispatches it (non-blocking: the run
-// happens on its own goroutine through the model's slot pool). It returns
-// the created task — already todo, possibly already flipped by the time the
-// caller reads it back.
-//
-// The owned conversation is NOT created here: model resolution happens at
-// DISPATCH (the task model rule — no explicit target means any available
-// main model, which is only knowable when the task actually starts), and the
-// conversation is created with the resolved model at that point. A todo
-// task is therefore a row in tasks, not yet a conversation.
-func (a *Agent) SpawnTask(ctx context.Context, handle string, spec TaskSpec) (*store.Task, error) {
+// spawnTask is the substrate's task-creation method — PRIVATE by design
+// (the design log's JOBS fold): "task" is an execution substrate, not a
+// user/agent-facing concept, and the ONLY creation path into it is a
+// cron job's task action (the interactive_exec tool routes through an
+// immediate one-shot job — ptytools.go). A completed task's final reply
+// is its completion summary, posted to the origin conversation when one
+// was given (the audit trail: what the agent did and learned).
+// (The owned conversation is NOT created here: model resolution happens
+// at DISPATCH — the task model rule — and the conversation is created
+// with the resolved model at that point; a todo task is a row in tasks,
+// not yet a conversation. Non-blocking: the run happens on its own
+// goroutine through the model's slot pool.)
+func (a *Agent) spawnTask(ctx context.Context, handle string, spec TaskSpec) (*store.Task, error) {
 	if spec.Title == "" || spec.Description == "" {
 		return nil, fmt.Errorf("a task needs a title and a description")
 	}
@@ -133,9 +135,9 @@ func (a *Agent) SpawnTask(ctx context.Context, handle string, spec TaskSpec) (*s
 	}
 	task, err := us.CreateTaskNew(store.TaskNew{
 		Title: spec.Title, Description: spec.Description,
-		// Agent-owned tasks are ALWAYS system-owned (Refinement B — the
-		// v1 guarantee is structural: this harness path + the
-		// interactive_exec tool are the only creation sites).
+		// Substrate tasks are ALWAYS system-owned (Refinement B — the
+		// guarantee is structural: the cron task action is the only
+		// creation path, and it spawns through here).
 		Owner: "system",
 		Model: model, MemStart: memStart, MemEnd: memEnd,
 	})
@@ -189,7 +191,8 @@ func (a *Agent) StopTask(ctx context.Context, handle, taskID string) error {
 	return fmt.Errorf("task %s: cancel raced a state change — retry", taskID)
 }
 
-// dispatch runs one task on its own goroutine (SpawnTask stays non-blocking).
+// dispatch runs one task on its own goroutine (spawnTask stays
+// non-blocking).
 func (ts *taskSystem) dispatch(handle string, task *store.Task) {
 	go ts.run(handle, task.ID)
 }
@@ -310,6 +313,14 @@ func (ts *taskSystem) run(handle, taskID string) {
 	// (even on the error/cancel paths, so a failed run's report never
 	// leaks into a later re-run).
 	intent, hasIntent := ts.takeTerminalIntent(convID)
+	// Job framing (the design log's JOBS rule — "task" is not a
+	// user-facing concept): the push and the origin summary name the JOB
+	// that spawned the run; the fallback (a task with no cron origin —
+	// shouldn't happen post-fold) keeps the task's title.
+	jobID, jobName := "", task.Title
+	if job, ok := a.JobForTask(handle, taskID); ok {
+		jobID, jobName = job.ID, job.Name
+	}
 	// The task's pty sessions are bound to the task (the design log's
 	// WS2 contract: task end → the sessions go — a cancel is exactly the
 	// standard task op). Runs on every settle path; best-effort.
@@ -325,10 +336,10 @@ func (ts *taskSystem) run(handle, taskID string) {
 		// area (the conversation's last message) says why. An infra
 		// failure beats any report the model managed to make (it is
 		// objective).
-		_, _ = us.AppendMessage(convID, roleAssistant, "Task failed: "+terr.Error(), "", "", nil)
+		_, _ = us.AppendMessage(convID, roleAssistant, "The run failed: "+terr.Error(), "", "", nil)
 		_ = us.TransitionTask(taskID, "in-progress", "blocked")
 		if a.NotifyTaskTerminal != nil {
-			a.NotifyTaskTerminal(handle, task.Title, convID, "blocked", "the run failed: "+terr.Error())
+			a.NotifyTaskTerminal(handle, jobID, jobName, task.Title, convID, "blocked", "the run failed: "+terr.Error())
 		}
 	default:
 		// The terminal state: the model's report when it made one, the
@@ -350,25 +361,31 @@ func (ts *taskSystem) run(handle, taskID string) {
 				if intent.note != "" {
 					summary = intent.note + "\n\n" + reply
 				}
-				framing := "Task \"" + task.Title + "\" is complete:"
+				framing := "Job \"" + jobName + "\" is complete:"
 				if state == "blocked" {
-					framing = "Task \"" + task.Title + "\" is blocked:"
+					framing = "Job \"" + jobName + "\" is blocked:"
 				}
 				_, _ = us.AppendMessage(*origin, roleAssistant, framing+"\n\n"+summary, "", "", nil)
 			}
 		}
-		// Web push (the PWA stage 2): the "Task 'X' is done / is
-		// blocked" notification. The summary is the report note (when
-		// blocked, that IS the reason), else the final reply — the
-		// framing and the first-line truncation happen in the server's
-		// fan-out.
+		// Web push (the PWA stage 2): the "Job 'X' is done / is
+		// blocked" notification (job-framed — the design log's JOBS
+		// rule). The summary is the report note (when blocked, that IS
+		// the reason), else the final reply — the framing and the
+		// first-line truncation happen in the server's fan-out.
 		if a.NotifyTaskTerminal != nil {
 			summary := reply
 			if intent.note != "" {
 				summary = intent.note
 			}
-			a.NotifyTaskTerminal(handle, task.Title, convID, state, summary)
+			a.NotifyTaskTerminal(handle, jobID, jobName, task.Title, convID, state, summary)
 		}
+	}
+	// The board's live update (design log: JOBS): the job's run just
+	// settled — the "running" pill goes. (A stopped run settles here
+	// too, so the stop button's effect reaches the board.)
+	if jobID != "" {
+		a.jobChanged(handle, jobID)
 	}
 }
 

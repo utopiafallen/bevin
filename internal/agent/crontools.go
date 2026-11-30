@@ -1,0 +1,479 @@
+// The agent-facing cron tools (design log: JOBS — the agent side of the
+// jobs system). Nine granular tools, one verb each, flat simple
+// parameters (the design tenets: remember/forget, the workspace tools,
+// exec). The user's board is a SUBSET of this surface (monitor + kill
+// only) — creation and edits go through these tools, in chat.
+//
+// The hook contract lives INLINE in cron_create's description until the
+// harness-owned skill system lands (deferred per the design log); until
+// then the tools are the documentation.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+// ── rendering (the tool results the model reads) ──────────────────────
+
+// jobLine renders one slim job row (cron_list): identity, schedule,
+// action, state, the last run's outcome, the next due, and — while a
+// task-action job's run is in flight — the RUNNING pill (the board's
+// live state).
+func jobLine(v *JobView) string {
+	sched := v.ScheduleKind + " " + v.ScheduleValue
+	if v.ScheduleKind == "at" {
+		if t, err := store.CronAt(v.ScheduleValue); err == nil {
+			sched = "once · " + time.Unix(t, 0).UTC().Format("Mon 15:04 MST")
+		}
+	}
+	line := v.ID + " · " + v.Name + " — " + sched + ", action " + v.ActionKind
+	if v.Owner == "system" {
+		line += " (built-in)"
+	}
+	if strings.TrimSpace(v.HookSource) != "" {
+		line += " [hook]"
+	}
+	switch {
+	case !v.Enabled:
+		line += " — PAUSED"
+	default:
+		line += " — next " + relClock(v.NextDueAt)
+	}
+	if v.LastStatus != "" {
+		seg := " — last: " + v.LastStatus
+		if v.LastRunAt != nil {
+			seg += " " + relAgo(*v.LastRunAt)
+		}
+		if r := strings.TrimSpace(v.LastReason); r != "" {
+			seg += " (" + r + ")"
+		}
+		line += seg
+	}
+	if v.TaskState != "" && !isTerminalTaskState(v.TaskState) {
+		line += " — RUNNING (task " + v.TaskID + ")"
+	}
+	return line
+}
+
+func jobDetailLines(v *JobView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%s)\n", v.Name, v.ID)
+	state := "active"
+	if !v.Enabled {
+		state = "paused"
+	}
+	fmt.Fprintf(&b, "owner: %s  state: %s  schedule: %s %s  action: %s\n",
+		v.Owner, state, v.ScheduleKind, v.ScheduleValue, v.ActionKind)
+	if cfg := actionConfigLines(v.ActionConfig); cfg != "" {
+		b.WriteString(cfg)
+	}
+	if strings.TrimSpace(v.HookSource) != "" {
+		b.WriteString("hook (Starlark, read-only):\n```\n" + v.HookSource + "\n```\n")
+	}
+	if v.TaskState != "" && !isTerminalTaskState(v.TaskState) {
+		fmt.Fprintf(&b, "run in flight: task %s (%s)\n", v.TaskID, v.TaskState)
+	}
+	return b.String()
+}
+
+// actionConfigLines renders a job's action config (title/description,
+// title/body, or path) as flat lines.
+func actionConfigLines(actionConfig string) string {
+	var cfg map[string]string
+	if err := json.Unmarshal([]byte(actionConfig), &cfg); err != nil {
+		return ""
+	}
+	if len(cfg) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if t := cfg["title"]; t != "" {
+		b.WriteString("title: " + t + "\n")
+	}
+	if d := cfg["description"]; d != "" {
+		b.WriteString("description: " + d + "\n")
+	}
+	if d := cfg["body"]; d != "" {
+		b.WriteString("body: " + d + "\n")
+	}
+	if p := cfg["path"]; p != "" {
+		b.WriteString("path: " + p + "\n")
+	}
+	if o := cfg["origin_conv_id"]; o != "" {
+		b.WriteString("origin conversation: " + o + "\n")
+	}
+	return b.String()
+}
+
+// relAgo renders "12m ago" from a unix-seconds timestamp.
+func relAgo(unix int64) string {
+	d := time.Since(time.Unix(unix, 0))
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+}
+
+// relClock renders "in 3m" for a future unix-seconds instant ("now" when
+// due or past).
+func relClock(unix int64) string {
+	d := time.Until(time.Unix(unix, 0))
+	if d < time.Second {
+		return "now"
+	}
+	switch {
+	case d < time.Minute:
+		return "in " + fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return "in " + fmt.Sprintf("%dm", int(d.Minutes()))
+	default:
+		return "in " + fmt.Sprintf("%dh", int(d.Hours()))
+	}
+}
+
+// ── argument shapes (flat, one field per parameter) ───────────────────
+
+type cronCreateArgs struct {
+	Name            string `json:"name"`
+	ScheduleKind    string `json:"schedule_kind"`
+	ScheduleValue   string `json:"schedule_value"`
+	ActionKind      string `json:"action_kind"`
+	TaskTitle       string `json:"task_title"`
+	TaskDescription string `json:"task_description"`
+	NotifyTitle     string `json:"notify_title"`
+	NotifyBody      string `json:"notify_body"`
+	LogPath         string `json:"log_path"`
+	HookSource      string `json:"hook_source"`
+}
+
+type cronUpdateArgs struct {
+	JobID           string `json:"job_id"`
+	Name            string `json:"name"`
+	ScheduleKind    string `json:"schedule_kind"`
+	ScheduleValue   string `json:"schedule_value"`
+	ActionKind      string `json:"action_kind"`
+	TaskTitle       string `json:"task_title"`
+	TaskDescription string `json:"task_description"`
+	NotifyTitle     string `json:"notify_title"`
+	NotifyBody      string `json:"notify_body"`
+	LogPath         string `json:"log_path"`
+	HookSource      string `json:"hook_source"`
+}
+
+type cronJobIDArgs struct {
+	JobID string `json:"job_id"`
+}
+
+func jobSpecFromCreate(ca cronCreateArgs) JobSpec {
+	return JobSpec{
+		Name: ca.Name, ScheduleKind: ca.ScheduleKind, ScheduleValue: ca.ScheduleValue,
+		ActionKind: ca.ActionKind, TaskTitle: ca.TaskTitle, TaskDescription: ca.TaskDescription,
+		NotifyTitle: ca.NotifyTitle, NotifyBody: ca.NotifyBody, LogPath: ca.LogPath,
+		HookSource: ca.HookSource,
+	}
+}
+
+// ── the nine tools ────────────────────────────────────────────────────
+
+const cronHookContract = `
+hook_source is OPTIONAL (empty = always fire). It is a Starlark script,
+RUN READ-ONLY (it can only observe and decide — never act):
+  - define main(state) and return {'fire': bool, 'context': <value>, 'reason': str}
+  - state carries: job_id, now, last_run_at, last_status, last_fired_at,
+    last_context (the most recent FIRED run's context — the "since last
+    run" record)
+  - the bevin module (read-only capabilities): http_get, http_json,
+    file_read, dir_list, file_mtime, disk_free_pct, model_queue_len,
+    task_count, max_memory_id, curation_watermark, curation_active, now
+  - reason is USER-VISIBLE: when fire is false, say in one human-readable
+    line why the job declined (the board and the run audit show it)
+  - the hook's context is handed to the action (a task action's
+    description, a notify action's body) and to the next tick's
+    last_context. Keep it small (it is persisted, capped).
+A hook that will not COMPILE is refused (the job is NOT armed); a hook
+that compiles but errors at runtime arms with a warning.`
+
+func registerCronTools(r *ToolRegistry, a *Agent) error {
+	tools := []Tool{
+		{
+			Name:        "cron_list",
+			Description: "List all jobs (the user's scheduled work) with their live state: schedule, action, paused/active, last run outcome, next due, and a RUNNING pill while a task job's run is in flight.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+			Execute: a.execCronList,
+		},
+		{
+			Name:        "cron_show",
+			Description: "Show one job in full: its definition (schedule, action, hook source) and its recent run history (status, reason, run link).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"job_id": map[string]any{"type": "string", "description": "the job's id (from cron_list)"},
+				},
+				"required": []string{"job_id"},
+			},
+			Execute: a.execCronShow,
+		},
+		{
+			Name: "cron_create",
+			Description: "Create and arm a new job (scheduled work). A job = schedule + optional trigger hook + action.\n" +
+				"schedule_kind: 'interval' (repeats) or 'at' (one-shot, fires once and disables itself).\n" +
+				"schedule_value: for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds.\n" +
+				"action_kind: 'task' (run agent work — its result posts back to the conversation you create it from; needs task_title + task_description), 'notify' (push a notification; needs notify_title + notify_body), or 'log' (append one line to a file; needs log_path).\n" +
+				"Pass ONLY the fields the action kind needs." + cronHookContract,
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":             map[string]any{"type": "string", "description": "short job name (shown on the board)"},
+					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
+					"schedule_value":   map[string]any{"type": "string", "description": "Go duration / 'Nd' for interval; RFC3339 or unix seconds for at"},
+					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log"}},
+					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title"},
+					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected)"},
+					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title"},
+					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body"},
+					"log_path":         map[string]any{"type": "string", "description": "log action: the file to append to"},
+					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook (see the tool description for the contract)"},
+				},
+				"required": []string{"name", "schedule_kind", "schedule_value", "action_kind"},
+			},
+			Execute: a.execCronCreate,
+		},
+		{
+			Name:        "cron_update",
+			Description: "Update a user-owned job's definition: REPLACE-OR-KEEP per field — pass job_id plus only the fields to change (a field you omit is kept). A schedule change re-arms the clock; a hook change (or any update of a hooked job) re-runs the same dry-run gate as cron_create. Built-in jobs refuse edits — pause them instead.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"job_id":           map[string]any{"type": "string"},
+					"name":             map[string]any{"type": "string"},
+					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
+					"schedule_value":   map[string]any{"type": "string"},
+					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log"}},
+					"task_title":       map[string]any{"type": "string"},
+					"task_description": map[string]any{"type": "string"},
+					"notify_title":     map[string]any{"type": "string"},
+					"notify_body":      map[string]any{"type": "string"},
+					"log_path":         map[string]any{"type": "string"},
+					"hook_source":      map[string]any{"type": "string"},
+				},
+				"required": []string{"job_id"},
+			},
+			Execute: a.execCronUpdate,
+		},
+		{
+			Name:        "cron_pause",
+			Description: "Pause a job (it stops firing; the pause survives restarts; its in-flight run, if any, keeps going until it settles). Built-ins can be paused (their definition is code-owned, their state is not).",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
+				"required":   []string{"job_id"},
+			},
+			Execute: a.execCronPause,
+		},
+		{
+			Name:        "cron_resume",
+			Description: "Resume a paused job. It fires on the next due tick (a job due while paused fires once — the fire-once catch-up).",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
+				"required":   []string{"job_id"},
+			},
+			Execute: a.execCronResume,
+		},
+		{
+			Name:        "cron_run",
+			Description: "Run a job NOW: one forced evaluation under the tick lock (the same skip-while-running rule applies — a run already in flight is skipped). A one-shot ('at') job is consumed by the run and disables itself. The report says what happened (fired / skipped with the hook's reason / error).",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
+				"required":   []string{"job_id"},
+			},
+			Execute: a.execCronRun,
+		},
+		{
+			Name:        "cron_delete",
+			Description: "Delete a user-owned job and its run history. Built-in jobs cannot be deleted (boot would recreate them) — pause them instead.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
+				"required":   []string{"job_id"},
+			},
+			Execute: a.execCronDelete,
+		},
+		{
+			Name:        "cron_stop_run",
+			Description: "Stop the job's currently in-flight run (cancels the underlying task; it settles as canceled and its transcript stays the audit trail). The schedule is untouched — the job fires again on its next due tick.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
+				"required":   []string{"job_id"},
+			},
+			Execute: a.execCronStopRun,
+		},
+	}
+	for _, t := range tools {
+		if err := r.Register(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ── executors ─────────────────────────────────────────────────────────
+
+func (a *Agent) execCronList(ctx context.Context, handle string, _ json.RawMessage) (string, error) {
+	views, err := a.JobViews(ctx, handle)
+	if err != nil {
+		return fmt.Sprintf("no job list: %v", err), nil
+	}
+	if len(views) == 0 {
+		return "no jobs", nil
+	}
+	lines := make([]string, len(views))
+	for i := range views {
+		lines[i] = jobLine(&views[i])
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func (a *Agent) execCronShow(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ta cronJobIDArgs
+	if err := json.Unmarshal(args, &ta); err != nil {
+		return `cron_show needs {"job_id": "..."}.`, nil
+	}
+	view, runs, err := a.JobDetail(ctx, handle, ta.JobID)
+	if err != nil {
+		return fmt.Sprintf("no such job: %v", err), nil
+	}
+	out := jobDetailLines(view)
+	if len(runs) > 10 {
+		runs = runs[:10] // the model needs the recent pattern, not the archive
+	}
+	out += fmt.Sprintf("recent runs (newest first, last %d):\n", len(runs))
+	for _, r := range runs {
+		line := relAgo(r.TickAt) + " — " + r.Status
+		if r.Reason != "" {
+			line += ": " + r.Reason
+		}
+		if r.TaskID != "" {
+			line += " (run " + r.TaskID + ")"
+		}
+		out += line + "\n"
+	}
+	return strings.TrimRight(out, "\n"), nil
+}
+
+func (a *Agent) execCronCreate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ca cronCreateArgs
+	if err := json.Unmarshal(args, &ca); err != nil {
+		return fmt.Sprintf("invalid arguments: %v", err), nil
+	}
+	spec := jobSpecFromCreate(ca)
+	// The origin conversation is the conversation the job is created
+	// FROM: a task action's result posts back here (the user asked for
+	// the job in THIS chat — the summary belongs in THIS chat).
+	if convID := conversationFromContext(ctx); convID != "" {
+		spec.OriginConv = convID
+	}
+	_, report, err := a.CreateJob(ctx, handle, spec)
+	if err != nil {
+		return fmt.Sprintf("job not created: %v", err), nil
+	}
+	return report, nil
+}
+
+func (a *Agent) execCronUpdate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ua cronUpdateArgs
+	if err := json.Unmarshal(args, &ua); err != nil {
+		return fmt.Sprintf("invalid arguments: %v", err), nil
+	}
+	if ua.JobID == "" {
+		return `cron_update needs "job_id".`, nil
+	}
+	spec := JobSpec{
+		Name: ua.Name, ScheduleKind: ua.ScheduleKind, ScheduleValue: ua.ScheduleValue,
+		ActionKind: ua.ActionKind, TaskTitle: ua.TaskTitle, TaskDescription: ua.TaskDescription,
+		NotifyTitle: ua.NotifyTitle, NotifyBody: ua.NotifyBody, LogPath: ua.LogPath,
+		HookSource: ua.HookSource,
+	}
+	report, err := a.UpdateJob(ctx, handle, ua.JobID, spec)
+	if err != nil {
+		return fmt.Sprintf("job not updated: %v", err), nil
+	}
+	return report, nil
+}
+
+func (a *Agent) execCronPause(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ta cronJobIDArgs
+	if err := json.Unmarshal(args, &ta); err != nil {
+		return `cron_pause needs {"job_id": "..."}.`, nil
+	}
+	if err := a.PauseJob(ctx, handle, ta.JobID); err != nil {
+		return fmt.Sprintf("job not paused: %v", err), nil
+	}
+	return fmt.Sprintf("paused job %s (it stops firing; resume with cron_resume)", ta.JobID), nil
+}
+
+func (a *Agent) execCronResume(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ta cronJobIDArgs
+	if err := json.Unmarshal(args, &ta); err != nil {
+		return `cron_resume needs {"job_id": "..."}.`, nil
+	}
+	if err := a.ResumeJob(ctx, handle, ta.JobID); err != nil {
+		return fmt.Sprintf("job not resumed: %v", err), nil
+	}
+	return fmt.Sprintf("resumed job %s (next due tick fires it)", ta.JobID), nil
+}
+
+func (a *Agent) execCronRun(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ta cronJobIDArgs
+	if err := json.Unmarshal(args, &ta); err != nil {
+		return `cron_run needs {"job_id": "..."}.`, nil
+	}
+	report, err := a.RunJobNow(ctx, handle, ta.JobID)
+	if err != nil {
+		return fmt.Sprintf("job not run: %v", err), nil
+	}
+	return report, nil
+}
+
+func (a *Agent) execCronDelete(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ta cronJobIDArgs
+	if err := json.Unmarshal(args, &ta); err != nil {
+		return `cron_delete needs {"job_id": "..."}.`, nil
+	}
+	if err := a.DeleteJob(ctx, handle, ta.JobID); err != nil {
+		return fmt.Sprintf("job not deleted: %v", err), nil
+	}
+	return fmt.Sprintf("deleted job %s and its run history", ta.JobID), nil
+}
+
+func (a *Agent) execCronStopRun(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var ta cronJobIDArgs
+	if err := json.Unmarshal(args, &ta); err != nil {
+		return `cron_stop_run needs {"job_id": "..."}.`, nil
+	}
+	report, err := a.StopJobRun(ctx, handle, ta.JobID)
+	if err != nil {
+		return fmt.Sprintf("run not stopped: %v", err), nil
+	}
+	return report, nil
+}

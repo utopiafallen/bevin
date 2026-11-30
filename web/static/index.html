@@ -57,8 +57,8 @@
   <div class="app">
     <!-- The icon rail: the always-visible collapsed sidebar. One icon per
          function; the chats icon opens the nested panel (the conversation
-         list), search + profile open their dedicated pages, workspace and
-         task board are stubs for now. The brand mark sits at the top so the
+         list), and search + workspaces + skills + profile + jobs open
+         their dedicated pages. The brand mark sits at the top so the
          logo is always visible; theme + the user's profile button at the
          bottom. -->
     <nav class="rail signed-out" id="rail" aria-label="Functions">
@@ -79,7 +79,7 @@
         <button class="rail-btn" id="skillsBtn" type="button" title="Skills" aria-label="Skills">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
         </button>
-        <button class="rail-btn stub" id="taskboardBtn" type="button" title="Task board — coming soon" aria-label="Task board (coming soon)" aria-disabled="true">
+        <button class="rail-btn" id="taskboardBtn" type="button" title="Jobs" aria-label="Jobs">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 4h4v16H4z M10 4h4v10h-4z M16 4h4v7h-4z"></path></svg>
         </button>
       </div>
@@ -356,6 +356,35 @@
             </div>
           </section>
 
+          <!-- The jobs page (design log: JOBS): the user-facing surface
+               of the scheduled-work system. Monitor + kill only — there
+               is no create or edit form: creation and edits go through
+               the agent's cron tools (the user says what they want in
+               chat). Two groups: ACTIVE (jobs that can still fire —
+               including paused ones) and FINISHED (fired one-shots, kept
+               for their outcome; deleting clears them). A row opens the
+               detail (definition + hook source + run history); a run's
+               transcript opens in the modal conversation view below. -->
+          <section class="page-card" id="jobsPage" style="display:none;">
+            <div class="eyebrow">Jobs</div>
+            <h3 style="margin:.3rem 0 .2rem;">Jobs</h3>
+            <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
+              Work bevin runs on a schedule. Ask for it in chat and bevin
+              sets it up; watch its progress here and pause, stop, or
+              delete anything you don't want anymore.
+            </p>
+            <div class="profile-section">
+              <h4>Active</h4>
+              <div id="jobsActiveList" class="jobs-list"></div>
+            </div>
+            <div class="profile-section" id="jobsFinishedSection" hidden>
+              <h4>Finished</h4>
+              <div id="jobsFinishedList" class="jobs-list"></div>
+            </div>
+            <div id="jobsDetail" class="profile-section" hidden></div>
+            <span id="jobsMsg" class="muted" style="font-size:.85rem;"></span>
+          </section>
+
           <!-- The skill view modal (the content, markdown-rendered). The
                visibility is the `hidden` attribute — its display lives in
                brand.css with an explicit [hidden] guard: the UA [hidden]
@@ -368,6 +397,27 @@
                 <button id="skillModalClose" class="btn btn-ghost" type="button" style="margin-left:auto; padding:.1rem .6rem;" title="Close">&times;</button>
               </div>
               <div id="skillModalBody" style="padding:.2rem 1.2rem 1.2rem; overflow-y:auto; font-size:.92rem;"></div>
+            </div>
+          </div>
+
+          <!-- The job transcript modal (design log: JOBS — the modal
+               conversation view): hosts the REAL conversation view
+               (#chatCard), moved into #jobConvBody while open, so the
+               run's transcript keeps full function — streaming, the
+               composer, the model picker — on the run's own
+               conversation. The header (the "Job run" eyebrow + the
+               job's name + state) is what makes it clearly different
+               from a regular chat: this is a job's run, not a
+               conversation you started. -->
+          <div id="jobConvModal" hidden>
+            <div class="job-conv-modal">
+              <div class="job-conv-head">
+                <span class="eyebrow">Job run</span>
+                <b id="jobConvTitle" style="font-size:.95rem;"></b>
+                <span id="jobConvState" class="muted" style="font-size:.8rem;"></span>
+                <button id="jobConvClose" class="btn btn-ghost" type="button" style="margin-left:auto; padding:.1rem .6rem;" title="Close transcript">&times;</button>
+              </div>
+              <div id="jobConvBody"></div>
             </div>
           </div>
 
@@ -479,24 +529,31 @@
       if (!me) return;
       togglePanel();
     });
-    // The task board is a stub for now (the rail icon stays, so the
-    // layout is final when it lands).
+    // The task board slot is the JOBS page (design log: JOBS — the user's
+    // scheduling surface).
     $("workspaceBtn").addEventListener("click", function () {
       if (!me) return;
       showPage("workspace");
       if (isMobileNav()) closeNav();
     });
-    $("taskboardBtn").addEventListener("click", function () {});
+    $("taskboardBtn").addEventListener("click", function () {
+      if (!me) return;
+      showPage("jobs");
+      if (isMobileNav()) closeNav();
+    });
 
-    // ---- pages: the chat view, the search page, the workspaces page, and
-    // the profile page share the stage; only one shows at a time.
+    // ---- pages: the chat view, the search page, the workspaces page, the
+    // jobs page, and the profile page share the stage; only one shows at a
+    // time.
     var page = "chat";
     function showPage(name) {
       page = name;
-      // Leaving the chat page (search / profile / workspace) aborts the
-      // current conversation's in-flight live view (the turn continues
+      // Leaving the chat page (search / profile / workspace / jobs) aborts
+      // the current conversation's in-flight live view (the turn continues
       // server-side and is persisted). Entering the chat page does NOT
-      // abort — openConversation / startNewChat handle the stream.
+      // abort — openConversation / startNewChat handle the stream. (The
+      // job transcript modal keeps its own view while open — the page
+      // underneath stays "jobs", so this never fires for it.)
       if (name !== "chat") abortStream(convID);
       document.body.classList.toggle("page-chat", name === "chat");
       $("chatCard").style.display = name === "chat" ? "" : "none";
@@ -504,14 +561,17 @@
       $("workspacePage").style.display = name === "workspace" ? "" : "none";
       $("skillsPage").style.display = name === "skills" ? "" : "none";
       $("profilePage").style.display = name === "profile" ? "" : "none";
+      $("jobsPage").style.display = name === "jobs" ? "" : "none";
       $("searchBtn").classList.toggle("active", name === "search");
       $("workspaceBtn").classList.toggle("active", name === "workspace");
       $("skillsBtn").classList.toggle("active", name === "skills");
       $("profileBtn").classList.toggle("active", name === "profile");
+      $("taskboardBtn").classList.toggle("active", name === "jobs");
       if (name === "search") { loadScopes(); loadConvScopes(); setTimeout(function () { $("searchInput").focus(); }, 120); }
       if (name === "workspace") loadWorkspaceCards();
       if (name === "skills") loadSkillsPage();
       if (name === "profile") loadProfilePage();
+      if (name === "jobs") loadJobs();
       if (name === "chat" && syncPending) doSync(); // a nudge arrived while off the page
     }
     $("searchBtn").addEventListener("click", function () {
@@ -1148,9 +1208,20 @@
       pendingModelID = ""; // the conversation's own model (or the fresh
       // default) now decides — a pre-create pick is spent.
       if (!convID) { buildModelSelect(null, ""); updateCtx(0, 0); setRoomLabel(""); currentWorkspaceID = ""; buildWorkspaceChip(); return; }
+      var cid = convID; // captured: a modal close restores convID while this fetch is in flight
       try {
-        var r = await fetch("/api/conversations/" + convID);
+        var r = await fetch("/api/conversations/" + cid);
+        // Stale response (the open conversation changed in flight — a
+        // transcript modal closed under it): the UI now belongs to
+        // someone else; never let the old answer touch it.
+        if (cid !== convID) return;
         if (r.status === 404) {
+          if (transcriptConv === cid) {
+            // The transcript conversation vanished under the modal: close
+            // it (which restores the chat underneath) — no global clear.
+            closeJobTranscript();
+            return;
+          }
           convID = null;
           try { localStorage.removeItem("bevin-conv"); } catch (e) {}
           buildModelSelect(null, "");
@@ -2018,11 +2089,30 @@
         try { localStorage.setItem("bevin-conv", _dl); } catch (e) {}
         history.replaceState(null, "", location.pathname);
       }
+      // ?job= deep link (a web-push JOB notification click): one-shot —
+      // open the Jobs board with that job's detail focused (the design
+      // log's JOBS rule: job news deep-links the board, never the run's
+      // hidden conversation). The restore below lands on the chat page
+      // first; this takes the board over.
+      var _dlJob = new URLSearchParams(location.search).get("job");
+      if (_dlJob) {
+        history.replaceState(null, "", location.pathname);
+        showPage("jobs");
+        openJobDetail(_dlJob);
+      }
       try { convID = localStorage.getItem("bevin-conv"); } catch (e) { convID = null; }
       // The select shows the conversation's OWN model (the server default
       // only before it exists) — the model list must land first.
       loadModels().then(loadConvMeta);
       refreshHistory(); // the panel always shows the conversation list
+      if (_dlJob) {
+        // The ?job= deep link owns the view (the board + the job's detail
+        // above) — the chat page isn't shown, but the saved conversation
+        // still loads into the hidden view so the page opens in a
+        // consistent state when the user switches to it.
+        loadHistory();
+        return;
+      }
       loadHistory();
     }
 
@@ -2223,6 +2313,15 @@
         var d; try { d = JSON.parse(e.data); } catch (err) { return; }
         if (convID && d.conversation_id === convID) loadConvMeta();
       });
+      // The JOB nudge (design log: JOBS — live updates): a job changed —
+      // a run fired or settled, or the definition was edited in chat.
+      // Nudge-then-pull: re-fetch the board only while the page is on it
+      // (the re-render IS the pull). Run conversations never appear in
+      // the chat list — the server's visibility rule filters them out of
+      // the list query — so this event never refreshes the list.
+      es.addEventListener("job", function () {
+        if (page === "jobs") loadJobs();
+      });
       // A (re)connect is a catch-up point: the channel may have been down
       // while the tab slept (a phone in the pocket) — re-pull.
       es.onopen = function () { scheduleListSync(); scheduleSync(); };
@@ -2304,6 +2403,21 @@
                 return;
               }
             }
+          } else if (m.role === "assistant" && m.content) {
+            // The same self-heal for the streamed reply: its bubble may
+            // still be untagged (a tool-call turn's done-seq tag bailed
+            // when the live row count didn't 1:1 map to the persisted
+            // seqs): adopt the matching untagged bubble instead of
+            // rendering the reply a second time.
+            for (var ai = log.children.length - 1; ai >= 0; ai--) {
+              var ael = log.children[ai];
+              if (ael.className !== "msg msg-assistant" || ael.getAttribute("data-seq")) continue;
+              var ab = ael.querySelector(".bubble");
+              if (ab && ab.textContent === m.content) {
+                ael.setAttribute("data-seq", String(m.seq));
+                return;
+              }
+            }
           }
           renderHistoryMessage(m);
           appended++;
@@ -2340,7 +2454,11 @@
       for (var j = Array.prototype.indexOf.call(kids, userRow) + 1; j < kids.length; j++) {
         var c = kids[j];
         if (c.querySelector(".error-text")) continue; // an error note is not a turn row
-        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction") cands.push(c);
+        // The live tool indicator rows count too: each maps to the
+        // persisted (empty) assistant row of its tool call — a tool-call
+        // turn's display rows are [user, tool…, reply] in both worlds, so
+        // the seqs map 1:1 only when the indicators are in the mapping.
+        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool") cands.push(c);
       }
       if (cands.length !== seqs.length) return; // can't map — the sync pull reconciles
       cands.forEach(function (el, k) { el.setAttribute("data-seq", String(seqs[k])); });
@@ -2994,7 +3112,13 @@
 
     // openConversation switches the active conversation (from a history
     // row or a search hit): set the id, clear the log, and restore the
-    // persisted history.
+    // persisted history. TRANSCRIPT MODE (the job transcript modal): the
+    // same switch on a job run's conversation, with three deliberate
+    // differences — no page switch (the page underneath the modal stays
+    // "jobs"), no localStorage hijack (a run transcript must not become
+    // the "resume" conversation), and no chat-list re-highlight (run
+    // conversations aren't in the list — the visibility rule).
+    var transcriptMode = false;
     function openConversation(id) {
       if (!id) return;
       // Leaving a conversation that has an in-flight turn: abort the live
@@ -3007,7 +3131,7 @@
       pendingModelID = "";
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
       $("sendBtn").disabled = !!(convID && streamingConvs[convID]);
-      try { localStorage.setItem("bevin-conv", id); } catch (e) {}
+      if (!transcriptMode) { try { localStorage.setItem("bevin-conv", id); } catch (e) {} }
       $("chatLog").innerHTML = "";
       // Reset the lazy-load state for the new conversation (the cursor +
       // has-more carry over from the previous one otherwise — the scroll-up
@@ -3016,13 +3140,17 @@
       historyNewestSeq = null;
       historyHasMore = false;
       historyLoading = false;
-      showPage("chat");
+      if (!transcriptMode) showPage("chat");
       loadHistory();
-      loadModels().then(loadConvMeta);
-      refreshHistory(); // re-highlight the open row in the panel
+      loadModels().then(function () { loadConvMeta(id); });
+      if (!transcriptMode) refreshHistory(); // re-highlight the open row in the panel
       scrollChat();
-      if (isMobileNav()) closeNav();
-      $("message").focus();
+      if (transcriptMode) {
+        $("message").focus();
+      } else if (isMobileNav()) {
+        closeNav();
+        $("message").focus();
+      }
     }
 
     $("chat").addEventListener("submit", function (e) {
@@ -3328,6 +3456,438 @@
       }
     }
 
+    // ------------------------------------------------------------------
+    // The jobs page (design log: JOBS) — the user-facing surface of the
+    // scheduled-work system. Monitor + kill only: no create or edit form
+    // (creation and edits run through the agent's cron tools, in chat),
+    // and run-now is agent-only ("run the tracker check now" is a chat
+    // sentence, not a button). The symmetry rule: every button here maps
+    // to an agent tool (pause/resume → cron_pause/cron_resume, stop →
+    // cron_stop_run, delete → cron_delete).
+    //
+    // Two groups: ACTIVE (jobs that can still fire — including paused
+    // ones, which show "paused") and FINISHED (fired one-shots, kept for
+    // their outcome; deleting clears them). A row opens the detail
+    // (definition + hook source + run history); a run's transcript opens
+    // in the modal conversation view (the real #chatCard, moved in).
+    // ------------------------------------------------------------------
+    var jobsDetailID = null;       // the job whose detail is open (null = list only)
+    var jobsLoading = false;       // re-entrancy guard (SSE job nudge bursts)
+    var jobsCache = [];            // the last list fetch (row re-highlight)
+    var transcriptConv = null;     // the run conversation in the modal (null = closed)
+    var transcriptPrevConv = null; // the open conversation before the modal
+    var chatCardHome = null;       // #chatCard's parent while the modal is closed
+
+    function jobIsTerminal(state) {
+      return state === "done" || state === "blocked" || state === "canceled";
+    }
+
+    function jobScheduleLabel(j) {
+      if (j.schedule_kind === "at") {
+        var d = /^\d+$/.test(j.schedule_value || "")
+          ? new Date(parseInt(j.schedule_value, 10) * 1000)
+          : new Date(j.schedule_value);
+        if (isNaN(d.getTime())) return "once";
+        return "once · " + d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+      }
+      var m = /^(\d+)(ms|s|m|h|d)$/.exec(j.schedule_value || "");
+      if (!m) return "every " + (j.schedule_value || "?");
+      var n = parseInt(m[1], 10);
+      var unit = { ms: "ms", s: "sec", m: "min", h: "hr", d: "day" }[m[2]];
+      return "every " + n + " " + unit + (n === 1 ? "" : "s");
+    }
+
+    function jobActionCfg(j) {
+      try { return JSON.parse(j.action_config || "{}"); } catch (e) { return {}; }
+    }
+
+    function jobActionSummary(j) {
+      var cfg = jobActionCfg(j);
+      switch (j.action_kind) {
+        case "task": return "work session: " + (cfg.title || j.name);
+        case "notify": return "notification: " + (cfg.title || "—");
+        case "log": return "log: " + (cfg.path || "—");
+      }
+      return j.action_kind;
+    }
+
+    function jobRelTime(unix) {
+      if (!unix) return "—";
+      var s = Math.floor(Date.now() / 1000 - unix);
+      if (s < 5) return "just now";
+      if (s < 60) return s + "s ago";
+      if (s < 3600) return Math.floor(s / 60) + "m ago";
+      if (s < 86400) return Math.floor(s / 3600) + "h ago";
+      var d = new Date(unix * 1000);
+      try { return d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); } catch (e) { return ""; }
+    }
+
+    function jobPill(text, cls) {
+      var p = document.createElement("span");
+      p.className = "job-pill" + (cls ? " " + cls : "");
+      p.textContent = text;
+      return p;
+    }
+
+    function jobChip(text) {
+      var c = document.createElement("span");
+      c.className = "job-chip";
+      c.textContent = text;
+      return c;
+    }
+
+    function jobEmpty(text) {
+      var d = document.createElement("div");
+      d.className = "muted";
+      d.style.fontSize = "0.85rem";
+      d.textContent = text;
+      return d;
+    }
+
+    // One board row: the name + chips (built-in / conditional / live run),
+    // the schedule + action summary, the next/last-run meta, and the
+    // buttons — pause/resume (every job: state is the user's, even on
+    // built-ins), stop (only while a run is live), delete (user-owned).
+    function jobRowEl(j) {
+      var row = document.createElement("div");
+      row.className = "job-row" + (jobsDetailID === j.id ? " active" : "");
+      row.tabIndex = 0;
+
+      var main = document.createElement("div");
+      main.className = "job-row-main";
+      var nm = document.createElement("span");
+      nm.className = "job-name";
+      nm.textContent = j.name;
+      main.appendChild(nm);
+      if (j.owner === "system") main.appendChild(jobChip("built-in"));
+      if (j.hook_source) main.appendChild(jobChip("conditional"));
+      if (j.task_state && !jobIsTerminal(j.task_state)) main.appendChild(jobPill(j.task_state, "live"));
+      main.appendChild(document.createTextNode(" " + jobScheduleLabel(j) + " · " + jobActionSummary(j)));
+      row.appendChild(main);
+
+      var meta = document.createElement("div");
+      meta.className = "job-meta";
+      if (!j.enabled) {
+        meta.textContent = "paused" + (j.schedule_kind === "at" ? " (one-shot)" : "");
+      } else {
+        var parts = ["next " + jobRelTime(j.next_due_at)];
+        if (j.last_run_at) parts.push(j.last_status + " " + jobRelTime(j.last_run_at));
+        meta.textContent = parts.join(" · ");
+      }
+      row.appendChild(meta);
+
+      var acts = document.createElement("div");
+      acts.className = "job-actions";
+      var pr = document.createElement("button");
+      pr.type = "button";
+      pr.className = "btn btn-ghost";
+      pr.textContent = j.enabled ? "Pause" : "Resume";
+      pr.title = j.enabled ? "Pause this job (resume any time)" : "Resume this job";
+      pr.addEventListener("click", function (e) { e.stopPropagation(); jobAction(j.id, j.enabled ? "pause" : "resume"); });
+      acts.appendChild(pr);
+      if (j.task_state && !jobIsTerminal(j.task_state)) {
+        var st = document.createElement("button");
+        st.type = "button";
+        st.className = "btn btn-ghost";
+        st.textContent = "Stop";
+        st.title = "Stop the current run (it settles as canceled)";
+        st.addEventListener("click", function (e) { e.stopPropagation(); jobAction(j.id, "stop-run"); });
+        acts.appendChild(st);
+      }
+      if (j.owner !== "system") {
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn btn-ghost";
+        del.textContent = "Delete";
+        del.title = "Delete this job and its run history";
+        del.addEventListener("click", function (e) { e.stopPropagation(); deleteJob(j.id); });
+        acts.appendChild(del);
+      }
+      row.appendChild(acts);
+
+      row.addEventListener("click", function () { openJobDetail(j.id); });
+      row.addEventListener("keydown", function (e) { if (e.key === "Enter") openJobDetail(j.id); });
+      return row;
+    }
+
+    // Re-paint the active-row highlight from the cache (a detail open/
+    // close must not refetch the list).
+    function jobsMarkActive() {
+      ["jobsActiveList", "jobsFinishedList"].forEach(function (id) {
+        var box = $(id);
+        if (!box) return;
+        Array.prototype.forEach.call(box.children, function (row, i) {
+          var j = jobsCache[row.dataset.idx];
+          if (j) row.classList.toggle("active", j.id === jobsDetailID);
+        });
+      });
+    }
+
+    // loadJobs is the nudge-then-pull "pull": fetch the board and render
+    // the groups (it re-runs the open detail under the same data).
+    async function loadJobs() {
+      if (jobsLoading) return;
+      jobsLoading = true;
+      var msg = $("jobsMsg");
+      msg.textContent = "";
+      try {
+        var res = await fetch("/api/jobs");
+        if (!res.ok) {
+          var e = await res.json().catch(function () { return { error: "HTTP " + res.status }; });
+          throw new Error(e.error || "HTTP " + res.status);
+        }
+        var r = await res.json();
+        var jobs = r.jobs || [];
+        jobsCache = jobs;
+        var active = [], finished = [];
+        jobs.forEach(function (j, i) {
+          j._idx = i;
+          if (!j.enabled && j.schedule_kind === "at") finished.push(j);
+          else active.push(j);
+        });
+        // Newest activity first (a never-run job orders by creation).
+        var byRecent = function (a, b) { return (b.last_run_at || b.created_at) - (a.last_run_at || a.created_at); };
+        active.sort(byRecent);
+        finished.sort(byRecent);
+
+        var al = $("jobsActiveList");
+        al.innerHTML = "";
+        if (active.length === 0) al.appendChild(jobEmpty("None — ask bevin in chat to set up a check, a reminder, or any recurring work."));
+        active.forEach(function (j) {
+          var row = jobRowEl(j);
+          row.dataset.idx = j._idx;
+          al.appendChild(row);
+        });
+
+        var fl = $("jobsFinishedList");
+        $("jobsFinishedSection").hidden = finished.length === 0;
+        fl.innerHTML = "";
+        finished.forEach(function (j) {
+          var row = jobRowEl(j);
+          row.dataset.idx = j._idx;
+          fl.appendChild(row);
+        });
+
+        if (jobsDetailID) openJobDetail(jobsDetailID);
+      } catch (err) {
+        msg.textContent = "⚠ Could not load the jobs: " + err.message;
+      }
+      jobsLoading = false;
+    }
+
+    // openJobDetail: the detail view (definition + hook + runs). It
+    // refetches under loadJobs' list pass (the list has no run history)
+    // and on a row click; the id check on the response keeps a stale
+    // fetch from rendering under a newer detail.
+    async function openJobDetail(id) {
+      jobsDetailID = id;
+      jobsMarkActive();
+      var box = $("jobsDetail");
+      box.hidden = false;
+      try {
+        var r = await fetch("/api/jobs/" + encodeURIComponent(id));
+        if (r.status === 404) {
+          // The job is gone (deleted in chat): close the detail.
+          jobsDetailID = null;
+          box.hidden = true;
+          jobsMarkActive();
+          return;
+        }
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        var d = await r.json();
+        if (jobsDetailID !== id) return; // a newer detail was opened
+        renderJobDetail(d.job, d.runs || []);
+      } catch (err) {
+        box.innerHTML = "";
+        box.appendChild(jobEmpty("⚠ Could not load the job: " + err.message));
+      }
+    }
+
+    function renderJobDetail(j, runs) {
+      var box = $("jobsDetail");
+      box.hidden = false;
+      box.innerHTML = "";
+
+      var h = document.createElement("div");
+      h.className = "job-detail-head";
+      var t = document.createElement("b");
+      t.textContent = j.name;
+      h.appendChild(t);
+      var idsp = document.createElement("span");
+      idsp.className = "muted";
+      idsp.style.fontSize = "0.75rem";
+      idsp.textContent = " " + j.id;
+      h.appendChild(idsp);
+      if (j.owner === "system") h.appendChild(jobChip("built-in"));
+      box.appendChild(h);
+
+      var st = document.createElement("div");
+      st.className = "job-detail-state";
+      st.textContent = (j.enabled ? "enabled" : "paused") + " · " + jobScheduleLabel(j) + " · " + jobActionSummary(j);
+      box.appendChild(st);
+
+      var cfg = jobActionCfg(j);
+      if (j.action_kind === "task" && cfg.description) {
+        var desc = document.createElement("div");
+        desc.className = "job-detail-desc";
+        desc.textContent = cfg.description;
+        box.appendChild(desc);
+      }
+
+      // The hook source — the user's inspection surface (design log:
+      // "the user should be able to inspect starlark hooks"): plain <pre>,
+      // read-only (edits are chat-only).
+      if (j.hook_source) {
+        var hk = document.createElement("div");
+        hk.className = "job-detail-label";
+        hk.textContent = "hook (Starlark)";
+        box.appendChild(hk);
+        var pre = document.createElement("pre");
+        pre.className = "job-hook";
+        pre.textContent = j.hook_source;
+        box.appendChild(pre);
+      }
+
+      var rl = document.createElement("div");
+      rl.className = "job-detail-label";
+      rl.textContent = "runs (newest first)";
+      box.appendChild(rl);
+      if (runs.length === 0) box.appendChild(jobEmpty("No runs yet."));
+      runs.forEach(function (run) {
+        var rr = document.createElement("div");
+        rr.className = "job-run-row";
+        var when = document.createElement("span");
+        when.className = "job-run-when";
+        when.textContent = fmtWhen(new Date((run.started_at || run.tick_at) * 1000));
+        rr.appendChild(when);
+        rr.appendChild(jobPill(run.status, run.status === "fired" ? "ok" : (run.status === "error" ? "err" : "")));
+        if (run.reason) {
+          var rs = document.createElement("span");
+          rs.className = "job-run-reason";
+          rs.textContent = run.reason;
+          rr.appendChild(rs);
+        }
+        if (run.task_conversation_id) {
+          var tb = document.createElement("button");
+          tb.type = "button";
+          tb.className = "btn btn-ghost";
+          tb.textContent = "transcript";
+          tb.addEventListener("click", function () { openJobTranscript(j.name, run.task_conversation_id); });
+          rr.appendChild(tb);
+        }
+        box.appendChild(rr);
+      });
+
+      // The same kill switches as the row (the symmetry rule), plus
+      // "close" back to the list.
+      var acts = document.createElement("div");
+      acts.className = "job-detail-actions";
+      var pr = document.createElement("button");
+      pr.type = "button";
+      pr.className = "btn btn-ghost";
+      pr.textContent = j.enabled ? "Pause" : "Resume";
+      pr.addEventListener("click", function () { jobAction(j.id, j.enabled ? "pause" : "resume"); });
+      acts.appendChild(pr);
+      if (j.task_state && !jobIsTerminal(j.task_state)) {
+        var stb = document.createElement("button");
+        stb.type = "button";
+        stb.className = "btn btn-ghost";
+        stb.textContent = "Stop run";
+        stb.addEventListener("click", function () { jobAction(j.id, "stop-run"); });
+        acts.appendChild(stb);
+      }
+      if (j.owner !== "system") {
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn btn-ghost";
+        del.textContent = "Delete";
+        del.addEventListener("click", function () { deleteJob(j.id); });
+        acts.appendChild(del);
+      }
+      var cl = document.createElement("button");
+      cl.type = "button";
+      cl.className = "btn btn-ghost";
+      cl.textContent = "Close";
+      cl.addEventListener("click", function () { jobsDetailID = null; $("jobsDetail").hidden = true; jobsMarkActive(); });
+      acts.appendChild(cl);
+      box.appendChild(acts);
+    }
+
+    // The board's kill switches (every one maps to an agent tool).
+    async function jobAction(id, verb) {
+      try {
+        var r = await fetch("/api/jobs/" + encodeURIComponent(id) + "/" + verb, { method: "POST" });
+        if (!r.ok) {
+          var e = await r.json().catch(function () { return { error: "HTTP " + r.status }; });
+          alert(e.error || ("the " + verb + " request failed (HTTP " + r.status + ")"));
+          return;
+        }
+      } catch (err) {
+        alert("the " + verb + " request failed: " + err.message);
+        return;
+      }
+      loadJobs(); // the nudge will come too; this makes the change immediate
+    }
+
+    async function deleteJob(id) {
+      if (!confirm("Delete this job and its run history?")) return;
+      try {
+        var r = await fetch("/api/jobs/" + encodeURIComponent(id), { method: "DELETE" });
+        if (!r.ok) {
+          var e = await r.json().catch(function () { return { error: "HTTP " + r.status }; });
+          alert(e.error || "the delete failed (HTTP " + r.status + ")");
+          return;
+        }
+      } catch (err) {
+        alert("the delete failed: " + err.message);
+        return;
+      }
+      if (jobsDetailID === id) jobsDetailID = null;
+      loadJobs();
+    }
+
+    // ---- the transcript modal (the modal conversation view) -------------
+    // openJobTranscript moves the REAL #chatCard into the modal and opens
+    // the run's conversation in TRANSCRIPT MODE (openConversation's three
+    // differences: no page switch, no localStorage hijack, no chat-list
+    // re-highlight). The view keeps full function — streaming, composer,
+    // model picker — on the run's own conversation.
+    function openJobTranscript(jobName, runConv) {
+      if (!runConv || transcriptConv) return;
+      transcriptPrevConv = convID; // the conversation open before the modal
+      transcriptConv = runConv;
+      chatCardHome = $("chatCard").parentElement;
+      $("jobConvTitle").textContent = jobName || "job run";
+      $("jobConvState").textContent = "";
+      $("jobConvBody").appendChild($("chatCard"));
+      $("chatCard").style.display = "";
+      $("jobConvModal").hidden = false;
+      transcriptMode = true;
+      try { openConversation(runConv); } finally { transcriptMode = false; }
+      $("message").focus();
+    }
+    // closeJobTranscript: the reverse — stop the transcript's live view
+    // (its turn continues server-side and persists), move #chatCard
+    // home, and restore the conversation that was open before the modal.
+    function closeJobTranscript() {
+      if (!transcriptConv) return;
+      var tc = transcriptConv;
+      var prev = transcriptPrevConv;
+      transcriptConv = null;
+      transcriptPrevConv = null;
+      $("jobConvModal").hidden = true;
+      abortStream(tc);
+      var card = $("chatCard");
+      (chatCardHome || card.parentElement).appendChild(card);
+      card.style.display = "none"; // the page underneath is still "jobs"
+      if (prev) { convID = prev; loadConvMeta(); } else { convID = null; }
+      if (page === "jobs") loadJobs(); // the run may have settled meanwhile
+    }
+    $("jobConvClose").addEventListener("click", closeJobTranscript);
+    $("jobConvModal").addEventListener("click", function (e) {
+      if (e.target === this) closeJobTranscript(); // a click on the scrim
+    });
+
     // The view modal — the skill's content with markdown rendering
     // (BevinMD builds the DOM from createElement/textContent only —
     // XSS-safe by construction, the same renderer the chat uses).
@@ -3359,6 +3919,9 @@
     });
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && skillModalOpen) closeSkillModal();
+      // The job transcript modal: the innermost overlay first (the model
+      // card above it gets its Escape in the global handler).
+      if (transcriptConv) closeJobTranscript();
     });
 
     async function deleteSkill(scope, s) {

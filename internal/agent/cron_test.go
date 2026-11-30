@@ -257,10 +257,10 @@ func TestCronNotifyAction(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 	_ = conv
-	var gotTitle, gotBody string
+	var gotTitle, gotBody, gotJobID string
 	var gotHandle string
-	a.CronNotify = func(handle, title, body string) {
-		gotHandle, gotTitle, gotBody = handle, title, body
+	a.CronNotify = func(handle, jobID, title, body string) {
+		gotHandle, gotJobID, gotTitle, gotBody = handle, jobID, title, body
 	}
 	insertTestJob(t, a, "u1", store.CronJob{
 		ID: "notify-job", Name: "alert", ActionKind: "notify",
@@ -272,9 +272,9 @@ func TestCronNotifyAction(t *testing.T) {
 	})
 	forceCronTick(t, a, "u1")
 
-	if gotHandle != "u1" || gotTitle != "3 items waiting" || gotBody != "3 items pending" {
-		t.Fatalf("CronNotify got (handle=%q title=%q body=%q), want (u1, '3 items waiting', '3 items pending')",
-			gotHandle, gotTitle, gotBody)
+	if gotHandle != "u1" || gotJobID != "notify-job" || gotTitle != "3 items waiting" || gotBody != "3 items pending" {
+		t.Fatalf("CronNotify got (handle=%q jobID=%q title=%q body=%q), want (u1, 'notify-job', '3 items waiting', '3 items pending')",
+			gotHandle, gotJobID, gotTitle, gotBody)
 	}
 	us, _ := a.userStore("u1")
 	run, err := us.LastFiredCronRun("notify-job")

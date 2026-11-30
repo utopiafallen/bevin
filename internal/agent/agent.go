@@ -129,14 +129,18 @@ type Agent struct {
 
 	// NotifyTaskTerminal, if set, is called when a background task
 	// settles into a terminal state (done/blocked — after the
-	// TransitionTask + completion-summary post). The server wires it to
-	// the web-push fan-out (the PWA stage 2 "Task 'X' is done"
-	// notification). summary is the raw report (the advance_task note
-	// when given, else the final reply) — framing + truncation happen on
-	// the server side. A task the user CANCELED fires nothing (the user
-	// initiated it). Same contract as the nudges: the caller's goroutine,
-	// non-blocking, concurrency-safe, best-effort.
-	NotifyTaskTerminal func(handle, taskTitle, convID, state, summary string)
+	// TransitionTask + completion-summary post). Job-framed (the design
+	// log's JOBS rule): jobID + jobName name the job that spawned the
+	// run (the board's deep link: ?job=), falling back to taskTitle
+	// when the task has no cron origin (defensive — post-fold every
+	// task does). The server wires it to the web-push fan-out (the
+	// "Job 'X' is done" notification). summary is the raw report (the
+	// advance_task note when given, else the final reply) — framing +
+	// truncation happen on the server side. A task the user CANCELED
+	// fires nothing (the user initiated it). Same contract as the
+	// nudges: the caller's goroutine, non-blocking, concurrency-safe,
+	// best-effort.
+	NotifyTaskTerminal func(handle, jobID, jobName, taskTitle, convID, state, summary string)
 
 	// CronNotify, if set, is the cron system's `notify` action delivery
 	// (design log: CRON — actions): the job fired with a title + body
@@ -145,7 +149,18 @@ type Agent struct {
 	// subscription list is the gate; a no-op when the user has no
 	// subscribed devices). Same contract: the caller's goroutine,
 	// non-blocking, best-effort.
-	CronNotify func(handle, title, body string)
+	CronNotify func(handle, jobID, title, body string)
+
+	// NotifyJobChanged, if set, is called after a job's state or run
+	// changed (design log: JOBS — the board's live update): a tick
+	// evaluated the job (fired/skipped/error — the run state and
+	// last-run pill changed), a one-shot consumed itself, or a
+	// pause/resume/stop-run/delete landed. The server wires it to the
+	// per-user event hub's "job" nudge (the board re-pulls its list on
+	// it — nudge-then-pull, like every other event). Same contract as
+	// the nudges: the caller's goroutine, non-blocking, concurrency-
+	// safe.
+	NotifyJobChanged func(handle, jobID string)
 
 	// SendAgentMail, if set, sends one agent-mail message for the user
 	// (agent mail stage 2): the server's data plane (the live-config
@@ -288,6 +303,13 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 	if err := registerAdvanceTaskTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register the advance task tool: %w", err)
 	}
+	// The cron tools (design log: JOBS — the agent side of the jobs
+	// system): nine granular one-verb tools over the scheduled-work
+	// system (the user's board is a subset — monitor + kill only;
+	// creation and edits come through here, in chat).
+	if err := registerCronTools(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register the cron tools: %w", err)
+	}
 	if err := registerSetProfileTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register the set profile tool: %w", err)
 	}
@@ -429,6 +451,15 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provi
 		if ownerTaskID == nil && isPtyTool(t.Name) {
 			continue
 		}
+		// The cron tools (design log: JOBS — the agent side): the
+		// USER agent's scheduling surface. A job's substrate run does
+		// WORK (it is a job executing) — it does not manage the
+		// schedule (no nesting, the same principle that keeps
+		// interactive_exec out of task conversations). Job
+		// create/update/run/pause/delete happen in the user's chat.
+		if ownerTaskID != nil && isCronTool(t.Name) {
+			continue
+		}
 		filtered = append(filtered, t)
 	}
 	list = filtered
@@ -449,6 +480,12 @@ func isGeoToolName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// isCronTool gates the wire filter for the cron tools (the cron_*
+// prefix is the naming convention the tools own — see crontools.go).
+func isCronTool(name string) bool {
+	return strings.HasPrefix(name, "cron_")
 }
 
 // geoCapabilities is the live geo provider's capability set — nil when
@@ -1618,8 +1655,12 @@ func (a *Agent) conversationSummary(c store.Conversation) ConversationSummary {
 	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: c.WorkspaceID}
 }
 
-// Conversations lists the user's conversations, most recently active first
-// (the store's order).
+// Conversations lists the user's conversations, most recently active
+// first (the store's order). Task-owned conversations are EXCLUDED (the
+// design log's JOBS visibility rule): the chat list shows the chats the
+// user started; a task's transcript is reached from the Jobs board (the
+// row's transcript link), and task conversations still participate in
+// global search (SearchAll is unfiltered).
 func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -1631,6 +1672,9 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	}
 	out := make([]ConversationSummary, 0, len(convos))
 	for _, c := range convos {
+		if c.OwnerTaskID != nil {
+			continue // task substrate — board-only
+		}
 		out = append(out, a.conversationSummary(c))
 	}
 	return out, nil

@@ -12,13 +12,23 @@ func TestDisplaySeqTracking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.MaxDisplaySeq(c.ID); err != nil || n != 0 {
-		t.Fatalf("empty MaxDisplaySeq = %d, %v (want 0)", n, err)
+	// A fresh conversation snapshots -1 (NOT 0 — the seq space starts at
+	// 0): a first turn into it must report its seq-0 row, or the client's
+	// optimistic rows tag out of alignment and the first send renders the
+	// user bubble twice.
+	if n, err := s.MaxDisplaySeq(c.ID); err != nil || n != -1 {
+		t.Fatalf("empty MaxDisplaySeq = %d, %v (want -1)", n, err)
 	}
-
 	u0, err := s.AppendMessage(c.ID, "user", "q1", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	first, err := s.DisplaySeqsAfter(c.ID, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || first[0] != u0.Seq || u0.Seq != 0 {
+		t.Fatalf("DisplaySeqsAfter(-1) after one row = %v (want [%d], the seq-0 user row)", first, u0.Seq)
 	}
 	a0, err := s.AppendMessage(c.ID, "assistant", "r1", "", "", nil)
 	if err != nil {

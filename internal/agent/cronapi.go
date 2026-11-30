@@ -1,0 +1,547 @@
+// The agent- and user-facing job surface (design log: JOBS — the
+// agent-facing tools + the board). "Task" is an execution substrate,
+// not a user/agent-facing concept: the only concept both sides share is
+// the JOB (schedule + hook + action), and the only creation path into
+// the substrate is a job's task action (SpawnTask is private; the
+// interactive_exec tool routes through an immediate one-shot job).
+//
+// Symmetry: the user's board offers a SUBSET of the agent's operations
+// (view, pause/resume, stop run, delete-user-owned); the agent offers
+// all of them plus create/update/run-now. Every board button maps to a
+// tool — "do that" in chat always works.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+// JobView is a job + its live execution state (the board's row and
+// cron_list's payload): the job row, its newest audit run, and — for a
+// task-action job — the state of the task the newest run spawned (the
+// "running" pill + the transcript link). For a one-shot the run row
+// closes at fire, so the task's own state is the run's state.
+type JobView struct {
+	store.CronJob
+	LastRun    *store.CronRun `json:"last_run,omitempty"`
+	TaskID     string         `json:"task_id,omitempty"`
+	TaskState  string         `json:"task_state,omitempty"`
+	TaskConvID *string        `json:"task_conversation_id,omitempty"`
+}
+
+// jobView assembles one row (best-effort: a missing run or task leaves
+// the corresponding fields empty).
+func (a *Agent) jobView(us *store.UserStore, j *store.CronJob) *JobView {
+	v := &JobView{CronJob: *j}
+	runs, err := us.ListCronRuns(j.ID, 1)
+	if err != nil || len(runs) == 0 {
+		return v
+	}
+	v.LastRun = runs[0]
+	if runs[0].TaskID == "" {
+		return v
+	}
+	v.TaskID = runs[0].TaskID
+	t, err := us.GetTask(runs[0].TaskID)
+	if err != nil {
+		return v
+	}
+	v.TaskState = t.State
+	v.TaskConvID = t.ConversationID
+	return v
+}
+
+// JobViews lists the user's jobs with their live execution state (the
+// board's list, cron_list).
+func (a *Agent) JobViews(ctx context.Context, handle string) ([]JobView, error) {
+	if a.crons == nil {
+		return nil, errors.New("the cron engine is not running")
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, err
+	}
+	jobs, err := us.ListCronJobs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]JobView, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, *a.jobView(us, j))
+	}
+	return out, nil
+}
+
+// JobDetail returns one job + its run history (the board's detail,
+// cron_show): the job with its live state, and the audit, newest first
+// (capped — the board's full history view). Each task run gets its
+// conversation id (the board's per-run transcript link — a presentation
+// join over the task row).
+func (a *Agent) JobDetail(ctx context.Context, handle, jobID string) (*JobView, []*store.CronRun, error) {
+	if a.crons == nil {
+		return nil, nil, errors.New("the cron engine is not running")
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	j, err := us.GetCronJob(jobID)
+	if err != nil {
+		return nil, nil, err
+	}
+	runs, err := us.ListCronRuns(jobID, 50)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range runs {
+		if r.TaskID == "" {
+			continue
+		}
+		if t, terr := us.GetTask(r.TaskID); terr == nil && t.ConversationID != nil {
+			r.TaskConvID = t.ConversationID
+		}
+	}
+	return a.jobView(us, j), runs, nil
+}
+
+// jobChanged fires the job-changed nudge (the board's live update) —
+// the server wires it to the event hub's "job" event; nil-safe.
+func (a *Agent) jobChanged(handle, jobID string) {
+	if a.NotifyJobChanged != nil {
+		a.NotifyJobChanged(handle, jobID)
+	}
+}
+
+// PauseJob pauses a job — ANY owner: a built-in's definition is
+// code-owned, but its state (the pause) belongs to the user/agent and
+// survives restarts (the boot sync reconciles definition, not state).
+func (a *Agent) PauseJob(ctx context.Context, handle, jobID string) error {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return err
+	}
+	if _, err := us.GetCronJob(jobID); err != nil {
+		return err
+	}
+	if err := us.SetCronJobEnabled(jobID, false); err != nil {
+		return err
+	}
+	a.jobChanged(handle, jobID)
+	return nil
+}
+
+// ResumeJob re-enables a paused job (the fire-once catch-up applies: the
+// next tick fires if the job is due).
+func (a *Agent) ResumeJob(ctx context.Context, handle, jobID string) error {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return err
+	}
+	if _, err := us.GetCronJob(jobID); err != nil {
+		return err
+	}
+	if err := us.SetCronJobEnabled(jobID, true); err != nil {
+		return err
+	}
+	a.jobChanged(handle, jobID)
+	return nil
+}
+
+// DeleteJob removes a USER-owned job (and its audit). A built-in is
+// refused: deleting it is futile (boot recreates the definition) —
+// pause it instead.
+func (a *Agent) DeleteJob(ctx context.Context, handle, jobID string) error {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return err
+	}
+	j, err := us.GetCronJob(jobID)
+	if err != nil {
+		return err
+	}
+	if j.Owner == "system" {
+		return fmt.Errorf("job %s is a built-in: it can't be deleted (boot would recreate it) — pause it instead", jobID)
+	}
+	if err := us.DeleteCronJob(jobID); err != nil {
+		return err
+	}
+	a.crons.clearInFlight(jobID, "") // drop a stale in-flight mark (best-effort)
+	a.jobChanged(handle, jobID)
+	return nil
+}
+
+// JobForTask returns the job that spawned a task (its newest run row) —
+// the settle path's job framing for pushes (design log: JOBS — the push
+// says "Job X finished", not "Task Y finished"). (nil, false) when the
+// task has no cron origin (defensive: post-fold every task has one).
+func (a *Agent) JobForTask(handle, taskID string) (*store.CronJob, bool) {
+	if a.crons == nil {
+		return nil, false
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, false
+	}
+	jobID, err := us.JobForTask(taskID)
+	if err != nil {
+		return nil, false
+	}
+	j, err := us.GetCronJob(jobID)
+	if err != nil {
+		return nil, false
+	}
+	return j, true
+}
+
+// RunJobNow forces one evaluation of the job right now (cron_run —
+// "run it once now"): scheduled under the tick lock like any due tick,
+// so the skip-while-running rule holds; the report names what happened
+// (fired / skipped with the hook's reason / error).
+func (a *Agent) RunJobNow(ctx context.Context, handle, jobID string) (string, error) {
+	if a.crons == nil {
+		return "", errors.New("the cron engine is not running")
+	}
+	run, err := a.crons.RunJobNow(ctx, handle, jobID)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("job %q evaluated now: %s", jobID, runReport(run)), nil
+}
+
+// StopJobRun cancels the job's in-flight substrate run (cron_stop_run /
+// the board's stop button) — the standard task cancel underneath; the
+// settle path settles it as canceled and posts nothing to the origin.
+func (a *Agent) StopJobRun(ctx context.Context, handle, jobID string) (string, error) {
+	if a.crons == nil {
+		return "", errors.New("the cron engine is not running")
+	}
+	taskID, err := a.crons.StopJobRun(ctx, handle, jobID)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("stopped the job's run (task %s settles as canceled)", taskID), nil
+}
+
+// runReport renders an audit row's outcome for tool reports (cron_run).
+func runReport(run *store.CronRun) string {
+	if run == nil {
+		return "no record"
+	}
+	switch run.Status {
+	case "fired":
+		if run.TaskID != "" {
+			return "fired (spawned run " + run.TaskID + ")"
+		}
+		return "fired"
+	case "skipped", "skipped-running":
+		if r := strings.TrimSpace(run.Reason); r != "" {
+			return "skipped (" + r + ")"
+		}
+		return "skipped"
+	default:
+		if r := strings.TrimSpace(run.Reason); r != "" {
+			return run.Status + ": " + r
+		}
+		return run.Status
+	}
+}
+
+// ---- creation (the agent's cron tools) ---------------------------------
+
+// JobSpec is the agent-facing job definition (cron_create /
+// cron_update's flat arguments): schedule + action + optional hook.
+// Empty fields on an update mean "keep" (replace-or-keep per field).
+type JobSpec struct {
+	Name            string `json:"name"`
+	ScheduleKind    string `json:"schedule_kind"`
+	ScheduleValue   string `json:"schedule_value"`
+	ActionKind      string `json:"action_kind"`
+	TaskTitle       string `json:"task_title"`
+	TaskDescription string `json:"task_description"`
+	NotifyTitle     string `json:"notify_title"`
+	NotifyBody      string `json:"notify_body"`
+	LogPath         string `json:"log_path"`
+	OriginConv      string `json:"origin_conv"`
+	HookSource      string `json:"hook_source"`
+}
+
+func validateJobSchedule(kind, value string) error {
+	switch kind {
+	case "interval":
+		_, err := store.CronPeriod("interval", value)
+		return err
+	case "at":
+		_, err := store.CronAt(value)
+		return err
+	default:
+		return fmt.Errorf("schedule_kind must be 'interval' or 'at' (got %q)", kind)
+	}
+}
+
+// jobActionConfig validates a spec's action fields and builds the
+// action_config JSON (the shape runAction parses).
+func jobActionConfig(spec JobSpec) (string, error) {
+	var cfg map[string]string
+	switch spec.ActionKind {
+	case "task":
+		if strings.TrimSpace(spec.TaskTitle) == "" || strings.TrimSpace(spec.TaskDescription) == "" {
+			return "", errors.New("a task action needs task_title and task_description")
+		}
+		cfg = map[string]string{"title": spec.TaskTitle, "description": spec.TaskDescription}
+		if spec.OriginConv != "" {
+			cfg["origin_conv_id"] = spec.OriginConv
+		}
+	case "notify":
+		if strings.TrimSpace(spec.NotifyTitle) == "" || strings.TrimSpace(spec.NotifyBody) == "" {
+			return "", errors.New("a notify action needs notify_title and notify_body")
+		}
+		cfg = map[string]string{"title": spec.NotifyTitle, "body": spec.NotifyBody}
+	case "log":
+		if strings.TrimSpace(spec.LogPath) == "" {
+			return "", errors.New("a log action needs log_path")
+		}
+		cfg = map[string]string{"path": spec.LogPath}
+	default:
+		return "", fmt.Errorf("action_kind must be 'task', 'notify', or 'log' (got %q)", spec.ActionKind)
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// CreateJob validates + arms a USER-owned job (cron_create). The next
+// fire: an interval job is due NOW (a created check runs promptly on
+// the next tick); an at job is due at its target (a past/now target
+// fires on the next tick — the fire-once catch-up).
+//
+// The dry-run gate (before the row exists, so an armed job can never
+// first-tick with a broken hook): a hook that fails to COMPILE is
+// refused (it will never run); a hook that compiles and evaluates
+// (fire or skip) arms cleanly; a hook that errors at RUNTIME arms with
+// a warning in the report (that class can self-heal, and the first
+// tick's audit row shows it).
+func (a *Agent) CreateJob(ctx context.Context, handle string, spec JobSpec) (jobID, report string, err error) {
+	if a.crons == nil {
+		return "", "", errors.New("the cron engine is not running")
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		return "", "", errors.New("name is required")
+	}
+	if err := validateJobSchedule(spec.ScheduleKind, spec.ScheduleValue); err != nil {
+		return "", "", err
+	}
+	cfg, err := jobActionConfig(spec)
+	if err != nil {
+		return "", "", err
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now().Unix()
+	nextDue := now
+	if spec.ScheduleKind == "at" {
+		nextDue, err = store.CronAt(spec.ScheduleValue)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	job := store.CronJob{
+		ID: store.NewID(), Name: spec.Name, Owner: "user", Enabled: true,
+		ScheduleKind: spec.ScheduleKind, ScheduleValue: spec.ScheduleValue,
+		HookSource: spec.HookSource, ActionKind: spec.ActionKind, ActionConfig: cfg,
+		NextDueAt: nextDue,
+	}
+	warn := ""
+	if strings.TrimSpace(spec.HookSource) != "" {
+		res, herr := a.crons.EvalCronJob(handle, &job)
+		var hf *hookFailure
+		switch {
+		case herr != nil && errors.As(herr, &hf) && hf.IsCompile():
+			return "", "", fmt.Errorf("hook does not compile (%v) — fix it and retry; the job was NOT armed", hf)
+		case herr != nil:
+			warn = "the hook armed WITH A WARNING: it errored at runtime during the dry-run, so it may still fail on the first tick — " + herr.Error()
+		case !res.Fire:
+			warn = fmt.Sprintf("note: the hook's dry-run returned skip (%s) — the first tick will be skipped until its condition is met", hookSkipReason(res))
+		}
+	}
+	if err := us.UpsertCronJob(job); err != nil {
+		return "", "", err
+	}
+	a.jobChanged(handle, job.ID)
+	report = fmt.Sprintf("created job %q (id %s): %s %s, action %s — next run due in %s",
+		job.Name, job.ID, job.ScheduleKind, job.ScheduleValue, job.ActionKind, humanDueDelta(now, nextDue))
+	if warn != "" {
+		report += "; " + warn
+	}
+	return job.ID, report, nil
+}
+
+// hookSkipReason renders a dry-run skip's reason (empty reason -> a
+// generic phrasing; the hook should always give one — the reason is the
+// user-facing "why did it not fire" text).
+func hookSkipReason(res *hookResult) string {
+	if r := strings.TrimSpace(res.Reason); r != "" {
+		return r
+	}
+	return "the hook returned fire=false without a reason"
+}
+
+// UpdateJob applies a partial definition change to a USER-owned job
+// (cron_update): each non-empty spec field replaces the current value
+// (replace-or-keep per field — the live-config pattern); a schedule
+// change re-arms the clock (interval -> due now; at -> due at the new
+// target); a hook change (or any update of a hooked job) re-runs the
+// dry-run gate. Built-ins refuse (their definition is code-owned).
+func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpec) (report string, err error) {
+	if a.crons == nil {
+		return "", errors.New("the cron engine is not running")
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return "", err
+	}
+	j, err := us.GetCronJob(jobID)
+	if err != nil {
+		return "", err
+	}
+	if j.Owner != "user" {
+		return "", fmt.Errorf("job %s is a built-in: its definition is code-owned — pause it instead", jobID)
+	}
+	name := j.Name
+	if strings.TrimSpace(spec.Name) != "" {
+		name = spec.Name
+	}
+	kind := j.ScheduleKind
+	if spec.ScheduleKind != "" {
+		kind = spec.ScheduleKind
+	}
+	value := j.ScheduleValue
+	if spec.ScheduleValue != "" {
+		value = spec.ScheduleValue
+	}
+	hook := j.HookSource
+	if spec.HookSource != "" {
+		hook = spec.HookSource
+	}
+	actKind := j.ActionKind
+	if spec.ActionKind != "" {
+		actKind = spec.ActionKind
+	}
+	// Rebuild the target kind's config from the spec, falling back to
+	// the existing config's values (a partial update keeps what it
+	// doesn't name).
+	var oldCfg map[string]string
+	if j.ActionConfig != "" {
+		_ = json.Unmarshal([]byte(j.ActionConfig), &oldCfg)
+	}
+	var newCfg map[string]string
+	switch actKind {
+	case "task":
+		title := spec.TaskTitle
+		if title == "" {
+			title = oldCfg["title"]
+		}
+		desc := spec.TaskDescription
+		if desc == "" {
+			desc = oldCfg["description"]
+		}
+		origin := spec.OriginConv
+		if origin == "" {
+			origin = oldCfg["origin_conv_id"]
+		}
+		if strings.TrimSpace(title) == "" || strings.TrimSpace(desc) == "" {
+			return "", errors.New("a task action needs a title and a description")
+		}
+		newCfg = map[string]string{"title": title, "description": desc}
+		if origin != "" {
+			newCfg["origin_conv_id"] = origin
+		}
+	case "notify":
+		title := spec.NotifyTitle
+		if title == "" {
+			title = oldCfg["title"]
+		}
+		body := spec.NotifyBody
+		if body == "" {
+			body = oldCfg["body"]
+		}
+		if strings.TrimSpace(title) == "" || strings.TrimSpace(body) == "" {
+			return "", errors.New("a notify action needs a title and a body")
+		}
+		newCfg = map[string]string{"title": title, "body": body}
+	case "log":
+		path := spec.LogPath
+		if path == "" {
+			path = oldCfg["path"]
+		}
+		if strings.TrimSpace(path) == "" {
+			return "", errors.New("a log action needs a path")
+		}
+		newCfg = map[string]string{"path": path}
+	default:
+		return "", fmt.Errorf("action_kind must be 'task', 'notify', or 'log' (got %q)", actKind)
+	}
+	cfgBytes, err := json.Marshal(newCfg)
+	if err != nil {
+		return "", err
+	}
+	if err := validateJobSchedule(kind, value); err != nil {
+		return "", err
+	}
+	// The dry-run gate: a hook that won't compile must not be saved
+	// (the job would error every tick).
+	warn := ""
+	if strings.TrimSpace(hook) != "" {
+		candidate := *j
+		candidate.ScheduleKind, candidate.ScheduleValue, candidate.HookSource = kind, value, hook
+		_, herr := a.crons.EvalCronJob(handle, &candidate)
+		var hf *hookFailure
+		switch {
+		case herr != nil && errors.As(herr, &hf) && hf.IsCompile():
+			return "", fmt.Errorf("hook does not compile (%v) — fix it and retry; the job was NOT updated", hf)
+		case herr != nil:
+			warn = "the hook updated WITH A WARNING: it errored at runtime during the dry-run, so it may still fail on the next tick — " + herr.Error()
+		}
+	}
+	if err := us.UpdateCronJobDefinition(jobID, name, kind, value, hook, actKind, string(cfgBytes)); err != nil {
+		return "", err
+	}
+	scheduleChanged := kind != j.ScheduleKind || value != j.ScheduleValue
+	if scheduleChanged {
+		now := time.Now().Unix()
+		nextDue := now
+		if kind == "at" {
+			nextDue, _ = store.CronAt(value) // validated above
+		}
+		if err := us.SetCronJobNextDue(jobID, nextDue); err != nil {
+			return "", err
+		}
+	}
+	a.jobChanged(handle, jobID)
+	report = fmt.Sprintf("updated job %q (id %s): %s %s, action %s", name, jobID, kind, value, actKind)
+	if scheduleChanged {
+		report += " — the clock re-armed (next run due at the new schedule)"
+	}
+	if warn != "" {
+		report += "; " + warn
+	}
+	return report, nil
+}
+
+// humanDueDelta renders a next-due delta for reports ("now", "in 30m").
+func humanDueDelta(now, nextDue int64) string {
+	d := time.Duration(nextDue-now) * time.Second
+	if d <= time.Second {
+		return "now (the next tick)"
+	}
+	return "in " + d.Round(time.Second).String()
+}

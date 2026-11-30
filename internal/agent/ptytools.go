@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,10 +14,11 @@ import (
 
 // The pty split (the design log's WS2 + WS3 reshape):
 //
-//	interactive_exec (the USER agent) — spawns a BACKGROUND SYSTEM TASK
-//	whose job is "run <cmd>, interact with its prompts, report the
-//	outcome". The user's turn ENDS IMMEDIATELY; the task runs its OWN
-//	agent (the same tool loop, on the task's owned conversation,
+//	interactive_exec (the USER agent) — spawns an immediate one-shot JOB
+//	whose task action is "run <cmd>, interact with its prompts, report
+//	the outcome" (the JOBS fold: the only task-creation path). The user's
+//	turn ENDS IMMEDIATELY; the job's run drives its OWN
+//	agent (the same tool loop, on the run's owned conversation,
 //	background, through the model's slot pool) and its completion summary
 //	lands in the user's conversation when it settles.
 //
@@ -238,19 +240,29 @@ func (a *Agent) execInteractiveExec(ctx context.Context, handle string, args jso
 	} else if conv.OwnerTaskID != nil && *conv.OwnerTaskID != "" {
 		return "this is a task conversation: a task cannot spawn another task (use the pty session tools directly — they are yours here).", nil
 	}
+	// The JOBS fold: the background run is an immediate one-shot JOB
+	// (an `at` schedule due now + a task action) — the only
+	// task-creation path (spawnTask is private). The engine's next tick
+	// (<=1 s) fires the job and spawns the substrate run; its pty lives
+	// until the run settles, and its completion summary lands in the
+	// user's conversation when it settles.
 	title := "interactive: " + ia.Command
 	if len(title) > len("interactive: ")+interactiveTitleMax {
 		title = "interactive: " + title[:len("interactive: ")+interactiveTitleMax-1] + "…"
 	}
-	task, err := a.SpawnTask(ctx, handle, TaskSpec{
-		Title:        title,
-		Description:  interactiveTaskMission(ia.Command, cwd),
-		OriginConvID: convID,
+	jobID, _, err := a.CreateJob(ctx, handle, JobSpec{
+		Name:            title,
+		ScheduleKind:    "at",
+		ScheduleValue:   strconv.FormatInt(time.Now().Unix(), 10), // due now: the next tick fires it
+		ActionKind:      "task",
+		TaskTitle:       title,
+		TaskDescription: interactiveTaskMission(ia.Command, cwd),
+		OriginConv:      convID,
 	})
 	if err != nil {
-		return "the background task could not be started: " + err.Error(), nil
+		return "the background job could not be started: " + err.Error(), nil
 	}
-	return fmt.Sprintf("started task %s to run the command interactively; your turn ends here — the outcome (exit code, what was asked and answered, artifacts) will be reported back to this conversation when the task completes.", task.ID), nil
+	return fmt.Sprintf("started job %s to run the command interactively; your turn ends here — the outcome (exit code, what was asked and answered, artifacts) will be reported back to this conversation when it settles.", jobID), nil
 }
 
 // interactiveTaskMission is the task's unit of work (the framed first

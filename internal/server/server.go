@@ -146,22 +146,36 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.NotifyConversation = func(handle, convID string) {
 		a.events.broadcast(handle, event{Type: "conversation", ConversationID: convID})
 	}
-	// Web push (the PWA stage 2): a task settled into a terminal state
-	// (done/blocked — fired from the task runner's settle point,
-	// alongside the completion-summary post). Same non-blocking
-	// contract as the nudges above; the framing + reason first-line
-	// compose in the push fan-out (pushSend).
-	a.ag.NotifyTaskTerminal = func(handle, taskTitle, convID, state, summary string) {
-		a.pushSend(handle, "Task \""+taskTitle+"\" is "+state, firstLineOf(summary, 120), convID, "task")
+	// Web push (the PWA stage 2, job-framed — the design log's JOBS
+	// rule): a job's run settled into a terminal state (done/blocked —
+	// fired from the task runner's settle point, alongside the
+	// completion-summary post). The title names the JOB that spawned
+	// the run (the board's deep link: ?job= — the SW prefers job_id);
+	// the fallback (a task with no cron origin, defensive) keeps the
+	// task's title. Same non-blocking contract as the nudges above; the
+	// framing + reason first-line compose here.
+	a.ag.NotifyTaskTerminal = func(handle, jobID, jobName, taskTitle, convID, state, summary string) {
+		name, deep := taskTitle, ""
+		if jobName != "" {
+			name, deep = jobName, jobID
+		}
+		a.pushSend(handle, "Job \u201c"+name+"\u201d is "+state, firstLineOf(summary, 120), convID, deep, "job")
 	}
 	// The cron system's `notify` action (design log: CRON — actions): a
 	// fired job's title + body (already bound from the hook's context)
-	// over the SAME fan-out as the task-terminal pushes — the
+	// over the SAME fan-out as the run-terminal pushes — the
 	// subscription list is the gate (a no-op when the user has no
-	// subscribed devices). convID empty: a system-style notification
-	// that deep-links the app root.
-	a.ag.CronNotify = func(handle, title, body string) {
-		a.pushSend(handle, title, firstLineOf(body, 120), "", "system")
+	// subscribed devices). Deep-links the board on the job (the job is
+	// where the user sees its history + state).
+	a.ag.CronNotify = func(handle, jobID, title, body string) {
+		a.pushSend(handle, title, firstLineOf(body, 120), "", jobID, "job")
+	}
+	// The board's live update (design log: JOBS): a job's state or run
+	// changed (a tick evaluated it, a one-shot consumed itself, a
+	// pause/resume/stop-run/delete landed) — the event hub's "job"
+	// nudge; the board re-pulls its list on it (nudge-then-pull).
+	a.ag.NotifyJobChanged = func(handle, jobID string) {
+		a.events.broadcast(handle, event{Type: "job", ConversationID: jobID})
 	}
 	// Start the sidecar supervisor: it ensures the loopback sidecars (Qdrant,
 	// the llama-server embedder, ffmpeg) are up at boot (re-launching any that
@@ -285,6 +299,16 @@ func (a *App) routes() {
 	mux.HandleFunc("DELETE /api/conversations/{id}", a.chatGate(a.deleteConversation))
 	mux.HandleFunc("GET /api/conversations/search", a.chatGate(a.searchConversations))
 	mux.HandleFunc("GET /api/search", a.chatGate(a.searchAll))
+	// Jobs (the board — design log: JOBS): the user-facing surface of
+	// the scheduled-work system. Monitor + kill only: there is no
+	// creation endpoint — creation and edits go through the agent's
+	// cron tools (the user says what they want in chat).
+	mux.HandleFunc("GET /api/jobs", a.chatGate(a.listJobs))
+	mux.HandleFunc("GET /api/jobs/{id}", a.chatGate(a.getJob))
+	mux.HandleFunc("POST /api/jobs/{id}/pause", a.chatGate(a.pauseJob))
+	mux.HandleFunc("POST /api/jobs/{id}/resume", a.chatGate(a.resumeJob))
+	mux.HandleFunc("POST /api/jobs/{id}/stop-run", a.chatGate(a.stopJobRun))
+	mux.HandleFunc("DELETE /api/jobs/{id}", a.chatGate(a.deleteJob))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", a.chatGate(a.getMessages))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.chatGate(a.diskGate(a.sendMessage)))
 	mux.HandleFunc("POST /api/conversations/{id}/messages/stream", a.chatGate(a.diskGate(a.sendMessageStream)))
@@ -967,6 +991,94 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// ── Jobs (the board — design log: JOBS) ─────────────────────────────
+//
+// The user-facing surface of the scheduled-work system. The board is a
+// monitor and kill switch: these endpoints cover exactly the board's
+// buttons (pause / resume / stop-run / delete) — nothing more. There
+// is no creation or edit endpoint: creation and edits go through the
+// agent's cron tools (the user says what they want in chat), which
+// keeps the design log's symmetry rule (the UI never exposes
+// something the agent can't).
+
+func (a *App) listJobs(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	views, err := a.ag.JobViews(r.Context(), u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": views})
+}
+
+func (a *App) getJob(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	view, runs, err := a.ag.JobDetail(r.Context(), u.Handle, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"job": view, "runs": runs})
+}
+
+func (a *App) pauseJob(w http.ResponseWriter, r *http.Request) {
+	a.jobVerb(w, r, a.ag.PauseJob, nil)
+}
+
+func (a *App) resumeJob(w http.ResponseWriter, r *http.Request) {
+	a.jobVerb(w, r, a.ag.ResumeJob, nil)
+}
+
+func (a *App) stopJobRun(w http.ResponseWriter, r *http.Request) {
+	a.jobVerb(w, r, nil, a.ag.StopJobRun)
+}
+
+func (a *App) deleteJob(w http.ResponseWriter, r *http.Request) {
+	a.jobVerb(w, r, a.ag.DeleteJob, nil)
+}
+
+// jobVerb is the shared body of the four kill-switch endpoints (one
+// verb, the job id in the path). A NOT FOUND is a real 404; anything
+// else that comes back as an error is state news ("no run in flight")
+// — 409, so the board's error box stays honest without the user's
+// browser getting a server fault. Exactly one of the two op kinds is
+// given: the plain ones (pause/resume/delete) return no report;
+// stop-run's does (the stopped task's id).
+func (a *App) jobVerb(w http.ResponseWriter, r *http.Request,
+	plain func(context.Context, string, string) error,
+	reported func(context.Context, string, string) (string, error)) {
+	u := auth.UserFromContext(r.Context())
+	// The verbs talk to a LIVE substrate run: detach from the request
+	// context exactly like the turn paths do (a client that walks away
+	// must not cancel the stop).
+	ctx := context.WithoutCancel(r.Context())
+	id := r.PathValue("id")
+	var report string
+	var err error
+	if reported != nil {
+		report, err = reported(ctx, u.Handle, id)
+	} else {
+		err = plain(ctx, u.Handle, id)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if report != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": report})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
@@ -1227,7 +1339,7 @@ func (a *App) notify(handle, subject, body string) {
 	// push fan-out as a second transport on the SAME call — zero new
 	// call sites. convID is empty: a system notification deep-links the
 	// app root.
-	a.pushSend(handle, subject, body, "", "system")
+	a.pushSend(handle, subject, body, "", "", "system")
 	if a.liveMail() == nil {
 		return
 	}

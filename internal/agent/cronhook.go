@@ -300,6 +300,24 @@ func starlarkToGo(v starlark.Value) (any, error) {
 // would delay the next instance, so it is skipped rather than allowed).
 var errHookTimeout = errors.New("hook timed out")
 
+// hookFailure is a hook error tagged with the PHASE that failed, so the
+// creation gate (CreateJob) can tell the two classes apart: a COMPILE
+// failure (the file's top level — a syntax error, an undefined name) is
+// a hook that will never run, so the gate refuses to arm it; a RUN
+// failure (main's body — a capability hiccup, a bad data shape, a
+// timeout) is armed WITH A WARNING instead (it may self-heal, and the
+// tick's audit row shows it). The pinned starlark-go exposes no
+// separate compile API (the one part that churns), so the phase is the
+// ExecFile step (compile) vs the main call (run).
+type hookFailure struct {
+	phase string // "compile" | "run"
+	err   error
+}
+
+func (f *hookFailure) Error() string   { return f.phase + " failure: " + f.err.Error() }
+func (f *hookFailure) Unwrap() error   { return f.err }
+func (f *hookFailure) IsCompile() bool { return f.phase == "compile" }
+
 // evalHook runs a hook source with two bounds: a step budget (starlark-go's
 // built-in metering — a busy loop dies in a fraction of a second) and the
 // wall-clock timeout (the job's period — the design log's auto-scale rule).
@@ -316,15 +334,16 @@ func evalHook(source string, env hookEnv, state map[string]any, timeout time.Dur
 	thread := &starlark.Thread{Name: "cron-hook"}
 	thread.SetMaxExecutionSteps(hookMaxSteps)
 	type outcome struct {
-		v   starlark.Value
-		err error
+		v     starlark.Value
+		phase string // the phase that failed ("compile" | "run"; "" = none)
+		err   error
 	}
 	done := make(chan outcome, 1)
 	go func() {
 		var o outcome
 		stateVal, err := goToStarlark(state)
 		if err != nil {
-			o.err = err
+			o.phase, o.err = "run", err
 			done <- o
 			return
 		}
@@ -332,14 +351,18 @@ func evalHook(source string, env hookEnv, state map[string]any, timeout time.Dur
 			"bevin": bevinModule(env),
 		})
 		if err != nil {
-			o.err = err
+			// The top-level phase: a syntax error or a top-level
+			// resolution failure — the hook will never run (the gate's
+			// refuse class).
+			o.phase, o.err = "compile", err
 		} else {
 			main, ok := globals["main"]
 			if !ok {
-				o.err = errors.New("hook must define main(state)")
+				o.phase, o.err = "compile", errors.New("hook must define main(state)")
 			} else if fn, ok := main.(*starlark.Function); !ok {
-				o.err = errors.New("hook main must be a function")
+				o.phase, o.err = "compile", errors.New("hook main must be a function")
 			} else {
+				o.phase = "run"
 				o.v, o.err = starlark.Call(thread, fn, starlark.Tuple{stateVal}, nil)
 			}
 		}
@@ -355,7 +378,7 @@ func evalHook(source string, env hookEnv, state map[string]any, timeout time.Dur
 		return nil, fmt.Errorf("%w after %s", errHookTimeout, timeout)
 	}
 	if o.err != nil {
-		return nil, o.err
+		return nil, &hookFailure{phase: o.phase, err: o.err}
 	}
 	d, ok := o.v.(*starlark.Dict)
 	if !ok {

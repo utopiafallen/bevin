@@ -35,9 +35,10 @@ import (
 // this JSON and shows it (with its own visibility gate).
 type pushPayload struct {
 	ConvID string `json:"conv_id,omitempty"`
+	JobID  string `json:"job_id,omitempty"` // jobs pushes: the board's deep link (?job=)
 	Title  string `json:"title"`
 	Body   string `json:"body,omitempty"`
-	Kind   string `json:"kind"` // "turn" | "task" | "system"
+	Kind   string `json:"kind"` // "turn" | "job" | "system"
 }
 
 // pushVAPID resolves the live [push] config into send-ready VAPID
@@ -66,7 +67,7 @@ func (a *App) pushVAPID() (pub, priv, subject string, ok bool) {
 // a 4xx from the push service prunes the dead subscription (the device
 // is gone — 404/410 and friends), a 5xx is logged (no retry queue in
 // v1). Never returns an error.
-func (a *App) pushSend(handle string, title, body, convID, kind string) {
+func (a *App) pushSend(handle string, title, body, convID, jobID, kind string) {
 	if a.ag == nil {
 		return // no agent (a bare test fixture) — nothing to resolve a user store from
 	}
@@ -86,7 +87,7 @@ func (a *App) pushSend(handle string, title, body, convID, kind string) {
 	if len(subs) == 0 {
 		return
 	}
-	payload, err := json.Marshal(pushPayload{ConvID: convID, Title: title, Body: body, Kind: kind})
+	payload, err := json.Marshal(pushPayload{ConvID: convID, JobID: jobID, Title: title, Body: body, Kind: kind})
 	if err != nil {
 		log.Printf("push %s: marshal: %v", handle, err)
 		return
@@ -162,7 +163,7 @@ func (a *App) pushTurnDone(handle, convID, reply string) {
 	if body == "" {
 		body = firstLineOf(reply, 120)
 	}
-	a.pushSend(handle, label, body, convID, "turn")
+	a.pushSend(handle, label, body, convID, "", "turn")
 }
 
 // pushTurnFailed is the error variant — an errored turn pushes too
@@ -172,7 +173,7 @@ func (a *App) pushTurnFailed(handle, convID string, err error) {
 	if label == "" {
 		return
 	}
-	a.pushSend(handle, label, "Turn failed: "+firstLineOf(err.Error(), 120), convID, "turn")
+	a.pushSend(handle, label, "Turn failed: "+firstLineOf(err.Error(), 120), convID, "", "turn")
 }
 
 // firstLineOf returns the first line of s, trimmed and capped at max
@@ -248,6 +249,6 @@ func (a *App) pushSubscribe(w http.ResponseWriter, r *http.Request) {
 	// A subscription is a delivery grant: confirm it arrived with a test
 	// notification (the user sees the banner the moment they enable —
 	// and a broken keypair fails HERE, not on the first real turn).
-	a.pushSend(u.Handle, "bevin", "Notifications are on for this device.", "", "system")
+	a.pushSend(u.Handle, "bevin", "Notifications are on for this device.", "", "", "system")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

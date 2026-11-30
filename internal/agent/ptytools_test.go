@@ -15,35 +15,44 @@ func ptyCall(name, args string) provider.Result {
 	return provider.Result{ToolCalls: []provider.ToolCall{{ID: "c1", Name: name, Arguments: args}}}
 }
 
-// TestInteractiveExecSpawnsBackgroundTask is the design's WS2/WS3 contract
-// end-to-end: the user's turn calls interactive_exec, which spawns a
-// SYSTEM task (owner column, origin stamped) and ENDS the turn
-// immediately; the task runs its own agent (the least-loaded OTHER model —
-// the user's turn holds its model's slot for the turn's duration) that
-// drives the pty session (start → wait → answer the prompt → wait → report
-// done); the completion summary lands in the user's conversation; the task
-// settle closes the session it started (the task-bound lifetime).
+// TestInteractiveExecSpawnsBackgroundTask is the design's WS2/WS3
+// contract end-to-end, JOBS-folded: the user's turn calls interactive_exec,
+// which creates an immediate one-shot (at, due now) JOB and ENDS the turn
+// immediately; the engine's next tick (<= 1 s) fires the job and
+// dispatches the SYSTEM run (owner column, origin stamped); the run drives
+// the pty session (start → wait → answer the prompt → wait → report done);
+// the completion summary lands in the user's conversation (job-framed);
+// the run's settle closes the session it started (the task-bound lifetime).
 func TestInteractiveExecSpawnsBackgroundTask(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
-	// The task model gets a wide window: this lifecycle's prompt is
-	// legitimately past the 1000-token test config's compaction budget, and
-	// a mid-run compaction would CONSUME a scripted response (the fake
+	// The run's model gets a wide window: this lifecycle's prompt is
+	// legitimately past the 1000-token test config's compaction budget,
+	// and a mid-run compaction would CONSUME a scripted response (the fake
 	// provider can't "re-decide" after a summary the way a real model
-	// would). The test exercises the pty/task path, not compaction.
+	// would). The test exercises the pty/task path, not compaction. The
+	// run may land on EITHER pool (below), so both get the window.
+	cfg.Models[0].MaxContext = 8000
 	cfg.Models[1].MaxContext = 8000
 	defer a.Close()
-	// The user's model (m1 — the default): one tool call (interactive_exec)
-	// then the final text. The task lands on m2 (m1's slot is held by the
-	// user's turn for its duration — the least-loaded rule). The user
-	// provider's delay simulates a real model call's latency: it keeps the
-	// user's turn holding its slot across the dispatch's model resolution
-	// (an instant fake would let the whole user turn finish — and release
-	// its slot — before the dispatch goroutine even starts, which no real
-	// model call does).
+	// The JOBS fold changes the timing: interactive_exec no longer
+	// dispatches the run inline — it arms the one-shot job and returns,
+	// and the engine's next tick (<= 1 s later) dispatches. By then the
+	// user's turn has usually ENDED and released its pool, so the run
+	// works on the FIRST config pool (m1); if the tick happens to fire
+	// while the user's turn still holds m1's slot, it lands on m2. Both
+	// pools are scripted for the run: m1's provider serves the user's
+	// turn AND the run's turns in order (the fake drains results
+	// sequentially across turns); m2's serves the run's script directly.
 	userP := &toolCallProvider{results: []provider.Result{
 		{ToolCalls: []provider.ToolCall{{ID: "c1", Name: "interactive_exec", Arguments: `{"command":"cat"}`}}},
 		{Text: "Done — the command is running in the background."},
-	}, delay: 50 * time.Millisecond}
+		ptyCall("env_pty_start", `{"command":"cat"}`),
+		ptyCall("env_pty_wait", `{"session":"s0","timeout_seconds":2}`),
+		ptyCall("env_pty_input", `{"session":"s0","text":"hunter2\n"}`),
+		ptyCall("env_pty_wait", `{"session":"s0","timeout_seconds":2}`),
+		advanceCall(`{"state":"done","note":"password prompt answered; cat exited 0"}`),
+		{Text: "cat ran: it asked for a password, I answered it, and it exited 0."},
+	}}
 	taskP := &toolCallProvider{results: []provider.Result{
 		ptyCall("env_pty_start", `{"command":"cat"}`),
 		ptyCall("env_pty_wait", `{"session":"s0","timeout_seconds":2}`),
@@ -138,7 +147,7 @@ func TestInteractiveExecSpawnsBackgroundTask(t *testing.T) {
 	}
 	var summary string
 	for _, m := range omsgs {
-		if strings.Contains(m.Content, `Task "interactive: cat" is complete:`) {
+		if strings.Contains(m.Content, `Job "interactive: cat" is complete:`) {
 			summary = m.Content
 		}
 	}
