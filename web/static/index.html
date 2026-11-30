@@ -247,12 +247,15 @@
               <!-- The composer is a textarea (not an input): Enter sends,
                    Shift+Enter inserts a newline; it word-wraps and grows
                    down the page up to a fixed cap, then scrolls. -->
-              <!-- The attachment preview: the images staged for the NEXT
-                   send (vision only — hidden while there are none). The
-                   file input lives OUTSIDE the form below: an Enter in an
-                   in-form file input would submit the message. -->
-              <div id="attachPreview" hidden></div>
               <textarea id="message" rows="1" placeholder="Say something&hellip;" autocomplete="off"></textarea>
+              <!-- The attachment preview: the items staged for the NEXT
+                   send (image thumbnails + the location chip — hidden
+                   while there are none). Below the textarea on its OWN
+                   row (the composer is a column): items wrap horizontally,
+                   the strip grows to two rows, then scrolls on its own.
+                   The file input lives OUTSIDE the form below: an Enter
+                   in an in-form file input would submit the message. -->
+              <div id="attachPreview" hidden></div>
               <div class="chat-actions">
                 <button type="button" class="btn" id="attachBtn" title="Attach an image or share your location" aria-label="Attach an image or share your location" aria-haspopup="true">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
@@ -344,7 +347,9 @@
               How-tos bevin writes for itself. The global list is
               workspace-independent; the workspace list shows which
               workspace each skill belongs to. You can read and delete
-              them — bevin writes and rewrites them itself.
+              them — bevin writes and rewrites them itself. The harness
+              list ships with bevin itself: read-only here — you can read
+              it and hide what you don't want bevin to use.
             </p>
             <div class="profile-section">
               <h4>Global</h4>
@@ -353,6 +358,15 @@
             <div class="profile-section">
               <h4>Workspace</h4>
               <div id="skillsLocalPage"></div>
+            </div>
+            <div class="profile-section">
+              <h4>Harness</h4>
+              <p class="muted" style="font-size:.82rem; margin:0 0 .4rem;">
+                Shipped with this build of bevin — read-only. Bevin builds
+                on them with its own skills; hiding one stops it from being
+                offered in search (for you).
+              </p>
+              <div id="skillsHarnessPage"></div>
             </div>
           </section>
 
@@ -3249,12 +3263,15 @@
       await loadWsFiles();
     }
 
-    // ---- The skills page (the user's review + delete surface — the
-    //      design log's SKILL SYSTEM section: bevin AUTHORS the skills,
-    //      the user reads them and deletes the ones that have gone stale;
-    //      the user never creates or edits). Two lists: GLOBAL (workspace-
-    //      independent) + WORKSPACE-LOCAL (with the workspace column). ----
-    var skillsData = { global: [], local: [] };
+    // ---- The skills page (the user's review surface — the design log's
+    //      SKILL SYSTEM + HARNESS SKILLS sections: bevin AUTHORS the
+    //      global/workspace skills (the user reads and deletes them, never
+    //      creates or edits), while the HARNESS list ships with the build
+    //      itself: read-only — the user can view it and hide what they
+    //      don't want bevin to use). Three lists: GLOBAL (workspace-
+    //      independent) + WORKSPACE-LOCAL (with the workspace column) +
+    //      HARNESS (with the per-user hide). ----
+    var skillsData = { global: [], harness: [], local: [] };
 
     function skillsRow(scope, s) {
       var row = document.createElement("div");
@@ -3275,20 +3292,37 @@
         wcol.style.cssText = "font-size:.78rem; white-space:nowrap; padding:.12rem .55rem; border-radius:999px; background:var(--brand-softer); color:var(--brand-strong);";
         row.appendChild(wcol);
       }
+      if (scope === "harness") {
+        // The harness column: the build this skill ships in (the design's
+        // build-version decision — no per-skill version string).
+        var hcol = document.createElement("span");
+        hcol.textContent = "ships with bevin";
+        hcol.style.cssText = "font-size:.78rem; white-space:nowrap; padding:.12rem .55rem; border-radius:999px; background:var(--surface-2); color:var(--text-muted);";
+        row.appendChild(hcol);
+      }
       var view = document.createElement("button");
       view.type = "button";
       view.className = "btn";
       view.textContent = "View";
       view.style.cssText = "padding:.1rem .7rem; font-size:.8rem;";
       view.addEventListener("click", function () { openSkillModal(scope, s); });
-      var del = document.createElement("button");
-      del.type = "button";
-      del.className = "btn btn-ghost";
-      del.textContent = "Delete";
-      del.style.cssText = "padding:.1rem .7rem; font-size:.8rem; color:var(--danger);";
-      del.addEventListener("click", function () { deleteSkill(scope, s); });
+      var act = document.createElement("button");
+      act.type = "button";
+      act.className = "btn btn-ghost";
+      act.style.cssText = "padding:.1rem .7rem; font-size:.8rem;";
+      if (scope === "harness") {
+        // The harness set is read-only: no delete — the user's lever is
+        // the per-user HIDE (it stops skill_search offering the skill;
+        // already-loaded ones stay loaded).
+        act.textContent = s.hidden ? "Show" : "Hide";
+        act.addEventListener("click", function () { toggleHarnessHidden(s); });
+      } else {
+        act.textContent = "Delete";
+        act.style.cssText += " color:var(--danger);";
+        act.addEventListener("click", function () { deleteSkill(scope, s); });
+      }
       row.appendChild(view);
-      row.appendChild(del);
+      row.appendChild(act);
       return row;
     }
 
@@ -3301,8 +3335,9 @@
     }
 
     async function loadSkillsPage() {
-      var gbox = $("skillsGlobalPage"), lbox = $("skillsLocalPage");
+      var gbox = $("skillsGlobalPage"), hbox = $("skillsHarnessPage"), lbox = $("skillsLocalPage");
       gbox.innerHTML = "";
+      hbox.innerHTML = "";
       lbox.innerHTML = "";
       try {
         var d = await (await fetch("/api/skills")).json();
@@ -3312,8 +3347,15 @@
         } else {
           skillsData.global.forEach(function (s) { gbox.appendChild(skillsRow("global", s)); });
         }
+        skillsData.harness = d.harness || [];
+        if (skillsData.harness.length === 0) {
+          skillsEmpty(hbox, "This build ships no harness skills.");
+        } else {
+          skillsData.harness.forEach(function (s) { hbox.appendChild(skillsRow("harness", s)); });
+        }
       } catch (err) {
         skillsEmpty(gbox, "\u26a0 Could not load the global skills: " + err.message);
+        skillsEmpty(hbox, "\u26a0 Could not load the harness skills: " + err.message);
       }
       try {
         var d2 = await (await fetch("/api/workspaces/skills")).json();
@@ -3334,7 +3376,9 @@
     var skillModalOpen = false;
     function openSkillModal(scope, s) {
       $("skillModalName").textContent = s.name;
-      $("skillModalScope").textContent = scope === "global" ? "global" : "workspace: " + (s.workspace_title || s.workspace_id);
+      $("skillModalScope").textContent = scope === "global" ? "global"
+        : scope === "harness" ? "harness — ships with this build of bevin"
+        : "workspace: " + (s.workspace_title || s.workspace_id);
       var body = $("skillModalBody");
       body.innerHTML = "";
       if (s.description) {
@@ -3372,6 +3416,23 @@
         loadSkillsPage();
       } catch (err) {
         alert("Delete failed: " + err.message);
+      }
+    }
+
+    // Hide / show a harness skill (per-user — the harness set is read-only:
+    // hiding only stops skill_search from OFFERING it; a copy already
+    // loaded in a conversation stays loaded).
+    async function toggleHarnessHidden(s) {
+      try {
+        var r = await fetch("/api/skills/harness", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: s.name, hidden: !s.hidden })
+        });
+        if (!r.ok) throw new Error((await r.json().catch(function () { return {}; })).error || ("HTTP " + r.status));
+        loadSkillsPage();
+      } catch (err) {
+        alert("Could not update: " + err.message);
       }
     }
 

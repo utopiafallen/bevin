@@ -302,6 +302,7 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/workspaces", a.chatGate(a.diskGate(a.createWorkspace)))
 	mux.HandleFunc("GET /api/skills", a.chatGate(a.listSkills))
 	mux.HandleFunc("DELETE /api/skills", a.chatGate(a.deleteSkill))
+	mux.HandleFunc("POST /api/skills/harness", a.chatGate(a.setHarnessSkillHidden))
 	mux.HandleFunc("PATCH /api/workspaces/{id}", a.chatGate(a.patchWorkspace))
 	mux.HandleFunc("DELETE /api/workspaces/{id}", a.chatGate(a.deleteWorkspace))
 	mux.HandleFunc("GET /api/workspaces/{id}/files", a.chatGate(a.workspaceFiles))

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -46,7 +47,88 @@ func (a *App) listSkills(w http.ResponseWriter, r *http.Request) {
 	for _, s := range sks {
 		out = append(out, skillWire{Name: s.Name, Description: s.Description, Content: s.Content, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"skills": out})
+	// The harness skills this build ships (the design log's HARNESS SKILLS
+	// section): read-only, listed with each user's hidden flag — the hide
+	// state the Skills page toggles (POST /api/skills/harness).
+	harness := make([]harnessWire, 0, len(skills.All()))
+	hidden := a.hiddenHarnessNames(us)
+	for _, s := range skills.All() {
+		harness = append(harness, harnessWire{Name: s.Name, Description: s.Description, Content: s.Content, Hidden: hidden[s.Name]})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skills": out, "harness": harness})
+}
+
+// harnessWire is the user-facing form of a harness skill — the full body
+// (the view modal renders it) plus the per-user hidden flag. No
+// timestamps: the build is the changelog (the design's build-version
+// decision).
+type harnessWire struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Content     string `json:"content"`
+	Hidden      bool   `json:"hidden"`
+}
+
+// hiddenHarnessNames reads the user's hidden harness skill names (the
+// user_state row the Skills page writes) as a set.
+func (a *App) hiddenHarnessNames(us *store.UserStore) map[string]bool {
+	hidden := map[string]bool{}
+	v, ok, err := us.GetUserState(store.UserStateKeyHiddenHarnessSkills)
+	if err != nil || !ok {
+		return hidden
+	}
+	var names []string
+	_ = json.Unmarshal([]byte(v), &names)
+	for _, n := range names {
+		hidden[n] = true
+	}
+	return hidden
+}
+
+// POST /api/skills/harness {name, hidden} — hide (or un-hide) a harness
+// skill for this user: the per-user flag that keeps skill_search from
+// offering it. The skill itself stays in the build (read-only); hiding
+// is an offering choice, not an erasure.
+func (a *App) setHarnessSkillHidden(w http.ResponseWriter, r *http.Request) {
+	_, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	var b struct {
+		Name   string `json:"name"`
+		Hidden bool   `json:"hidden"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	name := strings.TrimSpace(b.Name)
+	if skills.ByName(name) == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no harness skill named " + name + " in this build"})
+		return
+	}
+	hidden := a.hiddenHarnessNames(us)
+	if b.Hidden {
+		hidden[name] = true
+	} else {
+		delete(hidden, name)
+	}
+	names := make([]string, 0, len(hidden))
+	for n := range hidden {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	val := "[]"
+	if len(names) > 0 {
+		enc, _ := json.Marshal(names)
+		val = string(enc)
+	}
+	if err := us.SetUserState(store.UserStateKeyHiddenHarnessSkills, val); err != nil {
+		log.Printf("set harness skill hidden %q: %v", name, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // DELETE /api/skills?name=... — hard-delete a global skill (the user's
@@ -64,6 +146,13 @@ func (a *App) deleteSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := us.DeleteSkill(name); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if skills.ByName(name) != nil {
+				// The design's name-reservation: a harness skill is not a
+				// store row to delete — the read-only floor is hide-able
+				// (POST /api/skills/harness), not deletable.
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "harness skills are read-only — hide them on the Skills page instead"})
+				return
+			}
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no global skill named " + name})
 			return
 		}

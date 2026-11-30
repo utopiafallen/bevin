@@ -28,6 +28,14 @@ const UserStateKeyOnboardingDone = "onboarding_complete"
 // state, not the artifact, is the truth).
 const UserStateKeyOnboardingConv = "onboarding_conversation"
 
+// UserStateKeyHiddenHarnessSkills holds the harness skill names the user
+// hid on the Skills page (the design log's HARNESS SKILLS section): a JSON
+// array of names. Hiding is per-user and an OFFERING choice, not an
+// erasure — skill_search stops offering the skill; a skill already loaded
+// in a conversation's active set stays loaded (the body is in the binary
+// regardless).
+const UserStateKeyHiddenHarnessSkills = "hidden_harness_skills"
+
 // GetUserState returns the value for key (ok = false when unset).
 func (s *UserStore) GetUserState(key string) (value string, ok bool, err error) {
 	err = s.db.QueryRow(`SELECT value FROM user_state WHERE key = ?`, key).Scan(&value)
