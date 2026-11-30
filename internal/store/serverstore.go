@@ -138,6 +138,26 @@ CREATE TABLE IF NOT EXISTS tool_quota (
 );
 `,
 	},
+	{
+		// v4 (2026-11-29): agent mail stage 3 (receive) — the
+		// receive loop's per-mailbox state on the identity row.
+		// imap_last_uid = the highest INBOX UID bevin has processed
+		// (the unprocessed set is UNSEEN UIDs above it; bevin never
+		// sets flags — READONLY sessions — so the server-side UNSEEN
+		// set grows across restarts and the watermark is what prevents
+		// reprocessing). last_inbound_at = the last message that woke
+		// a conversation (admin recency, the inbound twin of
+		// last_mail_at). last_receive_error = the receive loop's
+		// per-user failure note — a SEPARATE column from last_error
+		// (the reconciler clears its own note on every healthy pass
+		// and must not clear the receive loop's).
+		version: 4,
+		up: `
+ALTER TABLE agent_mail_identities ADD COLUMN imap_last_uid INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agent_mail_identities ADD COLUMN last_inbound_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.
@@ -150,6 +170,19 @@ type AgentMailIdentity struct {
 	CreatedAt   string `json:"created_at"`
 	LastMailAt  string `json:"last_mail_at"`
 	LastError   string `json:"last_error"`
+	// The receive path's per-mailbox state (stage 3). ImapLastUID is the
+	// highest UID bevin has processed in the mailbox's INBOX (the
+	// unprocessed set is UNSEEN UIDs above it — bevin never sets flags,
+	// so the server-side UNSEEN set is the union of everything unread,
+	// and the UID watermark is what keeps a restart from reprocessing).
+	// LastInboundAt = the last message that woke a conversation (admin
+	// UI recency); LastReceiveError is the receive loop's per-user
+	// failure note (a SEPARATE column from last_error — the reconciler
+	// clears its own note on every healthy pass and must not clear the
+	// receive loop's).
+	ImapLastUID      int    `json:"-"`
+	LastInboundAt    string `json:"last_inbound_at"`
+	LastReceiveError string `json:"last_receive_error"`
 }
 
 // GetAgentMailIdentity returns the user's agent-mail identity, or (nil, nil)
@@ -157,9 +190,11 @@ type AgentMailIdentity struct {
 func (s *ServerStore) GetAgentMailIdentity(handle string) (*AgentMailIdentity, error) {
 	m := &AgentMailIdentity{}
 	err := s.db.QueryRow(
-		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error
+		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error,
+		        imap_last_uid, last_inbound_at, last_receive_error
 		 FROM agent_mail_identities WHERE handle = ?`,
-		handle).Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError)
+		handle).Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError,
+		&m.ImapLastUID, &m.LastInboundAt, &m.LastReceiveError)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -174,11 +209,14 @@ func (s *ServerStore) GetAgentMailIdentity(handle string) (*AgentMailIdentity, e
 // last_error). created_at survives an update (the first provisioning
 // stamp is immutable); last_mail_at does NOT (the send path writes it
 // after each successful send, and the reconciler's save preserves the
-// stored row's value through the same field).
+// stored row's value through the same field). The receive path's IMAP
+// state (imap_last_uid / last_inbound_at / last_receive_error) is never
+// in the conflict update list — the reconciler's row carries zeros for
+// it and a re-provisioning must not reset the receive watermark.
 func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
 	_, err := s.db.Exec(
-		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error)
-		 VALUES (?,?,?,?,?,?,?,?)
+		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error, imap_last_uid, last_inbound_at, last_receive_error)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(handle) DO UPDATE SET
 			address = excluded.address,
 			display_name = excluded.display_name,
@@ -186,7 +224,8 @@ func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
 			imap_pass = excluded.imap_pass,
 			last_mail_at = excluded.last_mail_at,
 			last_error = ''`,
-		m.Handle, m.Address, m.DisplayName, m.SmtpPass, m.ImapPass, m.CreatedAt, m.LastMailAt, m.LastError)
+		m.Handle, m.Address, m.DisplayName, m.SmtpPass, m.ImapPass, m.CreatedAt, m.LastMailAt, m.LastError,
+		m.ImapLastUID, m.LastInboundAt, m.LastReceiveError)
 	return err
 }
 
@@ -201,7 +240,8 @@ func (s *ServerStore) DeleteAgentMailIdentity(handle string) error {
 // reconciler's cross-check), handles in ascending order.
 func (s *ServerStore) ListAgentMailIdentities() ([]*AgentMailIdentity, error) {
 	rows, err := s.db.Query(
-		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error
+		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error,
+		        imap_last_uid, last_inbound_at, last_receive_error
 		 FROM agent_mail_identities ORDER BY handle`)
 	if err != nil {
 		return nil, err
@@ -210,7 +250,8 @@ func (s *ServerStore) ListAgentMailIdentities() ([]*AgentMailIdentity, error) {
 	var out []*AgentMailIdentity
 	for rows.Next() {
 		m := &AgentMailIdentity{}
-		if err := rows.Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError); err != nil {
+		if err := rows.Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError,
+			&m.ImapLastUID, &m.LastInboundAt, &m.LastReceiveError); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -226,9 +267,26 @@ func (s *ServerStore) SetAgentMailIdentityError(handle, errMsg string) error {
 	return err
 }
 
-// SetAgentMailLastMail stamps the last inbound/outbound mail time (admin UI).
+// SetAgentMailLastMail stamps the last outbound mail time (admin UI).
 func (s *ServerStore) SetAgentMailLastMail(handle, at string) error {
 	_, err := s.db.Exec(`UPDATE agent_mail_identities SET last_mail_at = ? WHERE handle = ?`, at, handle)
+	return err
+}
+
+// SetAgentMailInbound records the receive path's per-mailbox state after a
+// pass: the processed-UID watermark (advances monotonically — a lower value
+// is ignored, so a pass that saw fewer messages can never roll the watermark
+// back), the last-inbound stamp (set only when a message actually woke a
+// conversation — at == "" preserves the stored value), and the receive
+// failure note ("" clears it — a healthy pass heals the note).
+func (s *ServerStore) SetAgentMailInbound(handle string, lastUID int, at, receiveErr string) error {
+	_, err := s.db.Exec(
+		`UPDATE agent_mail_identities SET
+			imap_last_uid = MAX(imap_last_uid, ?),
+			last_inbound_at = CASE WHEN ? != '' THEN ? ELSE last_inbound_at END,
+			last_receive_error = ?
+		 WHERE handle = ?`,
+		lastUID, at, at, receiveErr, handle)
 	return err
 }
 

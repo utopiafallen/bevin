@@ -15,16 +15,19 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// startAgentMailLoop starts the agent-mail control-plane loop (the
-// reconciler — stage 1 of agent mail). The sensor tick is 5 seconds (so an
-// admin save of the [agent_mail] section is picked up within seconds,
-// enabled or disabled, without a restart); the ACTUAL reconcile pass runs
-// at most once per configured poll_interval (the provider is not polled
-// on every sensor tick). Stage 2/3 (send/receive) will extend this loop.
+// startAgentMailLoop starts the agent-mail control-plane loop: the
+// reconciler (stage 1) and the receive pass (stage 3) on independent
+// cadences. The sensor tick is 5 seconds (so an admin save of the
+// [agent_mail] section is picked up within seconds, enabled or disabled,
+// without a restart); the ACTUAL passes run at most once per configured
+// interval (reconcile: poll_interval — the provider is not polled on
+// every sensor tick; receive: imap_poll_interval — mailboxes are not
+// polled on every sensor tick either).
 func (a *App) startAgentMailLoop(ctx context.Context) {
 	go func() {
-		var last time.Time
-		a.maybeReconcileAgentMail(&last) // once on start, don't wait a tick
+		var lastReconcile, lastReceive time.Time
+		a.maybeReconcileAgentMail(&lastReconcile) // once on start, don't wait a tick
+		a.maybeReceiveAgentMail(&lastReceive)
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -32,7 +35,8 @@ func (a *App) startAgentMailLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				a.maybeReconcileAgentMail(&last)
+				a.maybeReconcileAgentMail(&lastReconcile)
+				a.maybeReceiveAgentMail(&lastReceive)
 			}
 		}
 	}()
@@ -166,11 +170,13 @@ func nowUTCStr() string { return time.Now().UTC().Format(time.RFC3339) }
 // provider connection test) ----
 
 type adminAgentMailIdentity struct {
-	Handle      string `json:"handle"`
-	Address     string `json:"address"`
-	LastMailAt  string `json:"last_mail_at"`
-	LastError   string `json:"last_error"`
-	HasPassword bool   `json:"has_password"`
+	Handle           string `json:"handle"`
+	Address          string `json:"address"`
+	LastMailAt       string `json:"last_mail_at"`
+	LastError        string `json:"last_error"`
+	HasPassword      bool   `json:"has_password"`
+	LastInboundAt    string `json:"last_inbound_at"`
+	LastReceiveError string `json:"last_receive_error"`
 }
 
 // adminAgentMailStatus reports the section state + every provisioned
@@ -193,11 +199,13 @@ func (a *App) adminAgentMailStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, id := range ids {
 		out["identities"] = append(out["identities"].([]adminAgentMailIdentity), adminAgentMailIdentity{
-			Handle:      id.Handle,
-			Address:     id.Address,
-			LastMailAt:  id.LastMailAt,
-			LastError:   id.LastError,
-			HasPassword: id.SmtpPass != "" || id.ImapPass != "",
+			Handle:           id.Handle,
+			Address:          id.Address,
+			LastMailAt:       id.LastMailAt,
+			LastError:        id.LastError,
+			HasPassword:      id.SmtpPass != "" || id.ImapPass != "",
+			LastInboundAt:    id.LastInboundAt,
+			LastReceiveError: id.LastReceiveError,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -482,4 +490,176 @@ func (a *App) adminAgentMailReveal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"handle": id.Handle, "address": id.Address, "password": id.SmtpPass})
+}
+
+// ---- the receive path (stage 3: the data plane behind the IMAP poll) ----
+//
+// The receive pass reads each user's INBOX with a hand-rolled IMAP
+// client (internal/agentmail's FetchInbox — stdlib only) and routes the
+// STAMPED mail back into bevin: the bevin-conv stamp (the Message-ID
+// primary, the HTML-comment fallback for relays that rewrite Message-IDs)
+// names the conversation, and the mail wakes it as a user message.
+// Unsolicited mail (no stamp) is never processed — the watermark advances
+// past it and it stays sitting in the mailbox, owned by its recipient.
+
+// maybeReceiveAgentMail runs a receive pass when the section is
+// configured AND the configured IMAP poll interval has elapsed since the
+// last pass (or no pass has run yet). Same sensor-tick discipline as the
+// reconciler: a pass that errored still counts as a pass — the poll
+// interval is the retry cadence for a dead relay, not the 5-second tick.
+// Single goroutine, no lock.
+func (a *App) maybeReceiveAgentMail(last *time.Time) {
+	cfg := a.liveCfg().AgentMail
+	if !cfg.Configured() {
+		return
+	}
+	interval := time.Duration(cfg.ImapPollIntervalSeconds) * time.Second
+	if interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if !last.IsZero() && time.Since(*last) < interval {
+		return
+	}
+	a.receiveAgentMail()
+	*last = time.Now()
+}
+
+// receiveAgentMail is one receive pass over every provisioned mailbox.
+// Mailboxes are polled SEQUENTIALLY in one pass (like the reconciler, one
+// pass = one bounded burst of network activity; the IMAP sessions are
+// read-only and independent, so no gate is needed — the send gate paces
+// the OUTBOUND side, where the shared resource is the domain's sending
+// reputation). A per-mailbox failure is recorded on that mailbox's row
+// and the pass moves on.
+func (a *App) receiveAgentMail() {
+	cfg := a.liveCfg().AgentMail
+	if !cfg.Configured() {
+		return
+	}
+	ids, err := a.srv.ListAgentMailIdentities()
+	if err != nil {
+		log.Printf("agent mail: receive: list identities: %v", err)
+		return
+	}
+	for _, id := range ids {
+		// A half-provisioned row (no address or no IMAP credential) is the
+		// reconciler's to finish — the receive pass cannot use it.
+		if id.Address == "" || id.ImapPass == "" {
+			continue
+		}
+		a.receiveMailbox(cfg, id)
+	}
+}
+
+// receiveMailbox is one mailbox's pass: a single read-only IMAP session
+// (bounded — a hung relay must not hang the loop), routing of the
+// stamped mail, and the watermark advance (SetAgentMailInbound is
+// monotonic on the UID, so a pass can never roll processed state back).
+func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) {
+	// The mailbox belongs to a USER: a deleted account has nothing to
+	// wake, and the admin is not a user (its row, if any, is skipped).
+	u, err := a.srv.GetUser(id.Handle)
+	if err != nil || u == nil || u.Role == "admin" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	identity := agentmail.Identity{
+		Handle:   id.Handle,
+		Address:  id.Address,
+		ImapHost: agentmail.ImapHostFor(cfg),
+		ImapPort: cfg.ImapPort,
+		ImapUser: id.Address,
+		ImapPass: id.ImapPass,
+	}
+	msgs, err := agentmail.FetchInbox(ctx, identity, uint32(id.ImapLastUID))
+	if err != nil {
+		if perr := a.srv.SetAgentMailInbound(id.Handle, id.ImapLastUID, "", err.Error()); perr != nil {
+			log.Printf("agent mail: %s: record receive error: %v", id.Handle, perr)
+		}
+		log.Printf("agent mail: %s: receive: %v", id.Handle, err)
+		return
+	}
+	maxUID := id.ImapLastUID
+	routedAt := ""
+	for _, m := range msgs {
+		// The watermark covers EVERY fetched UID (stamped or not — a
+		// skipped/unparseable message is still processed: the next pass
+		// must not fetch it again).
+		if int(m.UID) > maxUID {
+			maxUID = int(m.UID)
+		}
+		convID, ok := agentmail.ConvIDFromMessage(m.MessageID)
+		if !ok {
+			convID, ok = agentmail.ConvIDFromHTML(m.HTML) // relays that rewrite Message-IDs
+		}
+		if !ok {
+			continue // unsolicited: never processed, stays in the mailbox
+		}
+		if a.agentMailWake != nil {
+			a.agentMailWake(id.Handle, convID, mailWakeText(m))
+		}
+		routedAt = nowUTCStr()
+	}
+	// Record the pass (a healthy pass clears last_receive_error;
+	// routedAt == "" preserves the stored last_inbound_at).
+	if perr := a.srv.SetAgentMailInbound(id.Handle, maxUID, routedAt, ""); perr != nil {
+		log.Printf("agent mail: %s: record receive state: %v", id.Handle, perr)
+	}
+}
+
+// mailWakeText is the user message the received mail becomes in the
+// conversation: a routing header (the [agent mail] marker tells the model
+// this is external mail, not the user's own web input) + the sender
+// headers + the body. The body prefers text/plain; the HTML part is the
+// fallback (it is also where the stamp comment lives, so an
+// HTML-only reply still routes). The body is capped: an 8 MiB email must
+// not eat the conversation's context.
+func mailWakeText(m agentmail.Inbound) string {
+	body := m.PlainText
+	if strings.TrimSpace(body) == "" {
+		body = m.HTML
+	}
+	body = capRunes(body, 20000)
+	var b strings.Builder
+	b.WriteString("[agent mail] An email has arrived in this conversation's mailbox.\n\n")
+	if m.From != "" {
+		b.WriteString("From: " + m.From + "\n")
+	}
+	if m.Subject != "" {
+		b.WriteString("Subject: " + m.Subject + "\n")
+	}
+	if m.Date != "" {
+		b.WriteString("Received: " + m.Date + "\n")
+	}
+	b.WriteString("\n" + body)
+	return b.String()
+}
+
+// capRunes truncates s to at most max runes, marking the truncation.
+func capRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "\n…[truncated]"
+}
+
+// wakeAgentMailTurn is the PRODUCTION wake (wired as a.agentMailWake in
+// NewNormal): the received mail is delivered to its conversation as a
+// user message — a DETACHED turn. The poll pass must never block on a
+// model call ("conversations run detached"), and a concurrent
+// interactive turn on the same conversation serializes inside the
+// scheduler's model pool, so the two cannot interleave mid-turn.
+func (a *App) wakeAgentMailTurn(handle, convID, wakeText string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil); err != nil {
+			log.Printf("agent mail: %s: wake %s: %v", handle, convID, err)
+		}
+	}()
 }

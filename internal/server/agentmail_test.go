@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -917,5 +919,457 @@ func TestAgentMailDomainReconfiguration(t *testing.T) {
 	}
 	if id3.SmtpPass == oldPass {
 		t.Error("the re-adoption must regenerate the credential (bevin's copy of the orphan's password was for the intermediate state)")
+	}
+}
+
+// ---- the receive path (stage 3: IMAP poll → stamp correlation → wake) ----
+//
+// The server-level fake is a MINIMAL plain IMAP (the TLS behavior —
+// implicit 993 + the STARTTLS upgrade — is covered in internal/agentmail
+// against the TLS-capable fake). It refuses STARTTLS (the server-level
+// pass thus also exercises the client's plain-relay tolerance) and
+// honors the watermark SEARCH range.
+
+type fakeReceiveIMAP struct {
+	mu      sync.Mutex
+	host    string
+	port    int
+	users   map[string]string
+	msgs    map[uint32]string // UID -> raw RFC822 (all UNSEEN)
+	logins  int
+	fetches []uint32 // one entry per FETCH, in session order
+	cmds    []string
+}
+
+func startFakeReceiveIMAP(t *testing.T, users map[string]string, msgs map[uint32]string) *fakeReceiveIMAP {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, p, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	fmt.Sscanf(p, "%d", &port)
+	f := &fakeReceiveIMAP{host: h, port: port, users: users, msgs: msgs}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go f.serveConn(c)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return f
+}
+
+func (f *fakeReceiveIMAP) serveConn(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	fmt.Fprint(c, "* OK fake receive IMAP ready\r\n")
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			continue
+		}
+		f.mu.Lock()
+		f.cmds = append(f.cmds, line)
+		f.mu.Unlock()
+		fields := strings.Fields(line)
+		tag, rest := fields[0], strings.Join(fields[1:], " ")
+		switch {
+		case strings.EqualFold(rest, "STARTTLS"):
+			fmt.Fprint(c, tag+" NO not offered\r\n")
+		case strings.HasPrefix(strings.ToUpper(rest), "LOGIN"):
+			user, pass := parseIMAPQuotedArgs(rest)
+			f.mu.Lock()
+			f.logins++
+			good := f.users[user] == pass
+			f.mu.Unlock()
+			if good {
+				fmt.Fprint(c, tag+" OK logged in\r\n")
+			} else {
+				fmt.Fprint(c, tag+" NO [AUTHENTICATIONFAILED] invalid credentials\r\n")
+			}
+		case strings.HasPrefix(strings.ToUpper(rest), "SELECT"):
+			fmt.Fprint(c, tag+" OK [READ-ONLY] selected\r\n")
+		case strings.HasPrefix(strings.ToUpper(rest), "UID SEARCH UNSEEN"):
+			// Honor the watermark range ("UNSEEN lo:*").
+			lo := uint32(0)
+			if len(fields) >= 5 {
+				fmt.Sscanf(strings.TrimSuffix(fields[4], ":*"), "%d", &lo)
+			}
+			var uids []string
+			f.mu.Lock()
+			for uid := range f.msgs {
+				if uid >= lo {
+					uids = append(uids, strconv.FormatUint(uint64(uid), 10))
+				}
+			}
+			f.mu.Unlock()
+			sort.Strings(uids)
+			fmt.Fprintf(c, "* SEARCH %s\r\n", strings.Join(uids, " "))
+			fmt.Fprint(c, tag+" OK\r\n")
+		case strings.HasPrefix(strings.ToUpper(rest), "UID") && strings.Contains(strings.ToUpper(rest), "FETCH"):
+			uid, perr := strconv.ParseUint(fields[2], 10, 32)
+			if perr != nil {
+				fmt.Fprint(c, tag+" BAD uid\r\n")
+				continue
+			}
+			f.mu.Lock()
+			raw := f.msgs[uint32(uid)]
+			f.fetches = append(f.fetches, uint32(uid))
+			f.mu.Unlock()
+			fmt.Fprintf(c, "* 1 FETCH (BODY[] {%d}\r\n%s)\r\n", len(raw), raw)
+			fmt.Fprint(c, tag+" OK\r\n")
+		case strings.EqualFold(rest, "LOGOUT"):
+			fmt.Fprint(c, "* BYE\r\n"+tag+" OK bye\r\n")
+			return
+		default:
+			fmt.Fprint(c, tag+" BAD unknown command\r\n")
+		}
+	}
+}
+
+// parseIMAPQuotedArgs pulls two quoted arguments out of an IMAP command
+// line (the LOGIN form).
+func parseIMAPQuotedArgs(line string) (string, string) {
+	var out []string
+	for i := 0; i < len(line); i++ {
+		if line[i] == '"' {
+			j := i + 1
+			var b strings.Builder
+			for j < len(line) && line[j] != '"' {
+				if line[j] == '\\' && j+1 < len(line) {
+					j++
+				}
+				b.WriteByte(line[j])
+				j++
+			}
+			out = append(out, b.String())
+			i = j
+		}
+	}
+	if len(out) >= 2 {
+		return out[0], out[1]
+	}
+	return "", ""
+}
+
+const recvConvID = "fedcba9876543210fedcba98" // 24 hex
+
+// recvStamped is a full bevin-outbound reply: the Message-ID carries the
+// primary stamp, the HTML part the comment fallback.
+func recvStamped() string {
+	mid := "<bevin-" + recvConvID + "-1732700000000000000-def456@agentmail.test>"
+	return "From: Bob <bob@example.com>\r\n" +
+		"Subject: Re: shipping\r\n" +
+		"Message-ID: " + mid + "\r\n" +
+		"Date: Fri, 27 Nov 2026 10:00:00 +0000\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"bnd\"\r\n" +
+		"\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"Hello from Bob.\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n" +
+		"\r\n" +
+		"<p>Hello from Bob.</p><!-- bevin-conv:" + recvConvID + " -->\r\n" +
+		"--bnd--\r\n"
+}
+
+func recvPlainUnstamped() string {
+	return "From: Stranger <stranger@example.com>\r\n" +
+		"Subject: Hi there\r\n" +
+		"Date: Fri, 27 Nov 2026 09:00:00 +0000\r\n" +
+		"\r\n" +
+		"An unsolicited note.\r\n"
+}
+
+// recvHTMLOnlyStamp is a reply whose Message-ID a relay REWROTE (no
+// bevin- prefix) — the HTML comment is the only surviving stamp, and the
+// message has no text/plain part (the HTML body rides into the wake).
+func recvHTMLOnlyStamp() string {
+	return "From: Carol <carol@example.com>\r\n" +
+		"Subject: reply\r\n" +
+		"Message-ID: <rewritten-1234@relay.example.com>\r\n" +
+		"Date: Fri, 27 Nov 2026 12:00:00 +0000\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n" +
+		"\r\n" +
+		"<p>Carol's reply.</p><!-- bevin-conv:" + recvConvID + " -->\r\n"
+}
+
+// receiveTestConfig points the section's IMAP host/port at the fake
+// (the provider base URL is never dialed by the receive path).
+func receiveTestConfig(t *testing.T, imap *fakeReceiveIMAP) config.AgentMail {
+	t.Helper()
+	return config.AgentMail{
+		Enabled: true, Provider: "mailcow", BaseURL: "http://127.0.0.1:9", APIKey: "recei" + "ve-test",
+		Domain: "agentmail.test", LocalPartTemplate: "{handle}",
+		ImapHost: imap.host, ImapPort: imap.port,
+		PollIntervalSeconds: 120, ImapPollIntervalSeconds: 30, MailboxQuotaMiB: 1024,
+	}
+}
+
+// seedReceiveIdentity pre-provisions dave's agent mailbox in the store (on-
+// demand provisioning is the send path's concern; the receive pass needs
+// the stored credentials + address only).
+func seedReceiveIdentity(t *testing.T, srv *store.ServerStore, imapPass string) {
+	t.Helper()
+	if err := srv.PutAgentMailIdentity(&store.AgentMailIdentity{
+		Handle: "dave", Address: "dave@agentmail.test", DisplayName: "Dave",
+		SmtpPass: "pw", ImapPass: imapPass,
+	}); err != nil {
+		t.Fatalf("seed identity: %v", err)
+	}
+}
+
+// TestAgentMailReceive — the pass end to end: one unstamped + one
+// stamped message in the INBOX. The stamped one wakes its conversation
+// (via the hook seam — testApp builds no agent), the unstamped one is
+// ignored, and the watermark covers BOTH (the next pass must not fetch
+// either again).
+func TestAgentMailReceive(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{1: recvPlainUnstamped(), 2: recvStamped()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	var mu sync.Mutex
+	var wakes []struct{ handle, convID, text string }
+	a.agentMailWake = func(handle, convID, text string) {
+		mu.Lock()
+		wakes = append(wakes, struct{ handle, convID, text string }{handle, convID, text})
+		mu.Unlock()
+	}
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	a.receiveAgentMail()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wakes) != 1 {
+		t.Fatalf("the pass must wake exactly the stamped message (wakes=%d)", len(wakes))
+	}
+	w := wakes[0]
+	if w.handle != "dave" || w.convID != recvConvID {
+		t.Errorf("wake routed to %s/%s, want dave/%s", w.handle, w.convID, recvConvID)
+	}
+	if !strings.Contains(w.text, "[agent mail]") || !strings.Contains(w.text, "From: Bob <bob@example.com>") ||
+		!strings.Contains(w.text, "Subject: Re: shipping") || !strings.Contains(w.text, "Hello from Bob.") {
+		t.Errorf("the wake text must carry the routing header + sender headers + the body:\n%s", w.text)
+	}
+	id, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil {
+		t.Fatal(err)
+	}
+	if id.ImapLastUID != 2 {
+		t.Errorf("the watermark must cover BOTH UIDs (the unstamped one is processed too): got %d, want 2", id.ImapLastUID)
+	}
+	if id.LastInboundAt == "" {
+		t.Error("last_inbound_at must be stamped when a message routed")
+	}
+	if id.LastReceiveError != "" {
+		t.Errorf("a healthy pass must leave last_receive_error empty: %q", id.LastReceiveError)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.logins != 1 {
+		t.Errorf("one IMAP session per pass (logins=%d)", f.logins)
+	}
+	for _, cmd := range f.cmds {
+		if strings.HasPrefix(strings.ToUpper(cmd), "STORE") || strings.HasPrefix(strings.ToUpper(cmd), "EXPUNGE") {
+			t.Errorf("the receive pass must never mutate mailbox state: %q", cmd)
+		}
+	}
+}
+
+// TestAgentMailReceiveSecondPass — the watermark's purpose: a second
+// pass with a new message SEARCHes above the watermark and FETCHes only
+// the new UID (the first pass's mail is never re-fetched).
+func TestAgentMailReceiveSecondPass(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{1: recvStamped()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	var mu sync.Mutex
+	var nWakes int
+	a.agentMailWake = func(string, string, string) {
+		mu.Lock()
+		nWakes++
+		mu.Unlock()
+	}
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	a.receiveAgentMail()
+	id, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil || id.ImapLastUID != 1 {
+		t.Fatalf("first pass: watermark = %v, %v (want 1)", id, err)
+	}
+	// A second message arrives in the mailbox.
+	f.mu.Lock()
+	f.msgs[2] = recvStamped()
+	f.mu.Unlock()
+
+	a.receiveAgentMail()
+
+	id, err = srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil || id.ImapLastUID != 2 {
+		t.Fatalf("second pass: watermark = %v, %v (want 2)", id, err)
+	}
+	f.mu.Lock()
+	fetches := append([]uint32(nil), f.fetches...)
+	f.mu.Unlock()
+	if len(fetches) != 2 || fetches[0] != 1 || fetches[1] != 2 {
+		t.Errorf("the two passes must fetch [1 2] (the second pass only the new UID): %v", fetches)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if nWakes != 2 {
+		t.Errorf("each stamped message wakes once (wakes=%d, want 2)", nWakes)
+	}
+}
+
+// TestAgentMailReceiveErrorRecorded — a failed pass (the relay rejects
+// the credentials) records the error on the row WITHOUT advancing the
+// watermark; the next healthy pass clears the note.
+func TestAgentMailReceiveErrorRecorded(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "right"},
+		map[uint32]string{1: recvStamped()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	a.agentMailWake = func(string, string, string) {}
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "wrong")
+
+	a.receiveAgentMail()
+	id, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil {
+		t.Fatal(err)
+	}
+	if id.LastReceiveError == "" {
+		t.Error("a failed pass must record the error on the row")
+	}
+	if id.ImapLastUID != 0 {
+		t.Errorf("a failed pass must not advance the watermark (got %d)", id.ImapLastUID)
+	}
+	if id.LastInboundAt != "" {
+		t.Errorf("a failed pass must not stamp last_inbound_at (got %q)", id.LastInboundAt)
+	}
+
+	// The credentials get fixed; the next pass heals the note.
+	id.ImapPass = "right"
+	if err := srvStore.PutAgentMailIdentity(id); err != nil {
+		t.Fatal(err)
+	}
+	a.receiveAgentMail()
+	id, err = srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil {
+		t.Fatal(err)
+	}
+	if id.LastReceiveError != "" {
+		t.Errorf("a healthy pass must clear the note: %q", id.LastReceiveError)
+	}
+	if id.ImapLastUID != 1 {
+		t.Errorf("the healed pass must process the queued mail (watermark = %d, want 1)", id.ImapLastUID)
+	}
+}
+
+// TestAgentMailReceiveHTMLFallbackStamp — a relay rewrote the Message-ID:
+// the HTML comment is the only surviving stamp, and it routes. An
+// HTML-only message also rides its HTML body into the wake (no plain part).
+func TestAgentMailReceiveHTMLFallbackStamp(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{1: recvHTMLOnlyStamp()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	var mu sync.Mutex
+	var wakes []struct{ handle, convID, text string }
+	a.agentMailWake = func(handle, convID, text string) {
+		mu.Lock()
+		wakes = append(wakes, struct{ handle, convID, text string }{handle, convID, text})
+		mu.Unlock()
+	}
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	a.receiveAgentMail()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wakes) != 1 || wakes[0].convID != recvConvID {
+		t.Fatalf("the HTML-comment stamp must route (wakes=%v)", wakes)
+	}
+	if !strings.Contains(wakes[0].text, "Carol's reply.") {
+		t.Errorf("the HTML-only body must ride into the wake:\n%s", wakes[0].text)
+	}
+}
+
+// TestAgentMailReceiveNotConfigured — a disabled section: the pass
+// reports nothing and dials nothing.
+func TestAgentMailReceiveNotConfigured(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{1: recvStamped()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	a.cfg.AgentMail.Enabled = false
+	a.agentMailWake = func(string, string, string) { t.Error("a disabled section must not wake anything") }
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	a.receiveAgentMail()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.logins != 0 {
+		t.Errorf("a disabled section must not touch the relay (logins=%d)", f.logins)
+	}
+}
+
+// TestAgentMailReceiveAdminSkipped — the admin is not a user: a
+// (defensive) identity row under the admin handle is never polled and
+// never woken.
+func TestAgentMailReceiveAdminSkipped(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"admin@agentmail.test": "pw"},
+		map[uint32]string{1: recvStamped()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	var mu sync.Mutex
+	var nWakes int
+	a.agentMailWake = func(string, string, string) {
+		mu.Lock()
+		nWakes++
+		mu.Unlock()
+	}
+	if err := srvStore.PutAgentMailIdentity(&store.AgentMailIdentity{
+		Handle: "admin", Address: "admin@agentmail.test", DisplayName: "Admin",
+		SmtpPass: "pw", ImapPass: "pw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.receiveAgentMail()
+
+	f.mu.Lock()
+	logins := f.logins
+	f.mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	if logins != 0 {
+		t.Errorf("the admin's row must not be polled (logins=%d)", logins)
+	}
+	if nWakes != 0 {
+		t.Errorf("the admin must not be woken (wakes=%d)", nWakes)
 	}
 }

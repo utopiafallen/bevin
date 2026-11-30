@@ -95,6 +95,12 @@ type App struct {
 	agentMailCancel context.CancelFunc
 	sendG           *sendGate
 	sendGOnce       sync.Once
+	// agentMailWake routes a received (stamped) agent-mail message into its
+	// conversation (stage 3): called with the mailbox owner's handle, the
+	// conversation the stamp names, and the composed wake text. Production
+	// wires it to a detached turn (wakeAgentMailTurn); the tests wire a
+	// recorder (testApp builds no agent).
+	agentMailWake func(handle, convID, wakeText string)
 	// events is the per-user nudge hub behind GET /api/me/events
 	// (multi-device sync); built in routes().
 	events *eventHub
@@ -215,6 +221,10 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// this (the server owns the live-config read, the identity store, and
 	// the provider — the agent package stays store-free).
 	a.ag.SendAgentMail = a.sendAgentMail
+	// The receive path (stage 3): a stamped inbound mail wakes its
+	// conversation — the production hook is a detached turn (the poll
+	// pass must never block on a model call).
+	a.agentMailWake = a.wakeAgentMailTurn
 	a.startAgentMailLoop(amCtx)
 	// Start the base-image re-provisioner: the normal-mode counterpart of
 	// the setup's base provisioning. It keeps the base container image

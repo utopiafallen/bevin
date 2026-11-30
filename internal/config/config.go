@@ -448,6 +448,12 @@ type AgentMail struct {
 	SmtpPort int    `toml:"smtp_port" json:"smtp_port"`
 	// PollIntervalSeconds is the reconciler/poller cadence (default 120).
 	PollIntervalSeconds int `toml:"poll_interval_seconds" json:"poll_interval_seconds"`
+	// ImapPollIntervalSeconds is the receive loop's cadence: how often
+	// every agent mailbox is checked for new mail (default 30 — a
+	// recipient's reply should wake the conversation promptly, but the
+	// check is a full IMAP session per mailbox, so this stays well above
+	// the reconciler's 5-second sensor tick). Below 5 is clamped to 30.
+	ImapPollIntervalSeconds int `toml:"imap_poll_interval_seconds" json:"imap_poll_interval_seconds"`
 	// MailboxQuotaMiB is the per-mailbox quota at creation (default 1024).
 	MailboxQuotaMiB int `toml:"mailbox_quota_mib" json:"mailbox_quota_mib"`
 	// Send pacing (the send gate — one SMTP session at a time, domain-
@@ -523,6 +529,9 @@ func (m *AgentMail) Normalize() error {
 	}
 	if m.PollIntervalSeconds <= 0 {
 		m.PollIntervalSeconds = 120
+	}
+	if m.ImapPollIntervalSeconds < 5 {
+		m.ImapPollIntervalSeconds = 30
 	}
 	if m.MailboxQuotaMiB <= 0 {
 		m.MailboxQuotaMiB = 1024
