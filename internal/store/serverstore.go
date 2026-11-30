@@ -116,6 +116,28 @@ CREATE TABLE IF NOT EXISTS agent_mail_identities (
 );
 `,
 	},
+	{
+		// v3 (2026-11-29): the S2 tool quota counter (GEO GROUNDING
+		// design) — the persisted (provider, sku, period) call counts
+		// behind the fail-closed paid-tier boundary (the
+		// QuotaCount/QuotaInc methods live in serverstore_quota.go).
+		// METADATA-ONLY: call counts, never provider content. This
+		// branch originally shipped this step as a v2 alongside
+		// origin's agent-mail v2 — the merge renumbers it v3, since
+		// the runner skips every step with version <= the recorded
+		// schema version (two v2s would silently drop the second on a
+		// fresh DB).
+		version: 3,
+		up: `
+CREATE TABLE IF NOT EXISTS tool_quota (
+	provider TEXT NOT NULL,
+	sku      TEXT NOT NULL,
+	period   TEXT NOT NULL,
+	count    INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (provider, sku, period)
+);
+`,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.

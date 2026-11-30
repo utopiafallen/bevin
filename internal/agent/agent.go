@@ -20,6 +20,7 @@ import (
 
 	"github.com/utopiafallen/bevin/internal/browser"
 	"github.com/utopiafallen/bevin/internal/config"
+	"github.com/utopiafallen/bevin/internal/geo"
 	"github.com/utopiafallen/bevin/internal/profile"
 	"github.com/utopiafallen/bevin/internal/prompt"
 	"github.com/utopiafallen/bevin/internal/provider"
@@ -61,6 +62,13 @@ type Agent struct {
 	// "unavailable"). Set once at startup by the server; it resolves on
 	// every use because the backend is (re)built on config save.
 	containerBk func() sandbox.Backend
+
+	// quotaLedger is the persisted tool-quota counter (the server's
+	// server.db — the S2 rows) behind the geo tools' fail-closed
+	// paid-tier boundary: a restart cannot reset what has been billed
+	// this period. Set once at startup by the server (the other hooks'
+	// pattern); nil = the provider counts in-memory (tests).
+	quotaLedger geo.QuotaCounter
 
 	// diskRecheck re-checks a user's disk usage immediately after a
 	// workspace delete (the server's delete endpoint calls the same
@@ -191,6 +199,15 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 	if err := registerWebSearch(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register web_search: %w", err)
 	}
+	// The four geo tools (geocode, reverse_geocode, nearby_places,
+	// route) register unconditionally, the web_search pattern: the wire
+	// offers each only while the live config has geo enabled +
+	// configured + the provider capable (wireTools filters per tool, per
+	// provider capability), and a stray call gets the structured
+	// not-enabled result (the design log's GEO GROUNDING section).
+	if err := registerGeo(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register geo tools: %w", err)
+	}
 	if err := registerReportProgress(a.tools); err != nil {
 		return nil, fmt.Errorf("register report_progress: %w", err)
 	}
@@ -297,6 +314,30 @@ func (a *Agent) webSearchState() config.WebSearch {
 	return a.cfg.Tools.WebSearch
 }
 
+// geoState returns the live geo settings (the npCfg pattern, same as
+// webSearchState): an admin save applies from the next tool call / turn,
+// no restart. The zero value = disabled = none of the four geo tools is
+// offered.
+func (a *Agent) geoState() config.Geo {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.Tools.Geo
+}
+
+// quotaCounter returns the persisted quota ledger (nil = not wired — the
+// provider then counts in-memory).
+func (a *Agent) quotaCounter() geo.QuotaCounter {
+	return a.quotaLedger
+}
+
+// SetQuotaCounter wires the persisted tool-quota ledger (the server's
+// server.db — the S2 rows) into the geo tools: the fail-closed paid-tier
+// boundary must survive a restart (the design log's GEO GROUNDING
+// section). Set once at boot, the other server hooks' pattern.
+func (a *Agent) SetQuotaCounter(c geo.QuotaCounter) {
+	a.quotaLedger = c
+}
+
 // wireTools builds ONE turn's wire tool list from the registry: web_search
 // is FILTERED OUT while the live config has it disabled/unconfigured (a
 // turn never offers a tool it can't use — the model then has no reason to
@@ -314,6 +355,12 @@ func (a *Agent) webSearchState() config.WebSearch {
 func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provider.Tool {
 	wsOn := a.webSearchState().Configured()
 	visionOn := a.HasVisionAux()
+	// geo: the four geo tools are offered PER TOOL, per the live
+	// provider's capabilities (a nominatim server offers geocode +
+	// reverse_geocode only — no POI search, no routing). The provider is
+	// a pure struct (no I/O at construction), so building it here per
+	// turn is the live-config discipline of the other filters.
+	geoCaps := a.geoCapabilities()
 	list := a.tools.Wire()
 	var ownerTaskID *string
 	curationConv := false
@@ -334,6 +381,9 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provi
 			continue
 		}
 		if !visionOn && t.Name == "image_analyze" {
+			continue
+		}
+		if isGeoToolName(t.Name) && (geoCaps == nil || !geoCaps[t.Name]) {
 			continue
 		}
 		if ownerTaskID == nil && t.Name == "advance_task" {
@@ -363,6 +413,32 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provi
 		}
 	}
 	return list
+}
+
+// isGeoToolName gates the wire filter for the geo tools (the names live
+// in internal/geo's constants; the agent mirrors them here the way
+// isPtyTool does).
+func isGeoToolName(name string) bool {
+	switch name {
+	case geo.ToolGeocode, geo.ToolReverse, geo.ToolNearbyPlaces, geo.ToolRoute:
+		return true
+	}
+	return false
+}
+
+// geoCapabilities is the live geo provider's capability set — nil when
+// geo is off (disabled, unconfigured, or an unknown provider name), in
+// which case the wire offers none of the four geo tools.
+func (a *Agent) geoCapabilities() map[string]bool {
+	cfg := a.geoState()
+	if !cfg.Configured() {
+		return nil
+	}
+	p, err := geo.New(cfg.Provider, geo.Config{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL})
+	if err != nil {
+		return nil
+	}
+	return p.Capabilities()
 }
 
 // buildVectorIndex assembles the conversation vector index from the config
@@ -1867,7 +1943,7 @@ func stoppedNotice(np *noProgress) string {
 // and falls back to the char/4 estimate. A compaction failure is not fatal
 // (the reply is already persisted) — it is logged + the next turn retries.
 // Returns the reply text + the conversation id.
-func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, emit func(provider.Chunk) error) (string, string, error) {
+func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, emit func(provider.Chunk) error) (string, string, error) {
 	// The conversation id rides the ctx for the memory tools'
 	// per-conversation state (remember's provenance) — harness plumbing,
 	// see memorytools.go.
@@ -1897,10 +1973,21 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// Persist the user message first, so history is always durable/consistent.
 	// An image-only message (no text) persists a marker: the transcript
 	// carries the fact of the attachment — the image bytes themselves are
-	// never persisted (the image_analyze tool result is the record).
+	// never persisted (the image_analyze tool result is the record). A
+	// shared location persists as a marker line the same way (it IS text —
+	// the coordinates), so it rides the wire to the model exactly as
+	// stored, and the geo tools can use the exact coordinates (the
+	// CHAT LOCATION SHARING section).
 	storedText := userText
 	if strings.TrimSpace(storedText) == "" && len(images) > 0 {
 		storedText = attachedImagesMarker(len(images))
+	}
+	if loc != nil {
+		if strings.TrimSpace(storedText) == "" {
+			storedText = locationMarker(loc)
+		} else {
+			storedText += "\n" + locationMarker(loc)
+		}
 	}
 	userMsg, err := us.AppendMessage(convID, roleUser, storedText, "", "", nil)
 	if err != nil {
@@ -2369,16 +2456,17 @@ func (a *Agent) Pools() []PoolStatus {
 // duration of the turn. images are the user's attached images for the turn
 // (the image_analyze tool's input; nil = a text-only message). See runTurn
 // for the full flow.
-func (a *Agent) Turn(ctx context.Context, handle, convID, userText string, images []TurnImage) (string, string, error) {
-	return a.runScheduled(ctx, handle, convID, userText, images, nil)
+func (a *Agent) Turn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation) (string, string, error) {
+	return a.runScheduled(ctx, handle, convID, userText, images, loc, nil)
 }
 
 // TurnStream runs one chat turn (streaming) through the per-model slot pool,
 // emitting each delta via emit once the turn holds a slot and the model call
 // starts. images are the user's attached images for the turn (nil = a
-// text-only message). See runTurn for the full flow.
-func (a *Agent) TurnStream(ctx context.Context, handle, convID, userText string, images []TurnImage, emit func(provider.Chunk) error) (string, string, error) {
-	return a.runScheduled(ctx, handle, convID, userText, images, emit)
+// text-only message; loc is the shared precise location (see Turn).
+// See runTurn for the full flow.
+func (a *Agent) TurnStream(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, emit func(provider.Chunk) error) (string, string, error) {
+	return a.runScheduled(ctx, handle, convID, userText, images, loc, emit)
 }
 
 // runScheduled resolves the conversation (so the scheduler knows which model
@@ -2386,7 +2474,7 @@ func (a *Agent) TurnStream(ctx context.Context, handle, convID, userText string,
 // conversation that no longer exists fails before anything is queued; a
 // canceled context drops the job out of the queue (the user message is not
 // persisted — the turn never ran).
-func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText string, images []TurnImage, emit func(provider.Chunk) error) (string, string, error) {
+func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, emit func(provider.Chunk) error) (string, string, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return "", "", err
@@ -2400,7 +2488,7 @@ func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText strin
 		retErr error
 	)
 	jerr := a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: conv.ActiveModelID}, func(jobCtx context.Context) error {
-		_, reply, retErr = a.runTurn(jobCtx, handle, convID, userText, images, emit)
+		_, reply, retErr = a.runTurn(jobCtx, handle, convID, userText, images, loc, emit)
 		return retErr
 	})
 	if jerr != nil {

@@ -129,7 +129,7 @@ func TestTurnRecordsKVBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	us, err := a.userStore("u1")
@@ -149,7 +149,7 @@ func TestTurnRecordsKVBackend(t *testing.T) {
 	if _, err := a.UpdateConversation("u1", convID2, &m2, nil, nil, nil); err != nil {
 		t.Fatalf("UpdateConversation: %v", err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", convID2, "hi", nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", convID2, "hi", nil, nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	if b, err := us.GetConversationKVBackend(convID2); err != nil || b != "" {

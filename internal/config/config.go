@@ -71,10 +71,50 @@ type ServerConfig struct {
 
 // Tools is the admin's tool-level settings (server.toml [tools]): per-tool
 // configuration for the agent's tools (v1: web_search — see the design log's
-// "TOOLS ADMIN PANEL + web_search (Exa)" section). The admin's Tools page on
-// the dashboard edits this area; future tool settings live here too.
+// "TOOLS ADMIN PANEL + web_search (Exa)" section; geo — the GEO GROUNDING
+// section). The admin's Tools page on the dashboard edits this area; future
+// tool settings live here too.
 type Tools struct {
 	WebSearch WebSearch `toml:"web_search" json:"web_search"`
+	Geo       Geo       `toml:"geo" json:"geo"`
+}
+
+// Geo is the geo tools' settings (server.toml [tools.geo], the design log's
+// GEO GROUNDING section): ONE maps provider behind the four geo tools
+// (geocode, reverse_geocode, nearby_places, route). The provider seam is
+// internal/geo; v1 providers: "google" (keyed — Google Maps Platform) and
+// "nominatim" (keyless — the public OSM Nominatim endpoint, or a
+// self-hosted one via base_url). Enabled=false (the default) = none of the
+// tools is offered. The API key is a secret (server.toml is written 0600);
+// the admin API never returns it (only has_api_key) and a blank key on save
+// keeps the stored one (the web_search masked pattern).
+type Geo struct {
+	Enabled bool `toml:"enabled" json:"enabled"`
+	// Provider: the maps backend. v1: "google" | "nominatim" — an unknown
+	// or blank provider while enabled is a loud config error (the
+	// web_search pattern: a typo must never silently break a tool at use
+	// time). A DISABLED entry may carry a stale provider/key — it is
+	// inert; enabling re-validates.
+	Provider string `toml:"provider" json:"provider"`
+	APIKey   string `toml:"api_key" json:"api_key"`
+	// BaseURL overrides the provider's endpoint host: a self-hosted
+	// instance (a loopback Nominatim, in the design's deployment
+	// shapes). "" = the provider's public default.
+	BaseURL string `toml:"base_url" json:"base_url"`
+}
+
+// Configured reports whether the chosen provider has what it needs
+// (google: a key; nominatim: nothing — it is keyless). (Validate enforces
+// provider + key whenever Enabled — this is the runtime's defensive read
+// of the same state; wireTools offers the geo tools only while it holds.)
+func (g Geo) Configured() bool {
+	if !g.Enabled || g.Provider == "" {
+		return false
+	}
+	if g.Provider == "google" {
+		return strings.TrimSpace(g.APIKey) != ""
+	}
+	return true
 }
 
 // WebSearch is the web_search tool's settings (server.toml
@@ -612,6 +652,29 @@ func (c *ServerConfig) Validate() error {
 		}
 		if strings.TrimSpace(c.Tools.WebSearch.APIKey) == "" {
 			return errors.New("tools.web_search.api_key: an Exa API key is required when web search is enabled")
+		}
+	}
+	// geo (the design log's GEO GROUNDING section): the four geo tools'
+	// single maps provider. When ENABLED it requires a known provider
+	// ("google" | "nominatim") and, for the keyed one, a non-blank API
+	// key — a typo'd provider or a missing key would otherwise break the
+	// tools the first time the model used them, so the failure is a loud
+	// config error at save/load instead (the web_search pattern). A
+	// DISABLED entry may carry stale provider/key values (inert —
+	// enabling re-validates). base_url is free-form (a self-hosted
+	// endpoint — only meaningful for nominatim in v1, harmless otherwise).
+	c.Tools.Geo.Provider = strings.TrimSpace(c.Tools.Geo.Provider)
+	if c.Tools.Geo.Enabled {
+		switch c.Tools.Geo.Provider {
+		case "google":
+			if strings.TrimSpace(c.Tools.Geo.APIKey) == "" {
+				return errors.New("tools.geo.api_key: a Google Maps Platform API key is required when geo is enabled with the google provider")
+			}
+		case "nominatim":
+		case "":
+			return errors.New("tools.geo.provider: a provider is required when geo is enabled (this build knows: google, nominatim)")
+		default:
+			return fmt.Errorf("tools.geo.provider: unknown provider %q when geo is enabled (this build knows: google, nominatim)", c.Tools.Geo.Provider)
 		}
 	}
 	// Sandbox: per-user containers are not optional (user directive) —

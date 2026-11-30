@@ -69,7 +69,7 @@ func TestInteractiveExecSpawnsBackgroundTask(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 	// The user's turn: the tool spawns the task and the turn ends.
-	_, reply, err := a.Turn(context.Background(), "u1", origin, "please run cat for me, it will ask for things", nil)
+	_, reply, err := a.Turn(context.Background(), "u1", origin, "please run cat for me, it will ask for things", nil, nil)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}

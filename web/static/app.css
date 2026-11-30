@@ -268,11 +268,12 @@ body.page-chat .column { max-width: none; }
   max-height: 180px;
 }
 
-/* Image attachments (vision only — the attach button is shown only when
-   /api/models reports a vision aux model, i.e. the image_analyze tool is
-   available): the actions row carries the attach icon + Send, so the
-   textarea stays the single flex-grow child. The attach button reuses the
-   .btn box so it matches the Send button's height exactly. */
+/* Attachments (image OR location — the attach button opens the item
+   picker above the composer): the actions row carries the attach icon +
+   Send, so the textarea stays the single flex-grow child. The attach
+   button reuses the .btn box so it matches the Send button's height
+   exactly. It is ALWAYS visible (location works without a vision aux
+   model; the picker's image row is what vision availability gates). */
 .chat-actions {
   display: flex; gap: 0.5rem; align-items: flex-end; flex: none;
 }
@@ -280,15 +281,42 @@ body.page-chat .column { max-width: none; }
   width: 2.5rem; padding-left: 0; padding-right: 0;
   color: var(--text-muted); flex: none;
 }
-/* .btn's display:inline-flex would outrank the UA [hidden] rule and keep
-   the button visible while no vision aux model is configured. */
 #attachBtn[hidden] { display: none; }
 #attachBtn:hover { color: var(--text); }
 #attachPreview {
   flex-basis: 100%;
   display: flex; gap: 0.5rem; flex-wrap: wrap;
+  align-items: center;
 }
 #attachPreview[hidden] { display: none; }
+/* The staged location chip (a location is a text value, not bytes: the
+   preview row holds its coordinates + accuracy so the user sees exactly
+   what will ride the next send). */
+.attach-loc {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 0.45rem;
+  padding: 0.4rem 0.6rem;
+  max-width: 100%;
+  font-size: 0.8rem; font-weight: 600;
+  color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+.attach-loc .loc-text {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* The location chip in a user bubble (session-only, like .msg-attach:
+   the persisted record of a shared location is the marker TEXT in the
+   row itself, so a history reload shows the marker line, not a chip). */
+.loc-chip {
+  display: inline-flex; align-items: center;
+  margin-top: 0.5rem;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.8rem; font-weight: 600;
+  color: var(--brand-strong); background: var(--brand-softer);
+  border: 1px solid var(--brand-soft); border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
 .attach-thumb { position: relative; width: 4.4rem; flex: none; }
 .attach-thumb img {
   display: block; width: 4.4rem; height: 4.4rem; object-fit: cover;
