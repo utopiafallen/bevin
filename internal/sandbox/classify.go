@@ -65,3 +65,18 @@ func isAlreadyStopped(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "not running") || strings.Contains(s, "stopped") || strings.Contains(s, "terminated")
 }
+
+// isOperationPending reports whether a Shutdown/Terminate was ACCEPTED and
+// is running in the background (a success — the caller's subsequent
+// wait collects the completion). The observed HCS phrasing (live,
+// 2026-11-30, the admin-environment remove): "The call to start an
+// asynchronous operation succeeded and the operation is performed in the
+// background." The match is on "asynchronous operation succeeded" — the
+// distinctive part; "operation" alone is too generic.
+func isOperationPending(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "asynchronous operation succeeded")
+}

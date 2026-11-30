@@ -17,10 +17,12 @@ import (
 // TestSandboxAPINoBackend: testApp never builds a sandbox backend (it
 // constructs the App directly, skipping buildSandbox — in production the
 // backend is only nil on platforms with no container backend, e.g.
-// darwin), so every sandbox endpoint answers 503 for ANY role (the
-// envGate admits both users and the admin — the admin is the one who
-// diagnoses a broken runtime, and only it sees the runtime detail). An
-// unauthenticated request never reaches the gate.
+// darwin), so a user's sandbox endpoints answer 503 (the runtime detail
+// in the body is host-dependent and shown only to the admin role by
+// envError — the admin itself never reaches a handler: the envGate
+// rejects it with 403, the administrator does not have an environment,
+// the same call the chat gate makes). An unauthenticated request never
+// reaches the gate.
 func TestSandboxAPINoBackend(t *testing.T) {
 	a, srv := testApp(t, config.Email{})
 	if _, err := srv.CreateUser("alice", "Alice", "user"); err != nil {
@@ -44,19 +46,16 @@ func TestSandboxAPINoBackend(t *testing.T) {
 			t.Fatalf("%s %s = %d, want 503: %s", tc.method, tc.target, w.Code, w.Body.String())
 		}
 	}
-	// The admin is admitted by the envGate and gets the runtime detail
-	// (key presence — the value is host-dependent).
+	// The admin is rejected by the envGate (403): the administrator does
+	// not participate as a regular user and has no environment — it
+	// diagnoses via the dashboard's admin container API instead.
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, newRequest(http.MethodGet, "/api/sandbox", map[string]any{}))
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("admin = %d, want 503: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("admin = %d, want 403: %s", w.Code, w.Body.String())
 	}
-	var adminRes map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &adminRes); err != nil {
-		t.Fatal(err)
-	}
-	if _, has := adminRes["runtime"]; !has {
-		t.Fatalf("admin response must carry the runtime detail: %s", w.Body.String())
+	if body := w.Body.String(); !strings.Contains(body, "does not participate") {
+		t.Fatalf("admin body = %s, want the does-not-participate wording", body)
 	}
 	// Unauthenticated: the gate rejects before anything else.
 	w = httptest.NewRecorder()

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"fmt"
 	"syscall"
 	"testing"
 )
@@ -49,5 +50,29 @@ func TestAlreadyStoppedTyped(t *testing.T) {
 	}
 	if alreadyStopped(hcsWrap{syscall.Errno(0x5)}) {
 		t.Fatal("access denied (0x5): alreadyStopped = true, want false (a real failure must surface)")
+	}
+}
+
+// TestOperationPending — 0xC0370103 (shutdown/terminate ACCEPTED, running
+// in the background) is a success, and nothing else is. The bare Errno
+// hits the typed path; the live shape (hcsshim's ContainerError — which
+// does NOT implement Unwrap, so the sentinel is unreachable) is caught by
+// the string fallback.
+func TestOperationPending(t *testing.T) {
+	if operationPending(nil) {
+		t.Fatal("nil: operationPending = true, want false")
+	}
+	if !operationPending(syscall.Errno(0xC0370103)) {
+		t.Fatal("bare operation-pending (0xC0370103): operationPending = false, want true (the operation was ACCEPTED)")
+	}
+	// The live failure (2026-11-30, the admin-environment remove):
+	// hcsshim's ContainerError wrap — no Unwrap to the sentinel, only the
+	// English phrasing survives.
+	opaque := fmt.Errorf("hcsshim::ComputeSystem::Terminate: failure in a Windows system call: The call to start an asynchronous operation succeeded and the operation is performed in the background. (0xc0370103)")
+	if !operationPending(opaque) {
+		t.Fatal("ContainerError-shaped pending: operationPending = false, want true (string fallback)")
+	}
+	if operationPending(syscall.Errno(0x5)) {
+		t.Fatal("access denied (0x5): operationPending = true, want false (a real failure must surface)")
 	}
 }

@@ -1087,7 +1087,7 @@ func (b *windowsBackend) Stop(_ context.Context, handle string) (Info, error) {
 		// No compute system — only disk state to report.
 		return Info{handle, b.diskState(handle)}, nil
 	}
-	if err := c.Shutdown(); err != nil && !alreadyStopped(err) {
+	if err := c.Shutdown(); err != nil && !alreadyStopped(err) && !operationPending(err) {
 		c.Close()
 		return Info{}, fmt.Errorf("shutting down the container failed: %w", err)
 	}
@@ -1111,7 +1111,7 @@ func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, erro
 	// data dir intact; the CIM mount + UnionFS filter are host state too
 	// and are re-found by setupRootFS's idempotent steps).
 	if c, err := hcsshim.OpenContainer(id); err == nil {
-		if err := c.Terminate(); err != nil && !alreadyStopped(err) {
+		if err := c.Terminate(); err != nil && !alreadyStopped(err) && !operationPending(err) {
 			c.Close()
 			return Info{}, fmt.Errorf("terminating the container for restart failed: %w", err)
 		}
@@ -1154,7 +1154,7 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 	b.ptySessionsGone(handle)
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err == nil {
-		if err := c.Terminate(); err != nil && !alreadyStopped(err) {
+		if err := c.Terminate(); err != nil && !alreadyStopped(err) && !operationPending(err) {
 			c.Close()
 			return fmt.Errorf("terminating the container failed: %w", err)
 		}

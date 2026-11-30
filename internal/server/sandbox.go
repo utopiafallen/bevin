@@ -172,6 +172,11 @@ func (a *App) envGate(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
 			return
 		}
+		if u.Role == "admin" {
+			writeJSON(w, http.StatusForbidden,
+				map[string]string{"error": "admin does not participate as a regular user — use the dashboard"})
+			return
+		}
 		next(w, r.WithContext(auth.ContextWithUser(r.Context(), u)))
 	}
 }

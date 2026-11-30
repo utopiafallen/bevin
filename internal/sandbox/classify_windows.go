@@ -45,3 +45,23 @@ func alreadyStopped(err error) bool {
 	}
 	return isAlreadyStopped(err) // string fallback
 }
+
+// operationPending reports whether HCS accepted a shutdown/terminate and is
+// performing it in the background — hcsshim's public API surfaces the
+// operation-pending result as an error (ErrVmcomputeOperationPending), but
+// it is a success: the operation was ACCEPTED. The caller's subsequent
+// WaitTimeout then collects the completion. Treating it as a failure
+// aborts the remove mid-teardown (the on-host mounts stay attached and
+// the per-user dir survives). NOTE: hcsshim wraps this in a ContainerError
+// that does NOT implement Unwrap, so the typed check misses the wrapped
+// form — the string fallback (the observed English phrasing) is what
+// catches it.
+func operationPending(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, hcsshim.ErrVmcomputeOperationPending) {
+		return true // 0xC0370103 — the bare/unwrapped form
+	}
+	return isOperationPending(err) // string fallback (the ContainerError wrap)
+}

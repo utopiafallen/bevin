@@ -58,3 +58,18 @@ func TestIsAlreadyRunningStopped(t *testing.T) {
 		t.Fatal("isAlreadyStopped(timeout) = true, want false")
 	}
 }
+
+// TestIsOperationPending — the string fallback for the accepted-in-the-
+// background result (the distinctive part of HCS's observed phrasing,
+// live 2026-11-30; "operation" alone is too generic).
+func TestIsOperationPending(t *testing.T) {
+	if isOperationPending(nil) {
+		t.Fatal("isOperationPending(nil) = true, want false")
+	}
+	if !isOperationPending(errors.New("hcs::ComputeSystem::Terminate: The call to start an asynchronous operation succeeded and the operation is performed in the background. (0xc0370103)")) {
+		t.Fatal("isOperationPending(observed pending) = false, want true")
+	}
+	if isOperationPending(errors.New("operation timed out")) {
+		t.Fatal("isOperationPending(timeout) = true, want false (\"operation\" alone is not the pending phrasing)")
+	}
+}
