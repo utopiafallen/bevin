@@ -14,7 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/Microsoft/go-winio/pkg/guid"
 	hcsshim "github.com/Microsoft/hcsshim"
@@ -347,15 +349,18 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 		return Info{}, fmt.Errorf("looking up the container failed: %w", err)
 	}
 
-	// Create path: assemble the rootfs + build the HCS config (CIM +
-	// UnionFS scratch + the data dir mapping) and create + start.
-	cc, err := b.buildConfig(ctx, handle)
+	// Create path: assemble the rootfs + build the HCS create document
+	// (CIM + UnionFS scratch + the data dir mapping) and create + start.
+	doc, err := b.buildConfig(ctx, handle)
 	if err != nil {
 		return Info{}, err
 	}
-	c, err := hcsshim.CreateContainer(id, cc)
-	if err != nil {
+	if err := hcsCreateV2(id, doc); err != nil {
 		return Info{}, fmt.Errorf("creating the container failed: %w", err)
+	}
+	c, err := hcsshim.OpenContainer(id)
+	if err != nil {
+		return Info{}, fmt.Errorf("opening the new container failed: %w", err)
 	}
 	if err := c.Start(); err != nil {
 		_ = c.Terminate()
@@ -396,7 +401,7 @@ type cimRootfs struct {
 	scratchVol  string    // the activated scratch's \\?\Volume{GUID} ("" = unknown)
 	cimVol      string    // the mounted top CIM's \\?\Volume{GUID}\
 	cimGUID     guid.GUID // the top CIM's mount GUID
-	layerID     string    // the HCS Layers entry ID (a deterministic GUID)
+	layerID     string    // the HCS Layers entry ID — the CIM volume's own GUID
 }
 
 // rootfsFor derives the container's rootfs handles WITHOUT side effects
@@ -409,16 +414,17 @@ func (b *windowsBackend) rootfsFor(handle string) (*cimRootfs, error) {
 	if err != nil {
 		return nil, err
 	}
-	layerG, err := guid.NewV5(bevinGUIDNamespace, []byte(b.containerID(handle)+":layer"))
-	if err != nil {
-		return nil, err
-	}
 	return &cimRootfs{
 		scratchHome: b.scratchHomeDir(handle),
 		scratchID:   scratchLayerID,
 		cimVol:      cimVolumePath(cimG),
 		cimGUID:     cimG,
-		layerID:     layerG.String(),
+		// The HCS layer ID MUST be the CIM volume's own GUID — HCS
+		// derives it from the volume (hcsshim's cimlayer.LayerID:
+		// "since each mounted volume has a unique GUID, just return
+		// the same GUID as ID"); a foreign GUID = "The parameter is
+		// incorrect."
+		layerID: strings.Trim(cimG.String(), "{}"),
 	}, nil
 }
 
@@ -517,46 +523,270 @@ func (b *windowsBackend) teardownRootFS(rfs *cimRootfs) {
 }
 
 // buildConfig assembles the container's rootfs and builds the HCS
-// CREATE config for a PROCESS-ISOLATED CIM container — the v1 HCS doc
-// shape runhcs sends for exactly this case:
+// CREATE document for a PROCESS-ISOLATED CIM container — the v2 (2.1)
+// schema shape the runhcs shim sends on RS5+ (the only implementation
+// proven to run CIM containers on this build — the v1 schema's Layers
+// field rejects a CIM volume there):
 //
-//   - VolumePath = the scratch volume (the UnionFS view: the top CIM
-//     read-only + the per-container VHDX writable) — the container root;
-//   - Layers     = the mounted top CIM volume;
-//   - NO HvPartition / HvRuntime / UtilityVM — there is no virtual
+//   - Storage.Path   = the scratch volume (the UnionFS view: the top
+//     CIM read-only + the per-container VHDX writable) — the container
+//     root;
+//   - Storage.Layers = the mounted top CIM volume (layer ID = the
+//     volume's own GUID);
+//   - no HvPartition / HvRuntime / UtilityVM — there is no virtual
 //     machine (that is what "process-isolated" means).
-func (b *windowsBackend) buildConfig(ctx context.Context, handle string) (*hcsshim.ContainerConfig, error) {
+func (b *windowsBackend) buildConfig(ctx context.Context, handle string) (string, error) {
 	rfs, err := b.setupRootFS(ctx, handle)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	// Capture the container-storage baseline (the scratch home) for the
 	// disk cap's growth-over-baseline. Best-effort (a failure leaves the
 	// baseline 0 → the cap counts the whole storage, a safe over-estimate).
 	b.captureBaseline(handle)
-	if err := os.MkdirAll(UserDataDir(b.dataDir, handle), 0o755); err != nil {
-		return nil, err
+	dataDir := UserDataDir(b.dataDir, handle)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return "", err
 	}
-	cc := &hcsshim.ContainerConfig{
-		SystemType:              "Container",
-		Name:                    b.containerID(handle),
-		Owner:                   hcsOwner,
-		HostName:                "bevin",
-		IgnoreFlushesDuringBoot: true,
-		// HCS wants the volume path WITHOUT a trailing backslash.
-		VolumePath: strings.TrimSuffix(rfs.scratchVol, `\`),
-		Layers:     []hcsshim.Layer{{ID: rfs.layerID, Path: rfs.cimVol}},
-		MappedDirectories: []hcsshim.MappedDir{
-			{HostPath: UserDataDir(b.dataDir, handle), ContainerPath: dataMount},
+	processor := &hcsv2Processor{}
+	if b.cfg.Cores > 0 {
+		processor.Count = int32(b.cfg.Cores)
+	}
+	var mem *hcsv2Memory
+	if b.cfg.MemoryMB > 0 {
+		mem = &hcsv2Memory{SizeInMB: uint64(b.cfg.MemoryMB)}
+	}
+	doc := &hcsv2ComputeSystem{
+		Owner:                             hcsOwner,
+		SchemaVersion:                     &hcsv2Version{Major: 2, Minor: 1},
+		ShouldTerminateOnLastHandleClosed: true,
+		Container: &hcsv2Container{
+			GuestOs:   &hcsv2GuestOs{HostName: "bevin"},
+			Processor: processor,
+			Memory:    mem,
+			Storage: &hcsv2Storage{
+				// The v2 Storage.Path keeps the trailing backslash
+				// (hcsdoc_wcow assembles it that way).
+				Path: withTrailingSlash(rfs.scratchVol),
+				// The layer ID is the CIM volume's own GUID (HCS
+				// derives it from the volume — see rootfsFor).
+				Layers: []hcsv2Layer{{Id: rfs.layerID, Path: rfs.cimVol}},
+			},
+			MappedDirectories: []hcsv2MappedDirectory{
+				{HostPath: dataDir, ContainerPath: dataMount},
+			},
+			// The runhcs shim always ships this (hcsdoc_wcow.go).
+			RegistryChanges: &hcsv2RegistryChanges{
+				AddValues: []hcsv2RegistryValue{{
+					Key:         &hcsv2RegistryKey{Hive: "System", Name: `ControlSet001\Control`},
+					Name:        "WaitToKillServiceTimeout",
+					Type:        "String",
+					StringValue: "2147483647",
+				}},
+			},
 		},
 	}
-	if b.cfg.Cores > 0 {
-		cc.ProcessorCount = uint32(b.cfg.Cores)
+	docJSON, err := json.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("building the container's HCS document failed: %w", err)
 	}
-	if b.cfg.MemoryMB > 0 {
-		cc.MemoryMaximumInMB = int64(b.cfg.MemoryMB)
+	return string(docJSON), nil
+}
+
+// hcsv2 is the HCS v2 (schema 2.1) document subset — the exact JSON tags
+// of hcsshim's internal hcschema types (compute_system.go, container.go,
+// storage.go, layer.go, guest_os.go, processor.go, memory.go,
+// mapped_directory.go, registry_*.go), which an external module cannot
+// import. hcsCreateV2 sends the document to vmcompute.dll's
+// HcsCreateComputeSystem — the same entry point hcsshim uses for v1; the
+// schema is chosen by the document's SchemaVersion field (the public
+// hcsshim API has no v2 create).
+type hcsv2Version struct {
+	Major int32 `json:"Major,omitempty"`
+	Minor int32 `json:"Minor,omitempty"`
+}
+
+type hcsv2Layer struct {
+	Id   string `json:"Id,omitempty"`
+	Path string `json:"Path,omitempty"`
+}
+
+type hcsv2Storage struct {
+	Path   string       `json:"Path,omitempty"`
+	Layers []hcsv2Layer `json:"Layers,omitempty"`
+}
+
+type hcsv2GuestOs struct {
+	HostName string `json:"HostName,omitempty"`
+}
+
+type hcsv2Processor struct {
+	Count   int32 `json:"Count,omitempty"`
+	Maximum int32 `json:"Maximum,omitempty"`
+	Weight  int32 `json:"Weight,omitempty"`
+}
+
+type hcsv2Memory struct {
+	SizeInMB uint64 `json:"SizeInMB,omitempty"`
+}
+
+type hcsv2MappedDirectory struct {
+	HostPath      string `json:"HostPath,omitempty"`
+	ContainerPath string `json:"ContainerPath,omitempty"`
+	ReadOnly      bool   `json:"ReadOnly,omitempty"`
+}
+
+type hcsv2RegistryKey struct {
+	Hive string `json:"Hive,omitempty"`
+	Name string `json:"Name,omitempty"`
+}
+
+type hcsv2RegistryValue struct {
+	Key         *hcsv2RegistryKey `json:"Key,omitempty"`
+	Name        string            `json:"Name,omitempty"`
+	Type        string            `json:"Type,omitempty"`
+	StringValue string            `json:"StringValue,omitempty"`
+}
+
+type hcsv2RegistryChanges struct {
+	AddValues []hcsv2RegistryValue `json:"AddValues,omitempty"`
+}
+
+type hcsv2Container struct {
+	GuestOs           *hcsv2GuestOs          `json:"GuestOs,omitempty"`
+	Storage           *hcsv2Storage          `json:"Storage,omitempty"`
+	Processor         *hcsv2Processor        `json:"Processor,omitempty"`
+	Memory            *hcsv2Memory           `json:"Memory,omitempty"`
+	MappedDirectories []hcsv2MappedDirectory `json:"MappedDirectories,omitempty"`
+	RegistryChanges   *hcsv2RegistryChanges  `json:"RegistryChanges,omitempty"`
+}
+
+type hcsv2ComputeSystem struct {
+	Owner                             string          `json:"Owner,omitempty"`
+	SchemaVersion                     *hcsv2Version   `json:"SchemaVersion,omitempty"`
+	Container                         *hcsv2Container `json:"Container,omitempty"`
+	ShouldTerminateOnLastHandleClosed bool            `json:"ShouldTerminateOnLastHandleClosed,omitempty"`
+}
+
+// hcsCreateV2 sends a schema-2.1 document to computecore.dll's
+// HcsCreateComputeSystem — the NEW (unified) HCS client API the runhcs
+// shim uses; the schema is chosen by the document's SchemaVersion
+// field. The old vmcompute.dll variant of the same export name takes a
+// different parameter list and only parses v1 documents — a v2 doc sent
+// there "succeeds" but creates an unstartable system.
+//
+// The 5-arg API REQUIRES a real operation handle (hcsshim v0.15.0's
+// runOperation pattern, internal/hcs/v2/operation.go — verified against
+// the live host: NULL is rejected with E_INVALIDARG):
+//
+//	op := HcsCreateOperation(0, 0)
+//	HcsCreateComputeSystem(id, doc, op, nil, &system)
+//	  sync failure  -> HcsGetOperationResult(op) carries the detailed
+//	                    HCS error document
+//	  sync success  -> HcsWaitForOperationResult(op, timeout) blocks
+//	                   until the operation completes (and reports
+//	                   asynchronous failures)
+//	HcsCloseOperation(op)
+//
+// The returned system handle is not needed: the container is opened by
+// ID afterwards (HcsOpenComputeSystem is schema-agnostic).
+func hcsCreateV2(id, doc string) error {
+	hcsDLL := windows.NewLazySystemDLL(`computecore.dll`)
+
+	op, err := hcsNewOperation(hcsDLL)
+	if err != nil {
+		return err
 	}
-	return cc, nil
+	defer hcsCloseOperation(hcsDLL, op)
+
+	id16, err := windows.UTF16PtrFromString(id)
+	if err != nil {
+		return err
+	}
+	doc16, err := windows.UTF16PtrFromString(doc)
+	if err != nil {
+		return err
+	}
+	var h syscall.Handle
+	r0, _, _ := hcsDLL.NewProc("HcsCreateComputeSystem").Call(
+		uintptr(unsafe.Pointer(id16)),
+		uintptr(unsafe.Pointer(doc16)),
+		uintptr(op), // operation handle — required, never NULL
+		0,           // securityDescriptor: NULL
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if r0 != 0 {
+		return fmt.Errorf("HcsCreateComputeSystem (computecore) failed (hr=0x%X): %s", uint32(r0), hcsOperationResult(hcsDLL, op))
+	}
+	if resDoc, werr := hcsWaitOperationResult(hcsDLL, op, 120000); werr != nil {
+		// The system may exist in a broken state — tear it down.
+		killSystemByID(id)
+		return fmt.Errorf("container creation failed while waiting (%v): %s", werr, resDoc)
+	}
+	return nil
+}
+
+func hcsNewOperation(dll *windows.LazyDLL) (syscall.Handle, error) {
+	r0, _, e1 := dll.NewProc("HcsCreateOperation").Call(0, 0)
+	if r0 == 0 {
+		return 0, fmt.Errorf("HcsCreateOperation failed: %v", e1)
+	}
+	return syscall.Handle(r0), nil
+}
+
+func hcsCloseOperation(dll *windows.LazyDLL, op syscall.Handle) {
+	_, _, _ = dll.NewProc("HcsCloseOperation").Call(uintptr(op))
+}
+
+// hcsOperationResult fetches the detailed HCS error document for a
+// failed operation (best-effort; empty string when there is none).
+func hcsOperationResult(dll *windows.LazyDLL, op syscall.Handle) string {
+	var res *uint16
+	_, _, _ = dll.NewProc("HcsGetOperationResult").Call(uintptr(op), uintptr(unsafe.Pointer(&res)))
+	if res == nil {
+		return ""
+	}
+	s := windows.UTF16PtrToString(res)
+	hcsFreeCoTaskMem(res)
+	return s
+}
+
+// hcsWaitOperationResult blocks until the operation completes (up to
+// timeoutMs); returns the operation's result document.
+func hcsWaitOperationResult(dll *windows.LazyDLL, op syscall.Handle, timeoutMs uint32) (string, error) {
+	var res *uint16
+	r0, _, _ := dll.NewProc("HcsWaitForOperationResult").Call(uintptr(op), uintptr(timeoutMs), uintptr(unsafe.Pointer(&res)))
+	var s string
+	if res != nil {
+		s = windows.UTF16PtrToString(res)
+		hcsFreeCoTaskMem(res)
+	}
+	if r0 != 0 {
+		return s, fmt.Errorf("hr=0x%X", uint32(r0))
+	}
+	return s, nil
+}
+
+func hcsFreeCoTaskMem(p *uint16) {
+	_, _, _ = windows.NewLazySystemDLL(`ole32.dll`).NewProc("CoTaskMemFree").Call(uintptr(unsafe.Pointer(p)))
+}
+
+// killSystemByID terminates a (possibly broken) compute system by ID
+// (best-effort cleanup after a failed create).
+func killSystemByID(id string) {
+	c, err := hcsshim.OpenContainer(id)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	_ = c.Terminate()
+}
+
+func withTrailingSlash(p string) string {
+	if p[len(p)-1] == '\\' {
+		return p
+	}
+	return p + `\`
 }
 
 // copyFile copies src to dst (a fresh file — used for the scratch VHD
@@ -893,13 +1123,16 @@ func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, erro
 	// Recreate + start with the backend's current limits. The scratch is
 	// reused (setupRootFS re-activates the same on-host layer, so the
 	// user's installed apps survive the recreate).
-	cc, err := b.buildConfig(ctx, handle)
+	doc, err := b.buildConfig(ctx, handle)
 	if err != nil {
 		return Info{}, err
 	}
-	c, err := hcsshim.CreateContainer(id, cc)
-	if err != nil {
+	if err := hcsCreateV2(id, doc); err != nil {
 		return Info{}, fmt.Errorf("recreating the container failed: %w", err)
+	}
+	c, err := hcsshim.OpenContainer(id)
+	if err != nil {
+		return Info{}, fmt.Errorf("opening the recreated container failed: %w", err)
 	}
 	if err := c.Start(); err != nil {
 		_ = c.Terminate()
