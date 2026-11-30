@@ -22,17 +22,18 @@ import (
 // reconciler tests (the provider-level behavior — create/reset/race — is
 // covered in internal/agentmail against a fuller fake).
 type fakeProviderMailcow struct {
-	mu     sync.Mutex
-	key    string
-	domain string
-	boxes  map[string]string // address -> password
-	names  map[string]string // address -> registered display name
-	adds   int
-	lists  int
+	mu      sync.Mutex
+	key     string
+	domain  string
+	boxes   map[string]string // address -> password
+	domains map[string]string // address -> domain (the mailbox can sit in ANY domain the key manages — a domain reconfiguration means new mailboxes in a new domain while the old ones persist)
+	names   map[string]string // address -> registered display name
+	adds    int
+	lists   int
 }
 
 func newFakeProviderMailcow() *fakeProviderMailcow {
-	return &fakeProviderMailcow{key: "k1", domain: "agentmail.test", boxes: map[string]string{}, names: map[string]string{}}
+	return &fakeProviderMailcow{key: "k1", domain: "agentmail.test", boxes: map[string]string{}, domains: map[string]string{}, names: map[string]string{}}
 }
 
 func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
@@ -49,7 +50,7 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			list := make([]map[string]any, 0, len(f.boxes))
 			for addr, pass := range f.boxes {
 				_ = pass
-				list = append(list, map[string]any{"username": addr, "domain": f.domain, "name": f.names[addr]})
+				list = append(list, map[string]any{"username": addr, "domain": f.domains[addr], "name": f.names[addr]})
 			}
 			f.mu.Unlock()
 			if len(list) == 0 {
@@ -67,7 +68,8 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
-			addr := fmt.Sprintf("%v@%s", body["local_part"], f.domain)
+			dom := fmt.Sprintf("%v", body["domain"])
+			addr := fmt.Sprintf("%v@%s", body["local_part"], dom)
 			if _, exists := f.boxes[addr]; exists {
 				f.mu.Unlock()
 				w.WriteHeader(http.StatusConflict)
@@ -75,6 +77,7 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 				return
 			}
 			f.boxes[addr] = fmt.Sprintf("%v", body["password"])
+			f.domains[addr] = dom
 			f.names[addr] = fmt.Sprintf("%v", body["name"])
 			f.adds++
 			f.mu.Unlock()
@@ -831,5 +834,88 @@ func TestAgentMailSameNameDistinctMailboxes(t *testing.T) {
 	smtp.mu.Unlock()
 	if !strings.Contains(data, `From: "John Smith's bevin" <john2@agentmail.test>`) {
 		t.Errorf("john2's From must be the plain display name (distinguished by address):\n%s", data)
+	}
+}
+
+// TestAgentMailDomainReconfiguration — the admin reconfigures the
+// [agent_mail] domain: the next reconciler pass re-provisions EVERY
+// user into the new domain (the stored hint is keyed to the old
+// address, so no user is no-churn): a new mailbox with fresh
+// generated credentials per user, the identity row upserted with
+// created_at and last_mail_at PRESERVED. The old-domain mailboxes are
+// ORPHANED — left in place, never deleted (Revoke is the user-deletion
+// path). Flipping the domain back re-ADOPTS the orphans via the reset
+// path (the mailbox exists on the provider, bevin's hint doesn't match
+// — the password is regenerated in the SAME mailbox, no new add).
+func TestAgentMailDomainReconfiguration(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, sendTestConfig(t, api.URL, smtp))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	a.reconcileAgentMail()
+	id1, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id1 == nil || id1.Address != "dave@agentmail.test" {
+		t.Fatalf("initial provisioning: %+v, %v", id1, err)
+	}
+	// Simulate a send having gone out (last_mail_at must survive the
+	// migration).
+	id1.LastMailAt = "2026-11-29T00:00:00Z"
+	if err := srvStore.PutAgentMailIdentity(id1); err != nil {
+		t.Fatal(err)
+	}
+
+	// The admin reconfigures the domain (a save updates the live cfg).
+	a.cfg.AgentMail.Domain = "agentmail2.test"
+	a.reconcileAgentMail()
+
+	f.mu.Lock()
+	boxes, adds := len(f.boxes), f.adds
+	oldPass, newPass := f.boxes["dave@agentmail.test"], f.boxes["dave@agentmail2.test"]
+	f.mu.Unlock()
+	id2, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id2 == nil {
+		t.Fatalf("identity after the domain change: %+v, %v", id2, err)
+	}
+	if id2.Address != "dave@agentmail2.test" {
+		t.Errorf("the tracked address must follow the new domain: %q", id2.Address)
+	}
+	if id2.CreatedAt != id1.CreatedAt {
+		t.Errorf("created_at must survive the migration: %q -> %q", id1.CreatedAt, id2.CreatedAt)
+	}
+	if id2.LastMailAt != id1.LastMailAt {
+		t.Errorf("last_mail_at must survive the migration: %q -> %q", id1.LastMailAt, id2.LastMailAt)
+	}
+	if id2.SmtpPass != newPass || id2.SmtpPass == "" {
+		t.Errorf("the stored credential must match the NEW provider-side mailbox")
+	}
+	if newPass == oldPass {
+		t.Error("the migrated mailbox must have FRESH generated credentials (the old ones are for the old domain)")
+	}
+	if boxes != 2 || adds != 2 {
+		t.Errorf("the pass must create the new mailbox and LEAVE the old one orphaned (boxes=%d adds=%d, want 2/2 — no delete)", boxes, adds)
+	}
+
+	// Flipping the domain back re-adopts the orphan (reset, not create).
+	a.cfg.AgentMail.Domain = "agentmail.test"
+	a.reconcileAgentMail()
+	f.mu.Lock()
+	adds2, rePass := f.adds, f.boxes["dave@agentmail.test"]
+	f.mu.Unlock()
+	id3, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id3 == nil {
+		t.Fatalf("identity after the rollback: %+v, %v", id3, err)
+	}
+	if adds2 != adds {
+		t.Errorf("the rollback must re-adopt the existing mailbox via reset (adds=%d -> %d, want no new add)", adds, adds2)
+	}
+	if id3.Address != "dave@agentmail.test" || id3.SmtpPass != rePass {
+		t.Errorf("the rollback must track the re-adopted mailbox + its regenerated credential (address=%q)", id3.Address)
+	}
+	if id3.SmtpPass == oldPass {
+		t.Error("the re-adoption must regenerate the credential (bevin's copy of the orphan's password was for the intermediate state)")
 	}
 }
