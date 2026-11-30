@@ -1315,6 +1315,107 @@ func TestAdminToolsConfigEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	if final.Tools.WebSearch.APIKey != "exa-123" {
-		t.Fatalf("a rejected tools save clobbered the saved key: %+v", final.Tools.WebSearch)
+		t.Fatalf("a rejected save must not clobber the stored key: %q", final.Tools.WebSearch.APIKey)
+	}
+}
+
+// TestAdminGeoConfigEndpoints — the geo area of the tools config page (the
+// GEO GROUNDING section): the read exposes the masked geo settings + the
+// maps-provider registry (never the key itself); a save persists +
+// hot-reloads; a blank key keeps the stored one (the masked-secret
+// pattern); an invalid geo area is rejected without clobbering.
+func TestAdminGeoConfigEndpoints(t *testing.T) {
+	a, _ := configApp(t)
+
+	// Fresh read: geo is present + disabled, the registry is exposed, the
+	// key is never returned.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequest(http.MethodGet, "/admin/api/config", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("config read code = %d", w.Code)
+	}
+	var got struct {
+		Tools map[string]any `json:"tools"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	geoArea, ok := got.Tools["geo"].(map[string]any)
+	if !ok {
+		t.Fatalf("tools read missing geo: %+v", got.Tools)
+	}
+	if _, has := geoArea["api_key"]; has {
+		t.Fatalf("geo read must not return the API key: %+v", geoArea)
+	}
+	if geoArea["enabled"] != false {
+		t.Fatalf("a fresh config's geo should read as disabled: %+v", geoArea)
+	}
+	if _, has := got.Tools["geo_providers"]; !has {
+		t.Fatalf("tools read missing the maps-provider registry: %+v", got.Tools)
+	}
+
+	// Save: enable google + key; persist + hot reload.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequest(http.MethodPost, "/admin/api/config", map[string]any{"tools": map[string]any{
+		"web_search": map[string]any{}, // the UI round-trips both areas; blank key keeps the stored one
+		"geo":        map[string]any{"enabled": true, "provider": "google", "api_key": "gm-123"},
+	}}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("geo save code = %d body=%s", w.Code, w.Body.String())
+	}
+	onDisk, err := config.Load(a.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !onDisk.Tools.Geo.Enabled || onDisk.Tools.Geo.Provider != "google" || onDisk.Tools.Geo.APIKey != "gm-123" {
+		t.Fatalf("the geo save did not persist: %+v", onDisk.Tools.Geo)
+	}
+	a.cfgMu.Lock()
+	live := a.cfg.Tools.Geo
+	a.cfgMu.Unlock()
+	if !live.Enabled || live.APIKey != "gm-123" {
+		t.Fatalf("the hot reload did not apply the geo save: %+v", live)
+	}
+
+	// Save again with a blank key: the stored key survives (masked-secret).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequest(http.MethodPost, "/admin/api/config", map[string]any{"tools": map[string]any{
+		"web_search": map[string]any{},
+		"geo":        map[string]any{"enabled": true, "provider": "nominatim", "api_key": ""},
+	}}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("geo provider swap code = %d body=%s", w.Code, w.Body.String())
+	}
+	after, err := config.Load(a.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Tools.Geo.Provider != "nominatim" {
+		t.Fatalf("the provider swap did not persist: %+v", after.Tools.Geo)
+	}
+	// A keyless provider with a stored key: the stored key is preserved
+	// (re-enabling google later finds it) — the blank-key rule is
+	// provider-agnostic.
+	if after.Tools.Geo.APIKey != "gm-123" {
+		t.Fatalf("a blank key should keep the stored one, got %q", after.Tools.Geo.APIKey)
+	}
+
+	// An invalid geo area (google enabled, no key, nothing stored… it IS
+	// stored — so instead: an unknown provider) is rejected + does not
+	// clobber the saved one.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequest(http.MethodPost, "/admin/api/config", map[string]any{"tools": map[string]any{
+		"web_search": map[string]any{},
+		"geo":        map[string]any{"enabled": true, "provider": "maptiler"},
+	}}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("an invalid geo save code = %d, want 400 (maptiler has no key of its own to keep)", w.Code)
+	}
+	final, err := config.Load(a.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Tools.Geo.Provider != "nominatim" {
+		t.Fatalf("a rejected save must not clobber the stored provider: %q", final.Tools.Geo.Provider)
 	}
 }

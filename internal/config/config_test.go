@@ -658,12 +658,62 @@ func TestValidateTools(t *testing.T) {
 		t.Fatalf("a disabled entry with stale values: %v", err)
 	}
 	// The provider is trimmed before validation.
-	c := base(WebSearch{Enabled: true, Provider: "  exa  ", APIKey: "k"})
+	c := base(WebSearch{Enabled: true, Provider: "  exa  ", APIKey: "***"})
 	if err := c.Validate(); err != nil {
 		t.Fatalf("a whitespace-padded provider: %v", err)
 	}
 	if c.Tools.WebSearch.Provider != "exa" {
 		t.Fatalf("provider = %q, want the trimmed exa", c.Tools.WebSearch.Provider)
+	}
+}
+
+// TestValidateGeo — the [tools.geo] validation matrix (the GEO GROUNDING
+// section): disabled = valid as-is (the default for pre-existing configs);
+// enabled requires a known provider, and the keyed one (google) a
+// non-blank API key; a disabled entry may carry stale values (inert).
+func TestValidateGeo(t *testing.T) {
+	base := func(g Geo) *ServerConfig {
+		return &ServerConfig{
+			Models: []Model{testModel()},
+			Auth:   Auth{SessionSecret: "x"},
+			Tools:  Tools{Geo: g},
+		}
+	}
+	// Disabled (the default): valid as-is.
+	if err := base(Geo{}).Validate(); err != nil {
+		t.Fatalf("disabled (default): %v", err)
+	}
+	// Enabled + google + key: valid.
+	if err := base(Geo{Enabled: true, Provider: "google", APIKey: "***"}).Validate(); err != nil {
+		t.Fatalf("a valid google entry: %v", err)
+	}
+	// Enabled + nominatim (keyless) + a self-hosted base_url: valid.
+	if err := base(Geo{Enabled: true, Provider: "nominatim", BaseURL: "http://127.0.0.1:8988"}).Validate(); err != nil {
+		t.Fatalf("a valid nominatim entry: %v", err)
+	}
+	// Enabled + google without a key: loud.
+	if err := base(Geo{Enabled: true, Provider: "google"}).Validate(); err == nil {
+		t.Fatal("google enabled without an API key must be rejected")
+	}
+	// Enabled with an unknown (typo) provider: loud.
+	if err := base(Geo{Enabled: true, Provider: "maptiler", APIKey: "***"}).Validate(); err == nil {
+		t.Fatal("an unknown provider while enabled must be rejected")
+	}
+	// Enabled with a blank provider: loud.
+	if err := base(Geo{Enabled: true}).Validate(); err == nil {
+		t.Fatal("enabled with a blank provider must be rejected")
+	}
+	// Disabled with stale values: valid (inert).
+	if err := base(Geo{Enabled: false, Provider: "maptiler", APIKey: "***"}).Validate(); err != nil {
+		t.Fatalf("a disabled entry with stale values: %v", err)
+	}
+	// The provider is trimmed before validation.
+	c := base(Geo{Enabled: true, Provider: "  google  ", APIKey: "***"})
+	if err := c.Validate(); err != nil {
+		t.Fatalf("a whitespace-padded provider: %v", err)
+	}
+	if c.Tools.Geo.Provider != "google" {
+		t.Fatalf("provider = %q, want the trimmed google", c.Tools.Geo.Provider)
 	}
 }
 

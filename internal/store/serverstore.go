@@ -80,10 +80,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_handle ON sessions(handle);
 `
 
-// migrate creates the server schema and applies any numbered migrations this
-// build has pending (none yet for this file — see migrate.go).
+// migrate creates the server schema and applies any numbered migrations
+// this build has pending (the S2 tool quota counter — serverMigrations).
 func (s *ServerStore) migrate() error {
-	return migrateSchema(s.db, serverSchema, nil, "server.db")
+	return migrateSchema(s.db, serverSchema, serverMigrations, "server.db")
 }
 
 // User is an S1 account row.

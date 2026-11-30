@@ -170,6 +170,12 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// parallel conversations). The resolver tracks the LIVE backend across
 	// config-save rebuilds.
 	a.ag.SetContainerBackend(func() sandbox.Backend { return a.sandboxBackend() })
+	// Wire the persisted geo quota ledger (server.db — the S2 rows): the
+	// geo tools' fail-closed paid-tier boundary must survive a restart (a
+	// restarted process must not think the month's free calls are
+	// unspent). The adapter qualifies the rows with the counting
+	// provider's name (v1: google — nominatim's rate is in-memory).
+	a.ag.SetQuotaCounter(&geoQuotaCounter{srv: srv})
 	// The agent's workspace_delete re-checks disk usage immediately (same
 	// re-check the server's own delete endpoint runs — a delete frees
 	// space, and the frozen state should reflect it at once).
@@ -579,6 +585,36 @@ func decodeChatImages(raw []chatImage) ([]agent.TurnImage, error) {
 	return out, nil
 }
 
+// chatLocation is the user's shared precise location in a chat message body
+// (the browser's Geolocation reading — the CHAT LOCATION SHARING section):
+// coordinates + the reported accuracy. It is TEXT, not bytes: the server
+// validates it and the agent bakes it into the persisted user message as a
+// marker line, so it reaches the model's wire + the geo tools exactly as
+// stored (the transcript carries the coordinates).
+type chatLocation struct {
+	Lat       float64 `json:"lat"`
+	Lon       float64 `json:"lon"`
+	AccuracyM float64 `json:"accuracy_m"` // 0 = the device reported none
+}
+
+// decodeChatLocation validates a shared location (nil stays nil — most
+// messages have none). Out-of-range coordinates or an implausible accuracy
+// are a 400: a shared location is exact data the geo tools build on, so a
+// malformed one is rejected loudly rather than persisted into the
+// transcript.
+func decodeChatLocation(raw *chatLocation) (*agent.TurnLocation, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if raw.Lat < -90 || raw.Lat > 90 || raw.Lon < -180 || raw.Lon > 180 {
+		return nil, fmt.Errorf("location is out of range (lat -90..90, lon -180..180)")
+	}
+	if raw.AccuracyM < 0 || raw.AccuracyM > 1e5 {
+		return nil, fmt.Errorf("location accuracy is implausible (0..100000 m)")
+	}
+	return &agent.TurnLocation{Lat: raw.Lat, Lon: raw.Lon, AccuracyM: raw.AccuracyM}, nil
+}
+
 // createConversation is the chat's "new conversation" + first message: the
 // conversation row is created HERE (title = the first message's opening
 // words — the user has not seen a conversation before this moment), and the
@@ -879,15 +915,16 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
 	var req struct {
-		Message string      `json:"message"`
-		Images  []chatImage `json:"images"` // image attachments (vision aux only)
+		Message  string        `json:"message"`
+		Images   []chatImage   `json:"images"`   // image attachments (vision aux only)
+		Location *chatLocation `json:"location"` // the user's shared precise location
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if req.Message == "" && len(req.Images) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a message or an image attachment is required"})
+	if req.Message == "" && len(req.Images) == 0 && req.Location == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a message, an image attachment, or a location is required"})
 		return
 	}
 	images, err := decodeChatImages(req.Images)
@@ -899,6 +936,11 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
+	loc, err := decodeChatLocation(req.Location)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	// The turn runs on a context DETACHED from the request, exactly like
 	// the streaming path: a caller that walks away (or a client that
 	// drops) must not cancel in-flight work — it completes and is
@@ -906,7 +948,7 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// across both chat paths; this one simply owes no push — its caller
 	// holds the reply synchronously.)
 	turnCtx := context.WithoutCancel(r.Context())
-	convID, reply, err := a.ag.Turn(turnCtx, u.Handle, id, req.Message, images)
+	convID, reply, err := a.ag.Turn(turnCtx, u.Handle, id, req.Message, images, loc)
 	if err != nil {
 		log.Printf("turn: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -932,15 +974,16 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
 	var req struct {
-		Message string      `json:"message"`
-		Images  []chatImage `json:"images"` // image attachments (vision aux only)
+		Message  string        `json:"message"`
+		Images   []chatImage   `json:"images"`   // image attachments (vision aux only)
+		Location *chatLocation `json:"location"` // the user's shared precise location
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if req.Message == "" && len(req.Images) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a message or an image attachment is required"})
+	if req.Message == "" && len(req.Images) == 0 && req.Location == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a message, an image attachment, or a location is required"})
 		return
 	}
 	images, err := decodeChatImages(req.Images)
@@ -950,6 +993,11 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			code = http.StatusRequestEntityTooLarge
 		}
 		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	loc, err := decodeChatLocation(req.Location)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -994,7 +1042,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			preSeq = n
 		}
 	}
-	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, func(c provider.Chunk) error {
+	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, loc, func(c provider.Chunk) error {
 		if c.Usage != nil {
 			lastUsage = c.Usage
 		}

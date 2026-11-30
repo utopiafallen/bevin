@@ -207,7 +207,7 @@ func TestImageAnalyzeTurnEndToEnd(t *testing.T) {
 	}
 	_, reply, err := a.Turn(context.Background(), "u1", convID, "what does it say?", []TurnImage{
 		{Name: "shot.png", MimeType: "image/png", Data: pngBytes},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -336,7 +336,7 @@ func TestImageOnlyMessageMarker(t *testing.T) {
 	_, _, err = a.Turn(context.Background(), "u1", convID, "", []TurnImage{
 		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
 		{Name: "b.png", MimeType: "image/png", Data: pngBytes},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}

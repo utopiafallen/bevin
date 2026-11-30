@@ -18,6 +18,7 @@ import (
 
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/email"
+	"github.com/utopiafallen/bevin/internal/geo"
 	"github.com/utopiafallen/bevin/internal/profile"
 	"github.com/utopiafallen/bevin/internal/setup"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -210,11 +211,12 @@ func (a *App) adminConfig(w http.ResponseWriter, r *http.Request) {
 			"memory_mb": cfg.Sandbox.MemoryMB,
 			"disk_mb":   cfg.Sandbox.DiskMB,
 		},
-		// Tool settings the admin Tools page edits. The web_search API key
-		// is never returned (only has_api_key — the masked-secret pattern);
-		// providers is the build's search-provider registry (the UI's
-		// select source — like the profile registry, the UI never
-		// hardcodes the list).
+		// Tool settings the admin Tools page edits. The web_search and
+		// geo API keys are never returned (only has_api_key — the
+		// masked-secret pattern); providers is the build's search-provider
+		// registry and geo_providers the build's maps-provider registry
+		// (the UI's select sources — like the profile registry, the UI
+		// never hardcodes the lists).
 		"tools": map[string]any{
 			"web_search": map[string]any{
 				"enabled":     cfg.Tools.WebSearch.Enabled,
@@ -222,6 +224,13 @@ func (a *App) adminConfig(w http.ResponseWriter, r *http.Request) {
 				"has_api_key": cfg.Tools.WebSearch.APIKey != "",
 			},
 			"providers": websearch.Providers(),
+			"geo": map[string]any{
+				"enabled":     cfg.Tools.Geo.Enabled,
+				"provider":    cfg.Tools.Geo.Provider,
+				"has_api_key": cfg.Tools.Geo.APIKey != "",
+				"base_url":    cfg.Tools.Geo.BaseURL,
+			},
+			"geo_providers": geo.Providers(),
 		},
 	})
 }
@@ -294,6 +303,11 @@ func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 	if p.Tools != nil && p.Tools.WebSearch.APIKey == "" {
 		if cur, err := config.Load(a.dataDir); err == nil {
 			p.Tools.WebSearch.APIKey = cur.Tools.WebSearch.APIKey // blank = keep the stored one
+		}
+	}
+	if p.Tools != nil && p.Tools.Geo.APIKey == "" {
+		if cur, err := config.Load(a.dataDir); err == nil {
+			p.Tools.Geo.APIKey = cur.Tools.Geo.APIKey // blank = keep the stored one
 		}
 	}
 	// The VAPID private key is server-generated (the keygen endpoint

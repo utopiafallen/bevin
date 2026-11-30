@@ -228,6 +228,21 @@
             <div id="workspaceCard" class="model-card" hidden>
               <div id="workspaceList" class="model-list"></div>
             </div>
+            <!-- The attachment item picker (the attach button opens it):
+                 choose WHAT to attach — an image, or your precise location.
+                 Staged items ride the NEXT send in the preview row above the
+                 composer (image thumbs + a location chip); a message may
+                 carry several items of either kind at once. -->
+            <div id="attachPicker" class="model-card" hidden>
+              <button type="button" class="model-row" id="attachPickImage">
+                <span aria-hidden="true">🖼️</span>
+                <span class="m-name">Image</span>
+              </button>
+              <button type="button" class="model-row" id="attachPickLocation">
+                <span aria-hidden="true">📍</span>
+                <span class="m-name">My location</span>
+              </button>
+            </div>
             <form id="chat">
               <!-- The composer is a textarea (not an input): Enter sends,
                    Shift+Enter inserts a newline; it word-wraps and grows
@@ -239,7 +254,7 @@
               <div id="attachPreview" hidden></div>
               <textarea id="message" rows="1" placeholder="Say something&hellip;" autocomplete="off"></textarea>
               <div class="chat-actions">
-                <button type="button" class="btn" id="attachBtn" title="Attach an image" aria-label="Attach an image" hidden>
+                <button type="button" class="btn" id="attachBtn" title="Attach an image or share your location" aria-label="Attach an image or share your location" aria-haspopup="true">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
                 </button>
                 <button class="btn btn-primary" id="sendBtn" type="submit">Send</button>
@@ -449,6 +464,8 @@
         closeNav();
         if (panelOpen) { setPanel(false); panelOpen = false; }
         if (modelCardOpen) closeModelCard();
+        var ap = $("attachPicker");
+        if (ap && !ap.hidden) ap.hidden = true;
       }
     });
     // A resize to desktop closes a stale mobile drawer.
@@ -573,7 +590,7 @@
       if (log) log.scrollTop = log.scrollHeight;
     }
 
-    function addUserMsg(text, iso, imgs) {
+    function addUserMsg(text, iso, imgs, loc) {
       var m = document.createElement("div");
       m.className = "msg msg-user";
       m.innerHTML = '<div class="msg-head"><span class="who"></span><span class="when"></span></div><div class="bubble md-bubble"></div>';
@@ -604,6 +621,17 @@
           grid.appendChild(a);
         });
         m.querySelector(".bubble").appendChild(grid);
+      }
+      // A shared precise location renders as a chip under the text
+      // (session-only — the persisted record is the marker text in the
+      // row itself, so a history reload shows the marker line, not a chip).
+      if (loc) {
+        var lc = document.createElement("span");
+        lc.className = "loc-chip";
+        var lct = "📍 " + loc.lat.toFixed(5) + ", " + loc.lon.toFixed(5);
+        if (loc.accuracy > 0) lct += " (±" + Math.round(loc.accuracy) + " m)";
+        lc.textContent = lct;
+        m.querySelector(".bubble").appendChild(lc);
       }
       $("chatLog").appendChild(m);
       if (!noAutoScroll) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
@@ -1391,17 +1419,36 @@
     var visionAvailable = false;
     var pendingImages = []; // [{name, mime, dataURL}]
     var imagesReading = 0;  // files still being decoded (the 4-cap counts them)
+    // The staged shared location (one per message at a time; a second pick
+    // replaces it): the browser's Geolocation reading — coordinates + the
+    // reported accuracy. Like the images it rides the NEXT send and is never
+    // persisted as bytes; the persisted record of a shared location is the
+    // marker TEXT in the user row (the same contract as image markers).
+    var pendingLocation = null; // {lat, lon, accuracy}
+
+    // locationMarkerText renders the EXACT marker the backend bakes into the
+    // persisted user row (internal/agent/turnlocation.go — "[location
+    // shared: %.5f, %.5f" + the accuracy suffix): the optimistic bubble must
+    // match it byte-for-byte, the same contract as attachedMarker.
+    function locationMarkerText(loc) {
+      var s = "[location shared: " + loc.lat.toFixed(5) + ", " + loc.lon.toFixed(5);
+      if (loc.accuracy > 0) s += " (accuracy ±" + Math.round(loc.accuracy) + " m)";
+      return s + "]";
+    }
 
     function setVisionAvailable(v) {
       visionAvailable = !!v;
-      var btn = $("attachBtn");
-      if (btn) btn.hidden = !visionAvailable;
+      // The attach button ALWAYS shows now (it offers image OR location);
+      // vision availability gates the picker's image row, not the button.
+      // Without a vision aux model there are no images to keep staged.
       if (!visionAvailable && pendingImages.length) clearPendingImages();
+      renderAttachPreview();
     }
 
     function clearPendingImages() {
       pendingImages = [];
       imagesReading = 0;
+      pendingLocation = null; // staging is per-send: location goes with it
       var fi = $("attachInput");
       if (fi) fi.value = "";
       renderAttachPreview();
@@ -1410,7 +1457,7 @@
     function renderAttachPreview() {
       var p = $("attachPreview");
       if (!p) return;
-      p.hidden = pendingImages.length === 0;
+      p.hidden = pendingImages.length === 0 && !pendingLocation;
       p.innerHTML = "";
       pendingImages.forEach(function (im, i) {
         var t = document.createElement("div");
@@ -1441,6 +1488,33 @@
         t.appendChild(x);
         p.appendChild(t);
       });
+      // The staged location as a chip next to the image thumbs.
+      if (pendingLocation) {
+        var chip = document.createElement("span");
+        chip.className = "attach-loc";
+        var pin = document.createElement("span");
+        pin.textContent = "📍";
+        pin.setAttribute("aria-hidden", "true");
+        var txt = document.createElement("span");
+        txt.className = "loc-text";
+        var ct = "your location — " + pendingLocation.lat.toFixed(5) + ", " + pendingLocation.lon.toFixed(5);
+        if (pendingLocation.accuracy > 0) ct += " (±" + Math.round(pendingLocation.accuracy) + " m)";
+        txt.textContent = ct;
+        var lx = document.createElement("button");
+        lx.type = "button";
+        lx.className = "attach-x";
+        lx.title = "Remove location";
+        lx.setAttribute("aria-label", "Remove location");
+        lx.textContent = "×";
+        lx.addEventListener("click", function () {
+          pendingLocation = null;
+          renderAttachPreview();
+        });
+        chip.appendChild(pin);
+        chip.appendChild(txt);
+        chip.appendChild(lx);
+        p.appendChild(chip);
+      }
     }
 
     // Stage image files (the attach button, a paste, or a drag-and-drop).
@@ -1494,7 +1568,8 @@
       var input = $("message");
       var text = input.value.trim();
       var images = pendingImages; // the staged attachments (vision only)
-      if (!text && !images.length) return;
+      var loc = pendingLocation;  // the staged shared location
+      if (!text && !images.length && !loc) return;
       // Guard the whole send against a broken page state (a mid-transition
       // DOM where the chat log is gone): bail WITHOUT consuming the text so
       // the user can retry, instead of crashing into a stuck state.
@@ -1505,17 +1580,22 @@
       // now (the send either takes them or restores them), and the
       // request body is built from this copy.
       var sentImages = images.slice();
+      var sentLocation = loc ? { lat: loc.lat, lon: loc.lon, accuracy: loc.accuracy } : null;
       clearPendingImages();
       // The optimistic bubble matches what the server persists: an
       // image-only message carries the marker text (the bytes are never
-      // persisted — the image_analyze tool result is the record).
-      var userText = text || attachedMarker(sentImages.length);
+      // persisted — the image_analyze tool result is the record); a shared
+      // location appends its marker line (the marker text IS the record —
+      // the coordinates are the content).
+      var userText = text || (sentImages.length ? attachedMarker(sentImages.length) : "");
+      if (sentLocation) userText = userText ? userText + "\n" + locationMarkerText(sentLocation) : locationMarkerText(sentLocation);
       try {
-        addUserMsg(userText, new Date().toISOString(), sentImages);
+        addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation);
       } catch (e) {
         input.value = text;
         fitMsgInput();
         pendingImages = sentImages; // the render failed: restore the staging
+        pendingLocation = sentLocation;
         renderAttachPreview();
         return;
       }
@@ -1542,8 +1622,11 @@
         asst.t0 = 0;
         if (!convID) {
           // The title comes from the FIRST line (a multi-line message
-          // would otherwise embed newlines in the conversation list).
+          // would otherwise embed newlines in the conversation list); a
+          // location-only send gets a short label (the full marker is too
+          // long for the conversation list).
           var firstLine = userText.split("\n")[0];
+          if (!text && sentLocation && !sentImages.length) firstLine = "Location shared";
           var title = firstLine.length > 40 ? firstLine.slice(0, 40) + "…" : firstLine;
           var effortSel = $("effortSelect");
           var cr = await fetch("/api/conversations", {
@@ -1591,6 +1674,16 @@
               data: im.dataURL.slice(im.dataURL.indexOf(",") + 1)
             };
           });
+        }
+        if (sentLocation) {
+          // The shared precise location (the browser's Geolocation reading):
+          // coordinates + reported accuracy. The server bakes the marker
+          // into the persisted user text; the geo tools do the interpreting.
+          payload.location = {
+            lat: sentLocation.lat,
+            lon: sentLocation.lon,
+            accuracy_m: sentLocation.accuracy
+          };
         }
         var resp = await fetch("/api/conversations/" + convID + "/messages/stream", {
           method: "POST",
@@ -2958,10 +3051,60 @@
     }
     $("message").addEventListener("input", fitMsgInput);
 
-    // ---- Image attachments: the input surfaces (vision only) ----
-    // The attach button opens the file picker. The <input> lives OUTSIDE
-    // the form: an Enter in an in-form file input would submit the message.
-    $("attachBtn").addEventListener("click", function () { $("attachInput").click(); });
+    // ---- Attachment items: the input surfaces (image | location) ----
+    // The attach button opens the ITEM PICKER (image or location) — the
+    // <input> lives OUTSIDE the form: an Enter in an in-form file input
+    // would submit the message.
+    var attachPicker = $("attachPicker");
+    $("attachBtn").addEventListener("click", function () {
+      $("attachPickImage").style.display = visionAvailable ? "" : "none"; // the image row needs a vision aux model
+      attachPicker.hidden = !attachPicker.hidden;
+    });
+    // A click anywhere outside the button + picker closes it (the same
+    // transparent-listener pattern as the model/workspace cards).
+    document.addEventListener("click", function (e) {
+      if (attachPicker.hidden) return;
+      var t = e.target;
+      if (t && t.closest && (t.closest("#attachPicker") || t.closest("#attachBtn"))) return;
+      attachPicker.hidden = true;
+    });
+    $("attachPickImage").addEventListener("click", function () {
+      attachPicker.hidden = true;
+      $("attachInput").click();
+    });
+    $("attachPickLocation").addEventListener("click", function () {
+      attachPicker.hidden = true;
+      captureLocation();
+    });
+    // captureLocation reads the browser's Geolocation API (high accuracy; a
+    // fresh pick replaces the staged one). The chat only carries the
+    // coordinates + accuracy — the geo tools (reverse_geocode & friends) do
+    // the interpreting, and the marker text is what persists.
+    function captureLocation() {
+      if (!navigator.geolocation) {
+        addErrorMsg("⚠ This browser does not support location access.");
+        return;
+      }
+      var ph = $("message");
+      var oldPh = ph.placeholder;
+      ph.placeholder = "Locating you…"; // transient feedback (the transcript stays clean)
+      navigator.geolocation.getCurrentPosition(function (pos) {
+        pendingLocation = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          accuracy: pos.coords.accuracy || 0
+        };
+        ph.placeholder = oldPh;
+        renderAttachPreview();
+        ph.focus();
+      }, function (err) {
+        ph.placeholder = oldPh;
+        var msg = "⚠ Could not get your location.";
+        if (err && err.code === err.PERMISSION_DENIED) msg += " Allow location access for this site, then try again.";
+        else if (err && err.code === err.TIMEOUT) msg += " The request timed out — try again.";
+        addErrorMsg(msg);
+      }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+    }
     $("attachInput").addEventListener("change", function () {
       addImageFiles(this.files);
       this.value = ""; // the same file can be re-picked after a removal

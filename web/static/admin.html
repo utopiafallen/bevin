@@ -796,6 +796,7 @@ function renderTools() {
   c.innerHTML = "<h2>Web search</h2>";
   if (!TOOLS) { c.append(elP("Loading…")); m.append(c); return; }
   const ws = TOOLS.web_search || {};
+  const geo = TOOLS.geo || {};
   // Enabled — a yes/no pill toggle (the same pattern as the OAuth card),
   // a full-width row so the help text underneath aligns with the field
   // rows instead of a floating checkbox.
@@ -846,7 +847,14 @@ function renderTools() {
   save.onclick = async () => {
     save.disabled = true;
     try {
-      const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tools: { web_search: { enabled, provider: psel.value, api_key: k.value.trim() } } }) });
+      // The whole tools area is round-tripped (both sub-areas): the save
+      // applies Tools wholesale, so the geo card's current values ride
+      // along unchanged (a blank key keeps the stored one — the
+      // masked-secret pattern).
+      const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tools: {
+        web_search: { enabled, provider: psel.value, api_key: k.value.trim() },
+        geo: { enabled: !!geo.enabled, provider: geo.provider || "", api_key: "", base_url: geo.base_url || "" },
+      } }) });
       await loadTools();
       msg(r.reloaded ? "Saved — web search changes apply from the next turn." : "Saved (the agent reload failed — restart bevin to apply).", r.reloaded ? "ok" : "err");
     } catch (e) {
@@ -856,6 +864,101 @@ function renderTools() {
   };
   c.append(save);
   m.append(c);
+
+  // Maps (geo) — the admin-configured maps provider behind the four geo
+  // tools (geocode, reverse_geocode, nearby_places, route). The wire
+  // offers each tool only while the provider can serve it (capability
+  // filter): Nominatim (keyless) geocodes + reverse-geocodes; Google adds
+  // nearby places + routes. Disabled = none of the four is offered.
+  const g = document.createElement("div");
+  g.className = "card";
+  g.innerHTML = "<h2>Maps (geo)</h2>";
+  let geoEnabled = !!geo.enabled;
+  const gyesno = document.createElement("div");
+  gyesno.className = "yesno";
+  const gyes = document.createElement("button");
+  gyes.type = "button";
+  gyes.textContent = "Yes";
+  const gno = document.createElement("button");
+  gno.type = "button";
+  gno.textContent = "No";
+  const paintGeoYesNo = () => {
+    gyes.classList.toggle("sel", geoEnabled);
+    gno.classList.toggle("sel", !geoEnabled);
+  };
+  gyes.onclick = () => { geoEnabled = true; paintGeoYesNo(); };
+  gno.onclick = () => { geoEnabled = false; paintGeoYesNo(); };
+  paintGeoYesNo();
+  gyesno.append(gyes, gno);
+  const gel = document.createElement("label"); gel.textContent = "Enabled"; g.append(gel);
+  g.append(gyesno);
+  g.append(elP("When enabled, bevin grounds geographic questions in real map data: geocode (place → coordinates), reverse_geocode (coordinates → address), nearby_places (what's around a point), and route (distance + time). The model sees only the tools the provider can serve — Nominatim does geocode + reverse; Google does all four."));
+  const gpl = document.createElement("label"); gpl.textContent = "Maps provider"; g.append(gpl);
+  const gsel = document.createElement("select");
+  const gproviders = (TOOLS.geo_providers && TOOLS.geo_providers.length) ? TOOLS.geo_providers : ["google", "nominatim"];
+  const glabels = { google: "Google (Google Maps Platform — keyed)", nominatim: "Nominatim (OpenStreetMap — keyless)" };
+  gproviders.forEach(p => {
+    const o = document.createElement("option");
+    o.value = p;
+    o.textContent = glabels[p] || p;
+    if ((geo.provider || "nominatim") === p) o.selected = true;
+    gsel.append(o);
+  });
+  g.append(gsel);
+  // Provider-dependent fields: the API key is google's (nominatim is
+  // keyless); the base URL is nominatim's self-host escape hatch (a
+  // loopback instance — google's production hosts are fixed).
+  const gkeyRow = document.createElement("div");
+  const gkl = document.createElement("label"); gkl.textContent = "API key"; gkeyRow.append(gkl);
+  const gk = document.createElement("input");
+  gk.type = "password";
+  gk.autocomplete = "new-password";
+  gk.placeholder = geo.has_api_key ? "saved — leave blank to keep" : "your Google Maps Platform API key";
+  gkeyRow.append(gk);
+  const gkeyHelp = elP("The key is stored in server.toml (mode 0600) and never returned by the API — leaving the field blank keeps the stored key. Get a key at https://console.cloud.google.com/google/maps-apis.");
+  const gbRow = document.createElement("div");
+  const gbl = document.createElement("label"); gbl.textContent = "Base URL (self-hosted)"; gbRow.append(gbl);
+  const gb = document.createElement("input");
+  gb.type = "text";
+  gb.placeholder = "e.g. http://127.0.0.1:8988 (blank = the public endpoint)";
+  gb.value = geo.base_url || "";
+  gbRow.append(gb);
+  const gbHelp = elP("Point the tool at a self-hosted Nominatim instead of the public endpoint (the public one is rate-limited to 1 request/second and shared). Blank = https://nominatim.openstreetmap.org.");
+  const paintGeoProvider = () => {
+    const keyed = gsel.value === "google";
+    gkeyRow.style.display = keyed ? "" : "none";
+    gkeyHelp.style.display = keyed ? "" : "none";
+    gbRow.style.display = keyed ? "none" : "";
+    gbHelp.style.display = keyed ? "none" : "";
+  };
+  gsel.onchange = paintGeoProvider;
+  g.append(gkeyRow);
+  g.append(gkeyHelp);
+  g.append(gbRow);
+  g.append(gbHelp);
+  paintGeoProvider();
+  const gsave = document.createElement("button");
+  gsave.className = "btn";
+  gsave.textContent = "Save";
+  gsave.onclick = async () => {
+    gsave.disabled = true;
+    try {
+      // The whole tools area is round-tripped (the web_search card's
+      // current values ride along unchanged; a blank key keeps the
+      // stored one).
+      const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tools: {
+        web_search: { enabled: !!ws.enabled, provider: ws.provider || "exa", api_key: "" },
+        geo: { enabled: geoEnabled, provider: gsel.value, api_key: gk.value.trim(), base_url: gb.value.trim() },
+      } }) });
+      await loadTools();
+      msg(r.reloaded ? "Saved — geo changes apply from the next turn." : "Saved (the agent reload failed — restart bevin to apply).", r.reloaded ? "ok" : "err");
+    } catch (e) {
+      msg("Save failed: " + e.message, "err");
+      gsave.disabled = false;
+    }
+  };
+  g.append(gsave);
+  m.append(g);
 }
 
 function renderServer() {
