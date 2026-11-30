@@ -88,11 +88,11 @@ func (a *App) reconcileAgentMail() {
 		return
 	}
 	// The goal state: one Desired per user (admin excluded), carrying the
-	// stored credential hint (the provider's no-churn contract). The
-	// display name is disambiguated on collision (the provider registers
-	// it as the mailbox name — GAL and provider admin UI stay
-	// distinguishable when two users share a name).
-	dups := duplicateDisplayNames(users)
+	// stored credential hint (the provider's no-churn contract). Uniqueness
+	// lives in the ADDRESS (the handle is the local part) and in bevin's
+	// handle-keyed identity rows — the display name is registered plain
+	// (two same-named users are distinguishable by address, which is what
+	// the recipient's client and bevin's tracking key on).
 	storedRows := map[string]*store.AgentMailIdentity{}
 	desired := make([]agentmail.Desired, 0, len(users))
 	for _, u := range users {
@@ -101,7 +101,7 @@ func (a *App) reconcileAgentMail() {
 		if u.Role == "admin" {
 			continue
 		}
-		d := agentmail.Desired{Ref: agentmail.UserRef{Handle: u.Handle, DisplayName: mailboxNameFor(&u, dups)}}
+		d := agentmail.Desired{Ref: agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}}
 		stored, err := a.srv.GetAgentMailIdentity(u.Handle)
 		if err != nil {
 			log.Printf("agent mail: %s: read identity: %v", u.Handle, err) // continue without the hint
@@ -388,15 +388,7 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 		if err != nil {
 			return "", err
 		}
-		// The display name is disambiguated on collision, same as the
-		// reconciler (the provider registers it as the mailbox name).
-		// A user-list hiccup degrades to the plain name — sending must
-		// not block on a name-collision computation.
-		dups := map[string]bool{}
-		if users, err := a.srv.ListUsers(); err == nil {
-			dups = duplicateDisplayNames(users)
-		}
-		ref := agentmail.UserRef{Handle: u.Handle, DisplayName: mailboxNameFor(u, dups)}
+		ref := agentmail.UserRef{Handle: u.Handle, DisplayName: u.DisplayName}
 		outcomes, err := provider.Reconcile(ctx, []agentmail.Desired{{Ref: ref}})
 		if err != nil {
 			return "", fmt.Errorf("provision the agent mailbox: %w", err)
@@ -428,16 +420,7 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 		SmtpUser: id.Address,
 		SmtpPass: id.SmtpPass,
 	}
-	// The From display name, unique even when two users share a display
-	// name (the handle disambiguates — it is unique by construction).
-	// Computed per send, so a rename or a newcomer with the same name
-	// takes effect on the very next send. A user-list hiccup degrades to
-	// the plain name — sending must not block on the collision math.
-	dups := map[string]bool{}
-	if users, err := a.srv.ListUsers(); err == nil {
-		dups = duplicateDisplayNames(users)
-	}
-	fromName := senderNameFor(u, dups)
+	fromName := displayNameOrHandle(u.DisplayName, u.Handle) + "'s bevin"
 	mid := agentmail.UnstampedMessageID(cfg.Domain)
 	html := agentmail.RenderHTML(bodyMarkdown)
 	if convID != "" {
@@ -466,67 +449,16 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 	return id.Address, nil
 }
 
-// ---- sender-name uniqueness ----
-//
-// The From display name is "<display>'s bevin" — friendly, but display
-// names collide (two users named "John Smith"). The ADDRESS is always
-// unique (the handle is the local part), but most clients show the name
-// and hide the address. So on a display-name collision the name carries
-// the handle: "John Smith (john2)'s bevin". The handle is unique by
-// construction, so the rendered name is unique too. The admin is not a
-// user (no mailbox, cannot send) and does not count toward collisions.
-// Blank display names never collide: they render as the (unique) handle.
-
-// duplicateDisplayNames returns the set of handles whose (trimmed,
-// case-insensitive) display name is shared with at least one other user.
-func duplicateDisplayNames(users []store.User) map[string]bool {
-	counts := map[string]int{}
-	for _, u := range users {
-		if u.Role == "admin" {
-			continue
-		}
-		if d := strings.ToLower(strings.TrimSpace(u.DisplayName)); d != "" {
-			counts[d]++
-		}
+// displayNameOrHandle falls back to the handle for a blank display name
+// (the From name is "<display>'s bevin"). The display name stays PLAIN
+// even when two users share it (user decision 2026-11-29): uniqueness
+// lives in the address (the handle is the local part) and in bevin's
+// handle-keyed identity rows — not in the visible name.
+func displayNameOrHandle(display, handle string) string {
+	if d := strings.TrimSpace(display); d != "" {
+		return d
 	}
-	dups := map[string]bool{}
-	for _, u := range users {
-		if u.Role == "admin" {
-			continue
-		}
-		if d := strings.ToLower(strings.TrimSpace(u.DisplayName)); d != "" && counts[d] > 1 {
-			dups[u.Handle] = true
-		}
-	}
-	return dups
-}
-
-// senderNameFor renders the From display name: "<display>'s bevin", with
-// the handle appended when the display name is shared (so it is unique).
-func senderNameFor(u *store.User, dups map[string]bool) string {
-	name := strings.TrimSpace(u.DisplayName)
-	if name == "" {
-		name = u.Handle
-	}
-	if dups[u.Handle] {
-		name = fmt.Sprintf("%s (%s)", name, u.Handle)
-	}
-	return name + "'s bevin"
-}
-
-// mailboxNameFor is the mailbox display name the provider registers (the
-// GAL + the provider's admin UI) — the disambiguated display name, or
-// blank for a user without one (the provider then falls back to the
-// handle).
-func mailboxNameFor(u *store.User, dups map[string]bool) string {
-	name := strings.TrimSpace(u.DisplayName)
-	if name == "" {
-		return ""
-	}
-	if dups[u.Handle] {
-		return fmt.Sprintf("%s (%s)", name, u.Handle)
-	}
-	return name
+	return handle
 }
 
 // adminAgentMailReveal is the admin-only one-time credential reveal (the

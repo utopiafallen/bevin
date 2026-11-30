@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -98,43 +97,24 @@ func (m *Mailcow) Reconcile(ctx context.Context, desired []Desired) ([]Outcome, 
 
 // ensureOne is the per-user reconcile step (create / reset / no-churn).
 // Its failure lives on the Outcome, never as a pass error.
-func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]mailboxEntry) Outcome {
+func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]bool) Outcome {
 	ref := d.Ref
 	local := localPart(m.cfg.LocalPartTemplate, ref.Handle)
 	address := local + "@" + m.cfg.Domain
-	// The name the mailbox should carry. The SERVER decides the display
-	// name (disambiguating collisions with the handle) — the provider
-	// just registers what it's given; a blank display falls back to the
-	// handle.
-	desiredName := ref.DisplayName
-	if desiredName == "" {
-		desiredName = ref.Handle
+	// The mailbox display name: the user's display name, plain (blank →
+	// the handle). It is NOT disambiguated on collision (user decision
+	// 2026-11-29): uniqueness lives in the address (the handle is the
+	// local part) and in bevin's handle-keyed identity rows.
+	name := ref.DisplayName
+	if name == "" {
+		name = ref.Handle
 	}
 
 	base := m.identityBase(address)
 	base.Handle = ref.Handle
 	if stored := d.Stored; stored != nil && stored.Address == address && stored.SmtpPass != "" && stored.ImapPass != "" {
-		if e, ok := snapshot[address]; ok {
-			// No churn: the stored credentials are still the live ones.
-			out := Outcome{Ref: ref, Identity: mergeStored(base, stored)}
-			// NAME DRIFT: a collision appeared or went away since the
-			// mailbox was created (the display name is recomputed every
-			// pass). Refresh the registered name with one edit — a
-			// cosmetic field: a failure is logged and simply retried on
-			// the next pass (the drift stays visible on every list),
-			// never failing the (still valid) credentials. An empty
-			// listed name (an older API that omits it) can't be judged.
-			if e.name != "" && e.name != desiredName {
-				if err := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
-					"items": []string{address},
-					"attr":  map[string]any{"name": desiredName},
-				}); err != nil {
-					log.Printf("mailcow: refresh %s's name: %v (the credentials are unaffected; retried next pass)", address, err)
-				} else {
-					out.Changed = true
-				}
-			}
-			return out
+		if snapshot[address] {
+			return Outcome{Ref: ref, Identity: mergeStored(base, stored)} // no churn
 		}
 		// The provider copy is gone (deleted out of band): fall through
 		// and create fresh (the stored password is dead anyway).
@@ -144,14 +124,13 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 	if err != nil {
 		return Outcome{Ref: ref, Err: err}
 	}
-	if _, exists := snapshot[address]; exists {
+	if snapshot[address] {
 		// Exists on the provider side but bevin has no usable credentials:
 		// regenerate (the API cannot read a password back). The reset is
-		// the only way to re-capture the credential — and the same write
-		// refreshes the name (one edit, not two).
+		// the only way to re-capture the credential.
 		if err := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
 			"items": []string{address},
-			"attr":  map[string]any{"password": pass, "password2": pass, "name": desiredName},
+			"attr":  map[string]any{"password": pass, "password2": pass},
 		}); err != nil {
 			return Outcome{Ref: ref, Err: fmt.Errorf("regenerate %s's credentials: %w", address, err)}
 		}
@@ -159,7 +138,7 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 		err = m.callWrite(ctx, http.MethodPost, "/api/v1/add/mailbox", map[string]any{
 			"local_part": local,
 			"domain":     m.cfg.Domain,
-			"name":       desiredName,
+			"name":       name,
 			"password":   pass,
 			"password2":  pass,
 			"quota":      m.cfg.MailboxQuotaMiB,
@@ -168,11 +147,11 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 		})
 		if err != nil {
 			// object_exists can land between the list and the create (a
-			// concurrent pass): recover as a reset (name included).
+			// concurrent pass): recover as a reset.
 			if errors.Is(err, errMailcowExists) {
 				if err2 := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
 					"items": []string{address},
-					"attr":  map[string]any{"password": pass, "password2": pass, "name": desiredName},
+					"attr":  map[string]any{"password": pass, "password2": pass},
 				}); err2 != nil {
 					return Outcome{Ref: ref, Err: fmt.Errorf("create %s: %w (recovery reset: %v)", address, err, err2)}
 				}
@@ -238,23 +217,15 @@ func mergeStored(base Identity, s *Stored) Identity {
 // concurrent-create recovery in EnsureIdentity).
 var errMailcowExists = errors.New("object exists")
 
-// mailboxEntry is one listed mailbox: its registered display name (the
-// provider's GAL name — the Reconcile's name-drift source). The name is
-// best-effort: an API that omits it yields an empty string (the drift
-// check then skips, rather than guess).
-type mailboxEntry struct {
-	name string
-}
-
-// ListMailboxes lists the caller's mailboxes once and returns the
-// address set — mailcow's Reconcile diff source (an implementation
-// detail, not on the Provider interface).
-func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]mailboxEntry, error) {
+// ListMailboxes lists the caller's mailboxes once and returns the address
+// set — mailcow's Reconcile diff source (an implementation detail, not on
+// the Provider interface).
+func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]bool, error) {
 	var payload any
 	if err := m.call(ctx, http.MethodGet, "/api/v1/get/mailbox/all", nil, &payload); err != nil {
 		return nil, err
 	}
-	set := map[string]mailboxEntry{}
+	set := map[string]bool{}
 	list, ok := payload.([]any)
 	if !ok {
 		return set, nil // "{}" — the caller manages no mailboxes
@@ -265,11 +236,7 @@ func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]mailboxEntry, e
 			continue
 		}
 		if addr, ok := mb["username"].(string); ok {
-			e := mailboxEntry{}
-			if n, ok := mb["name"].(string); ok {
-				e.name = n
-			}
-			set[addr] = e
+			set[addr] = true
 		}
 	}
 	return set, nil

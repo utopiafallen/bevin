@@ -758,47 +758,16 @@ func TestSendGateFailuresConsumeNothing(t *testing.T) {
 	}
 }
 
-// ---- sender-name uniqueness ----
+// ---- same-name users: the address and the tracking carry the identity ----
+//
+// User decision 2026-11-29: the sender's display name does NOT get
+// disambiguated (two same-named agents both sign "John Smith's bevin") —
+// the concern was the uniqueness of the MAILBOX ADDRESS and of the
+// server's user→email tracking. Both are structural: the handle is the
+// local part, so the address is unique by construction, and the identity
+// rows are keyed by handle. This test pins that contract.
 
-func TestDuplicateNameHelpers(t *testing.T) {
-	users := []store.User{
-		{Handle: "admin", DisplayName: "John Smith", Role: "admin"}, // the admin is not a user
-		{Handle: "john1", DisplayName: "John Smith", Role: "user"},
-		{Handle: "john2", DisplayName: "john smith", Role: "user"}, // case-insensitive collision
-		{Handle: "jane", DisplayName: "Jane Doe", Role: "user"},    // unique
-		{Handle: "blank", DisplayName: "  ", Role: "user"},         // blank never collides
-	}
-	dups := duplicateDisplayNames(users)
-	if !dups["john1"] || !dups["john2"] {
-		t.Errorf("the two John Smiths (any case) must both be flagged, got %v", dups)
-	}
-	if dups["jane"] || dups["blank"] || dups["admin"] {
-		t.Errorf("jane/blank/admin must not be flagged, got %v", dups)
-	}
-	if got := senderNameFor(&users[1], dups); got != "John Smith (john1)'s bevin" {
-		t.Errorf("senderNameFor(john1) = %q", got)
-	}
-	if got := senderNameFor(&users[3], dups); got != "Jane Doe's bevin" {
-		t.Errorf("senderNameFor(jane) = %q", got)
-	}
-	if got := senderNameFor(&users[4], dups); got != "blank's bevin" {
-		t.Errorf("senderNameFor(blank display) = %q (the handle stands in)", got)
-	}
-	if got := mailboxNameFor(&users[0], dups); got != "John Smith" {
-		t.Errorf("mailboxNameFor(admin) = %q, want \"John Smith\" (the admin is excluded from collisions by the CALLERS — the helper just renders what it's given)", got)
-	}
-	if got := mailboxNameFor(&users[4], dups); got != "" {
-		t.Errorf("mailboxNameFor(blank display) = %q, want \"\" (the provider falls back to the handle)", got)
-	}
-}
-
-// TestAgentMailDuplicateNames — two users sharing a display name: the
-// From name (what the recipient sees) and the provider-registered
-// mailbox name both carry the handle. The collision set is computed per
-// send and per pass, so a newcomer with the same name is disambiguated
-// on the very next send, and the provider-side name is refreshed when
-// it drifts.
-func TestAgentMailDuplicateNames(t *testing.T) {
+func TestAgentMailSameNameDistinctMailboxes(t *testing.T) {
 	f := newFakeProviderMailcow()
 	api := f.serve(t)
 	defer api.Close()
@@ -807,64 +776,60 @@ func TestAgentMailDuplicateNames(t *testing.T) {
 	if _, err := srvStore.CreateUser("john1", "John Smith", "user"); err != nil {
 		t.Fatal(err)
 	}
-	a.reconcileAgentMail()
-	f.mu.Lock()
-	name1 := f.names["john1@agentmail.test"]
-	f.mu.Unlock()
-	if name1 != "John Smith" {
-		t.Errorf("the undisputed mailbox name = %q, want \"John Smith\"", name1)
-	}
-	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r1@example.com", "s", "b"); err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	smtp.mu.Lock()
-	data := smtp.data
-	smtp.mu.Unlock()
-	if !strings.Contains(data, `From: "John Smith's bevin" <john1@agentmail.test>`) {
-		t.Errorf("the unique-name From header is wrong in:\n%s", data)
-	}
-	// A second user with the SAME name arrives (plus one with a unique
-	// name).
 	if _, err := srvStore.CreateUser("john2", "John Smith", "user"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := srvStore.CreateUser("jane", "Jane Doe", "user"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r2@example.com", "s", "b"); err != nil {
-		t.Fatalf("second send: %v", err)
-	}
-	smtp.mu.Lock()
-	data = smtp.data
-	smtp.mu.Unlock()
-	if !strings.Contains(data, `From: "John Smith (john1)'s bevin" <john1@agentmail.test>`) {
-		t.Errorf("the colliding-name From header is wrong in:\n%s", data)
-	}
-	if _, err := a.sendAgentMail(context.Background(), "jane", "convB", "r3@example.com", "s", "b"); err != nil {
-		t.Fatalf("jane's send: %v", err)
-	}
-	smtp.mu.Lock()
-	data = smtp.data
-	smtp.mu.Unlock()
-	if !strings.Contains(data, `From: "Jane Doe's bevin" <jane@agentmail.test>`) {
-		t.Errorf("jane's From must stay undecorated:\n%s", data)
-	}
-	// The next pass creates the new mailboxes with disambiguated names
-	// and refreshes john1's registered name (the drift).
 	a.reconcileAgentMail()
 	f.mu.Lock()
-	names := map[string]string{}
-	for k, v := range f.names {
-		names[k] = v
+	boxes := map[string]bool{}
+	for addr := range f.boxes {
+		boxes[addr] = true
 	}
+	regName1, regName2 := f.names["john1@agentmail.test"], f.names["john2@agentmail.test"]
 	f.mu.Unlock()
-	if names["john1@agentmail.test"] != "John Smith (john1)" {
-		t.Errorf("john1's mailbox name = %q, want \"John Smith (john1)\" (refreshed on drift)", names["john1@agentmail.test"])
+	// Distinct ADDRESSES for the same-named users (the handle is the
+	// local part) — and the registered mailbox names stay plain.
+	if !boxes["john1@agentmail.test"] || !boxes["john2@agentmail.test"] || !boxes["jane@agentmail.test"] {
+		t.Errorf("each user must get their own distinct address: %v", boxes)
 	}
-	if names["john2@agentmail.test"] != "John Smith (john2)" {
-		t.Errorf("john2's mailbox name = %q, want \"John Smith (john2)\"", names["john2@agentmail.test"])
+	if regName1 != "John Smith" || regName2 != "John Smith" {
+		t.Errorf("the registered mailbox names must stay plain (no disambiguation): %q / %q", regName1, regName2)
 	}
-	if names["jane@agentmail.test"] != "Jane Doe" {
-		t.Errorf("jane's mailbox name = %q, want \"Jane Doe\"", names["jane@agentmail.test"])
+	// The server tracks each user's email by handle: distinct rows,
+	// distinct addresses.
+	id1, err := srvStore.GetAgentMailIdentity("john1")
+	if err != nil || id1 == nil {
+		t.Fatalf("john1's tracked identity: %+v, %v", id1, err)
+	}
+	id2, err := srvStore.GetAgentMailIdentity("john2")
+	if err != nil || id2 == nil {
+		t.Fatalf("john2's tracked identity: %+v, %v", id2, err)
+	}
+	if id1.Address != "john1@agentmail.test" || id2.Address != "john2@agentmail.test" || id1.Address == id2.Address {
+		t.Errorf("the tracked rows must map each handle to its own address: %q vs %q", id1.Address, id2.Address)
+	}
+	// The sender's display name stays plain (no disambiguation) — the
+	// two John Smiths are told apart by the address, which is what the
+	// recipient's client and bevin's tracking key on.
+	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r1@example.com", "s", "b"); err != nil {
+		t.Fatalf("john1 send: %v", err)
+	}
+	smtp.mu.Lock()
+	data := smtp.data
+	smtp.mu.Unlock()
+	if !strings.Contains(data, `From: "John Smith's bevin" <john1@agentmail.test>`) {
+		t.Errorf("john1's From must be the plain display name:\n%s", data)
+	}
+	if _, err := a.sendAgentMail(context.Background(), "john2", "convB", "r2@example.com", "s", "b"); err != nil {
+		t.Fatalf("john2 send: %v", err)
+	}
+	smtp.mu.Lock()
+	data = smtp.data
+	smtp.mu.Unlock()
+	if !strings.Contains(data, `From: "John Smith's bevin" <john2@agentmail.test>`) {
+		t.Errorf("john2's From must be the plain display name (distinguished by address):\n%s", data)
 	}
 }
