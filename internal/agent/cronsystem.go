@@ -48,6 +48,12 @@ const (
 	// the natural bound; the floor keeps a 1 s test job from getting a
 	// 1 s hook budget).
 	cronHookTimeoutMin = 10 * time.Second
+	// cronOneShotHookTimeout: the fixed wall-clock budget of an `at`
+	// (one-shot) job's hook. The auto-scale rule has no period to scale
+	// from — a one-shot has no next instance to delay — so a fixed
+	// generous bound instead: one-shot hooks often do a one-time
+	// external fetch (bevin.http_get is itself capped at 30s).
+	cronOneShotHookTimeout = 60 * time.Second
 	// cronRunHistory: the audit rows kept per job (a 1-minute job
 	// appends ~1.4k rows a day — pruned opportunistically after appends).
 	cronRunHistory = 200
@@ -138,9 +144,43 @@ func (cs *cronSystem) tick() {
 // action. Every path consumes the tick (next_due_at = now + period) and
 // leaves an audit row — a job never queues behind itself, and a
 // persistent hook error retries at the job's own cadence.
+//
+// A `at` job (one-shot) is the exception: it has no period — the tick
+// that evaluates it DISABLES the job (fire, skip, or error alike: a
+// one-shot's opportunity IS the single evaluation; there is no "next
+// tick" to retry on), so its clock lands at the tick, not a period
+// ahead. The row stays (disabled) — the audit's job_id references and
+// the record of what fired survive; re-enabling it re-runs it once.
 func (cs *cronSystem) evaluate(handle string, us *store.UserStore, j *store.CronJob, now int64) {
-	period, perr := store.CronPeriod(j.ScheduleKind, j.ScheduleValue)
-	nextDue := now + int64(period.Seconds())
+	oneShot := j.ScheduleKind == "at"
+	if oneShot {
+		// The one-shot is consumed by its single evaluation, whatever the
+		// outcome (the defer covers every return path below, the schedule
+		// error included).
+		defer func() { _ = us.SetCronJobEnabled(j.ID, false) }()
+	}
+	var (
+		timeout  time.Duration
+		nextDue  int64
+		schedErr error
+	)
+	if oneShot {
+		if _, err := store.CronAt(j.ScheduleValue); err != nil {
+			schedErr = err
+		}
+		timeout = cronOneShotHookTimeout
+		nextDue = now // the job disables after the tick — the clock lands at the tick
+	} else {
+		period, err := store.CronPeriod(j.ScheduleKind, j.ScheduleValue)
+		if err != nil {
+			schedErr = err
+		}
+		nextDue = now + int64(period.Seconds())
+		timeout = time.Duration(period)
+		if timeout < cronHookTimeoutMin {
+			timeout = cronHookTimeoutMin
+		}
+	}
 	// record appends the audit row, moves the clock, and prunes the
 	// history (best-effort — the tick outcome always lands).
 	record := func(status string, fired bool, reason, taskID, contextJSON string, finishedAt int64) {
@@ -153,8 +193,14 @@ func (cs *cronSystem) evaluate(handle string, us *store.UserStore, j *store.Cron
 		_ = us.AdvanceCronJob(j.ID, now, status, reason, nextDue)
 		_ = us.PruneCronRuns(j.ID, cronRunHistory)
 	}
-	if perr != nil {
-		record("error", false, "schedule: "+perr.Error(), "", "", now)
+	if schedErr != nil {
+		record("error", false, "schedule: "+schedErr.Error(), "", "", now)
+		if !oneShot {
+			// A broken INTERVAL schedule must not hot-loop (nextDue would
+			// be now + 0 — due again on the next 1 s tick): disable it
+			// until it is fixed. (The one-shot's defer already covers it.)
+			_ = us.SetCronJobEnabled(j.ID, false)
+		}
 		return
 	}
 	// Skip-while-running (the locked instance semantics): if the previous
@@ -181,10 +227,6 @@ func (cs *cronSystem) evaluate(handle string, us *store.UserStore, j *store.Cron
 	if strings.TrimSpace(j.HookSource) == "" {
 		res = &hookResult{Fire: true}
 	} else {
-		timeout := time.Duration(period)
-		if timeout < cronHookTimeoutMin {
-			timeout = cronHookTimeoutMin
-		}
 		r, err := evalHook(j.HookSource, cs.a.newHookEnv(handle), cronState(j, now, cs.lastFiredContext(us, j.ID)), timeout)
 		if err != nil {
 			record("error", false, err.Error(), "", "", now)
@@ -204,16 +246,31 @@ func (cs *cronSystem) evaluate(handle string, us *store.UserStore, j *store.Cron
 		return
 	}
 	if taskID != "" {
-		// The instance is now live until the task settles (observed at
-		// the next due tick — see the guard above). The audit row stays
-		// OPEN (finished_at NULL) until that observation.
-		cs.setInFlight(j.ID, taskID)
-		started := now
-		_ = us.AppendCronRun(store.CronRun{
-			JobID: j.ID, TickAt: now, Fired: true, Status: "fired",
-			Reason: res.Reason, TaskID: taskID, Context: ctxJSON,
-			StartedAt: &started,
-		})
+		if oneShot {
+			// A one-shot's audit row CLOSES at fire: the job disables
+			// after this tick, so no later tick exists to observe the
+			// task's settle — and skip-while-running is moot for a
+			// disabled job, so no in-flight mark either (the task's own
+			// lifecycle belongs to the task system; the row's task_id
+			// links it).
+			fin := now
+			_ = us.AppendCronRun(store.CronRun{
+				JobID: j.ID, TickAt: now, Fired: true, Status: "fired",
+				Reason: res.Reason, TaskID: taskID, Context: ctxJSON,
+				StartedAt: &fin, FinishedAt: &fin,
+			})
+		} else {
+			// The instance is now live until the task settles (observed
+			// at the next due tick — see the guard above). The audit row
+			// stays OPEN (finished_at NULL) until that observation.
+			cs.setInFlight(j.ID, taskID)
+			started := now
+			_ = us.AppendCronRun(store.CronRun{
+				JobID: j.ID, TickAt: now, Fired: true, Status: "fired",
+				Reason: res.Reason, TaskID: taskID, Context: ctxJSON,
+				StartedAt: &started,
+			})
+		}
 	} else {
 		record("fired", true, res.Reason, "", ctxJSON, now)
 	}

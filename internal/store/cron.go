@@ -111,6 +111,25 @@ func CronPeriod(kind, value string) (time.Duration, error) {
 	return d, nil
 }
 
+// CronAt parses an `at` schedule's value into its unix-seconds target
+// time (the one-shot's fire time): an RFC3339 timestamp or a bare
+// unix-seconds integer. The creator stores the same instant in
+// next_due_at (a past instant = due now, the fire-once catch-up); the
+// job is evaluated exactly once and the engine disables it after the
+// tick (the row stays — the audit's job_id references survive).
+func CronAt(value string) (int64, error) {
+	if sec, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if sec <= 0 {
+			return 0, fmt.Errorf("cron `at` schedule %q: the target must be a positive unix time", value)
+		}
+		return sec, nil
+	}
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return t.Unix(), nil
+	}
+	return 0, fmt.Errorf("cron `at` schedule %q: want an RFC3339 timestamp or a unix-seconds integer", value)
+}
+
 // UpsertCronJob inserts the job, or — for a row that exists — replaces
 // ONLY the code-defined definition fields (name, owner, schedule, hook,
 // action) of a SYSTEM-owned job: this is the boot built-in sync (a

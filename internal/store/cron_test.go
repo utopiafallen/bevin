@@ -40,6 +40,29 @@ func TestCronPeriod(t *testing.T) {
 	}
 }
 
+// TestCronAt pins the one-shot schedule parsing: RFC3339 (with and
+// without an offset — the same instant), a bare unix-seconds integer
+// (verbatim), and the rejections (unparsable, empty, non-positive).
+func TestCronAt(t *testing.T) {
+	want := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC).Unix()
+	if got, err := CronAt("2026-11-29T12:00:00Z"); err != nil || got != want {
+		t.Fatalf("CronAt(RFC3339 Z) = %d (err %v), want %d", got, err, want)
+	}
+	// The same instant, offset form.
+	if got, err := CronAt("2026-11-29T17:30:00+05:30"); err != nil || got != want {
+		t.Fatalf("CronAt(RFC3339 offset) = %d (err %v), want the same instant %d", got, err, want)
+	}
+	// A unix-seconds integer passes through verbatim.
+	if got, err := CronAt("1795951448"); err != nil || got != 1795951448 {
+		t.Fatalf("CronAt(unix) = %d (err %v), want 1795951448", got, err)
+	}
+	for _, bad := range []string{"", "tomorrow", "12:00", "2026-13-01T00:00:00Z", "0", "-5"} {
+		if _, err := CronAt(bad); err == nil {
+			t.Fatalf("CronAt(%q) succeeded, want an error", bad)
+		}
+	}
+}
+
 // TestCronJobRoundTrip pins the job row lifecycle: upsert-insert, the
 // system-owner sync (a drifted SYSTEM row is overwritten but its clock
 // state survives), the user-owner protection (an existing USER row's

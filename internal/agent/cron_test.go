@@ -14,6 +14,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -431,5 +432,251 @@ func TestCronSyncBuiltinsPreservesClock(t *testing.T) {
 	}
 	if uj.HookSource != "user-defined hook" {
 		t.Fatalf("the user job's hook = %q after the sync — user rows must never be touched", uj.HookSource)
+	}
+}
+
+// ---- `at` one-shots ------------------------------------------------------
+
+// TestCronAtJobFiresOnceAndDisables: an `at` job is evaluated exactly ONCE
+// (the tick that finds it due — a past target is the fire-once catch-up)
+// and then DISABLED: the row stays (the audit's job_id references
+// survive), and no later tick re-runs it.
+func TestCronAtJobFiresOnceAndDisables(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	_ = conv
+	past := time.Now().Unix() - 600 // missed the target: fire-once catch-up
+	insertTestJob(t, a, "u1", store.CronJob{
+		ID: "at-job", Name: "one shot", ActionKind: "log",
+		ScheduleKind: "at", ScheduleValue: strconv.FormatInt(past, 10),
+		NextDueAt:    past,
+		ActionConfig: `{"path":"engine/at-job.log"}`,
+	})
+	a.crons.tick()
+	p := filepath.Join(dir, "users", "u1", "engine", "at-job.log")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("the `at` job did not fire: %v", err)
+	}
+	if n := strings.Count(string(b), "\n"); n != 1 {
+		t.Fatalf("the one-shot fired %d times, want 1\n%s", n, b)
+	}
+	us, _ := a.userStore("u1")
+	j, err := us.GetCronJob("at-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Enabled {
+		t.Fatal("the `at` job is still enabled after its single evaluation — the one-shot must be consumed (disabled)")
+	}
+	if j.LastStatus != "fired" {
+		t.Fatalf("last_status = %q, want fired", j.LastStatus)
+	}
+	// No later tick re-runs it (disabled = never due).
+	a.crons.tick()
+	b, _ = os.ReadFile(p)
+	if n := strings.Count(string(b), "\n"); n != 1 {
+		t.Fatalf("a later tick re-ran the disabled one-shot (%d lines, want 1)", n)
+	}
+}
+
+// TestCronAtJobFutureTarget: an `at` job whose target is in the future is
+// not due (the tick leaves it alone); once the target passes it fires
+// exactly once and disables.
+func TestCronAtJobFutureTarget(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	_ = conv
+	future := time.Now().Unix() + 3600
+	insertTestJob(t, a, "u1", store.CronJob{
+		ID: "at-future", Name: "future shot", ActionKind: "log",
+		ScheduleKind: "at", ScheduleValue: strconv.FormatInt(future, 10),
+		NextDueAt:    future,
+		ActionConfig: `{"path":"engine/at-future.log"}`,
+	})
+	a.crons.tick()
+	p := filepath.Join(dir, "users", "u1", "engine", "at-future.log")
+	if _, err := os.ReadFile(p); !os.IsNotExist(err) {
+		t.Fatal("the `at` job fired before its target time")
+	}
+	us, _ := a.userStore("u1")
+	j, _ := us.GetCronJob("at-future")
+	if !j.Enabled {
+		t.Fatal("the not-yet-due one-shot was disabled before its target")
+	}
+	// The target arrives (the clock moves past it; next_due_at crosses).
+	if err := us.AdvanceCronJob("at-future", time.Now().Unix(), "test", "target arrived", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	a.crons.tick()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("the `at` job did not fire at its target: %v", err)
+	}
+	if n := strings.Count(string(b), "\n"); n != 1 {
+		t.Fatalf("the one-shot fired %d times, want 1\n%s", n, b)
+	}
+	j, _ = us.GetCronJob("at-future")
+	if j.Enabled {
+		t.Fatal("the `at` job is still enabled after firing — it must be disabled")
+	}
+}
+
+// TestCronAtJobTaskActionClosesRow: a one-shot's TASK action closes its
+// audit row at fire (the job disables after the tick — no later tick
+// exists to observe the task's settle) and sets no in-flight mark
+// (skip-while-running is moot for a disabled job). The spawned task still
+// runs to done through the task system's own lifecycle.
+func TestCronAtJobTaskActionClosesRow(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	a.providers["m1"] = &fakeProvider{replies: []string{"ok"}}
+	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	_ = conv
+	insertTestJob(t, a, "u1", store.CronJob{
+		ID: "at-task", Name: "one shot task", ActionKind: "task",
+		ScheduleKind: "at", ScheduleValue: strconv.FormatInt(time.Now().Unix()-1, 10),
+		ActionConfig: `{"title":"one shot task","description":"d"}`,
+	})
+	a.crons.tick()
+
+	us, _ := a.userStore("u1")
+	run, err := us.LastFiredCronRun("at-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.TaskID == "" {
+		t.Fatal("the one-shot task action's audit row has no task_id")
+	}
+	if run.FinishedAt == nil {
+		t.Fatal("the one-shot's audit row is still open — it must close at fire (no later tick exists to observe the settle)")
+	}
+	j, _ := us.GetCronJob("at-task")
+	if j.Enabled {
+		t.Fatal("the one-shot must be disabled after firing")
+	}
+	if _, ok := a.crons.inFlightTaskID("at-task"); ok {
+		t.Fatal("the one-shot left an in-flight mark (skip-while-running is moot for a disabled job)")
+	}
+	// The task itself runs to done (independent of the disabled job).
+	waitTaskState(t, a, "u1", run.TaskID, "done")
+}
+
+// TestCronAtJobHookSkipConsumes: a one-shot whose hook DECLINES is
+// consumed too (disabled) — the opportunity was the single evaluation;
+// the audit keeps the skip record, and no later tick re-evaluates.
+func TestCronAtJobHookSkipConsumes(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	_ = conv
+	insertTestJob(t, a, "u1", store.CronJob{
+		ID: "at-skip", Name: "one shot skip", ActionKind: "log",
+		ScheduleKind: "at", ScheduleValue: strconv.FormatInt(time.Now().Unix()-1, 10),
+		HookSource: "def main(state):\n    return {\"fire\": False, \"reason\": \"nothing to do\"}\n",
+	})
+	a.crons.tick()
+
+	us, _ := a.userStore("u1")
+	j, _ := us.GetCronJob("at-skip")
+	if j.Enabled {
+		t.Fatal("the skipped one-shot must still be consumed (disabled)")
+	}
+	if j.LastStatus != "skipped" || !strings.Contains(j.LastReason, "nothing to do") {
+		t.Fatalf("last = {%q %q}, want the skip record", j.LastStatus, j.LastReason)
+	}
+	runs, _ := us.ListCronRuns("at-skip", 10)
+	if len(runs) != 1 || runs[0].Fired {
+		t.Fatalf("audit = %+v, want exactly one non-fired row", runs)
+	}
+	a.crons.tick()
+	runs, _ = us.ListCronRuns("at-skip", 10)
+	if len(runs) != 1 {
+		t.Fatalf("the disabled one-shot was evaluated again (%d rows, want 1)", len(runs))
+	}
+}
+
+// TestCronAtJobMalformedTargetDisables: an `at` job with an unparseable
+// target is a broken one-shot: the tick records the schedule error and
+// disables the job — no hot-loop (a malformed value must not re-error
+// every 1 s tick).
+func TestCronAtJobMalformedTargetDisables(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	_ = conv
+	insertTestJob(t, a, "u1", store.CronJob{
+		ID: "at-bad", Name: "broken one shot", ActionKind: "log",
+		ScheduleKind: "at", ScheduleValue: "someday",
+		NextDueAt: time.Now().Unix() - 1,
+	})
+	a.crons.tick()
+
+	us, _ := a.userStore("u1")
+	j, _ := us.GetCronJob("at-bad")
+	if j.Enabled {
+		t.Fatal("the malformed one-shot must be disabled (no hot-loop)")
+	}
+	if j.LastStatus != "error" || !strings.Contains(j.LastReason, "schedule") {
+		t.Fatalf("last = {%q %q}, want the schedule error", j.LastStatus, j.LastReason)
+	}
+	runs, _ := us.ListCronRuns("at-bad", 10)
+	if len(runs) != 1 {
+		t.Fatalf("audit has %d rows, want 1 (the error — no retries)", len(runs))
+	}
+	a.crons.tick()
+	runs, _ = us.ListCronRuns("at-bad", 10)
+	if len(runs) != 1 {
+		t.Fatalf("the disabled broken one-shot was re-evaluated (%d rows, want 1)", len(runs))
+	}
+}
+
+// TestCronMalformedIntervalScheduleDisables: a job with an unparseable
+// INTERVAL schedule records the error ONCE and disables itself — without
+// this the clock would land at now + 0 (due again on the next 1 s tick)
+// and the job would re-error forever, drowning the audit.
+func TestCronMalformedIntervalScheduleDisables(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	_ = conv
+	insertTestJob(t, a, "u1", store.CronJob{
+		ID: "bad-interval", Name: "broken interval", ActionKind: "log",
+		ScheduleValue: "someday",
+	})
+	a.crons.tick()
+
+	us, _ := a.userStore("u1")
+	j, _ := us.GetCronJob("bad-interval")
+	if j.Enabled {
+		t.Fatal("the malformed interval job must be disabled (no hot-loop)")
+	}
+	if j.LastStatus != "error" {
+		t.Fatalf("last_status = %q, want error", j.LastStatus)
+	}
+	a.crons.tick()
+	runs, _ := us.ListCronRuns("bad-interval", 10)
+	if len(runs) != 1 {
+		t.Fatalf("audit has %d rows, want 1 (no re-error loop)", len(runs))
 	}
 }
