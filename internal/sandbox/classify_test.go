@@ -59,6 +59,19 @@ func TestIsAlreadyRunningStopped(t *testing.T) {
 	}
 }
 
+// TestIsAlreadyRunningInvalidState — Start on a RUNNING system is HCS's
+// INVALID_STATE (0xC0370105), whose observed message contains neither
+// "already" nor "running"; missing it (live, 2026-11-30) made every
+// sandbox operation after the first fail.
+func TestIsAlreadyRunningInvalidState(t *testing.T) {
+	if !isAlreadyRunning(errors.New("hcs::System::Start: failure in a Windows system call: The requested virtual machine or container operation is not valid in the current state. (0xc0370105)")) {
+		t.Fatal("isAlreadyRunning(observed INVALID_STATE) = false, want true (Start on a running system is a no-op success)")
+	}
+	if isAlreadyRunning(errors.New("starting the new container failed: access denied")) {
+		t.Fatal("isAlreadyRunning(access denied) = true, want false (a real failure must surface)")
+	}
+}
+
 // TestIsOperationPending — the string fallback for the accepted-in-the-
 // background result (the distinctive part of HCS's observed phrasing,
 // live 2026-11-30; "operation" alone is too generic).

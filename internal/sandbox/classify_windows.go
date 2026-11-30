@@ -65,3 +65,20 @@ func operationPending(err error) bool {
 	}
 	return isOperationPending(err) // string fallback (the ContainerError wrap)
 }
+
+// alreadyRunning reports whether a Start failed because the system is
+// already up — a no-op success. The typed check matches INVALID_STATE
+// (0xC0370105): for an OPENABLE WCOW system, Start's only "invalid state"
+// is RUNNING (a destroyed system cannot be opened at all — OpenContainer
+// misses first), so the code means "already running". hcsshim wraps it in
+// a SystemError that does NOT implement Unwrap, so the string fallback is
+// what catches the live shape (see isAlreadyRunning for the phrasing).
+func alreadyRunning(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, hcsshim.ErrVmcomputeOperationInvalidState) {
+		return true // 0xC0370105 — the bare/unwrapped form
+	}
+	return isAlreadyRunning(err) // string fallback (the SystemError wrap)
+}

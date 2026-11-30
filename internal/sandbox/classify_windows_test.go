@@ -76,3 +76,25 @@ func TestOperationPending(t *testing.T) {
 		t.Fatal("access denied (0x5): operationPending = true, want false (a real failure must surface)")
 	}
 }
+
+// TestAlreadyRunningTyped — 0xC0370105 (Start on a running system) is a
+// no-op success via the typed path; the live shape (hcsshim's SystemError
+// wrap — no Unwrap to the sentinel) is caught by the string fallback;
+// nothing else is.
+func TestAlreadyRunningTyped(t *testing.T) {
+	if !alreadyRunning(nil) {
+		t.Fatal("nil: alreadyRunning = false, want true")
+	}
+	if !alreadyRunning(syscall.Errno(0xC0370105)) {
+		t.Fatal("bare invalid-state (0xC0370105): alreadyRunning = false, want true")
+	}
+	// The live failure (2026-11-30, exec #2 of the meal-tracking chat):
+	// the SystemError wrap — only the English phrasing survives.
+	wrapped := fmt.Errorf("hcs::System::Start bevin-xin: failure in a Windows system call: The requested virtual machine or container operation is not valid in the current state. (0xc0370105)")
+	if !alreadyRunning(wrapped) {
+		t.Fatal("SystemError-shaped invalid-state: alreadyRunning = false, want true (string fallback)")
+	}
+	if alreadyRunning(syscall.Errno(0x5)) {
+		t.Fatal("access denied (0x5): alreadyRunning = true, want false (a real failure must surface)")
+	}
+}

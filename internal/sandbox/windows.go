@@ -103,13 +103,17 @@ type windowsBackend struct {
 	// a bevin restart loses it, like the linux registry; the container's
 	// teardown orphans any surviving console process); envMu serializes
 	// environment-use operations per user (the WS2 concurrency rule).
+	// keepalives: the live keepalive process handles, per container
+	// handle (in-memory — see startKeepalive for the lifetime rule).
+	kaMu        sync.Mutex
 	ptyMu       sync.Mutex
 	ptySessions map[string]*winPtySession
+	keepalives  map[string]hcsshim.Process
 	envMu       *envLocks
 }
 
 func newWindows(dataDir string, cfg Config) *windowsBackend {
-	return &windowsBackend{dataDir: dataDir, cfg: cfg, ptySessions: map[string]*winPtySession{}, envMu: newEnvLocks()}
+	return &windowsBackend{dataDir: dataDir, cfg: cfg, ptySessions: map[string]*winPtySession{}, keepalives: map[string]hcsshim.Process{}, envMu: newEnvLocks()}
 }
 
 // windowsState is the per-user bookkeeping kept in state.json (next to the
@@ -331,14 +335,14 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 	// or the container was left running/stopped on the host).
 	if c, err := hcsshim.OpenContainer(id); err == nil {
 		started := false
-		if err := c.Start(); err != nil && !isAlreadyRunning(err) {
+		if err := c.Start(); err != nil && !alreadyRunning(err) {
 			c.Close()
 			return Info{}, fmt.Errorf("starting the existing container failed: %w", err)
 		} else if err == nil {
 			started = true
 		}
 		if started {
-			if err := b.startKeepalive(ctx, c); err != nil {
+			if err := b.startKeepalive(ctx, c, handle); err != nil {
 				c.Close()
 				return Info{}, err
 			}
@@ -367,7 +371,7 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 		c.Close()
 		return Info{}, fmt.Errorf("starting the new container failed: %w", err)
 	}
-	if err := b.startKeepalive(ctx, c); err != nil {
+	if err := b.startKeepalive(ctx, c, handle); err != nil {
 		c.Close()
 		return Info{}, err
 	}
@@ -377,7 +381,20 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 
 // startKeepalive launches the infinite-keepalive process that keeps the
 // container alive (a container with no guest processes can be reaped).
-func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container) error {
+//
+// The process handle is HELD (in b.keepalives), never dropped: dropping
+// it (the old fire-and-forget p.Close()) unregisters hcsshim's exit
+// callback, so the keepalive's eventual exit — at every container
+// stop/teardown — surfaces as two hcsshim ERROR lines ("callbackNumber
+// does not exist in callbackMap" + "the handle generating this
+// notification has been closed"). Holding the handle until the process
+// actually exits lets the exit notification be consumed cleanly. The
+// handle is released (a) when a newer keepalive replaces it — the
+// previous process is dead by then, closing a dead handle is a no-op —
+// and (b) on Remove. A bevin restart orphans the in-memory handle; the
+// OS reclaims it with the process, and the reattach path never creates
+// a second keepalive for a running container.
+func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container, handle string) error {
 	pc := &hcsshim.ProcessConfig{
 		CommandLine:      `C:\Windows\System32\cmd.exe /d /c ping 127.0.0.1 -t`,
 		WorkingDirectory: dataMount,
@@ -386,9 +403,29 @@ func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container
 	if err != nil {
 		return fmt.Errorf("starting the container keepalive failed: %w", err)
 	}
-	_ = p.Close()
+	b.kaMu.Lock()
+	if old, ok := b.keepalives[handle]; ok {
+		_ = old.Close() // the replaced keepalive is dead (or dying) — release its handle
+	}
+	b.keepalives[handle] = p
+	b.kaMu.Unlock()
 	_ = ctx
 	return nil
+}
+
+// closeKeepalive releases the container's keepalive handle (Remove —
+// the storage is deleted; a Stop/Restart leaves the entry, its process
+// is dead with the container and the handle is released on replacement).
+func (b *windowsBackend) closeKeepalive(handle string) {
+	b.kaMu.Lock()
+	p, ok := b.keepalives[handle]
+	if ok {
+		delete(b.keepalives, handle)
+	}
+	b.kaMu.Unlock()
+	if ok {
+		_ = p.Close()
+	}
 }
 
 // cimRootfs is the assembled root filesystem of one container (the
@@ -846,10 +883,20 @@ func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string
 	}
 	defer c.Close()
 
-	// cmd /s /c "<command>" passes <command> verbatim to the shell
-	// (with the outer pair of quotes stripped) — no quote mangling.
+	// cmd /d /c passes the command to the shell with cmd's OWN quote
+	// parsing — the command is written FOR cmd.exe (arbitrary code is
+	// the point), so its embedded quotes pair naturally. NO /s and NO
+	// wrapper quotes: the classic `cmd /s /c "<command>"` wrapper only
+	// strips its outer pair when the command has no embedded quotes of
+	// its own (cmd's "exactly two quote characters" rule); with
+	// embedded quotes the wrapper quotes survive and the whole command
+	// is re-parsed mangled (observed live, 2026-11-30, the meal-tracking
+	// chat: `echo "hello from environment"; python3 --version ...`
+	// echoed the entire line instead of running the second command).
+	// A command that is a quoted program path ("C:\Program Files\x.exe"
+	// arg) still works: cmd's built-in rule strips that pair itself.
 	pc := &hcsshim.ProcessConfig{
-		CommandLine:      `C:\Windows\System32\cmd.exe /d /s /c "` + command + `"`,
+		CommandLine:      `C:\Windows\System32\cmd.exe /d /c ` + command,
 		WorkingDirectory: cwd,
 		CreateStdOutPipe: true,
 		CreateStdErrPipe: true,
@@ -1139,7 +1186,7 @@ func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, erro
 		c.Close()
 		return Info{}, fmt.Errorf("starting the restarted container failed: %w", err)
 	}
-	if err := b.startKeepalive(ctx, c); err != nil {
+	if err := b.startKeepalive(ctx, c, handle); err != nil {
 		c.Close()
 		return Info{}, err
 	}
@@ -1163,6 +1210,12 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 	} else if !notFound(err) {
 		return fmt.Errorf("looking up the container failed: %w", err)
 	}
+	// Release the keepalive handle AFTER the termination above: the
+	// process is dead with the container, its exit notification was
+	// consumed by its (still-registered) callback, so the close is
+	// silent. (Closing it BEFORE the terminate would re-create the
+	// hcsshim callback noise the held handle exists to avoid.)
+	b.closeKeepalive(handle)
 	// Release the on-host mounts FIRST — an active UnionFS filter, a
 	// mounted CIM volume, or an activated scratch VHD all lock files
 	// inside the per-user dir and would make RemoveAll fail.

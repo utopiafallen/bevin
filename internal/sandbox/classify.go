@@ -53,7 +53,15 @@ func isAlreadyRunning(err error) bool {
 		return true // Start on a running system is a no-op success
 	}
 	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "already") || strings.Contains(s, "running")
+	return strings.Contains(s, "already") || strings.Contains(s, "running") ||
+		// The observed HCS message for Start on a RUNNING system (live,
+		// 2026-11-30, the meal-tracking chat): INVALID_STATE 0xC0370105
+		// — "The requested virtual machine or container operation is not
+		// valid in the current state." — which contains neither
+		// "already" nor "running". Missing it made the SECOND sandbox
+		// operation in a row always fail (the first Ensure starts the
+		// container; every later Ensure's Start is then "invalid").
+		strings.Contains(s, "not valid in the current state")
 }
 
 // isAlreadyStopped reports whether a Shutdown/Terminate failed because the
