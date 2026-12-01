@@ -246,15 +246,21 @@ body.page-chat .column { max-width: none; }
   margin: 0 auto;
   padding: 0.3rem 0.35rem 0.9rem;
 }
+/* The composer — a COLUMN (the layout that fixes the attach-shrink):
+   the textarea on top (it grows vertically and scrolls past its cap), the
+   staged-attachment list below it as its OWN flex row (items fill
+   horizontally, reflow vertically when full, and the list scrolls
+   independently after two rows — always visible, never squeezed by the
+   textarea), then the actions row (attach + send, right-aligned). */
 #chat {
-  display: flex; gap: 0.5rem;
+  display: flex; flex-direction: column; gap: 0.45rem;
   width: 100%; max-width: var(--col-43);
   margin: 0 auto;
   padding-top: 0.6rem;
   border-top: 1px solid var(--border);
 }
 #chat #message {
-  flex: 1;
+  width: 100%;
   /* The composer grows with its content (JS auto-resize on input), up to
      the fixed cap below, then scrolls; word-wrap is the textarea default.
      overflow-wrap: break-word makes an unbreakable run (a long URL, file
@@ -269,13 +275,14 @@ body.page-chat .column { max-width: none; }
 }
 
 /* Attachments (image OR location — the attach button opens the item
-   picker above the composer): the actions row carries the attach icon +
-   Send, so the textarea stays the single flex-grow child. The attach
-   button reuses the .btn box so it matches the Send button's height
-   exactly. It is ALWAYS visible (location works without a vision aux
-   model; the picker's image row is what vision availability gates). */
+   picker above the composer). The actions row carries the attach icon +
+   Send; the attach button reuses the .btn box so it matches the Send
+   button's height exactly. It is ALWAYS visible (location works without a
+   vision aux model; the picker's image row is what vision availability
+   gates). */
 .chat-actions {
   display: flex; gap: 0.5rem; align-items: flex-end; flex: none;
+  justify-content: flex-end;
 }
 #attachBtn {
   width: 2.5rem; padding-left: 0; padding-right: 0;
@@ -283,10 +290,20 @@ body.page-chat .column { max-width: none; }
 }
 #attachBtn[hidden] { display: none; }
 #attachBtn:hover { color: var(--text); }
+/* The staged attachments (image thumbnails + the location chip) — the
+   composer's middle row: a FLEX ROW OF ITS OWN. flex-wrap fills
+   horizontally then reflows vertically (align-content:start packs the
+   rows to the top, so the strip grows DOWN — two rows); the max-height
+   (two thumbnail rows + the row gap + the padding) caps that growth: a
+   third row scrolls inside the strip while the textarea above keeps its
+   own vertical growth/scroll. The top padding is room for the × badge
+   that overhangs a thumbnail. */
 #attachPreview {
-  flex-basis: 100%;
-  display: flex; gap: 0.5rem; flex-wrap: wrap;
-  align-items: center;
+  display: flex; flex-wrap: wrap; gap: 0.5rem;
+  align-items: center; align-content: flex-start;
+  padding: 0.35rem 0.1rem 0.15rem;
+  max-height: calc(2 * 5.5rem + 0.5rem + 0.5rem);
+  overflow-y: auto;
 }
 #attachPreview[hidden] { display: none; }
 /* The staged location chip (a location is a text value, not bytes: the

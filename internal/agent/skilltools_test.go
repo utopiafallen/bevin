@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -500,5 +501,96 @@ func TestSkillBlockPrunesUnresolvable(t *testing.T) {
 	}
 	if row, _ := us.GetConversation(convID); row.SkillSet != "" {
 		t.Fatalf("stored set not pruned: %q", row.SkillSet)
+	}
+}
+
+// TestHarnessSkills — the design log's HARNESS SKILLS section: the harness
+// tier — the skills the build ships (the embedded set): search offers them
+// with the tier marker (always available, no workspace needed), load pulls
+// the body from the BUILD (active-set key "harness:<name>"), create/edit/
+// delete refuse the name (the reservation / read-only), and a hidden
+// harness skill is not offered (per-user user_state) but stays loadable.
+func TestHarnessSkills(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	convID, us := newTestConversation(t, a, "u1")
+	ctx := skCtx(t, convID)
+
+	// The embedded set is empty while 'research' is withheld (2026-11-29 —
+	// the mechanism ships, the skill comes back once it settles): register
+	// the test fixture the tier tests exercise (internal/skills.RegisterForTest).
+	skills.RegisterForTest("research",
+		"Hypothesis-driven research loop for questions one search can't settle.",
+		"Frame the parts, hypothesize the next best evidence, gather it, analyze, repeat until the answer covers the question.")
+
+	// search offers it with the tier marker — no workspace involved.
+	out := skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"research"}`)
+	if !strings.Contains(out, "[harness] research") {
+		t.Fatalf("search = %s (want the [harness] hit)", out)
+	}
+
+	// load (auto tier: no user skill holds the name → resolves to the
+	// harness copy); the body comes from the build and joins the active
+	// set under "harness:research".
+	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"research"}`)
+	if !strings.Contains(out, `loaded skill "research" (harness (ships with bevin))`) || !strings.Contains(out, "hypothesize") {
+		t.Fatalf("load = %s", out)
+	}
+	if keys := a.activeSkillKeys("u1", convID); len(keys) != 1 || keys[0] != "harness:research" {
+		t.Fatalf("active keys = %v (want [harness:research])", keys)
+	}
+	// The block re-reads the body from the BUILD (never a store row) —
+	// the design's release-atomic update: what the build ships is what
+	// loads.
+	if block := a.activeSkillBlock(us, "u1", convID); !strings.Contains(block, "hypothesize") {
+		t.Fatalf("the skill block lacks the harness skill:\n%s", block)
+	}
+	// A store row was never created.
+	if _, err := us.GetSkillByName("research"); err == nil {
+		t.Fatal("a harness load created a global skill row (it must not)")
+	}
+
+	// The name is reserved: skill_create refuses it (the user can't hold a
+	// harness name either — same rule).
+	out = skToolRun(t, a, ctx, a.execSkillCreate, "u1", `{"name":"research","description":"x","content":"y"}`)
+	if !strings.Contains(out, "taken by a harness skill") {
+		t.Fatalf("create = %s (want the name reservation)", out)
+	}
+	// edit + delete refuse the read-only tier (auto resolution finds the
+	// harness copy).
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"research","content":"nope"}`)
+	if !strings.Contains(out, "read-only") {
+		t.Fatalf("edit = %s (want the read-only refusal)", out)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillDelete, "u1", `{"name":"research"}`)
+	if !strings.Contains(out, "read-only") {
+		t.Fatalf("delete = %s (want the read-only refusal)", out)
+	}
+
+	// HIDE (per-user, the user_state row): skill_search stops offering it.
+	if err := us.SetUserState(store.UserStateKeyHiddenHarnessSkills, `["research"]`); err != nil {
+		t.Fatal(err)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"research"}`)
+	if strings.Contains(out, "[harness] research") {
+		t.Fatalf("hidden harness skill still offered: %s", out)
+	}
+	// ...but an explicit load still works (hiding is an offering choice,
+	// not an erasure), and unload clears it.
+	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"research","tier":"harness"}`)
+	if !strings.Contains(out, "loaded skill") {
+		t.Fatalf("explicit harness load while hidden = %s", out)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillUnload, "u1", `{"name":"research"}`)
+	if !strings.Contains(out, "unloaded skill") {
+		t.Fatalf("unload = %s", out)
+	}
+	if n := len(a.activeSkillKeys("u1", convID)); n != 0 {
+		t.Fatalf("keys after unload = %d, want 0", n)
+	}
+	// Unknown names still get the tier-specific "no X skill" message.
+	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"ghost","tier":"harness"}`)
+	if !strings.Contains(out, "no harness skill named") {
+		t.Fatalf("harness load of unknown = %s", out)
 	}
 }

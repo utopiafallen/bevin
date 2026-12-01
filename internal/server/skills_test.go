@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/utopiafallen/bevin/internal/skills"
 )
 
 // TestSkillsEndpoints — the user side of the SKILL SYSTEM (the design
@@ -163,5 +165,125 @@ func TestSkillsEndpoints(t *testing.T) {
 	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/workspaces/"+wsID+"/skills?name=ghost", bob, nil))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("ghost ws skill delete code = %d, want 404", w.Code)
+	}
+}
+
+// TestHarnessSkillsEndpoint — the design log's HARNESS SKILLS section,
+// user side: GET /api/skills lists the build's harness skills (read-only,
+// full body, the per-user hidden flag) and POST /api/skills/harness
+// toggles the hide (per-user user_state); DELETE of a harness name is a
+// structured 400 (the floor is hide-able, not deletable).
+func TestHarnessSkillsEndpoint(t *testing.T) {
+	a, _, _ := twoModelApp(t)
+	bob := "tok-bob"
+
+	// The embedded set is empty while 'research' is withheld (2026-11-29 —
+	// the mechanism ships, the skill comes back once it settles): register
+	// the test fixture the endpoint tests exercise (the Skills page and the
+	// list endpoint surface exactly what All() holds — fixtures included in
+	// this process).
+	skills.RegisterForTest("research",
+		"Hypothesis-driven research loop for questions one search can't settle.",
+		"Frame the parts, hypothesize the next best evidence, gather it, analyze, repeat until the answer covers the question.")
+
+	get := func() []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Content     string `json:"content"`
+		Hidden      bool   `json:"hidden"`
+	} {
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/skills", bob, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("list code = %d body=%s", w.Code, w.Body.String())
+		}
+		var d struct {
+			Harness []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Content     string `json:"content"`
+				Hidden      bool   `json:"hidden"`
+			} `json:"harness"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Harness == nil {
+			t.Fatal("the response lacks the harness list")
+		}
+		return d.Harness
+	}
+	hidden := func(list []struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Content     string `json:"content"`
+		Hidden      bool   `json:"hidden"`
+	}) bool {
+		for _, s := range list {
+			if s.Name == "research" {
+				return s.Hidden
+			}
+		}
+		t.Fatal("'research' missing from the harness list")
+		return false
+	}
+
+	// The build's set is listed, unhidden, with the full body (the view
+	// modal renders it).
+	list := get()
+	var research *struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Content     string `json:"content"`
+		Hidden      bool   `json:"hidden"`
+	}
+	for i := range list {
+		if list[i].Name == "research" {
+			research = &list[i]
+		}
+	}
+	if research == nil {
+		t.Fatalf("harness list = %+v (want the build's 'research' skill)", list)
+	}
+	if research.Hidden || research.Content == "" || research.Description == "" {
+		t.Fatalf("research = %+v (want the unhidden full body)", *research)
+	}
+
+	// Hide it: the flag flips (per-user).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/skills/harness", bob, map[string]any{"name": "research", "hidden": true}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("hide code = %d body=%s", w.Code, w.Body.String())
+	}
+	if !hidden(get()) {
+		t.Fatalf("after hide = %+v (want hidden)", get())
+	}
+	// Un-hide: back to false.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/skills/harness", bob, map[string]any{"name": "research", "hidden": false}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("unhide code = %d body=%s", w.Code, w.Body.String())
+	}
+	if hidden(get()) {
+		t.Fatalf("after unhide = %+v (want unhidden)", get())
+	}
+	// A name that is not a harness skill is a structured 400.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/skills/harness", bob, map[string]any{"name": "ghost", "hidden": true}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown hide code = %d, want 400", w.Code)
+	}
+
+	// DELETE of a harness name: 400 read-only (not a 404 — the skill
+	// exists, it just isn't a store row).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/skills?name=research", bob, nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("harness delete code = %d, want 400 (read-only)", w.Code)
+	}
+	if us, err := a.ag.UserStoreFor("bob"); err != nil {
+		t.Fatal(err)
+	} else if _, err := us.GetSkillByName("research"); err == nil {
+		t.Fatal("a harness delete touched the store (it must not)")
 	}
 }

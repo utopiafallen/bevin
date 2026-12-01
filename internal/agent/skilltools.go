@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -243,6 +244,14 @@ func (a *Agent) skillContentByKey(us *store.UserStore, handle, loadedWS, key str
 			return wsSkillFile{}, "", false
 		}
 		return wsSkillFile{Name: sk.Name, Description: sk.Description, Content: sk.Content}, "global", true
+	case strings.HasPrefix(key, "harness:"):
+		// The HARNESS SKILLS section: the body is re-read from the BUILD
+		// (the embedded set), never a store row — a skill the build no
+		// longer ships is unresolvable and pruned like any stale key.
+		if s := skills.ByName(strings.TrimPrefix(key, "harness:")); s != nil {
+			return wsSkillFile{Name: s.Name, Description: s.Description, Content: s.Content}, "harness", true
+		}
+		return wsSkillFile{}, "", false
 	default:
 		rest := strings.TrimPrefix(key, "ws:")
 		wsID, name, ok := strings.Cut(rest, ":")
@@ -316,20 +325,26 @@ func (a *Agent) activeSkillBlock(us *store.UserStore, handle, convID string) str
 
 type skillRef struct {
 	name string
-	tier string // "global" | "workspace"
+	tier string // "global" | "workspace" | "harness"
 	wsID string // the workspace, when tier == "workspace"
 }
 
 func (r skillRef) key() string {
-	if r.tier == "global" {
+	switch r.tier {
+	case "global":
 		return "global:" + r.name
+	case "harness":
+		return "harness:" + r.name
 	}
 	return "ws:" + r.wsID + ":" + r.name
 }
 
 func skillTierLabel(ref skillRef) string {
-	if ref.tier == "global" {
+	switch ref.tier {
+	case "global":
 		return "global"
+	case "harness":
+		return "harness (ships with bevin)"
 	}
 	return fmt.Sprintf("workspace %s", ref.wsID)
 }
@@ -362,9 +377,25 @@ func (a *Agent) resolveSkillRef(handle, convID, name, tier, wsOverride string) (
 		if loadedWS := a.loadedWorkspace(handle, convID); loadedWS != "" && wsSkillExists(a.wsSkillsDir(handle, loadedWS), name) {
 			return skillRef{name: name, tier: "workspace", wsID: loadedWS}, "", true
 		}
+		if us, err := a.userStore(handle); err == nil {
+			if _, err := us.GetSkillByName(name); err == nil {
+				return skillRef{name: name, tier: "global"}, "", true
+			}
+		}
+		// The harness tier is the auto-resolution floor (the design's
+		// name-reservation makes it unambiguous: a harness name can't be
+		// held by a user skill at create time).
+		if skills.ByName(name) != nil {
+			return skillRef{name: name, tier: "harness"}, "", true
+		}
 		return skillRef{name: name, tier: "global"}, "", true
 	case "global":
 		return skillRef{name: name, tier: "global"}, "", true
+	case "harness":
+		if skills.ByName(name) == nil {
+			return skillRef{}, fmt.Sprintf("no harness skill named %q (the harness skills ship with the build — skill_search lists them)", name), false
+		}
+		return skillRef{name: name, tier: "harness"}, "", true
 	case "workspace":
 		wsID := wsOverride
 		if wsID == "" {
@@ -375,7 +406,7 @@ func (a *Agent) resolveSkillRef(handle, convID, name, tier, wsOverride string) (
 		}
 		return skillRef{}, "no workspace is loaded in this conversation and none was named — set one first (set_workspace), pass the workspace id, or use tier=global", false
 	default:
-		return skillRef{}, `tier must be "global" or "workspace"`, false
+		return skillRef{}, `tier must be "global", "workspace", or "harness"`, false
 	}
 }
 
@@ -387,6 +418,12 @@ func (a *Agent) skillContent(us *store.UserStore, handle string, ref skillRef) (
 			return wsSkillFile{}, false
 		}
 		return wsSkillFile{Name: sk.Name, Description: sk.Description, Content: sk.Content}, true
+	}
+	if ref.tier == "harness" {
+		if s := skills.ByName(ref.name); s != nil {
+			return wsSkillFile{Name: s.Name, Description: s.Description, Content: s.Content}, true
+		}
+		return wsSkillFile{}, false
 	}
 	for _, f := range listWsSkills(a.wsSkillsDir(handle, ref.wsID)) {
 		if f.Name == ref.name {
@@ -403,7 +440,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	// prompt; this is how skills are found).
 	if err := r.Register(Tool{
 		Name:        "skill_search",
-		Description: "Search the user's skills by name/description/content (substring terms). Global skills are always available; a loaded workspace's skills are available too. No skill list is injected — this is the way to find skills.",
+		Description: "Search the user's skills by name/description/content (substring terms). The harness skills that ship with bevin are always available, as are global skills; a loaded workspace's skills too. No skill list is injected — this is the way to find skills.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -423,7 +460,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 			"type": "object",
 			"properties": map[string]any{
 				"name": map[string]any{"type": "string", "description": "the skill name (from skill_search)"},
-				"tier": map[string]any{"type": "string", "enum": []string{"global", "workspace"}, "description": "omit to auto-resolve (a loaded workspace's skill wins, else global)"},
+				"tier": map[string]any{"type": "string", "enum": []string{"global", "workspace", "harness"}, "description": "omit to auto-resolve (a loaded workspace's skill wins, then global, then the harness skills that ship with bevin)"},
 			},
 			"required": []string{"name"},
 		},
@@ -438,7 +475,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 			"type": "object",
 			"properties": map[string]any{
 				"name": map[string]any{"type": "string", "description": "the skill name"},
-				"tier": map[string]any{"type": "string", "enum": []string{"global", "workspace"}, "description": "omit to auto-resolve (a loaded workspace's skill wins, else global)"},
+				"tier": map[string]any{"type": "string", "enum": []string{"global", "workspace", "harness"}, "description": "omit to auto-resolve (a loaded workspace's skill wins, then global, then the harness skills that ship with bevin)"},
 			},
 			"required": []string{"name"},
 		},
@@ -557,9 +594,10 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 	}
 
 	type hit struct {
-		rank int
-		f    wsSkillFile // name + description (the listing surface)
-		ws   string      // "" for global
+		rank    int
+		f       wsSkillFile // name + description (the listing surface)
+		ws      string      // "" for global / harness
+		harness bool        // the tier is the build's (not a store row)
 	}
 	var hits []hit
 	convID := conversationFromContext(ctx)
@@ -581,7 +619,19 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 			}
 		}
 	} else {
-		tierNote = "(no workspace is loaded in this conversation — only global skills are available)"
+		tierNote = "(no workspace is loaded in this conversation — no workspace skills are available; the global + harness skills are)"
+	}
+	// The harness tier (the design log's HARNESS SKILLS section): the
+	// skills the build ships — read-only, always available, hide-able per
+	// user (hidden = not offered here; the flag lives in user_state).
+	hidden := a.hiddenHarnessNames(handle)
+	for _, hs := range skills.All() {
+		if hidden[hs.Name] {
+			continue
+		}
+		if r, ok := matchRank(wsSkillFile{Name: hs.Name, Description: hs.Description, Content: hs.Content}); ok {
+			hits = append(hits, hit{rank: r, f: wsSkillFile{Name: hs.Name, Description: hs.Description}, harness: true})
+		}
 	}
 	if len(hits) == 0 {
 		return fmt.Sprintf("SKILLS\n(no skill matches %q) %s", q, tierNote), nil
@@ -598,10 +648,13 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 	var b strings.Builder
 	b.WriteString("SKILLS\n")
 	for _, h := range hits {
-		if h.ws == "" {
-			fmt.Fprintf(&b, "- [global] %s: %s\n", h.f.Name, h.f.Description)
-		} else {
+		switch {
+		case h.ws != "":
 			fmt.Fprintf(&b, "- [workspace %s] %s: %s\n", h.ws, h.f.Name, h.f.Description)
+		case h.harness:
+			fmt.Fprintf(&b, "- [harness] %s: %s\n", h.f.Name, h.f.Description)
+		default:
+			fmt.Fprintf(&b, "- [global] %s: %s\n", h.f.Name, h.f.Description)
 		}
 	}
 	if tierNote != "" {
@@ -634,8 +687,11 @@ func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawM
 	}
 	f, found := a.skillContent(us, handle, ref)
 	if !found {
-		if ref.tier == "global" {
+		switch ref.tier {
+		case "global":
 			return fmt.Sprintf("no global skill named %q — skill_search lists what exists", name), nil
+		case "harness":
+			return fmt.Sprintf("no harness skill named %q — skill_search lists what the build ships", name), nil
 		}
 		return fmt.Sprintf("no skill named %q in workspace %s — skill_search lists what exists", name, ref.wsID), nil
 	}
@@ -680,6 +736,7 @@ func (a *Agent) execSkillUnload(ctx context.Context, handle string, args json.Ra
 			tried = append(tried, skillRef{name: name, tier: "workspace", wsID: loadedWS}.key())
 		}
 		tried = append(tried, skillRef{name: name, tier: "global"}.key())
+		tried = append(tried, skillRef{name: name, tier: "harness"}.key())
 	}
 	for _, key := range tried {
 		removed, err := a.removeLoadedSkill(us, convID, key)
@@ -697,11 +754,40 @@ func keyTierLabel(key string) string {
 	if strings.HasPrefix(key, "global:") {
 		return "global"
 	}
+	if strings.HasPrefix(key, "harness:") {
+		return "harness"
+	}
 	rest := strings.TrimPrefix(key, "ws:")
 	if wsID, _, ok := strings.Cut(rest, ":"); ok {
 		return fmt.Sprintf("workspace %s", wsID)
 	}
 	return key
+}
+
+// hiddenHarnessNames returns the harness skill names this user hid on the
+// Skills page (the design log's HARNESS SKILLS section): a per-user
+// user_state row holding a JSON array of names. Hidden = not offered by
+// skill_search; a skill already in the conversation's active set stays
+// loaded (the body is in the binary regardless — hiding is an offering
+// choice, not an erasure).
+func (a *Agent) hiddenHarnessNames(handle string) map[string]bool {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil
+	}
+	v, ok, err := us.GetUserState(store.UserStateKeyHiddenHarnessSkills)
+	if err != nil || !ok {
+		return nil
+	}
+	var names []string
+	if json.Unmarshal([]byte(v), &names) != nil {
+		return nil
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
 }
 
 func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
@@ -726,6 +812,12 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 	}
 	if content == "" {
 		return "content is required", nil
+	}
+	// The design's name-reservation: a harness skill's name can't be taken
+	// (the floor is read-only; the agent builds on it with a differently
+	// named skill).
+	if skills.ByName(name) != nil {
+		return fmt.Sprintf("the name %q is taken by a harness skill (shipped with this build — read-only). Give your skill a different name; it can refine the harness one.", name), nil
 	}
 	if a.diskIsFrozen(handle) {
 		return "the user is over their disk cap — creating skills is paused. Ask them to free up disk space first.", nil
@@ -817,6 +909,9 @@ func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawM
 	if !ok {
 		return why, nil
 	}
+	if ref.tier == "harness" {
+		return fmt.Sprintf("harness skills are read-only — %q ships with this build. Create your own skill (a different name) to refine or replace it.", name), nil
+	}
 	if ref.tier == "workspace" && ca.Workspace != "" {
 		if _, err := us.GetWorkspace(ca.Workspace); err != nil {
 			return fmt.Sprintf("workspace %s does not exist — name one of the user's workspaces", ca.Workspace), nil
@@ -876,6 +971,9 @@ func (a *Agent) execSkillDelete(ctx context.Context, handle string, args json.Ra
 	if name == "" {
 		return "name is required", nil
 	}
+	if ca.Tier == "harness" {
+		return "harness skills are read-only — they ship with this build (the user can hide one on the Skills page)", nil
+	}
 	us, errMsg := a.userStoreOrResult(handle)
 	if us == nil {
 		return errMsg, nil
@@ -920,6 +1018,11 @@ func (a *Agent) execSkillDelete(ctx context.Context, handle string, args json.Ra
 		}
 		_, _ = a.removeLoadedSkill(us, convID, skillRef{name: name, tier: "workspace", wsID: wsID}.key())
 		return fmt.Sprintf("deleted skill %q from workspace %s", name, wsID), nil
+	}
+	// Nothing user-side under the name: if it is a harness skill, say that
+	// (read-only) instead of the generic "no skill".
+	if skills.ByName(name) != nil {
+		return fmt.Sprintf("harness skills are read-only — %q ships with this build (the user can hide it on the Skills page); skill_delete only removes skills bevin wrote", name), nil
 	}
 	return fmt.Sprintf("no skill named %q to delete (no global skill by that name%s)", name, loadedWSTail(wsID)), nil
 }
