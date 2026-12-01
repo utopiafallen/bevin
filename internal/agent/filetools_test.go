@@ -32,6 +32,11 @@ type fakeContainerBackend struct {
 	execCalls   []fakeExecCall
 	execResult  sandbox.Result
 	execErr     error
+	// execBlock, when set, holds an ExecIn in flight until the test
+	// closes it (the cron command tests' skip-while-running / stop
+	// runs). A context CANCEL while blocked returns a timeout error
+	// (the real backends kill the process on cancel and return).
+	execBlock chan struct{}
 
 	// The pty layer (the interactive tools' test double).
 	ptySessions      map[string]*fakePtySession
@@ -82,10 +87,23 @@ func (f *fakeContainerBackend) Ensure(_ context.Context, handle string) (sandbox
 func (f *fakeContainerBackend) Exec(ctx context.Context, handle, command string, timeout time.Duration) (sandbox.Result, error) {
 	return f.ExecIn(ctx, handle, command, "", timeout)
 }
-func (f *fakeContainerBackend) ExecIn(_ context.Context, handle, command, cwd string, timeout time.Duration) (sandbox.Result, error) {
+func (f *fakeContainerBackend) ExecIn(ctx context.Context, handle, command, cwd string, timeout time.Duration) (sandbox.Result, error) {
+	f.mu.Lock()
+	f.execCalls = append(f.execCalls, fakeExecCall{Handle: handle, Command: command, Cwd: cwd, Timeout: timeout})
+	block := f.execBlock
+	f.mu.Unlock()
+	// The blocking exec (a run held in flight): wait for the release,
+	// or the context's cancel (the stop path — the real backends kill
+	// the process on cancel and return).
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return sandbox.Result{}, fmt.Errorf("exec timed out after %s", timeout)
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.execCalls = append(f.execCalls, fakeExecCall{Handle: handle, Command: command, Cwd: cwd, Timeout: timeout})
 	if f.execErr != nil {
 		return sandbox.Result{}, f.execErr
 	}

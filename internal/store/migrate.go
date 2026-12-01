@@ -235,6 +235,18 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		CREATE INDEX idx_cron_runs_job ON cron_runs(job_id, id);
 		`,
 	},
+	{
+		// v14 (2026-11-30): cron_runs.output — the command action's
+		// captured (capped) stdout+stderr (design log: CRON COMMAND
+		// ACTION). The run history carries "what the check saw": the
+		// board's run detail and the agent's cron_show render it. '' =
+		// no captured output (a non-command row, a command that
+		// produced none, or a hard error before any output).
+		version: 14,
+		up: `
+		ALTER TABLE cron_runs ADD COLUMN output TEXT NOT NULL DEFAULT '';
+		`,
+	},
 }
 
 // currentSchemaVersion is the schema this build produces: the base (v1) plus

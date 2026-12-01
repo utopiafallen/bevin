@@ -13,7 +13,10 @@ import (
 // The cron system (design log: CRON — SCHEDULED JOBS WITH DETERMINISTIC
 // HOOKS): per-user scheduled jobs, each a schedule (interval cadence) + a
 // hook (a Starlark script that observes and decides — returning
-// {fire, context, reason}) + a declared action (task | notify | log).
+// {fire, context, reason}) + a declared action (task | notify | log |
+// command — the command action runs a fixed command in the user's
+// environment instead of a model turn; its captured output lives on the
+// audit row).
 //
 // The store is the durable record: the job row (definition + clock state)
 // and the append-only run audit. Runtime state (in-flight instances,
@@ -38,7 +41,7 @@ type CronJob struct {
 	// defines main(state) and returns a dict: {"fire": bool, "context":
 	// <value>, "reason": str}.
 	HookSource   string `json:"hook_source"`
-	ActionKind   string `json:"action_kind"` // "task" | "notify" | "log"
+	ActionKind   string `json:"action_kind"` // "task" | "notify" | "log" | "command"
 	ActionConfig string `json:"action_config"`
 	// Clock state (unix seconds; NULL until first use).
 	LastFiredAt *int64 `json:"last_fired_at,omitempty"`
@@ -52,7 +55,8 @@ type CronJob struct {
 
 // CronRun is a cron_runs row (the append-only audit + the "since last
 // run" record: the hook's context payload is kept for debugging — "what
-// did the hook hand the task?").
+// did the hook hand the task?"). Output is the command action's captured
+// (capped) stdout+stderr — the run history's "what did the check see".
 type CronRun struct {
 	ID         int64  `json:"id"`
 	JobID      string `json:"job_id"`
@@ -60,8 +64,9 @@ type CronRun struct {
 	Fired      bool   `json:"fired"`
 	Status     string `json:"status"` // fired | skipped | skipped-running | error
 	Reason     string `json:"reason"`
-	TaskID     string `json:"task_id,omitempty"` // task actions
+	TaskID     string `json:"task_id,omitempty"` // task actions (and a command action's conditional task)
 	Context    string `json:"context,omitempty"` // the hook's context payload (JSON, capped)
+	Output     string `json:"output,omitempty"`  // command action: the captured (capped) output
 	StartedAt  *int64 `json:"started_at,omitempty"`
 	FinishedAt *int64 `json:"finished_at,omitempty"`
 	// TaskConvID is the run's task conversation (the board's per-run
@@ -71,6 +76,10 @@ type CronRun struct {
 }
 
 const cronJobCols = `id, name, owner, enabled, schedule_kind, schedule_value, hook_source, action_kind, action_config, last_fired_at, last_run_at, last_status, last_reason, next_due_at, created_at, updated_at`
+
+// cronRunCols is the cron_runs SELECT list (ListCronRuns and
+// LastFiredCronRun scan into the same shape — one definition).
+const cronRunCols = `id, job_id, tick_at, fired, status, reason, task_id, context, output, started_at, finished_at`
 
 func scanCronJob(rs interface{ Scan(...any) error }, j *CronJob) error {
 	var enabled int
@@ -328,13 +337,15 @@ func (s *UserStore) DeleteCronJob(id string) error {
 }
 
 // AppendCronRun adds an audit row. Context is the hook's payload as JSON
-// (already size-capped by the engine).
+// (already size-capped by the engine); Output is the command action's
+// captured output (capped by the engine, set at close — the row is
+// inserted empty for the command's open row).
 func (s *UserStore) AppendCronRun(r CronRun) error {
 	_, err := s.db.Exec(`
-		INSERT INTO cron_runs (job_id, tick_at, fired, status, reason, task_id, context, started_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO cron_runs (job_id, tick_at, fired, status, reason, task_id, context, output, started_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.JobID, r.TickAt, boolInt(r.Fired), r.Status, r.Reason, orEmpty(r.TaskID),
-		r.Context, r.StartedAt, r.FinishedAt)
+		r.Context, r.Output, r.StartedAt, r.FinishedAt)
 	return err
 }
 
@@ -343,7 +354,7 @@ func (s *UserStore) ListCronRuns(jobID string, limit int) ([]*CronRun, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id, job_id, tick_at, fired, status, reason, task_id, context, started_at, finished_at
+	rows, err := s.db.Query(`SELECT `+cronRunCols+`
 		FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?`, jobID, limit)
 	if err != nil {
 		return nil, err
@@ -355,7 +366,7 @@ func (s *UserStore) ListCronRuns(jobID string, limit int) ([]*CronRun, error) {
 		var fired int
 		var taskID sql.NullString
 		var started, finished *int64
-		if err := rows.Scan(&r.ID, &r.JobID, &r.TickAt, &fired, &r.Status, &r.Reason, &taskID, &r.Context, &started, &finished); err != nil {
+		if err := rows.Scan(&r.ID, &r.JobID, &r.TickAt, &fired, &r.Status, &r.Reason, &taskID, &r.Context, &r.Output, &started, &finished); err != nil {
 			return nil, err
 		}
 		r.Fired = fired == 1
@@ -371,9 +382,23 @@ func (s *UserStore) ListCronRuns(jobID string, limit int) ([]*CronRun, error) {
 // hook's context payload is the "since last run" state the engine hands
 // the next hook as state.last_context — or ErrNotFound (never fired).
 func (s *UserStore) LastFiredCronRun(jobID string) (*CronRun, error) {
-	row := s.db.QueryRow(`SELECT id, job_id, tick_at, fired, status, reason, task_id, context, started_at, finished_at
+	row := s.db.QueryRow(`SELECT `+cronRunCols+`
 		FROM cron_runs WHERE job_id = ? AND fired = 1 ORDER BY id DESC LIMIT 1`, jobID)
 	return scanOneCronRun(row)
+}
+
+// CloseCronRun closes the job's NEWEST open row with the final status +
+// reason + captured output (and the task link, when the command action's
+// conditional task spawned): the command action's row is closed by its
+// own goroutine at command exit — there is no later tick to observe the
+// settle the way a task action's row is closed by one.
+func (s *UserStore) CloseCronRun(jobID string, finishedAt int64, status, reason, output, taskID string) error {
+	_, err := s.db.Exec(`
+		UPDATE cron_runs SET finished_at = ?, status = ?, reason = ?, output = ?, task_id = ?
+		WHERE job_id = ? AND finished_at IS NULL
+		AND id = (SELECT id FROM cron_runs WHERE job_id = ? AND finished_at IS NULL ORDER BY id DESC LIMIT 1)`,
+		finishedAt, status, reason, output, orEmpty(taskID), jobID, jobID)
+	return err
 }
 
 // FinishCronRun closes the job's open fired run row (a task action's
@@ -393,7 +418,7 @@ func scanOneCronRun(row interface{ Scan(...any) error }) (*CronRun, error) {
 	var fired int
 	var taskID sql.NullString
 	var started, finished *int64
-	if err := row.Scan(&r.ID, &r.JobID, &r.TickAt, &fired, &r.Status, &r.Reason, &taskID, &r.Context, &started, &finished); err != nil {
+	if err := row.Scan(&r.ID, &r.JobID, &r.TickAt, &fired, &r.Status, &r.Reason, &taskID, &r.Context, &r.Output, &started, &finished); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}

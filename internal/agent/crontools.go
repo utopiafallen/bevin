@@ -59,7 +59,9 @@ func jobLine(v *JobView) string {
 		}
 		line += seg
 	}
-	if v.TaskState != "" && !isTerminalTaskState(v.TaskState) {
+	if v.CommandRunning {
+		line += " — RUNNING (command)"
+	} else if v.TaskState != "" && !isTerminalTaskState(v.TaskState) {
 		line += " — RUNNING (task " + v.TaskID + ")"
 	}
 	return line
@@ -80,14 +82,17 @@ func jobDetailLines(v *JobView) string {
 	if strings.TrimSpace(v.HookSource) != "" {
 		b.WriteString("hook (Starlark, read-only):\n```\n" + v.HookSource + "\n```\n")
 	}
-	if v.TaskState != "" && !isTerminalTaskState(v.TaskState) {
+	if v.CommandRunning {
+		b.WriteString("run in flight: command (stop it with cron_stop_run)\n")
+	} else if v.TaskState != "" && !isTerminalTaskState(v.TaskState) {
 		fmt.Fprintf(&b, "run in flight: task %s (%s)\n", v.TaskID, v.TaskState)
 	}
 	return b.String()
 }
 
 // actionConfigLines renders a job's action config (title/description,
-// title/body, or path) as flat lines.
+// title/body, or path — and the command action's fixed definition) as
+// flat lines.
 func actionConfigLines(actionConfig string) string {
 	var cfg map[string]string
 	if err := json.Unmarshal([]byte(actionConfig), &cfg); err != nil {
@@ -97,17 +102,47 @@ func actionConfigLines(actionConfig string) string {
 		return ""
 	}
 	var b strings.Builder
+	if c := cfg["command"]; c != "" {
+		b.WriteString("command: " + c + "\n")
+	}
+	if c := cfg["cwd"]; c != "" {
+		b.WriteString("cwd: " + c + "\n")
+	}
+	if t := cfg["timeout"]; t != "" {
+		b.WriteString("timeout: " + t + "s\n")
+	}
+	if p := cfg["output_policy"]; p != "" {
+		b.WriteString("output policy: " + p + "\n")
+	}
+	if s := cfg["task_signal"]; s != "" {
+		b.WriteString("task signal: " + s + "\n")
+	}
 	if t := cfg["title"]; t != "" {
 		b.WriteString("title: " + t + "\n")
 	}
 	if d := cfg["description"]; d != "" {
 		b.WriteString("description: " + d + "\n")
 	}
+	if d := cfg["task_title"]; d != "" {
+		b.WriteString("task title: " + d + "\n")
+	}
+	if d := cfg["task_description"]; d != "" {
+		b.WriteString("task description: " + d + "\n")
+	}
+	if d := cfg["notify_title"]; d != "" {
+		b.WriteString("notify title: " + d + "\n")
+	}
 	if d := cfg["body"]; d != "" {
 		b.WriteString("body: " + d + "\n")
 	}
+	if d := cfg["notify_body"]; d != "" {
+		b.WriteString("notify body: " + d + "\n")
+	}
 	if p := cfg["path"]; p != "" {
 		b.WriteString("path: " + p + "\n")
+	}
+	if p := cfg["log_path"]; p != "" {
+		b.WriteString("log path: " + p + "\n")
 	}
 	if o := cfg["origin_conv_id"]; o != "" {
 		b.WriteString("origin conversation: " + o + "\n")
@@ -162,7 +197,13 @@ type cronCreateArgs struct {
 	NotifyTitle     string `json:"notify_title"`
 	NotifyBody      string `json:"notify_body"`
 	LogPath         string `json:"log_path"`
-	HookSource      string `json:"hook_source"`
+	// command action only:
+	Command        string `json:"command"`
+	Cwd            string `json:"cwd"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	OutputPolicy   string `json:"output_policy"`
+	TaskSignal     string `json:"task_signal"`
+	HookSource     string `json:"hook_source"`
 }
 
 type cronUpdateArgs struct {
@@ -176,7 +217,13 @@ type cronUpdateArgs struct {
 	NotifyTitle     string `json:"notify_title"`
 	NotifyBody      string `json:"notify_body"`
 	LogPath         string `json:"log_path"`
-	HookSource      string `json:"hook_source"`
+	// command action only:
+	Command        string `json:"command"`
+	Cwd            string `json:"cwd"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	OutputPolicy   string `json:"output_policy"`
+	TaskSignal     string `json:"task_signal"`
+	HookSource     string `json:"hook_source"`
 }
 
 type cronJobIDArgs struct {
@@ -188,6 +235,8 @@ func jobSpecFromCreate(ca cronCreateArgs) JobSpec {
 		Name: ca.Name, ScheduleKind: ca.ScheduleKind, ScheduleValue: ca.ScheduleValue,
 		ActionKind: ca.ActionKind, TaskTitle: ca.TaskTitle, TaskDescription: ca.TaskDescription,
 		NotifyTitle: ca.NotifyTitle, NotifyBody: ca.NotifyBody, LogPath: ca.LogPath,
+		Command: ca.Command, Cwd: ca.Cwd, TimeoutSeconds: ca.TimeoutSeconds,
+		OutputPolicy: ca.OutputPolicy, TaskSignal: ca.TaskSignal,
 		HookSource: ca.HookSource,
 	}
 }
@@ -235,7 +284,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 			Description: "Create and arm a new job (scheduled work). A job = schedule + optional trigger hook + action.\n" +
 				"schedule_kind: 'interval' (repeats) or 'at' (one-shot, fires once and disables itself).\n" +
 				"schedule_value: for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds.\n" +
-				"action_kind: 'task' (run agent work — its result posts back to the conversation you create it from; needs task_title + task_description), 'notify' (push a notification; needs notify_title + notify_body), or 'log' (append one line to a file; needs log_path).\n" +
+				"action_kind: 'task' (run agent work — its result posts back to the conversation you create it from; needs task_title + task_description), 'notify' (push a notification; needs notify_title + notify_body), 'log' (append one line to a file; needs log_path), or 'command' (run a FIXED command in the user's environment — free and deterministic, no model turn; needs command; the command, cwd, and timeout are locked in at creation and never assembled from hook output — the hook may only gate the fire. output_policy: 'log' (default — append the captured output to log_path), 'notify' (web-push the output — notify_title/notify_body may use {{output}}), or 'task' (spawns a model task ONLY when the check signals something's here — needs task_title; task_signal: 'nonempty' (default: non-empty output), 'always', 'exit:<n>', or 'marker:<text>'; the captured output rides the task's prompt via {{output}} in task_description). Optional: cwd (container-absolute), timeout_seconds (default 120, max 300).\n" +
 				"Pass ONLY the fields the action kind needs." + cronHookContract,
 			Parameters: map[string]any{
 				"type": "object",
@@ -243,12 +292,17 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 					"name":             map[string]any{"type": "string", "description": "short job name (shown on the board)"},
 					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
 					"schedule_value":   map[string]any{"type": "string", "description": "Go duration / 'Nd' for interval; RFC3339 or unix seconds for at"},
-					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log"}},
-					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title"},
-					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected)"},
-					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title"},
-					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body"},
-					"log_path":         map[string]any{"type": "string", "description": "log action: the file to append to"},
+					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
+					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title; command action (output_policy 'task'): the conditional task's title"},
+					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command action (output_policy 'task'): may use {{output}} (the captured command output) and {{context.path}}"},
+					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title; command action (output_policy 'notify'): the push title (default: the job name)"},
+					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
+					"log_path":         map[string]any{"type": "string", "description": "log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
+					"command":          map[string]any{"type": "string", "description": "command action: the command line (the environment's shell interprets it) — fixed at creation"},
+					"cwd":              map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute: /... on linux, C:\\... on windows; default: the mapped data dir)"},
+					"timeout_seconds":  map[string]any{"type": "integer", "description": fmt.Sprintf("command action: max run time in seconds (default %d, max %d)", commandTimeoutDefaultSec, commandTimeoutMaxSec)},
+					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
+					"task_signal":      map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},
 					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
 				},
 				"required": []string{"name", "schedule_kind", "schedule_value", "action_kind"},
@@ -257,7 +311,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "cron_update",
-			Description: "Update a user-owned job's definition: REPLACE-OR-KEEP per field — pass job_id plus only the fields to change (a field you omit is kept). A schedule change re-arms the clock; a hook change (or any update of a hooked job) re-runs the same dry-run gate as cron_create. Built-in jobs refuse edits — pause them instead.",
+			Description: "Update a user-owned job's definition: REPLACE-OR-KEEP per field — pass job_id plus only the fields to change (a field you omit is kept). A schedule change re-arms the clock; a hook change (or any update of a hooked job) re-runs the same dry-run gate as cron_create. The command action's fields (command, cwd, timeout_seconds, output_policy, task_signal) work the same way. Built-in jobs refuse edits — pause them instead.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -265,12 +319,17 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 					"name":             map[string]any{"type": "string"},
 					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
 					"schedule_value":   map[string]any{"type": "string"},
-					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log"}},
+					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
 					"task_title":       map[string]any{"type": "string"},
 					"task_description": map[string]any{"type": "string"},
 					"notify_title":     map[string]any{"type": "string"},
 					"notify_body":      map[string]any{"type": "string"},
 					"log_path":         map[string]any{"type": "string"},
+					"command":          map[string]any{"type": "string"},
+					"cwd":              map[string]any{"type": "string"},
+					"timeout_seconds":  map[string]any{"type": "integer"},
+					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}},
+					"task_signal":      map[string]any{"type": "string"},
 					"hook_source":      map[string]any{"type": "string"},
 				},
 				"required": []string{"job_id"},
@@ -376,8 +435,26 @@ func (a *Agent) execCronShow(ctx context.Context, handle string, args json.RawMe
 			line += " (run " + r.TaskID + ")"
 		}
 		out += line + "\n"
+		if strings.TrimSpace(r.Output) != "" {
+			// The command action's captured output (capped by the
+			// engine; trimmed further for the model's context).
+			op := strings.TrimSpace(r.Output)
+			if len(op) > 2048 {
+				op = op[:2048] + "…"
+			}
+			out += "  output:\n" + indentLines(op) + "\n"
+		}
 	}
 	return strings.TrimRight(out, "\n"), nil
+}
+
+// indentLines indents every line (a tool-result's nested block).
+func indentLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = "  " + lines[i]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (a *Agent) execCronCreate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
@@ -411,6 +488,8 @@ func (a *Agent) execCronUpdate(ctx context.Context, handle string, args json.Raw
 		Name: ua.Name, ScheduleKind: ua.ScheduleKind, ScheduleValue: ua.ScheduleValue,
 		ActionKind: ua.ActionKind, TaskTitle: ua.TaskTitle, TaskDescription: ua.TaskDescription,
 		NotifyTitle: ua.NotifyTitle, NotifyBody: ua.NotifyBody, LogPath: ua.LogPath,
+		Command: ua.Command, Cwd: ua.Cwd, TimeoutSeconds: ua.TimeoutSeconds,
+		OutputPolicy: ua.OutputPolicy, TaskSignal: ua.TaskSignal,
 		HookSource: ua.HookSource,
 	}
 	report, err := a.UpdateJob(ctx, handle, ua.JobID, spec)

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,18 +28,27 @@ import (
 // task-action job — the state of the task the newest run spawned (the
 // "running" pill + the transcript link). For a one-shot the run row
 // closes at fire, so the task's own state is the run's state.
+// CommandRunning is the command action's twin of the task pill: the
+// job's command is in flight (no task yet — the run's own output is
+// the result, and stop kills the exec).
 type JobView struct {
 	store.CronJob
-	LastRun    *store.CronRun `json:"last_run,omitempty"`
-	TaskID     string         `json:"task_id,omitempty"`
-	TaskState  string         `json:"task_state,omitempty"`
-	TaskConvID *string        `json:"task_conversation_id,omitempty"`
+	LastRun        *store.CronRun `json:"last_run,omitempty"`
+	TaskID         string         `json:"task_id,omitempty"`
+	TaskState      string         `json:"task_state,omitempty"`
+	TaskConvID     *string        `json:"task_conversation_id,omitempty"`
+	CommandRunning bool           `json:"command_running,omitempty"`
 }
 
 // jobView assembles one row (best-effort: a missing run or task leaves
 // the corresponding fields empty).
 func (a *Agent) jobView(us *store.UserStore, j *store.CronJob) *JobView {
 	v := &JobView{CronJob: *j}
+	if a.crons != nil {
+		if taskID, ok := a.crons.inFlightTaskID(j.ID); ok && taskID == "" {
+			v.CommandRunning = true
+		}
+	}
 	runs, err := us.ListCronRuns(j.ID, 1)
 	if err != nil || len(runs) == 0 {
 		return v
@@ -214,18 +224,17 @@ func (a *Agent) RunJobNow(ctx context.Context, handle, jobID string) (string, er
 	return fmt.Sprintf("job %q evaluated now: %s", jobID, runReport(run)), nil
 }
 
-// StopJobRun cancels the job's in-flight substrate run (cron_stop_run /
-// the board's stop button) — the standard task cancel underneath; the
-// settle path settles it as canceled and posts nothing to the origin.
+// StopJobRun stops the job's in-flight run instance (cron_stop_run /
+// the board's stop button): a task run is canceled (the standard task
+// cancel — it settles as canceled, and its transcript stays the audit
+// trail); a COMMAND run is killed (the backend terminates the process,
+// the run settles as a stopped error row). The schedule is untouched —
+// the job fires again on its next due tick.
 func (a *Agent) StopJobRun(ctx context.Context, handle, jobID string) (string, error) {
 	if a.crons == nil {
 		return "", errors.New("the cron engine is not running")
 	}
-	taskID, err := a.crons.StopJobRun(ctx, handle, jobID)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("stopped the job's run (task %s settles as canceled)", taskID), nil
+	return a.crons.StopJobRun(ctx, handle, jobID)
 }
 
 // runReport renders an audit row's outcome for tool reports (cron_run).
@@ -257,6 +266,12 @@ func runReport(run *store.CronRun) string {
 // JobSpec is the agent-facing job definition (cron_create /
 // cron_update's flat arguments): schedule + action + optional hook.
 // Empty fields on an update mean "keep" (replace-or-keep per field).
+// The per-action fields are kind-agnostic: jobActionConfig interprets
+// them for the kind (task_title/description for the task action and the
+// command action's task output policy; notify_title/body for notify and
+// the command's notify policy; log_path for log and the command's log
+// policy; command/cwd/timeout_seconds/output_policy/task_signal for the
+// command action only).
 type JobSpec struct {
 	Name            string `json:"name"`
 	ScheduleKind    string `json:"schedule_kind"`
@@ -267,8 +282,14 @@ type JobSpec struct {
 	NotifyTitle     string `json:"notify_title"`
 	NotifyBody      string `json:"notify_body"`
 	LogPath         string `json:"log_path"`
-	OriginConv      string `json:"origin_conv"`
-	HookSource      string `json:"hook_source"`
+	// command action only:
+	Command        string `json:"command"`         // the fixed command line (required)
+	Cwd            string `json:"cwd"`             // container-absolute ("" = the data dir)
+	TimeoutSeconds int    `json:"timeout_seconds"` // the command's budget (default 120, max 300)
+	OutputPolicy   string `json:"output_policy"`   // "log" | "notify" | "task" (default "log")
+	TaskSignal     string `json:"task_signal"`     // "nonempty" (default) | "always" | "exit:<n>" | "marker:<text>"
+	OriginConv     string `json:"origin_conv"`
+	HookSource     string `json:"hook_source"`
 }
 
 func validateJobSchedule(kind, value string) error {
@@ -285,7 +306,7 @@ func validateJobSchedule(kind, value string) error {
 }
 
 // jobActionConfig validates a spec's action fields and builds the
-// action_config JSON (the shape runAction parses).
+// action_config JSON (the shape runAction / fireCommand parse).
 func jobActionConfig(spec JobSpec) (string, error) {
 	var cfg map[string]string
 	switch spec.ActionKind {
@@ -307,8 +328,72 @@ func jobActionConfig(spec JobSpec) (string, error) {
 			return "", errors.New("a log action needs log_path")
 		}
 		cfg = map[string]string{"path": spec.LogPath}
+	case "command":
+		if strings.TrimSpace(spec.Command) == "" {
+			return "", errors.New("a command action needs command")
+		}
+		policy := strings.TrimSpace(spec.OutputPolicy)
+		if policy == "" {
+			policy = "log"
+		}
+		switch policy {
+		case "log", "notify", "task":
+		default:
+			return "", fmt.Errorf("output_policy must be 'log', 'notify', or 'task' (got %q)", policy)
+		}
+		if _, err := parseCommandSignal(spec.TaskSignal); err != nil {
+			return "", err
+		}
+		if spec.TimeoutSeconds < 0 {
+			return "", errors.New("timeout_seconds must be non-negative (0 = the 120 s default)")
+		}
+		if spec.TimeoutSeconds > commandTimeoutMaxSec {
+			return "", fmt.Errorf("timeout_seconds is at most %d (the exec backend's cap)", commandTimeoutMaxSec)
+		}
+		if spec.Cwd != "" {
+			if _, err := containerPath(spec.Cwd); err != nil {
+				return "", err
+			}
+		}
+		if policy == "task" && strings.TrimSpace(spec.TaskTitle) == "" {
+			return "", errors.New("a command action with output_policy \"task\" needs task_title")
+		}
+		// FIXED AT CREATION: the command, its cwd, its budget, and the
+		// output policy are the job's declared artifact (audited, shown
+		// on the board) — never assembled at fire time.
+		cfg = map[string]string{"command": spec.Command, "output_policy": policy}
+		if spec.Cwd != "" {
+			cfg["cwd"] = spec.Cwd
+		}
+		if spec.TimeoutSeconds > 0 {
+			cfg["timeout"] = strconv.Itoa(spec.TimeoutSeconds)
+		}
+		switch policy {
+		case "log":
+			if spec.LogPath != "" {
+				cfg["log_path"] = spec.LogPath
+			}
+		case "notify":
+			if spec.NotifyTitle != "" {
+				cfg["notify_title"] = spec.NotifyTitle
+			}
+			if spec.NotifyBody != "" {
+				cfg["notify_body"] = spec.NotifyBody
+			}
+		case "task":
+			cfg["task_title"] = spec.TaskTitle
+			if spec.TaskDescription != "" {
+				cfg["task_description"] = spec.TaskDescription
+			}
+			if spec.TaskSignal != "" {
+				cfg["task_signal"] = spec.TaskSignal
+			}
+		}
+		if spec.OriginConv != "" {
+			cfg["origin_conv_id"] = spec.OriginConv
+		}
 	default:
-		return "", fmt.Errorf("action_kind must be 'task', 'notify', or 'log' (got %q)", spec.ActionKind)
+		return "", fmt.Errorf("action_kind must be 'task', 'notify', 'log', or 'command' (got %q)", spec.ActionKind)
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -487,8 +572,109 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 			return "", errors.New("a log action needs a path")
 		}
 		newCfg = map[string]string{"path": path}
+	case "command":
+		command := spec.Command
+		if command == "" {
+			command = oldCfg["command"]
+		}
+		if strings.TrimSpace(command) == "" {
+			return "", errors.New("a command action needs a command")
+		}
+		cwd := spec.Cwd
+		if cwd == "" {
+			cwd = oldCfg["cwd"]
+		}
+		if cwd != "" {
+			if _, err := containerPath(cwd); err != nil {
+				return "", err
+			}
+		}
+		timeout := oldCfg["timeout"]
+		if spec.TimeoutSeconds > 0 {
+			timeout = strconv.Itoa(spec.TimeoutSeconds)
+		}
+		if timeout != "" {
+			n, err := strconv.Atoi(timeout)
+			if err != nil || n <= 0 || n > commandTimeoutMaxSec {
+				return "", fmt.Errorf("the command's timeout must be between 1 and %d seconds (got %q)", commandTimeoutMaxSec, timeout)
+			}
+		}
+		policy := oldCfg["output_policy"]
+		if spec.OutputPolicy != "" {
+			policy = spec.OutputPolicy
+		}
+		if policy == "" {
+			policy = "log"
+		}
+		switch policy {
+		case "log", "notify", "task":
+		default:
+			return "", fmt.Errorf("output_policy must be 'log', 'notify', or 'task' (got %q)", policy)
+		}
+		signal := oldCfg["task_signal"]
+		if spec.TaskSignal != "" {
+			signal = spec.TaskSignal
+		}
+		if _, err := parseCommandSignal(signal); err != nil {
+			return "", err
+		}
+		logPath := spec.LogPath
+		if logPath == "" {
+			logPath = oldCfg["log_path"]
+		}
+		notifyTitle := spec.NotifyTitle
+		if notifyTitle == "" {
+			notifyTitle = oldCfg["notify_title"]
+		}
+		notifyBody := spec.NotifyBody
+		if notifyBody == "" {
+			notifyBody = oldCfg["notify_body"]
+		}
+		taskTitle := spec.TaskTitle
+		if taskTitle == "" {
+			taskTitle = oldCfg["task_title"]
+		}
+		taskDesc := spec.TaskDescription
+		if taskDesc == "" {
+			taskDesc = oldCfg["task_description"]
+		}
+		origin := spec.OriginConv
+		if origin == "" {
+			origin = oldCfg["origin_conv_id"]
+		}
+		if policy == "task" && strings.TrimSpace(taskTitle) == "" {
+			return "", errors.New("a command action with output_policy \"task\" needs a task_title")
+		}
+		newCfg = map[string]string{"command": command, "output_policy": policy}
+		if cwd != "" {
+			newCfg["cwd"] = cwd
+		}
+		if timeout != "" {
+			newCfg["timeout"] = timeout
+		}
+		if logPath != "" {
+			newCfg["log_path"] = logPath
+		}
+		if notifyTitle != "" {
+			newCfg["notify_title"] = notifyTitle
+		}
+		if notifyBody != "" {
+			newCfg["notify_body"] = notifyBody
+		}
+		if taskTitle != "" {
+			newCfg["task_title"] = taskTitle
+		}
+		if taskDesc != "" {
+			newCfg["task_description"] = taskDesc
+		}
+		if signal != "" {
+			newCfg["task_signal"] = signal
+		}
+		if origin != "" {
+			newCfg["origin_conv_id"] = origin
+		}
 	default:
-		return "", fmt.Errorf("action_kind must be 'task', 'notify', or 'log' (got %q)", actKind)
+		return "", fmt.Errorf("action_kind must be 'task', 'notify', 'log', or 'command' (got %q)", actKind)
 	}
 	cfgBytes, err := json.Marshal(newCfg)
 	if err != nil {

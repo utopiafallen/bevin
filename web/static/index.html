@@ -3549,8 +3549,19 @@
         case "task": return "work session: " + (cfg.title || j.name);
         case "notify": return "notification: " + (cfg.title || "—");
         case "log": return "log: " + (cfg.path || "—");
+        case "command": {
+          var cmd = cfg.command || "—";
+          if (cmd.length > 42) cmd = cmd.slice(0, 42) + "…";
+          return "command: " + cmd + (cfg.output_policy && cfg.output_policy !== "log" ? " → " + cfg.output_policy : "");
+        }
       }
       return j.action_kind;
+    }
+
+    // A job's live run: a task run (task_state non-terminal) or a command
+    // run in flight (command_running — the engine's in-flight mark).
+    function jobRunLive(j) {
+      return (j.task_state && !jobIsTerminal(j.task_state)) || j.command_running;
     }
 
     function jobRelTime(unix) {
@@ -3603,7 +3614,8 @@
       main.appendChild(nm);
       if (j.owner === "system") main.appendChild(jobChip("built-in"));
       if (j.hook_source) main.appendChild(jobChip("conditional"));
-      if (j.task_state && !jobIsTerminal(j.task_state)) main.appendChild(jobPill(j.task_state, "live"));
+      if (j.command_running) main.appendChild(jobPill("command", "live"));
+      else if (j.task_state && !jobIsTerminal(j.task_state)) main.appendChild(jobPill(j.task_state, "live"));
       main.appendChild(document.createTextNode(" " + jobScheduleLabel(j) + " · " + jobActionSummary(j)));
       row.appendChild(main);
 
@@ -3627,12 +3639,12 @@
       pr.title = j.enabled ? "Pause this job (resume any time)" : "Resume this job";
       pr.addEventListener("click", function (e) { e.stopPropagation(); jobAction(j.id, j.enabled ? "pause" : "resume"); });
       acts.appendChild(pr);
-      if (j.task_state && !jobIsTerminal(j.task_state)) {
+      if (jobRunLive(j)) {
         var st = document.createElement("button");
         st.type = "button";
         st.className = "btn btn-ghost";
         st.textContent = "Stop";
-        st.title = "Stop the current run (it settles as canceled)";
+        st.title = j.command_running ? "Stop the running command (it settles as a stopped error row)" : "Stop the current run (it settles as canceled)";
         st.addEventListener("click", function (e) { e.stopPropagation(); jobAction(j.id, "stop-run"); });
         acts.appendChild(st);
       }
@@ -3776,6 +3788,30 @@
         box.appendChild(desc);
       }
 
+      // The command action's fixed definition (design log: CRON COMMAND
+      // ACTION — the command is declared at creation and NEVER assembled
+      // at fire time; the board shows the declared artifact, read-only —
+      // edits are chat-only, like the hook).
+      if (j.action_kind === "command") {
+        var cl = document.createElement("div");
+        cl.className = "job-detail-label";
+        cl.textContent = "command (fixed at creation)";
+        box.appendChild(cl);
+        var cpre = document.createElement("pre");
+        cpre.className = "job-hook";
+        var lines = [cfg.command || "—"];
+        if (cfg.cwd) lines.push("cwd: " + cfg.cwd);
+        lines.push("timeout: " + (cfg.timeout || "120") + "s · output policy: " + (cfg.output_policy || "log"));
+        if (cfg.output_policy === "task") {
+          lines.push("task: " + (cfg.task_title || "—") + " · signal: " + (cfg.task_signal || "nonempty"));
+          if (cfg.task_description) lines.push(cfg.task_description);
+        }
+        if (cfg.log_path) lines.push("log: " + cfg.log_path);
+        if (cfg.notify_title || cfg.notify_body) lines.push("notify: " + (cfg.notify_title || j.name) + (cfg.notify_body ? " — " + cfg.notify_body : ""));
+        cpre.textContent = lines.join("\n");
+        box.appendChild(cpre);
+      }
+
       // The hook source — the user's inspection surface (design log:
       // "the user should be able to inspect starlark hooks"): plain <pre>,
       // read-only (edits are chat-only).
@@ -3817,6 +3853,20 @@
           tb.addEventListener("click", function () { openJobTranscript(j.name, run.task_conversation_id); });
           rr.appendChild(tb);
         }
+        if (run.output) {
+          // The command action's captured output (capped by the engine) —
+          // the run history's "what did the check see".
+          var dt = document.createElement("details");
+          dt.className = "job-run-output";
+          var sm = document.createElement("summary");
+          sm.textContent = "output";
+          dt.appendChild(sm);
+          var opre = document.createElement("pre");
+          opre.className = "job-hook";
+          opre.textContent = run.output;
+          dt.appendChild(opre);
+          rr.appendChild(dt);
+        }
         box.appendChild(rr);
       });
 
@@ -3830,7 +3880,7 @@
       pr.textContent = j.enabled ? "Pause" : "Resume";
       pr.addEventListener("click", function () { jobAction(j.id, j.enabled ? "pause" : "resume"); });
       acts.appendChild(pr);
-      if (j.task_state && !jobIsTerminal(j.task_state)) {
+      if (jobRunLive(j)) {
         var stb = document.createElement("button");
         stb.type = "button";
         stb.className = "btn btn-ghost";

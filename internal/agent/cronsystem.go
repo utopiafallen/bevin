@@ -67,9 +67,14 @@ type cronSystem struct {
 	a *Agent
 
 	mu       sync.Mutex
-	inFlight map[string]string // jobID -> taskID (task actions only; notify/log clear immediately)
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	inFlight map[string]string // jobID -> taskID ("" = a command in flight, no task yet; the mark is cleared when the instance settles)
+	// cmdCancel is the "" mark's twin: the in-flight command's cancel
+	// (cron_stop_run / the board's stop button kills the exec — the
+	// backend terminates the process, the async run settles the error
+	// row).
+	cmdCancel map[string]context.CancelFunc
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 	// tickMu is single-flight: the 1 s ticker and the synchronous callers
 	// (the boot catch-up, the tests' force-due helper) must never evaluate
 	// due jobs concurrently (two ticks racing a due job would double-fire
@@ -78,7 +83,7 @@ type cronSystem struct {
 }
 
 func newCronSystem(a *Agent) *cronSystem {
-	return &cronSystem{a: a, inFlight: map[string]string{}, stopCh: make(chan struct{}), doneCh: make(chan struct{})}
+	return &cronSystem{a: a, inFlight: map[string]string{}, cmdCancel: map[string]context.CancelFunc{}, stopCh: make(chan struct{}), doneCh: make(chan struct{})}
 }
 
 // run is the tick loop: one indexed due-query per user store every
@@ -230,7 +235,13 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 			cs.clearInFlight(j.ID, taskID)
 			_ = us.FinishCronRun(j.ID, now)
 		} else {
-			return record("skipped-running", false, "previous instance still running (task "+taskID+")", "", "", now)
+			reason := "previous instance still running"
+			if taskID != "" {
+				reason += " (task " + taskID + ")"
+			} else {
+				reason += " (command)"
+			}
+			return record("skipped-running", false, reason, "", "", now)
 		}
 	}
 	// The hook: ONE script for the "complex checks" and the pre-action
@@ -250,8 +261,20 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 		return record("skipped", false, res.Reason, "", store.EncodeCronContext(res.Context, cronContextCap), now)
 	}
 	// The declared action (the ONLY effect a hook can have).
-	taskID, aerr := cs.runAction(handle, us, j, res)
 	ctxJSON := store.EncodeCronContext(res.Context, cronContextCap)
+	if j.ActionKind == "command" {
+		// The command action is ASYNC (its run lives on its own
+		// goroutine — a five-minute check must never hold the tick
+		// loop): fireCommand marks the job in-flight, launches the run,
+		// and records the open audit row the run's goroutine closes at
+		// command exit.
+		run, aerr := cs.fireCommand(handle, us, j, res, now, oneShot, nextDue, moveClock, ctxJSON)
+		if aerr != nil {
+			return record("error", true, "action: "+aerr.Error(), "", ctxJSON, now)
+		}
+		return run
+	}
+	taskID, aerr := cs.runAction(handle, us, j, res)
 	if aerr != nil {
 		return record("error", true, "action: "+aerr.Error(), "", ctxJSON, now)
 	}
@@ -348,11 +371,13 @@ func (cs *cronSystem) EvalCronJob(handle string, j *store.CronJob) (*hookResult,
 		cronState(j, time.Now().Unix(), cs.lastFiredContext(us, j.ID)), timeout)
 }
 
-// StopJobRun cancels the job's in-flight task instance (cron_stop_run /
-// the board's "stop run"). The in-flight mark names the task (the
-// interval path); a one-shot carries no mark, so fall back to the
-// newest run row's task. A task that already settled is an error
-// (nothing to stop).
+// StopJobRun stops the job's in-flight run instance (cron_stop_run /
+// the board's "stop run"). A task instance: the standard task cancel
+// (it settles as canceled). A COMMAND instance (the "" mark): its exec
+// is canceled — the backend terminates the process and the async run
+// settles the error row ("the run was stopped"). A one-shot carries no
+// mark, so fall back to the newest run row's task. Nothing in flight is
+// an error (there is nothing to stop).
 func (cs *cronSystem) StopJobRun(ctx context.Context, handle, jobID string) (string, error) {
 	cs.tickMu.Lock()
 	defer cs.tickMu.Unlock()
@@ -363,6 +388,15 @@ func (cs *cronSystem) StopJobRun(ctx context.Context, handle, jobID string) (str
 	if _, err := us.GetCronJob(jobID); err != nil {
 		return "", err
 	}
+	// A command run in flight (the "" mark — no task yet): cancel its
+	// exec (the run settles as a stopped error row on its own goroutine).
+	if taskID, ok := cs.inFlightTaskID(jobID); ok && taskID == "" {
+		if cs.cancelCommandRun(jobID) {
+			return "stopped the job's running command (it settles as a stopped error row)", nil
+		}
+		// The mark was released in the meantime (the command settled
+		// between the check and now): fall through to the task lookup.
+	}
 	taskID, ok := cs.inFlightTaskID(jobID)
 	if !ok {
 		runs, err := us.ListCronRuns(jobID, 1)
@@ -371,7 +405,7 @@ func (cs *cronSystem) StopJobRun(ctx context.Context, handle, jobID string) (str
 		}
 	}
 	if !ok {
-		return "", errors.New("no task instance recorded for the job")
+		return "", errors.New("no run in flight for the job (its run, if any, already settled)")
 	}
 	t, err := us.GetTask(taskID)
 	if err != nil {
@@ -384,7 +418,7 @@ func (cs *cronSystem) StopJobRun(ctx context.Context, handle, jobID string) (str
 		return "", err
 	}
 	cs.clearInFlight(jobID, taskID)
-	return taskID, nil
+	return "stopped the job's run (task " + taskID + " settles as canceled)", nil
 }
 
 // notify fires the job-changed nudge (the board's live update) — the
@@ -705,6 +739,36 @@ func (cs *cronSystem) clearInFlight(jobID, taskID string) {
 	if cs.inFlight[jobID] == taskID {
 		delete(cs.inFlight, jobID)
 	}
+}
+
+// setCommandCancel registers an in-flight command's cancel (the ""
+// mark's twin — the stop button's target).
+func (cs *cronSystem) setCommandCancel(jobID string, cancel context.CancelFunc) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.cmdCancel[jobID] = cancel
+}
+
+// clearCommandCancel drops the job's command cancel (the command
+// settled — the run's goroutine, last to see it).
+func (cs *cronSystem) clearCommandCancel(jobID string) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	delete(cs.cmdCancel, jobID)
+}
+
+// cancelCommandRun cancels the job's in-flight command exec (true when a
+// command was in flight and got the cancel signal — the backend
+// terminates the process, the async run settles the error row).
+func (cs *cronSystem) cancelCommandRun(jobID string) bool {
+	cs.mu.Lock()
+	cancel, ok := cs.cmdCancel[jobID]
+	cs.mu.Unlock()
+	if !ok {
+		return false
+	}
+	cancel()
+	return true
 }
 
 // isTerminalTaskState: a settled task (the in-flight instance is over).

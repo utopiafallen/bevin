@@ -756,6 +756,9 @@ body.page-chat .column { max-width: none; }
 }
 .job-run-when { min-width: 10.5rem; white-space: nowrap; color: var(--text-muted); font-size: 0.78rem; }
 .job-run-reason { color: var(--text-muted); font-size: 0.78rem; }
+.job-run-output { flex-basis: 100%; margin-top: 0.15rem; }
+.job-run-output summary { cursor: pointer; color: var(--text-muted); font-size: 0.74rem; user-select: none; }
+.job-run-output pre { margin: 0.3rem 0 0.15rem; max-height: 16rem; overflow: auto; }
 .job-detail-actions { display: flex; gap: 0.35rem; margin-top: 0.7rem; }
 
 /* the job transcript modal — hosts the real #chatCard while open */

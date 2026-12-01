@@ -230,6 +230,55 @@ func TestCronRunAudit(t *testing.T) {
 	}
 }
 
+// TestCronRunClose pins the command action's close path: the job's
+// newest OPEN row gets the final status + reason + captured output +
+// the task link; closed rows are untouched; a close with no open row
+// is a no-op (the run's goroutine always finds the row it opened).
+func TestCronRunClose(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now().Unix()
+	_ = s.UpsertCronJob(CronJob{ID: "c", Name: "c", Owner: "user", Enabled: true,
+		ScheduleKind: "interval", ScheduleValue: "1m", ActionKind: "command", NextDueAt: now, CreatedAt: now})
+	oldStart, oldFinish := now-60, now-59
+	_ = s.AppendCronRun(CronRun{JobID: "c", TickAt: now - 60, Fired: true, Status: "fired", Reason: "old",
+		StartedAt: &oldStart, FinishedAt: &oldFinish})
+	start := now
+	_ = s.AppendCronRun(CronRun{JobID: "c", TickAt: now, Fired: true, Status: "fired", Reason: "firing", StartedAt: &start})
+
+	if err := s.CloseCronRun("c", now+1, "fired", "spawned task t9", "3 new messages", "t9"); err != nil {
+		t.Fatalf("CloseCronRun: %v", err)
+	}
+	run, err := s.LastFiredCronRun("c")
+	if err != nil {
+		t.Fatalf("LastFiredCronRun: %v", err)
+	}
+	if run.FinishedAt == nil || *run.FinishedAt != now+1 {
+		t.Fatalf("finished_at = %v, want %d", run.FinishedAt, now+1)
+	}
+	if run.Status != "fired" || run.Reason != "spawned task t9" {
+		t.Fatalf("final = {%q %q}, want the close's status + reason", run.Status, run.Reason)
+	}
+	if run.Output != "3 new messages" {
+		t.Fatalf("output = %q, want the captured output", run.Output)
+	}
+	if run.TaskID != "t9" {
+		t.Fatalf("task_id = %q, want t9 (the conditional task link)", run.TaskID)
+	}
+	// The older closed row is untouched (the close touches only the
+	// newest open row).
+	runs, _ := s.ListCronRuns("c", 0)
+	if len(runs) != 2 || runs[1].Reason != "old" || runs[1].Output != "" || runs[1].TaskID != "" {
+		t.Fatalf("older row was touched: %+v", runs[1])
+	}
+	// A second close is a no-op (no open row — no error, no change).
+	if err := s.CloseCronRun("c", now+2, "fired", "again", "again", ""); err != nil {
+		t.Fatalf("no-op close: %v", err)
+	}
+	if run, _ := s.LastFiredCronRun("c"); run.Reason != "spawned task t9" || *run.FinishedAt != now+1 {
+		t.Fatalf("the no-op close changed the row: %+v", run)
+	}
+}
+
 // TestEncodeCronContext pins the audit/prompt cap: under the cap the JSON
 // is verbatim; over it, head + marker (a runaway hook can neither bloat
 // the store row nor the task prompt).
