@@ -20,6 +20,13 @@
 //     over the tool surface, so it is versioned with the tools it calls;
 //     the build version is the skill version (no per-skill version string).
 //
+// The set is allowed to be EMPTY: a skill is withheld from the build while
+// it is still being iterated (research, 2026-11-29 — the mechanism ships,
+// the skill comes back once it settles). The binary, the loader, the
+// search injection and the Skills page all treat an empty set as a normal
+// state ("no harness skills in this build yet"); the tests exercise the
+// tier machinery with a RegisterForTest fixture instead of a shipped skill.
+//
 // The JSON files carry the P10 skill fields minus the timestamps (the build
 // is the changelog).
 package skills
@@ -30,9 +37,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
-//go:embed builtin/*.json
+// all:builtin (not builtin/*.json): the pattern must keep matching while
+// the set is empty — a *.json glob with zero files is a BUILD ERROR, but a
+// directory pattern just embeds whatever is there (nothing, for now). The
+// loader parses only *.json entries, so the README.md that keeps the
+// directory (and documents the convention) is inert.
+//
+//go:embed all:builtin
 var builtinFS embed.FS
 
 // Skill is one harness skill (the P10 fields: name/description/content).
@@ -42,27 +56,75 @@ type Skill struct {
 	Content     string `json:"content"`
 }
 
+// baseList/baseByName are the EMBEDDED set (parsed once, memoized).
 var (
-	loadOnce sync.Once
-	list     []Skill
-	byName   map[string]Skill
+	loadOnce   sync.Once
+	baseList   []Skill
+	baseByName map[string]Skill
 )
 
-// All returns the full harness set (sorted by name). A corrupt set is a
-// build defect — TestEmbeddedSetValid pins it — and degrades to an empty
-// set at runtime (the skills simply don't exist) rather than failing the
-// binary.
+// testExtra holds TEST-ONLY skills (RegisterForTest). The embedded set can
+// legitimately be empty (a withheld skill), but the harness tier machinery
+// must stay testable — the agent/server tests register a fixture here
+// instead of shipping a real skill. Production code never calls it: the
+// binary's set is exactly what the build embeds. Atomic (map swap, no
+// lock) because the read path is the live agent loop.
+var testExtra atomic.Value // map[string]Skill
+
+// RegisterForTest adds or overwrites a harness skill for this process
+// (tests only — see testExtra). It takes effect whether or not the
+// embedded set has been loaded already, and it never shadows an embedded
+// skill of the same name (the build is truth; the fixture fills gaps).
+func RegisterForTest(name, description, content string) {
+	cur := currentTestExtra()
+	m := make(map[string]Skill, len(cur)+1)
+	for k, v := range cur {
+		m[k] = v
+	}
+	m[name] = Skill{Name: name, Description: description, Content: content}
+	testExtra.Store(m)
+}
+
+func currentTestExtra() map[string]Skill {
+	if v := testExtra.Load(); v != nil {
+		return v.(map[string]Skill)
+	}
+	return nil
+}
+
+// All returns the full harness set (embedded + test fixtures, sorted by
+// name). A corrupt embedded set is a build defect — TestEmbeddedSetValid
+// pins it — and degrades to an empty set at runtime (the skills simply
+// don't exist) rather than failing the binary. An empty set is itself a
+// normal state (a withheld skill).
 func All() []Skill {
 	loadOnce.Do(load)
+	extra := currentTestExtra()
+	list := make([]Skill, 0, len(baseList)+len(extra))
+	list = append(list, baseList...)
+	seen := make(map[string]bool, len(baseList))
+	for _, s := range baseList {
+		seen[s.Name] = true
+	}
+	for _, s := range extra {
+		if !seen[s.Name] { // the embedded set wins on a name collision
+			list = append(list, s)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list
 }
 
 // ByName returns the harness skill with this exact name, or nil when the
-// build ships no skill by that name. The returned pointer aliases the
-// memoized set — treat it as immutable (harness skills are read-only).
+// build ships no skill by that name (embedded set first, then test
+// fixtures). The returned pointer aliases the memoized set — treat it as
+// immutable (harness skills are read-only).
 func ByName(name string) *Skill {
 	loadOnce.Do(load)
-	if s, ok := byName[name]; ok {
+	if s, ok := baseByName[name]; ok {
+		return &s
+	}
+	if s, ok := currentTestExtra()[name]; ok {
 		return &s
 	}
 	return nil
@@ -99,20 +161,21 @@ func load() {
 			return
 		}
 		s.Name = name
-		list = append(list, s)
-		if byName == nil {
-			byName = make(map[string]Skill, len(entries))
+		baseList = append(baseList, s)
+		if baseByName == nil {
+			baseByName = make(map[string]Skill, len(entries))
 		}
-		byName[name] = s
+		baseByName[name] = s
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-	if list == nil {
-		list = []Skill{}
+	sort.Slice(baseList, func(i, j int) bool { return baseList[i].Name < baseList[j].Name })
+	if baseList == nil {
+		baseList = []Skill{}
 	}
 }
 
 // Names returns the harness skill names (sorted) — the listing helper for
-// error messages ("the build ships: research").
+// error messages ("the build ships: <names>"; an empty list when the set
+// is empty).
 func Names() []string {
 	all := All()
 	names := make([]string, 0, len(all))

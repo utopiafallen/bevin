@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/utopiafallen/bevin/internal/skills"
 )
 
 // TestSkillsEndpoints — the user side of the SKILL SYSTEM (the design
@@ -174,6 +176,15 @@ func TestSkillsEndpoints(t *testing.T) {
 func TestHarnessSkillsEndpoint(t *testing.T) {
 	a, _, _ := twoModelApp(t)
 	bob := "tok-bob"
+
+	// The embedded set is empty while 'research' is withheld (2026-11-29 —
+	// the mechanism ships, the skill comes back once it settles): register
+	// the test fixture the endpoint tests exercise (the Skills page and the
+	// list endpoint surface exactly what All() holds — fixtures included in
+	// this process).
+	skills.RegisterForTest("research",
+		"Hypothesis-driven research loop for questions one search can't settle.",
+		"Frame the parts, hypothesize the next best evidence, gather it, analyze, repeat until the answer covers the question.")
 
 	get := func() []struct {
 		Name        string `json:"name"`

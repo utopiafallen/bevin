@@ -516,9 +516,12 @@ func TestHarnessSkills(t *testing.T) {
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
 
-	if skills.ByName("research") == nil {
-		t.Fatal("the build ships no 'research' harness skill (the embedded set changed?)")
-	}
+	// The embedded set is empty while 'research' is withheld (2026-11-29 —
+	// the mechanism ships, the skill comes back once it settles): register
+	// the test fixture the tier tests exercise (internal/skills.RegisterForTest).
+	skills.RegisterForTest("research",
+		"Hypothesis-driven research loop for questions one search can't settle.",
+		"Frame the parts, hypothesize the next best evidence, gather it, analyze, repeat until the answer covers the question.")
 
 	// search offers it with the tier marker — no workspace involved.
 	out := skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"research"}`)
