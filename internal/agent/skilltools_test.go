@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -516,12 +515,8 @@ func TestHarnessSkills(t *testing.T) {
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
 
-	// The embedded set is empty while 'research' is withheld (2026-11-29 —
-	// the mechanism ships, the skill comes back once it settles): register
-	// the test fixture the tier tests exercise (internal/skills.RegisterForTest).
-	skills.RegisterForTest("research",
-		"Hypothesis-driven research loop for questions one search can't settle.",
-		"Frame the parts, hypothesize the next best evidence, gather it, analyze, repeat until the answer covers the question.")
+	// The build ships the 'research' harness skill (the embedded set —
+	// the general multi-part working procedure, one loop / four modes).
 
 	// search offers it with the tier marker — no workspace involved.
 	out := skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"research"}`)
@@ -533,7 +528,7 @@ func TestHarnessSkills(t *testing.T) {
 	// harness copy); the body comes from the build and joins the active
 	// set under "harness:research".
 	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"research"}`)
-	if !strings.Contains(out, `loaded skill "research" (harness (ships with bevin))`) || !strings.Contains(out, "hypothesize") {
+	if !strings.Contains(out, `loaded skill "research" (harness (ships with bevin))`) || !strings.Contains(out, "THE LOOP") {
 		t.Fatalf("load = %s", out)
 	}
 	if keys := a.activeSkillKeys("u1", convID); len(keys) != 1 || keys[0] != "harness:research" {
@@ -542,7 +537,7 @@ func TestHarnessSkills(t *testing.T) {
 	// The block re-reads the body from the BUILD (never a store row) —
 	// the design's release-atomic update: what the build ships is what
 	// loads.
-	if block := a.activeSkillBlock(us, "u1", convID); !strings.Contains(block, "hypothesize") {
+	if block := a.activeSkillBlock(us, "u1", convID); !strings.Contains(block, "THE LOOP") {
 		t.Fatalf("the skill block lacks the harness skill:\n%s", block)
 	}
 	// A store row was never created.

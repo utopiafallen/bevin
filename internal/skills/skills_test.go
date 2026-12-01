@@ -10,10 +10,8 @@ import (
 // runtime degrades a corrupt set to empty (the binary must not fail to
 // start over skill content), so the test is what makes "a malformed file
 // degrades the whole set" loud — a broken builtin file fails here, before
-// it ships. An EMPTY set is a valid state (a withheld skill — research,
-// 2026-11-29: the mechanism ships, the skill comes back once it settles),
-// so this test validates every file that IS present without requiring
-// any.
+// it ships. An EMPTY set is a valid state (a skill being iterated), so
+// this test validates every file that IS present without requiring any.
 func TestEmbeddedSetValid(t *testing.T) {
 	all := All()
 	seen := map[string]bool{}

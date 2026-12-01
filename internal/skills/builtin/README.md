@@ -7,14 +7,17 @@ per-user copy; it updates with the build (release-atomic: a skill is a
 procedure over the tool surface, so it is versioned with the tools it
 calls).
 
-The set is allowed to be empty while a skill is still being iterated —
-`research` (the first candidate, the hypothesis-driven research loop) is
-STILL WITHHELD: the mechanism shipped, the skill comes back in its own
-commit once it has gone through more back-and-forth. The first SHIPPED
-harness skill is `cron-hooks` (2026-11-30): the Starlark authoring
-contract for the jobs system's cron hooks (the knowledge cron_create's
-description points at). The mechanism's tests exercise the tier with a
-fixture via `skills.RegisterForTest` instead of a file here.
+The set can legitimately be small or even empty while skills are still
+being iterated — an empty `builtin/` is a valid build state (the loader
+treats it as "no harness skills in this build yet"). Shipped so far:
+`cron-hooks` (2026-11-30) — the Starlark authoring contract for the
+jobs system's cron hooks (the knowledge cron_create's description
+points at); `research` (2026-11-30) — the general multi-part working
+procedure (one loop, four modes: investigate / discover / assess /
+plan; the design log's HARNESS SKILLS section, draft v1.3). The tier's
+machinery stays testable for an empty set via
+`skills.RegisterForTest` (fixture seam; the embedded set wins on a
+name collision).
 
 ## File shape
 
