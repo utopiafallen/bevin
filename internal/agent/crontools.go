@@ -4,9 +4,13 @@
 // exec). The user's board is a SUBSET of this surface (monitor + kill
 // only) — creation and edits go through these tools, in chat.
 //
-// The hook contract lives INLINE in cron_create's description until the
-// harness-owned skill system lands (deferred per the design log); until
-// then the tools are the documentation.
+// The hook's return contract (the call's signature) stays inline below;
+// the authoring knowledge (state keys, the read-only bevin functions,
+// the context binding, the bounds, the language's Python-gaps) is the
+// "cron-hooks" harness skill — the first shipped harness-builtin skill
+// (internal/skills/builtin/cron-hooks.json), discovered via skill_search,
+// loaded via skill_load. The dry-run gate is the safety net either way:
+// a hook that won't compile is refused, never armed.
 package agent
 
 import (
@@ -191,22 +195,17 @@ func jobSpecFromCreate(ca cronCreateArgs) JobSpec {
 // ── the nine tools ────────────────────────────────────────────────────
 
 const cronHookContract = `
-hook_source is OPTIONAL (empty = always fire). It is a Starlark script,
-RUN READ-ONLY (it can only observe and decide — never act):
-  - define main(state) and return {'fire': bool, 'context': <value>, 'reason': str}
-  - state carries: job_id, now, last_run_at, last_status, last_fired_at,
-    last_context (the most recent FIRED run's context — the "since last
-    run" record)
-  - the bevin module (read-only capabilities): http_get, http_json,
-    file_read, dir_list, file_mtime, disk_free_pct, model_queue_len,
-    task_count, max_memory_id, curation_watermark, curation_active, now
-  - reason is USER-VISIBLE: when fire is false, say in one human-readable
-    line why the job declined (the board and the run audit show it)
-  - the hook's context is handed to the action (a task action's
-    description, a notify action's body) and to the next tick's
-    last_context. Keep it small (it is persisted, capped).
-A hook that will not COMPILE is refused (the job is NOT armed); a hook
-that compiles but errors at runtime arms with a warning.`
+hook_source is OPTIONAL (empty = always fire): a Starlark trigger script.
+Define main(state) and return {'fire': bool, 'reason': str, 'context': dict}
+(context omitted when the action needs nothing). reason is USER-VISIBLE:
+when fire is false, say why in one human-readable line. The context is
+handed to the action ({{context.path}} in the task/notify text) and to the
+next tick's state.last_context — keep it small. A hook that will not
+COMPILE is refused (the job is NOT armed); one that compiles but errors
+at runtime arms with a warning. The full authoring contract — the state
+keys, the read-only bevin functions, the bounds, the language's
+Python-gaps — is the "cron-hooks" harness skill: skill_search "cron
+hooks", then skill_load it, before writing the script.`
 
 func registerCronTools(r *ToolRegistry, a *Agent) error {
 	tools := []Tool{
@@ -250,7 +249,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title"},
 					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body"},
 					"log_path":         map[string]any{"type": "string", "description": "log action: the file to append to"},
-					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook (see the tool description for the contract)"},
+					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
 				},
 				"required": []string{"name", "schedule_kind", "schedule_value", "action_kind"},
 			},
