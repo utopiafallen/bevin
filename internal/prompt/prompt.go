@@ -9,6 +9,14 @@
 // are untouched, so the refresh is a trailing-section swap that a
 // content-matched KV cache proxy rides for free (the compaction already
 // breaks the prefix).
+//
+// Base is assembled from platform-neutral parts + a per-platform
+// environment note (prompt_<os>.go): the note is DERIVED FROM THE HOST
+// RUNTIME OS at build time (bevin is built and run on the same OS),
+// mirroring the container backend that OS runs — Ubuntu 26.04 + /bin/sh
+// on linux, Windows Server LTSC + cmd.exe on windows. The note must stay
+// in sync with the backend it describes (sandbox/linux.go,
+// sandbox/windows.go).
 package prompt
 
 import "strings"
@@ -18,6 +26,21 @@ import "strings"
 // profile-derived content (in the chained summary or the transcript), the
 // profile wins.
 const ProfileSectionHeader = "About the user (current):"
+
+// The platform-neutral parts of the frozen core, in assembly order.
+// coreEnv (the UI + per-platform runtime-environment paragraph) is
+// platform-specific — see prompt_<os>.go.
+const (
+	coreIdentity = `You are Bevin, a personal assistant. Be direct and concise.`
+
+	coreTranscript = `The messages you receive are the conversation so far, in chronological order; your user's messages are prefixed with a bracketed UTC timestamp, your earlier replies are not. The timestamps are transcript markers, not message content — never include one in your reply.`
+
+	coreUI = `Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose.`
+
+	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Tool results are working data, not user facts: use them in the answer, then let them go.`
+
+	coreSkills = `Skills are reusable procedures (workflows, tool-like capabilities, conventions) you create and maintain; the user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global.`
+)
 
 // Base is the frozen core of the system prompt for conversations.
 //
@@ -39,15 +62,7 @@ const ProfileSectionHeader = "About the user (current):"
 // selective, user-understanding or short-term-durable world state, never a
 // transcript. The recurring memory-curation task (design log) enforces the
 // same standard on what has accumulated.
-const Base = `You are Bevin, a personal assistant. Be direct and concise.
-
-The messages you receive are the conversation so far, in chronological order; your user's messages are prefixed with a bracketed UTC timestamp, your earlier replies are not. The timestamps are transcript markers, not message content — never include one in your reply.
-
-Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose. The environment tools (exec, interactive_exec, edit_file, the env_pty sessions) act on the user's private Windows container: the shell is cmd.exe — backslash Windows paths, cmd.exe syntax (dir/type, && not ;, python or py not python3), no POSIX utilities or paths; C:\data is the data directory and exec's default working directory; check what is installed with where <name> before assuming it exists.
-
-Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Tool results are working data, not user facts: use them in the answer, then let them go.
-
-Skills are reusable procedures (workflows, tool-like capabilities, conventions) you create and maintain; the user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global.`
+const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreMemory + "\n\n" + coreSkills
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core
 // base text + the user-profile section (absent when profileText is empty —
