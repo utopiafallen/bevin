@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1581,6 +1582,13 @@ func (a *Agent) DeleteConversation(ctx context.Context, handle, convID string) e
 			logVectorIndexError("delete points", err)
 		}
 	}
+	// The conversation's attachment files (the disk half of P20): the
+	// per-conversation directory is removed whole — best-effort, like the
+	// vectors (a failed removal is logged, never fatal; the P20 rows are
+	// already gone via the cascade).
+	if err := os.RemoveAll(a.attachmentDir(handle, convID)); err != nil {
+		log.Printf("bevin: remove attachment files: %v", err)
+	}
 	// Delete the conversation's KV cache across every llama provider: each
 	// distinct llama server releases the conversation's slot cache (in memory
 	// and on disk — the server's delete action owns the filesystem). Best-
@@ -1833,12 +1841,19 @@ type ToolCallInfo struct {
 // assistant's stored thinking trace (empty for user messages and turns
 // before reasoning persistence). ToolCalls are the P7 sidecar calls the
 // row's turn issued (the UI renders an indicator row per call).
+// Attachments are the row's P20 attachments (user rows only — the stored
+// images + shared location the UI restores on history reload; the
+// model-facing marker lines ride in Content unchanged).
 type ConversationMessage struct {
-	Role      string         `json:"role"`
-	Content   string         `json:"content"`
-	Reasoning string         `json:"reasoning,omitempty"`
-	ToolCalls []ToolCallInfo `json:"tool_calls,omitempty"`
-	CreatedAt string         `json:"created_at"`
+	Role      string             `json:"role"`
+	Content   string             `json:"content"`
+	Reasoning string             `json:"reasoning,omitempty"`
+	ToolCalls []ToolCallInfo     `json:"tool_calls,omitempty"`
+	// Attachments: the P20 rows on this message (user rows: the stored
+	// images + the shared location — the persistent preview the UI
+	// restores on history reload; see the displayMessages header).
+	Attachments []store.Attachment `json:"attachments,omitempty"`
+	CreatedAt   string             `json:"created_at"`
 	// Seq: the row's conversation sequence (0-based, monotonic). The client's
 	// lazy loading uses the oldest loaded seq as the scroll-up cursor (the
 	// ?before= value for the next page of older messages).
@@ -1855,7 +1870,9 @@ type ConversationMessage struct {
 
 // displayMessages converts raw store messages into displayable
 // ConversationMessages: it attaches the assistant rows' tool calls (P7
-// sidecar rows, one query) and surfaces summary rows as compaction markers.
+// sidecar rows, one query) and the user rows' attachments (P20 rows — the
+// image grid + location chip the UI restores on history reload, one query),
+// and surfaces summary rows as compaction markers.
 // Shared by the full-history and paged-history paths. An empty assistant row
 // WITH calls is the tool-call turn (its text lands on the turn's final reply
 // row) — it is INCLUDED so the calls have a place in the flow (the UI renders
@@ -1865,9 +1882,12 @@ type ConversationMessage struct {
 // never looks unanswered, and the UI renders it as "(empty reply)".
 func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMessage {
 	var assistantIDs []int64
+	var userIDs []int64
 	for _, m := range msgs {
 		if m.Role == roleAssistant {
 			assistantIDs = append(assistantIDs, m.ID)
+		} else if m.Role == roleUser {
+			userIDs = append(userIDs, m.ID)
 		}
 	}
 	callsByMsg := map[int64][]ToolCallInfo{}
@@ -1880,11 +1900,17 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			}
 		}
 	}
+	attsByMsg := map[int64][]store.Attachment{}
+	if len(userIDs) > 0 {
+		if rows, err := us.AttachmentsForMessages(userIDs); err == nil {
+			attsByMsg = rows
+		}
+	}
 	out := make([]ConversationMessage, 0, len(msgs))
 	for _, m := range msgs {
 		switch m.Role {
 		case roleUser, roleAssistant:
-			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, Reasoning: m.Reasoning, ToolCalls: callsByMsg[m.ID], CreatedAt: m.CreatedAt, Seq: m.Seq})
+			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, Reasoning: m.Reasoning, ToolCalls: callsByMsg[m.ID], Attachments: attsByMsg[m.ID], CreatedAt: m.CreatedAt, Seq: m.Seq})
 		case roleSummary:
 			// A context-compaction event: the UI renders it as a persistent
 			// "Context compacted from X to Y tokens" marker in the flow,
@@ -2041,12 +2067,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	}
 	// Persist the user message first, so history is always durable/consistent.
 	// An image-only message (no text) persists a marker: the transcript
-	// carries the fact of the attachment — the image bytes themselves are
-	// never persisted (the image_analyze tool result is the record). A
-	// shared location persists as a marker line the same way (it IS text —
-	// the coordinates), so it rides the wire to the model exactly as
-	// stored, and the geo tools can use the exact coordinates (the
-	// CHAT LOCATION SHARING section).
+	// carries the fact of the attachment. The image BYTES themselves are
+	// persisted a step later (persistTurnAttachments — the disk file + P20
+	// row, best-effort); the marker stays the model-facing form. A shared
+	// location persists as a marker line the same way (it IS text — the
+	// coordinates), so it rides the wire to the model exactly as stored,
+	// and the geo tools can use the exact coordinates (the CHAT LOCATION
+	// SHARING section); its precise record additionally lands as a P20
+	// location row (no disk file — the store is the record, in the data dir).
 	storedText := userText
 	if strings.TrimSpace(storedText) == "" && len(images) > 0 {
 		storedText = attachedImagesMarker(len(images))
@@ -2063,6 +2091,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		return conv.ID, "", err
 	}
 	a.indexMessage(ctx, handle, userMsg, conv.Title)
+	// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
+	// persistent store now (the disk file + P20 row per image, the P20
+	// location row for a shared location — best-effort, see
+	// persistTurnAttachments).
+	a.persistTurnAttachments(handle, convID, userMsg, images, loc)
 	// Turn-start awareness (concurrent-instances, layers 2+4): this
 	// conversation is in-flight for the turn's duration (its siblings'
 	// rosters show it as running), and the roster delta + queued sibling

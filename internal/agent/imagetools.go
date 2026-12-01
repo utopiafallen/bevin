@@ -3,10 +3,12 @@
 //
 // The user attaches one or more images to a chat message (the web UI's
 // attachment controls — shown only while /api/models reports a vision aux).
-// The images ride the turn request as in-memory bytes (TurnImage); nothing
-// about the images is persisted — the persistent artifact is the description
-// text the vision model produces, which rides back on the tool result's P7
-// row like any other tool result (the P3/P7 model is unchanged).
+// The images ride the turn request as in-memory bytes (TurnImage). The
+// persistent artifacts: the image BYTES, stored with the conversation (the
+// disk file + P20 row — see attachments.go), the model-facing marker line
+// in the stored user row, and the description text the vision model
+// produces, which rides back on the tool result's P7 row like any other
+// tool result (the P3/P7 model is unchanged).
 //
 // The image_analyze tool is registered unconditionally like the other
 // tools, but wireTools OFFERS it only while the live config has a
@@ -37,9 +39,11 @@ import (
 )
 
 // TurnImage is one image attached to the user's current message, for the
-// duration of the turn. The bytes live in memory only (see the file
-// header); Name + MimeType ride the result text and the UI's optimistic
-// render.
+// duration of the turn. The turn-scoped bytes ride the ctx to the
+// image_analyze executor; the PERSISTENT copy (disk file + P20 row) is
+// written in the same turn step (persistTurnAttachments — attachments.go).
+// Name + MimeType ride the result text, the UI's optimistic render, and
+// the stored row.
 type TurnImage struct {
 	Name     string
 	MimeType string

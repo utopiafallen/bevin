@@ -7,8 +7,9 @@ import "fmt"
 // is TEXT, not bytes: the coordinates ride the persisted user message as a
 // marker line (locationMarker), so the transcript carries the fact, the
 // model's wire sees the exact coordinates, and the geo tools (reverse
-// geocode, nearby places, route) can use them directly — nothing is
-// persisted beyond that line.
+// geocode, nearby places, route) can use them directly. The precise record
+// additionally lands as a P20 location row (the payload JSON — no disk
+// file, the store is in the user's data dir; see attachments.go).
 type TurnLocation struct {
 	Lat float64
 	Lon float64
