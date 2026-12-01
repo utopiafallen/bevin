@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -310,6 +311,7 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/jobs/{id}/stop-run", a.chatGate(a.stopJobRun))
 	mux.HandleFunc("DELETE /api/jobs/{id}", a.chatGate(a.deleteJob))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", a.chatGate(a.getMessages))
+	mux.HandleFunc("GET /api/conversations/{id}/attachments/{att}", a.chatGate(a.getAttachment))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.chatGate(a.diskGate(a.sendMessage)))
 	mux.HandleFunc("POST /api/conversations/{id}/messages/stream", a.chatGate(a.diskGate(a.sendMessageStream)))
 	mux.HandleFunc("GET /api/email", a.requireAuth(a.emailAddress))
@@ -621,12 +623,16 @@ type chatImage struct {
 
 // The chat message body's attachment limits (the client contract): up to
 // maxImagesPerMsg images of up to maxImageBytes each AFTER base64 decoding
-// (4 × 8 MiB ≈ 43 MiB of base64 + JSON), so the request-body cap sits a
+// (4 × 64 MiB ≈ 341 MiB of base64 + JSON), so the request-body cap sits a
 // little above that. Text-only messages are unaffected by the bigger cap.
+// The per-image cap is one number for the whole image path (uploads and,
+// later, device screenshots) — the stored bytes ride the disk under the
+// user's data dir, so the cap is a storage decision, not an inline-body
+// concern.
 const (
-	maxChatBodyBytes = 48 << 20
+	maxChatBodyBytes = 360 << 20
 	maxImagesPerMsg  = 4
-	maxImageBytes    = 8 << 20
+	maxImageBytes    = 64 << 20
 )
 
 // errImageTooLarge marks an over-limit attachment (a 413 — payload too
@@ -869,7 +875,8 @@ func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 // deleteConversation removes the user's conversation (its message rows, the
-// FTS index via triggers, and its indexed vectors best-effort).
+// FTS index via triggers, its attachment files — the disk half of P20 — and
+// its indexed vectors, best-effort).
 func (a *App) deleteConversation(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	err := a.ag.DeleteConversation(r.Context(), u.Handle, r.PathValue("id"))
@@ -926,7 +933,85 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// The P20 attachments the display rows carry ride their SERVED preview
+	// URL (the web UI renders the restored image grid from it — the URL
+	// shape is the API layer's, so the agent/store stay URL-free).
+	for i := range msgs {
+		for j := range msgs[i].Attachments {
+			msgs[i].Attachments[j].URL = fmt.Sprintf("/api/conversations/%s/attachments/%d", id, msgs[i].Attachments[j].ID)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
+}
+
+// getAttachment serves one stored attachment's bytes (the disk half of P20 —
+// IMAGE PERSISTENCE, the design log's BEVIN NODE section): the web UI
+// renders the restored image grid on history reload from it. Auth + scoping
+// are the messages route's (chatGate: the owner's own conversations only) —
+// the attachment must exist, its message must belong to the named
+// conversation, and only image rows have a file (a location row's record is
+// the P20 payload, which the history endpoint already returns). The rel
+// path comes from OUR OWN row (not the client), and the join is re-checked
+// against the attachments root (joinSafe + resolveInside — defense in
+// depth: a corrupted row must not escape the user's data dir).
+func (a *App) getAttachment(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	convID := r.PathValue("id")
+	attID, err := strconv.ParseInt(r.PathValue("att"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid attachment id"})
+		return
+	}
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+		return
+	}
+	if _, err := us.GetConversation(convID); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
+		return
+	}
+	att, err := us.GetAttachment(attID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "attachment not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// The attachment's message must be IN this conversation (a row from
+	// another conversation — or a deleted one — is not reachable).
+	msg, err := us.GetMessage(att.MessageID)
+	if err != nil || msg.ConversationID != convID {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "attachment not found"})
+		return
+	}
+	if att.Kind != "image" || att.RelPath == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "this attachment has no stored file"})
+		return
+	}
+	root := filepath.Join(a.dataDir, "users", u.Handle, "attachments")
+	target, err := joinSafe(root, att.RelPath)
+	if err != nil || resolveInside(root, target) != nil {
+		log.Printf("attachment %d: stored path escapes the attachments root (%s)", att.ID, att.RelPath)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid attachment path"})
+		return
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "attachment file not found"})
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "attachment file not found"})
+		return
+	}
+	w.Header().Set("Content-Type", att.Mime)
+	w.Header().Set("Content-Disposition", `inline; filename="`+strconv.Quote(strings.TrimSuffix(filepath.Base(target), filepath.Ext(filepath.Base(target))))+`"`)
+	http.ServeContent(w, r, filepath.Base(target), st.ModTime(), f)
 }
 
 // searchConversations semantically searches the user's conversation history

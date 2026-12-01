@@ -124,10 +124,10 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 		})
 		sum := sha256.Sum256(payload)
 		if _, err := us.PutAttachment(msg.ID, store.Attachment{
-			Kind:   "location",
-			Ord:    1,
+			Kind:    "location",
+			Ord:     1,
 			Payload: string(payload),
-			SHA256: hex.EncodeToString(sum[:]),
+			SHA256:  hex.EncodeToString(sum[:]),
 		}); err != nil {
 			log.Printf("bevin: persist location attachment: %v", err)
 		}

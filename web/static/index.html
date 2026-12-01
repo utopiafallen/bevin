@@ -678,17 +678,21 @@
       // style), so a Shift+Enter line shows as a line.
       BevinMD.render(text, m.querySelector(".bubble"));
       // The send's attachments render as a thumb grid under the text
-      // (session-only — see the .msg-attach note in app.css).
+      // (the stored preview: live dataURLs while the session is open,
+      // served files on history restore — see the image-attachments
+      // section + the .msg-attach note in app.css).
       if (imgs && imgs.length) {
         var grid = document.createElement("div");
         grid.className = "msg-attach";
         imgs.forEach(function (im) {
+          var src = im.dataURL || im.src;
+          if (!src) return;
           var a = document.createElement("a");
-          a.href = im.dataURL;
+          a.href = src;
           a.target = "_blank";
           a.rel = "noopener";
           var i = document.createElement("img");
-          i.src = im.dataURL;
+          i.src = src;
           i.alt = im.name || "image";
           i.title = im.name || "";
           a.appendChild(i);
@@ -697,8 +701,8 @@
         m.querySelector(".bubble").appendChild(grid);
       }
       // A shared precise location renders as a chip under the text
-      // (session-only — the persisted record is the marker text in the
-      // row itself, so a history reload shows the marker line, not a chip).
+      // (the stored preview: live while the session is open, restored
+      // from the P20 location row on history reload).
       if (loc) {
         var lc = document.createElement("span");
         lc.className = "loc-chip";
@@ -1499,16 +1503,19 @@
     // the model). Staged images ride the NEXT send (they are not part of
     // the composer text): an image-only message is a valid send. The bytes
     // live in memory as data URLs (the preview and the request body reuse
-    // the same string); they are never persisted — the image_analyze tool
-    // result (the description) is the persistent record.
+    // the same string) and are STORED with the conversation (the disk file
+    // + P20 row — the persistent preview, restored on history reload); the
+    // image_analyze tool result (the description) still rides its P7 row
+    // like any other tool result.
     var visionAvailable = false;
     var pendingImages = []; // [{name, mime, dataURL}]
     var imagesReading = 0;  // files still being decoded (the 4-cap counts them)
     // The staged shared location (one per message at a time; a second pick
     // replaces it): the browser's Geolocation reading — coordinates + the
-    // reported accuracy. Like the images it rides the NEXT send and is never
-    // persisted as bytes; the persisted record of a shared location is the
-    // marker TEXT in the user row (the same contract as image markers).
+    // reported accuracy. Like the images it rides the NEXT send and is
+    // stored with the conversation (its P20 location row — no disk file,
+    // the payload JSON is the record); the marker TEXT in the user row is
+    // the model-facing form (the same contract as image markers).
     var pendingLocation = null; // {lat, lon, accuracy}
 
     // locationMarkerText renders the EXACT marker the backend bakes into the
@@ -1604,7 +1611,7 @@
 
     // Stage image files (the attach button, a paste, or a drag-and-drop).
     // The client contract (the server enforces the same): image/* only,
-    // at most 4 per message, at most 8 MiB each. A rejected file is a
+    // at most 4 per message, at most 64 MiB each. A rejected file is a
     // transient note; the accepted ones still stage.
     function addImageFiles(list) {
       if (!visionAvailable) return;
@@ -1615,8 +1622,8 @@
           addErrorMsg("⚠ Only images can be attached" + (f ? " (" + f.name + ")" : "") + ".");
           return;
         }
-        if (f.size > 8 * 1024 * 1024) {
-          addErrorMsg("⚠ " + f.name + " is over the 8 MiB image limit.");
+        if (f.size > 64 * 1024 * 1024) {
+          addErrorMsg("⚠ " + f.name + " is over the 64 MiB image limit.");
           return;
         }
         if (pendingImages.length + imagesReading >= 4) {
@@ -2150,7 +2157,27 @@
       var log = $("chatLog");
       var before = log.children.length;
       if (m.role === "user") {
-        addUserMsg(m.content, m.created_at);
+        // IMAGE PERSISTENCE: restore the user's attachments from the
+        // message's P20 rows (the served image grid + the location
+        // chip) — the live send path renders the same bubble from
+        // in-memory dataURLs, so a history reload looks identical.
+        var attImgs = null, attLoc = null;
+        if (m.attachments && m.attachments.length) {
+          attImgs = [];
+          for (var ai = 0; ai < m.attachments.length; ai++) {
+            var at = m.attachments[ai];
+            if (at.kind === "image" && at.url) {
+              attImgs.push({ src: at.url, name: at.name });
+            } else if (at.kind === "location" && at.payload) {
+              try {
+                var lp = JSON.parse(at.payload);
+                attLoc = { lat: lp.lat, lon: lp.lon, accuracy: lp.accuracy_m || 0 };
+              } catch (e) { /* malformed payload — the marker line still renders */ }
+            }
+          }
+          if (!attImgs.length) attImgs = null;
+        }
+        addUserMsg(m.content, m.created_at, attImgs, attLoc);
       } else if (m.role === "assistant") {
         // The row's tool calls render as indicator rows after the
         // bubble (or after the thinking-only block); a tool-call

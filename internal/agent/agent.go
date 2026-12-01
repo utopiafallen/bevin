@@ -1845,10 +1845,10 @@ type ToolCallInfo struct {
 // images + shared location the UI restores on history reload; the
 // model-facing marker lines ride in Content unchanged).
 type ConversationMessage struct {
-	Role      string             `json:"role"`
-	Content   string             `json:"content"`
-	Reasoning string             `json:"reasoning,omitempty"`
-	ToolCalls []ToolCallInfo     `json:"tool_calls,omitempty"`
+	Role      string         `json:"role"`
+	Content   string         `json:"content"`
+	Reasoning string         `json:"reasoning,omitempty"`
+	ToolCalls []ToolCallInfo `json:"tool_calls,omitempty"`
 	// Attachments: the P20 rows on this message (user rows: the stored
 	// images + the shared location — the persistent preview the UI
 	// restores on history reload; see the displayMessages header).

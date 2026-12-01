@@ -210,9 +210,9 @@ func TestChatImageAttachments(t *testing.T) {
 		http.StatusBadRequest, "not an image")
 	reject("empty payload", []any{map[string]any{"name": "x.png", "mime_type": "image/png", "data": ""}},
 		http.StatusBadRequest, "empty")
-	over := make([]byte, 8<<20+1) // over the 8 MiB per-image limit
+	over := make([]byte, 64<<20+1) // over the 64 MiB per-image limit
 	reject("over-limit image", []any{map[string]any{"name": "big.png", "mime_type": "image/png", "data": base64.StdEncoding.EncodeToString(over)}},
-		http.StatusRequestEntityTooLarge, "8 MiB")
+		http.StatusRequestEntityTooLarge, "64 MiB")
 	var five []any
 	for i := 0; i < 5; i++ {
 		five = append(five, pngImageMap())

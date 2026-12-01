@@ -322,9 +322,9 @@ body.page-chat .column { max-width: none; }
 .attach-loc .loc-text {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* The location chip in a user bubble (session-only, like .msg-attach:
-   the persisted record of a shared location is the marker TEXT in the
-   row itself, so a history reload shows the marker line, not a chip). */
+/* The location chip in a user bubble (the stored preview, like
+   .msg-attach: live while the session is open, restored from the P20
+   location row on history reload). */
 .loc-chip {
   display: inline-flex; align-items: center;
   margin-top: 0.5rem;
@@ -357,9 +357,10 @@ body.page-chat .column { max-width: none; }
 .chat-card.dragging {
   outline: 2px dashed var(--brand); outline-offset: -2px;
 }
-/* Images rendered inside a user bubble. Session-only: the persisted
-   record of an attachment is the image_analyze tool result (the
-   description), so a history reload shows the marker text, not bytes. */
+/* Images rendered inside a user bubble. The stored preview (IMAGE
+   PERSISTENCE): live dataURLs while the session is open, the stored
+   files (served by the attachment endpoint) on history reload. The
+   image_analyze tool result (the description) still rides its P7 row. */
 .msg-attach { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-top: 0.5rem; }
 .msg-attach img {
   display: block; max-height: 150px; max-width: min(100%, 340px);
