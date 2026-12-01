@@ -186,7 +186,7 @@ func TestPtyToolsWireScoping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	names := wireNames(a.wireTools(nil, nil))
+	names := wireNames(a.wireTools(nil, nil, ""))
 	if !names["interactive_exec"] || names["env_pty_start"] || names["env_pty_wait"] || names["env_pty_input"] || names["env_pty_close"] {
 		t.Fatalf("chat wire = %v, want interactive_exec WITHOUT the pty tools", names)
 	}
@@ -212,7 +212,7 @@ func TestPtyToolsWireScoping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names = wireNames(a.wireTools(us, conv))
+	names = wireNames(a.wireTools(us, conv, ""))
 	if names["interactive_exec"] || !names["env_pty_start"] || !names["env_pty_wait"] || !names["env_pty_input"] || !names["env_pty_close"] {
 		t.Fatalf("task wire = %v, want the pty tools WITHOUT interactive_exec", names)
 	}

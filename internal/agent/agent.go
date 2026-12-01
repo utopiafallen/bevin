@@ -172,6 +172,15 @@ type Agent struct {
 	// (fromAddr, error).
 	SendAgentMail func(ctx context.Context, handle, convID, to, subject, bodyMarkdown string) (string, error)
 
+	// Node, if set, is the device-tools bridge (the BEVIN NODE design):
+	// the user's paired machines — the remote halves that drive the
+	// heavy creative apps on the user's own hardware. The server wires
+	// it to the node service + hub (the same seam pattern as
+	// SendAgentMail); nil in tests / a server without the node service
+	// (the device tools are then not offered, and a stray call gets a
+	// structured result — devicetools.go).
+	Node *NodeBridge
+
 	cfgMu sync.Mutex // guards reads/writes of cfg.Models (the auto-disable state)
 }
 
@@ -322,6 +331,12 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 	if err := registerImageAnalyzeTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register image_analyze: %w", err)
 	}
+	// The device tools (the BEVIN NODE design): the user's paired
+	// machines. Registered unconditionally like the others; OFFERED only
+	// while the user has a paired device (the wireTools filter — devicetools.go).
+	if err := registerDeviceTools(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register device tools: %w", err)
+	}
 	// The turn-start awareness state (the roster/nudge/queue delivery —
 	// in-memory only: a restart re-announces the full roster, which is
 	// correct for a cold start).
@@ -392,9 +407,14 @@ func (a *Agent) SetQuotaCounter(c geo.QuotaCounter) {
 // not, search-engine tabs — user directive: the agent uses web_browser to
 // search). The registry entries are untouched — the wire copies carry the
 // note (Wire() returns fresh copies each turn).
-func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provider.Tool {
+func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle string) []provider.Tool {
 	wsOn := a.webSearchState().Configured()
 	visionOn := a.HasVisionAux()
+	// devices (the BEVIN NODE design): offered only while the bridge is
+	// installed AND the user has a paired device — same live-state
+	// pattern as the other filters (pairing/removing a device applies
+	// from the next turn).
+	nodesOn := a.nodeOffered(handle)
 	// geo: the four geo tools are offered PER TOOL, per the live
 	// provider's capabilities (a nominatim server offers geocode +
 	// reverse_geocode only — no POI search, no routing). The provider is
@@ -432,6 +452,11 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation) []provi
 		// live-config pattern as web_search / image_analyze (an admin
 		// save applies from the next turn, no restart).
 		if !mailOn && t.Name == "send_agent_mail" {
+			continue
+		}
+		// The device tools (devicetools.go): offered only while the user
+		// has a paired device (the filter above).
+		if !nodesOn && deviceToolNames[t.Name] {
 			continue
 		}
 		if ownerTaskID == nil && t.Name == "advance_task" {
@@ -2044,9 +2069,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// see memorytools.go.
 	ctx = context.WithValue(ctx, ctxConversationKey, convID)
 	// The turn's attached images ride the ctx for the image_analyze
-	// executor (same harness plumbing; see imagetools.go).
+	// executor (same harness plumbing; see imagetools.go). The set is
+	// MUTABLE: a device_screen capture joins it mid-turn (addTurnImage),
+	// so a capture is analyzable in the same turn it was taken.
 	if len(images) > 0 {
-		ctx = context.WithValue(ctx, ctxTurnImagesKey, images)
+		ctx = context.WithValue(ctx, ctxTurnImagesKey, newTurnImageSet(images))
 	}
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -2127,7 +2154,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// filtered out while disabled/unconfigured, advance_task out of
 	// non-task conversations, and web_browser carries the matching search
 	// note (see wireTools).
-	wireTools := a.wireTools(us, conv)
+	wireTools := a.wireTools(us, conv, handle)
 	var res *provider.Result
 	// lastUsage: the API-reported TotalTokens of the most recent model call
 	// in this turn (0 until the backend reports usage). It is a lower bound

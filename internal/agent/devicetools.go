@@ -1,0 +1,351 @@
+// devicetools.go — the device tools (the BEVIN NODE design, 2026-11-30):
+// the agent's surface over the user's paired machines. The machine is the
+// remote half — it drives creative apps (Blender, a game engine) the bevin
+// host would overload — and the agent reaches it through six tools:
+//
+//	devices          the user's devices (names, online, caps, presence)
+//	device_launch    launch a saved shortcut on a device
+//	device_app       invoke an app connector's capability on a device
+//	device_screen    capture a device's display (native resolution — no
+//	                 downscaling; the capture lands in the turn's image
+//	                 set, so image_analyze sees it)
+//	device_file      read/write/list files on a device (allowlisted dirs)
+//	device_shortcuts list/add/remove launch shortcuts on a device
+//
+// The agent package stays store-free (the SendAgentMail seam pattern): the
+// server installs a NodeBridge (the node service + hub behind it); the
+// tools are OFFERED only while the user has a paired device (the wireTools
+// filter), and a stray call gets a structured result, never a crash. The
+// machine's own capability mask is the final authority (the node re-checks
+// every command — the server's mask check is defense in depth).
+package agent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// NodeBridge is the server-installed node path (the seam; nil fields are
+// treated as "not wired").
+type NodeBridge struct {
+	// Has reports whether the user has any paired, non-revoked device
+	// (the wire filter's key — a cheap count, no live-session touch).
+	Has func(handle string) bool
+	// List formats the user's devices for the model (names, online
+	// state, OS, granted caps, the last presence snapshot).
+	List func(ctx context.Context, handle string) (string, error)
+	// Call invokes one capability on one device and returns the node's
+	// result JSON (raw — the tool formats it; device_screen parses the
+	// image fields itself).
+	Call func(ctx context.Context, handle, device, cap string, args json.RawMessage, timeout time.Duration) (json.RawMessage, error)
+}
+
+// deviceToolNames are the six device tools (the wire filter + the
+// registration share this list so the two can't drift).
+var deviceToolNames = map[string]bool{
+	"devices":         true,
+	"device_launch":   true,
+	"device_app":      true,
+	"device_screen":   true,
+	"device_file":     true,
+	"device_shortcuts": true,
+}
+
+// deviceResultCap bounds the model-facing rendering of a capability's
+// result JSON (a result is information for the model, not a payload).
+const deviceResultCap = 8000
+
+// deviceCallTimeout is the command timeout the agent passes (0 = the
+// server's per-capability default: the server owns the policy, the agent
+// just says "no preference").
+const deviceCallTimeout = 0
+
+// nodeBridge returns the installed bridge (nil-safe).
+func (a *Agent) nodeBridge() *NodeBridge { return a.Node }
+
+// nodeOffered reports whether the device tools are offered this turn: the
+// bridge is installed AND the user has at least one paired device (the
+// wireTools filter — the tools are dead weight for a node-less user).
+func (a *Agent) nodeOffered(handle string) bool {
+	b := a.nodeBridge()
+	return b != nil && b.Has != nil && b.Has(handle)
+}
+
+// deviceResultText renders a capability's result JSON into model-facing
+// text (compact, capped).
+func deviceResultText(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return "(no result data)"
+	}
+	if len(s) > deviceResultCap {
+		s = s[:deviceResultCap] + "… (truncated)"
+	}
+	return s
+}
+
+// registerDeviceTools wires the six device tools into the registry
+// (called from New; the per-turn offer is the wireTools filter).
+func registerDeviceTools(r *ToolRegistry, a *Agent) error {
+	tools := []Tool{
+		{
+			Name: "devices",
+			Description: "List the user's paired devices: the machines bevin can reach (their names, online state, OS, granted capabilities, and the machine's current picture — running apps, installed app connectors, launch shortcuts). Call this FIRST to see what is reachable before using the device_* tools.",
+			Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+			Execute:    a.toolDevices,
+		},
+		{
+			Name: "device_launch",
+			Description: "Launch a saved shortcut on a paired device (the command runs DETACHED on the machine — the call returns once the process has started, e.g. starting Blender). device = the device's name (see devices), shortcut = a saved shortcut's name (see device_shortcuts), args = optional text substituted for {args} in the shortcut command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"device":   map[string]any{"type": "string", "description": "the device's name"},
+					"shortcut": map[string]any{"type": "string", "description": "the saved shortcut's name"},
+					"args":     map[string]any{"type": "string", "description": "optional: substituted for {args} in the shortcut command"},
+				},
+				"required": []string{"device", "shortcut"},
+			},
+			Execute: a.toolDeviceLaunch,
+		},
+		{
+			Name: "device_app",
+			Description: "Invoke an app connector's capability on a paired device (the bridge that drives an app ON that machine — e.g. Blender's connector running a bpy action). device = the device's name, connector = the connector's name (see the devices listing's connectors), capability = the connector's capability name (from its info), args = the capability's JSON arguments (an object).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"device":       map[string]any{"type": "string", "description": "the device's name"},
+					"connector":    map[string]any{"type": "string", "description": "the app connector's name"},
+					"capability":   map[string]any{"type": "string", "description": "the connector capability to invoke"},
+					"args":         map[string]any{"type": "object", "description": "the capability's JSON arguments"},
+				},
+				"required": []string{"device", "connector", "capability"},
+			},
+			Execute: a.toolDeviceApp,
+		},
+		{
+			Name: "device_screen",
+			Description: "Capture a paired device's display at NATIVE resolution (never downscaled — the capture is as large as the display is) and attach it to this conversation's turn: the result names the image number, and image_analyze sees the pixels (call image_analyze with that number to describe/inspect them). device = the device's name.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"device": map[string]any{"type": "string", "description": "the device's name"},
+				},
+				"required": []string{"device"},
+			},
+			Execute: a.toolDeviceScreen,
+		},
+		{
+			Name: "device_file",
+			Description: "Read, write, or list files on a paired device (restricted to the device's configured allowlisted directories). device = the device's name, op = 'read' | 'write' | 'list', path = the file or directory path, offset/limit = byte range for a read (a full read is capped at 256 KiB — narrow with offset/limit), content = the text for a write.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"device":  map[string]any{"type": "string", "description": "the device's name"},
+					"op":      map[string]any{"type": "string", "enum": []string{"read", "write", "list"}, "description": "the file operation"},
+					"path":    map[string]any{"type": "string", "description": "the file or directory path (must be inside the device's allowlisted dirs)"},
+					"offset":  map[string]any{"type": "integer", "description": "read: the start byte offset (default 0)"},
+					"limit":   map[string]any{"type": "integer", "description": "read: max bytes (default + cap 256 KiB)"},
+					"content": map[string]any{"type": "string", "description": "write: the file content (text)"},
+				},
+				"required": []string{"device", "op", "path"},
+			},
+			Execute: a.toolDeviceFile,
+		},
+		{
+			Name: "device_shortcuts",
+			Description: "List, add, or remove launch shortcuts on a paired device (named commands device_launch can start — e.g. a 'blender' shortcut for the Blender executable; you MAY add new ones when the user names an app they want bevin to launch). device = the device's name, op = 'list' | 'add' | 'remove', name = the shortcut's name (add/remove), command = the command line for an add (may contain {args}).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"device":  map[string]any{"type": "string", "description": "the device's name"},
+					"op":      map[string]any{"type": "string", "enum": []string{"list", "add", "remove"}, "description": "the shortcut operation"},
+					"name":    map[string]any{"type": "string", "description": "the shortcut's name (add/remove)"},
+					"command": map[string]any{"type": "string", "description": "add: the command line (may contain {args})"},
+				},
+				"required": []string{"device", "op"},
+			},
+			Execute: a.toolDeviceShortcuts,
+		},
+	}
+	for i := range tools {
+		if err := r.Register(tools[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deviceCallArgs is the shared envelope the device_* tools send to the
+// node (the node's dispatch validates its own per-capability args).
+func deviceCallArgs(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+// requireNode validates the bridge wiring + device name resolution BEFORE
+// a capability call (a structured failure for the model, never a panic).
+func (a *Agent) requireNode(handle, device string) (*NodeBridge, error) {
+	b := a.nodeBridge()
+	if b == nil || b.Call == nil {
+		return nil, fmt.Errorf("device tools are not available on this server (no node service installed)")
+	}
+	if strings.TrimSpace(device) == "" {
+		return nil, fmt.Errorf("device name is required (see the devices tool)")
+	}
+	return b, nil
+}
+
+func (a *Agent) toolDevices(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b := a.nodeBridge()
+	if b == nil || b.List == nil {
+		return "device tools are not available on this server (no node service installed).", nil
+	}
+	return b.List(ctx, handle)
+}
+
+func (a *Agent) toolDeviceLaunch(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b, err := a.requireNode(handle, "")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Device   string `json:"device"`
+		Shortcut string `json:"shortcut"`
+		Args     string `json:"args"`
+	}
+	if err := json.Unmarshal(args, &v); err != nil {
+		return "", fmt.Errorf("device_launch arguments: %v", err)
+	}
+	if b, err = a.requireNode(handle, v.Device); err != nil {
+		return "", err
+	}
+	raw, err := b.Call(ctx, handle, v.Device, "launch", deviceCallArgs(v), deviceCallTimeout)
+	if err != nil {
+		return "", err
+	}
+	return deviceResultText(raw), nil
+}
+
+func (a *Agent) toolDeviceApp(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b, err := a.requireNode(handle, "")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Device     string          `json:"device"`
+		Connector  string          `json:"connector"`
+		Capability string          `json:"capability"`
+		Args       json.RawMessage `json:"args"`
+	}
+	if err := json.Unmarshal(args, &v); err != nil {
+		return "", fmt.Errorf("device_app arguments: %v", err)
+	}
+	if b, err = a.requireNode(handle, v.Device); err != nil {
+		return "", err
+	}
+	raw, err := b.Call(ctx, handle, v.Device, "app", deviceCallArgs(v), deviceCallTimeout)
+	if err != nil {
+		return "", err
+	}
+	return deviceResultText(raw), nil
+}
+
+func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b, err := a.requireNode(handle, "")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Device string `json:"device"`
+	}
+	if err := json.Unmarshal(args, &v); err != nil {
+		return "", fmt.Errorf("device_screen arguments: %v", err)
+	}
+	if b, err = a.requireNode(handle, v.Device); err != nil {
+		return "", err
+	}
+	raw, err := b.Call(ctx, handle, v.Device, "screen", json.RawMessage(`{}`), deviceCallTimeout)
+	if err != nil {
+		return "", err
+	}
+	var scr struct {
+		Mime string `json:"mime"`
+		W    int    `json:"w"`
+		H    int    `json:"h"`
+		B64  string `json:"b64"`
+	}
+	if err := json.Unmarshal(raw, &scr); err != nil {
+		return "", fmt.Errorf("bad screen result from the device: %v", err)
+	}
+	data, err := base64.StdEncoding.DecodeString(scr.B64)
+	if err != nil {
+		return "", fmt.Errorf("bad screen image data from the device: %v", err)
+	}
+	if scr.Mime == "" {
+		scr.Mime = "image/png"
+	}
+	n, ok := addTurnImage(ctx, TurnImage{
+		Name:     "screenshot-" + v.Device,
+		MimeType: scr.Mime,
+		Data:     data,
+	})
+	if !ok {
+		return "", fmt.Errorf("the screen capture could not be attached to this turn (no turn context)")
+	}
+	return fmt.Sprintf("Screenshot of %s captured at %dx%d (%s, %d bytes) and attached to this turn as image %d — use image_analyze with {\"image\": %d, \"focus\": \"...\"} to inspect it.", v.Device, scr.W, scr.H, scr.Mime, len(data), n, n), nil
+}
+
+func (a *Agent) toolDeviceFile(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b, err := a.requireNode(handle, "")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Device  string `json:"device"`
+		Op      string `json:"op"`
+		Path    string `json:"path"`
+		Offset  int    `json:"offset"`
+		Limit   int    `json:"limit"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(args, &v); err != nil {
+		return "", fmt.Errorf("device_file arguments: %v", err)
+	}
+	if b, err = a.requireNode(handle, v.Device); err != nil {
+		return "", err
+	}
+	raw, err := b.Call(ctx, handle, v.Device, "file", deviceCallArgs(v), deviceCallTimeout)
+	if err != nil {
+		return "", err
+	}
+	return deviceResultText(raw), nil
+}
+
+func (a *Agent) toolDeviceShortcuts(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b, err := a.requireNode(handle, "")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Device  string `json:"device"`
+		Op      string `json:"op"`
+		Name    string `json:"name"`
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(args, &v); err != nil {
+		return "", fmt.Errorf("device_shortcuts arguments: %v", err)
+	}
+	if b, err = a.requireNode(handle, v.Device); err != nil {
+		return "", err
+	}
+	raw, err := b.Call(ctx, handle, v.Device, "shortcuts", deviceCallArgs(v), deviceCallTimeout)
+	if err != nil {
+		return "", err
+	}
+	return deviceResultText(raw), nil
+}

@@ -158,6 +158,14 @@ ALTER TABLE agent_mail_identities ADD COLUMN last_inbound_at TEXT NOT NULL DEFAU
 ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		// v5 (2026-11-30): the S3 node registry (the BEVIN NODE
+		// design): paired bevin nodes — one machine per row, owned by
+		// ONE user. The DDL (nodeSchema) lives in
+		// serverstore_nodes.go with the Node type + methods.
+		version: 5,
+		up:      nodeSchema,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.

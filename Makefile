@@ -1,9 +1,19 @@
 BIN := bin/bevin
+NODE_BIN := bin/bevin-node
 
-.PHONY: build build-linux build-windows run test check tidy clean
+.PHONY: build build-node build-linux build-windows run test check tidy clean
 
 build:
 	go build -o $(BIN) ./cmd/bevin
+
+# build-node: the BEVIN NODE daemon (a separate binary from the server —
+# it runs on the USER's machines, pairs outbound to a bevin server, and
+# drives their local apps). Same cross-compile discipline as the server
+# (the node's v1 capture platform is windows).
+build-node:
+	go build -o $(NODE_BIN) ./cmd/bevin-node
+	GOOS=windows GOARCH=amd64 go build -o $(NODE_BIN)-windows-amd64.exe ./cmd/bevin-node
+	GOOS=linux GOARCH=amd64 go build -o $(NODE_BIN)-linux-amd64 ./cmd/bevin-node
 
 build-linux:
 	GOOS=linux GOARCH=amd64 go build -o $(BIN)-linux-amd64 ./cmd/bevin

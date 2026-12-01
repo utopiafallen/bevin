@@ -26,6 +26,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/email"
 	"github.com/utopiafallen/bevin/internal/provider"
+	"github.com/utopiafallen/bevin/internal/nodes"
 	"github.com/utopiafallen/bevin/internal/sandbox"
 	"github.com/utopiafallen/bevin/internal/setup"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -102,6 +103,12 @@ type App struct {
 	// wires it to a detached turn (wakeAgentMailTurn); the tests wire a
 	// recorder (testApp builds no agent).
 	agentMailWake func(handle, convID, wakeText string)
+	// nodeSrv is the BEVIN NODE control plane (the user's paired
+	// machines — pairing, the S3 registry, the live-session hub, job
+	// wakes). Built unconditionally in NewNormal (cheap; its server
+	// key file is only written when pairing first happens); the device
+	// tools are offered per user per turn (the wire filter).
+	nodeSrv *nodes.Service
 	// events is the per-user nudge hub behind GET /api/me/events
 	// (multi-device sync); built in routes().
 	events *eventHub
@@ -241,6 +248,19 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// pass must never block on a model call).
 	a.agentMailWake = a.wakeAgentMailTurn
 	a.startAgentMailLoop(amCtx)
+	// The BEVIN NODE control plane: the user's paired machines (the
+	// remote halves that drive the heavy creative apps on the user's
+	// own hardware — the design log's BEVIN NODE section). The service
+	// is unconditional (a server without paired users simply never
+	// writes its key file); the agent bridge + the job wake ride the
+	// same seams as agent mail (the agent stays store-free).
+	a.nodeSrv = nodes.NewService(a.dataDir, srv)
+	a.nodeSrv.SetJobWake(a.wakeDeviceJobTurn)
+	a.ag.Node = &agent.NodeBridge{
+		Has:  a.nodeSrv.HasNodes,
+		List: a.nodeDeviceList,
+		Call: a.nodeDeviceCall,
+	}
 	// Start the base-image re-provisioner: the normal-mode counterpart of
 	// the setup's base provisioning. It keeps the base container image
 	// provisioned — a bevin upgrade that bumped the image pin, a base in
@@ -319,6 +339,18 @@ func (a *App) routes() {
 	// The user's profile page: what bevin currently knows about them + their
 	// user-level settings (the chat UI's user-name button lands here).
 	mux.HandleFunc("GET /api/profile", a.requireAuth(a.userProfile))
+
+	// The BEVIN NODE device surface (the user's paired machines): the
+	// pairing flow (pair-request under the session; pair is public — the
+	// code is the credential), the device CRUD (the devices page), and
+	// the node session upgrade (public — identity is proven in-band by
+	// the Ed25519 handshake; see internal/nodes).
+	mux.HandleFunc("POST /api/devices/pair-request", a.chatGate(a.devicePairRequest))
+	mux.HandleFunc("POST /api/devices/pair", a.devicePair)
+	mux.HandleFunc("GET /api/devices", a.chatGate(a.deviceList))
+	mux.HandleFunc("PATCH /api/devices/{name}", a.chatGate(a.deviceUpdate))
+	mux.HandleFunc("DELETE /api/devices/{name}", a.chatGate(a.deviceRemove))
+	mux.HandleFunc("GET /api/node/ws", a.nodeWSHandler)
 
 	// Per-user sandbox (environment) API: the user's OWN environment
 	// (the admin may also use it — the only role that sees the runtime

@@ -663,7 +663,7 @@ func TestAdvanceTaskScoping(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 	var offered bool
-	for _, wt := range a.wireTools(nil, nil) {
+	for _, wt := range a.wireTools(nil, nil, "") {
 		if wt.Name == "advance_task" {
 			offered = true
 		}
@@ -703,7 +703,7 @@ func TestAdvanceTaskScoping(t *testing.T) {
 		t.Fatalf("owned conversation owner_task_id = %v, want %s (the reverse link)", conv.OwnerTaskID, task.ID)
 	}
 	offered = false
-	for _, wt := range a.wireTools(us, conv) {
+	for _, wt := range a.wireTools(us, conv, "") {
 		if wt.Name == "advance_task" {
 			offered = true
 		}

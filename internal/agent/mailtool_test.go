@@ -27,7 +27,7 @@ func TestAgentMailNotEnabled(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 
-	names, _ := wireToolNames(a.wireTools(nil, nil))
+	names, _ := wireToolNames(a.wireTools(nil, nil, ""))
 	if names["send_agent_mail"] {
 		t.Fatal("send_agent_mail must not be offered while the admin has no agent-mail provider configured")
 	}
@@ -55,7 +55,7 @@ func TestAgentMailEnabled(t *testing.T) {
 	a.cfg.AgentMail = configuredAgentMail()
 	a.cfgMu.Unlock()
 
-	names, _ := wireToolNames(a.wireTools(nil, nil))
+	names, _ := wireToolNames(a.wireTools(nil, nil, ""))
 	if !names["send_agent_mail"] {
 		t.Fatal("send_agent_mail must be offered while the admin has a provider configured")
 	}

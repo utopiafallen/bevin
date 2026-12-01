@@ -176,7 +176,7 @@ func TestWorkspaceToolsWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := a.wireTools(us, conv)
+	wire := a.wireTools(us, conv, "")
 	for _, name := range []string{"workspace_list", "workspace_create", "workspace_edit", "workspace_delete"} {
 		if !wireOffers(wire, name) {
 			t.Fatalf("%s not offered to a plain conversation", name)

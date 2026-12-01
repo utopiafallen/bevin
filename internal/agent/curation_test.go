@@ -332,7 +332,7 @@ func TestSetProfileScoping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wireOffers(a.wireTools(us, chatConv), "set_profile") {
+	if wireOffers(a.wireTools(us, chatConv, ""), "set_profile") {
 		t.Fatal("set_profile offered to a plain chat conversation")
 	}
 
@@ -352,16 +352,16 @@ func TestSetProfileScoping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wireOffers(a.wireTools(us, otherConv), "set_profile") {
+	if wireOffers(a.wireTools(us, otherConv, ""), "set_profile") {
 		t.Fatal("set_profile offered to a non-curation task conversation")
 	}
-	if !wireOffers(a.wireTools(us, otherConv), "advance_task") {
+	if !wireOffers(a.wireTools(us, otherConv, ""), "advance_task") {
 		t.Fatal("advance_task must still be offered to any task conversation")
 	}
 
 	// The curation conversation: offered.
 	taskConvID, taskConv := makeCurationConv(t, a, us, "u1")
-	if !wireOffers(a.wireTools(us, taskConv), "set_profile") {
+	if !wireOffers(a.wireTools(us, taskConv, ""), "set_profile") {
 		t.Fatal("set_profile not offered to the curation conversation")
 	}
 

@@ -1,0 +1,271 @@
+// devices.go — the BEVIN NODE control-plane REST surface (the server
+// half): the pairing flow (pair-request mints the single-use code under
+// the USER's session; pair is the node's public exchange — the code IS
+// the credential), the device CRUD (the devices page), the agent's
+// NodeBridge wiring (the device tools' data plane), the job→conversation
+// wake (the agent-mail detached-turn pattern), and the node's WS upgrade
+// (identity proven in-band by the handshake — the upgrade itself is
+// unauthenticated).
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/auth"
+	"github.com/utopiafallen/bevin/internal/nodeproto"
+	"github.com/utopiafallen/bevin/internal/nodes"
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+// devicePairRequest mints a single-use pairing code for the signed-in
+// user (the user shows/enters it on their machine: bevin-node --pair
+// <code>). The code is bound to THIS session's user and expires in
+// CodeTTL.
+func (a *App) devicePairRequest(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	code, expires := a.nodeSrv.PairRequest(u.Handle)
+	log.Printf("node: pairing code minted for %s (expires %s)", u.Handle, expires.Format(time.RFC3339))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":    code,
+		"expires": expires.Format(time.RFC3339),
+	})
+}
+
+// devicePair is the node's pairing exchange (PUBLIC — no session; the
+// code is the credential, single-use, 10-minute TTL, minted under the
+// user's session). The node's Ed25519 public key registers here (the
+// handshake verifies against it forever after).
+func (a *App) devicePair(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code   string   `json:"code"`
+		Name   string   `json:"name"`
+		OS     string   `json:"os"`
+		Caps   []string `json:"caps"`
+		PubKey string   `json:"pubkey"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request body"})
+		return
+	}
+	n, err := a.nodeSrv.Pair(req.Code, req.Name, req.OS, req.Caps, req.PubKey)
+	if err != nil {
+		code := http.StatusBadRequest
+		if err == nodes.ErrCodeInvalid {
+			code = http.StatusGone // the code is spent/expired — a distinct signal
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	pub, err := a.nodeSrv.PubKeyB64()
+	if err != nil {
+		log.Printf("node pairing: server key: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server key error"})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"node_id":       n.ID,
+		"server_pubkey": pub,
+		"base_uri":      publicBaseURI(r),
+	})
+	log.Printf("node: paired %q (%s) for %s", n.Name, n.ID, n.Handle)
+}
+
+// publicBaseURI derives the server's PUBLIC base URI from the request
+// (the reverse-proxy headers first — the node must reach the server the
+// way the user's browser does).
+func publicBaseURI(r *http.Request) string {
+	scheme := "http"
+	if p := r.Header.Get("X-Forwarded-Proto"); p != "" {
+		scheme = strings.Split(p, ",")[0]
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	host := r.Header.Get("X-Forwarded-Host")
+	if host == "" {
+		host = r.Host
+	}
+	u := &url.URL{Scheme: scheme, Host: host}
+	return u.String()
+}
+
+// deviceList is the user's devices (the devices page + the agent's
+// devices tool share this shape — nodes.DeviceView).
+func (a *App) deviceList(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	devs, err := a.nodeSrv.Devices(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
+}
+
+// deviceUpdate renames a device and/or changes its capability mask (the
+// devices page's oversight surface — the mask is the user's grant). A
+// live session picks up the new mask without a reconnect (hub refresh).
+func (a *App) deviceUpdate(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	name := r.PathValue("name")
+	var req struct {
+		Name *string  `json:"name"`
+		Caps *[]string `json:"caps"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || (req.Name == nil && req.Caps == nil) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide name and/or caps"})
+		return
+	}
+	n, err := a.nodeSrv.ResolveDevice(u.Handle, name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if n == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("no device named %q", name)})
+		return
+	}
+	if req.Name != nil {
+		if *req.Name = strings.TrimSpace(*req.Name); *req.Name == "" || len(*req.Name) > 32 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name must be 1-32 characters"})
+			return
+		}
+		if err := a.nodeSrv.UpdateNodeName(n.ID, *req.Name); err != nil {
+			if err == store.ErrNodeNameTaken {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "that device name is taken"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	if req.Caps != nil {
+		caps := nodeproto.FilterCaps(*req.Caps)
+		if err := a.nodeSrv.SetNodeCaps(n.ID, caps); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		a.nodeSrv.RefreshCaps(n.ID, caps) // the live session (if any) takes it at once
+	}
+	devs, err := a.nodeSrv.Devices(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
+}
+
+// deviceRemove revokes a device (terminal: its key is no longer accepted,
+// its live session is closed, re-pairing creates a new node — key
+// rotation = re-pair, the settled design).
+func (a *App) deviceRemove(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	n, err := a.nodeSrv.ResolveDevice(u.Handle, r.PathValue("name"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if n == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such device"})
+		return
+	}
+	if err := a.nodeSrv.Revoke(n.ID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	log.Printf("node: revoked %q (%s) for %s", n.Name, n.ID, u.Handle)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// nodeWSHandler is the node session upgrade (GET /api/node/ws — PUBLIC:
+// the handshake in-band proves identity; an unauthenticated upgrade is
+// how a fresh pairing's first session starts).
+func (a *App) nodeWSHandler(w http.ResponseWriter, r *http.Request) {
+	a.nodeSrv.WSHandler(w, r)
+}
+
+// nodeDeviceList is the agent bridge's List: the user's devices formatted
+// for the model (names + online state + caps + the last presence picture).
+func (a *App) nodeDeviceList(ctx context.Context, handle string) (string, error) {
+	devs, err := a.nodeSrv.Devices(handle)
+	if err != nil {
+		return "", err
+	}
+	if len(devs) == 0 {
+		return "the user has no paired devices right now.", nil
+	}
+	var b strings.Builder
+	for i, d := range devs {
+		state := "offline"
+		if d.Online {
+			state = "online"
+		}
+		fmt.Fprintf(&b, "%d. %s (%s, %s)\n", i+1, d.Name, state, d.OS)
+		fmt.Fprintf(&b, "   capabilities: %s\n", strings.Join(d.Caps, ", "))
+		if d.Online && d.Presence != nil {
+			if len(d.Presence.Connectors) > 0 {
+				conns := make([]string, 0, len(d.Presence.Connectors))
+				for _, c := range d.Presence.Connectors {
+					m := c.Name
+					if c.App != "" {
+						m += " (" + c.App + ")"
+					}
+					if c.Up {
+						conns = append(conns, m+" up")
+					} else {
+						conns = append(conns, m+" down")
+					}
+				}
+				fmt.Fprintf(&b, "   connectors: %s\n", strings.Join(conns, "; "))
+			}
+			if len(d.Presence.Shortcuts) > 0 {
+				shorts := make([]string, 0, len(d.Presence.Shortcuts))
+				for _, s := range d.Presence.Shortcuts {
+					shorts = append(shorts, s.Name)
+				}
+				fmt.Fprintf(&b, "   shortcuts: %s\n", strings.Join(shorts, ", "))
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// nodeDeviceCall is the agent bridge's Call: resolve the device, send the
+// capability command, and hand the node's result back (raw JSON — the
+// agent's tools format/parse it).
+func (a *App) nodeDeviceCall(ctx context.Context, handle, device, cap string, args json.RawMessage, timeout time.Duration) (json.RawMessage, error) {
+	n, err := a.nodeSrv.ResolveDevice(handle, device)
+	if err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return nil, fmt.Errorf("no device named %q (see the devices tool)", device)
+	}
+	res, err := a.nodeSrv.Send(n.ID, cap, args, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if !res.OK {
+		return nil, fmt.Errorf("device %s: %s: %s", device, cap, res.Error)
+	}
+	return res.Result, nil
+}
+
+// wakeDeviceJobTurn is the node-service job wake (the agent-mail detached
+// turn pattern): a device job the user's conversation issued finished —
+// the conversation wakes to report it (the poll/session pass must never
+// block on a model call, so it's a goroutine).
+func (a *App) wakeDeviceJobTurn(handle, convID, wakeText string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil); err != nil {
+			log.Printf("node: %s: job wake %s: %v", handle, convID, err)
+		}
+	}()
+}

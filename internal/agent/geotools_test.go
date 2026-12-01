@@ -128,7 +128,7 @@ func TestGeoNotEnabled(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 
-	names, _ := wireToolNames(a.wireTools(nil, nil))
+	names, _ := wireToolNames(a.wireTools(nil, nil, ""))
 	for _, name := range []string{"geocode", "reverse_geocode", "nearby_places", "route"} {
 		if names[name] {
 			t.Fatalf("%s must not be offered while geo is disabled", name)
@@ -156,7 +156,7 @@ func TestGeoWireByCapability(t *testing.T) {
 	defer a.Close()
 
 	setGeoLive(a, config.Geo{Enabled: true, Provider: "nominatim"})
-	names, _ := wireToolNames(a.wireTools(nil, nil))
+	names, _ := wireToolNames(a.wireTools(nil, nil, ""))
 	if !names["geocode"] || !names["reverse_geocode"] {
 		t.Fatalf("nominatim must offer geocode + reverse_geocode: %v", names)
 	}
@@ -165,7 +165,7 @@ func TestGeoWireByCapability(t *testing.T) {
 	}
 
 	setGeoLive(a, config.Geo{Enabled: true, Provider: "google", APIKey: "k"})
-	names, _ = wireToolNames(a.wireTools(nil, nil))
+	names, _ = wireToolNames(a.wireTools(nil, nil, ""))
 	for _, name := range []string{"geocode", "reverse_geocode", "nearby_places", "route"} {
 		if !names[name] {
 			t.Fatalf("google must offer all four geo tools, missing %s: %v", name, names)
@@ -175,7 +175,7 @@ func TestGeoWireByCapability(t *testing.T) {
 	// Unknown provider: the wire hides all four (and the executor answers
 	// the structured unknown-provider result).
 	setGeoLive(a, config.Geo{Enabled: true, Provider: "maptiler"})
-	names, _ = wireToolNames(a.wireTools(nil, nil))
+	names, _ = wireToolNames(a.wireTools(nil, nil, ""))
 	if names["geocode"] {
 		t.Fatalf("an unknown provider must offer no geo tools: %v", names)
 	}
@@ -197,7 +197,7 @@ func TestGeoUnconfiguredGoogle(t *testing.T) {
 	defer a.Close()
 
 	setGeoLive(a, config.Geo{Enabled: true, Provider: "google"})
-	names, _ := wireToolNames(a.wireTools(nil, nil))
+	names, _ := wireToolNames(a.wireTools(nil, nil, ""))
 	if names["geocode"] {
 		t.Fatalf("keyless google must offer no geo tools: %v", names)
 	}

@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/provider"
@@ -50,16 +51,76 @@ type TurnImage struct {
 	Data     []byte
 }
 
-// ctxTurnImagesKey carries the turn's attached images to the tool executors
+// turnImageSet is one turn's image set: the user's attachments at turn
+// start + mid-turn additions (a device_screen capture). It is a MUTABLE
+// reference under a mutex (the turn's ctx carries the pointer; tool
+// executors read snapshots, so a capture added mid-turn is visible to a
+// later image_analyze in the same turn — the design's "raw images into
+// the conversation" path).
+type turnImageSet struct {
+	mu   sync.Mutex
+	imgs []TurnImage
+}
+
+// newTurnImageSet builds the set from the turn-start attachments.
+func newTurnImageSet(imgs []TurnImage) *turnImageSet {
+	return &turnImageSet{imgs: append([]TurnImage(nil), imgs...)}
+}
+
+// list returns a snapshot of the set (safe to hold).
+func (s *turnImageSet) list() []TurnImage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TurnImage(nil), s.imgs...)
+}
+
+// add appends one image and returns its 1-based attachment number.
+func (s *turnImageSet) add(img TurnImage) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.imgs = append(s.imgs, img)
+	return len(s.imgs)
+}
+
+// ctxTurnImagesKey carries the turn's image set to the tool executors
 // (harness plumbing, the ctxConversationKey pattern — memorytools.go).
 type ctxTurnImagesKeyT struct{}
 
 var ctxTurnImagesKey = ctxTurnImagesKeyT{}
 
+// turnImageSetFromContext returns the turn's image set (nil = none). It
+// unwraps the legacy raw-slice ctx value too (test fixtures + any
+// pre-set ctx): a slice is read-only (addTurnImage reports false on it).
+func turnImageSetFromContext(ctx context.Context) *turnImageSet {
+	switch v := ctx.Value(ctxTurnImagesKey).(type) {
+	case *turnImageSet:
+		return v
+	case []TurnImage:
+		return &turnImageSet{imgs: v}
+	default:
+		return nil
+	}
+}
+
+// addTurnImage registers a mid-turn image (a device_screen capture) in
+// the turn's image set and returns its 1-based attachment number
+// (image_analyze resolves by that number). ok=false when this ctx has no
+// turn image set (not running inside a turn).
+func addTurnImage(ctx context.Context, img TurnImage) (int, bool) {
+	s := turnImageSetFromContext(ctx)
+	if s == nil {
+		return 0, false
+	}
+	return s.add(img), true
+}
+
 // turnImagesFromContext returns the turn's attached images (nil = none).
 func turnImagesFromContext(ctx context.Context) []TurnImage {
-	v, _ := ctx.Value(ctxTurnImagesKey).([]TurnImage)
-	return v
+	s := turnImageSetFromContext(ctx)
+	if s == nil {
+		return nil
+	}
+	return s.list()
 }
 
 // attachedImagesMarker is the transcript text of an image-only message (the

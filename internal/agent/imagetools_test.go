@@ -57,14 +57,14 @@ func TestImageAnalyzeWireOffer(t *testing.T) {
 	}
 
 	// No aux: not offered.
-	names, _ := wireToolNames(a.wireTools(nil, nil))
+	names, _ := wireToolNames(a.wireTools(nil, nil, ""))
 	if names["image_analyze"] {
 		t.Fatal("image_analyze must not be offered without a vision aux")
 	}
 
 	// An audio-only aux: still not offered (the kind must include vision).
 	setVisionAux(t, a, config.AuxModel{Kinds: []string{"audio"}, Provider: "openai", BaseURL: "http://u", ModelID: "whisper", Slots: 1})
-	names, _ = wireToolNames(a.wireTools(nil, nil))
+	names, _ = wireToolNames(a.wireTools(nil, nil, ""))
 	if names["image_analyze"] {
 		t.Fatal("image_analyze must not be offered for an audio-only aux")
 	}
@@ -74,7 +74,7 @@ func TestImageAnalyzeWireOffer(t *testing.T) {
 
 	// A vision aux: offered.
 	setVisionAux(t, a, config.AuxModel{Kinds: []string{"vision", "audio"}, Provider: "openai", BaseURL: "http://u", ModelID: "llava", Slots: 1})
-	names, _ = wireToolNames(a.wireTools(nil, nil))
+	names, _ = wireToolNames(a.wireTools(nil, nil, ""))
 	if !names["image_analyze"] {
 		t.Fatal("image_analyze must be offered with a vision aux")
 	}
@@ -85,7 +85,7 @@ func TestImageAnalyzeWireOffer(t *testing.T) {
 	// Admin removes the aux: the next turn's wire drops it (live, no
 	// restart).
 	clearAuxes(t, a)
-	names, _ = wireToolNames(a.wireTools(nil, nil))
+	names, _ = wireToolNames(a.wireTools(nil, nil, ""))
 	if names["image_analyze"] {
 		t.Fatal("image_analyze must drop off the wire once the aux is removed")
 	}
