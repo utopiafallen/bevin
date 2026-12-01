@@ -247,6 +247,45 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		ALTER TABLE cron_runs ADD COLUMN output TEXT NOT NULL DEFAULT '';
 		`,
 	},
+	{
+		// v15 (2026-11-30): attachments — the disk-backed half of a chat
+		// message's attachments (IMAGE PERSISTENCE, the design log's BEVIN
+		// NODE section). The user's attached image BYTES live on disk
+		// under the user's data dir (users/<handle>/attachments/
+		// <conv-id>/<seq>-<ord>.<ext>); this row is the DB half (the P12
+		// pattern — disk holds the bytes, the DB holds the metadata).
+		// kind: "image" (a chat image upload; the device-screenshot source
+		// lands with the node half) | "location" (the user's shared
+		// precise location — its record IS this row: the payload JSON
+		// (lat/lon/accuracy_m); there is no disk file, the store is in
+		// the data dir). The marker line in the user row's content
+		// ("(N image(s) attached)", "(location shared)") is the
+		// model-facing form and is unchanged; these rows serve the
+		// PERSISTENT UI preview (history reload, other devices).
+		// rel_path is relative to the user's attachments dir (images
+		// only). sha256 covers the bytes (images) or the payload (location)
+		// — integrity for the /disk audit. message_id cascades, so a
+		// conversation delete takes its attachments with it.
+		version: 15,
+		up: `
+		CREATE TABLE IF NOT EXISTS attachments (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+			kind       TEXT NOT NULL,
+			ord        INTEGER NOT NULL DEFAULT 1,
+			name       TEXT NOT NULL DEFAULT '',
+			mime       TEXT NOT NULL DEFAULT '',
+			size       INTEGER NOT NULL DEFAULT 0,
+			sha256     TEXT NOT NULL DEFAULT '',
+			rel_path   TEXT NOT NULL DEFAULT '',
+			payload    TEXT NOT NULL DEFAULT '',
+			source     TEXT NOT NULL DEFAULT 'upload',
+			node       INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_att_message ON attachments(message_id);
+		`,
+	},
 }
 
 // currentSchemaVersion is the schema this build produces: the base (v1) plus
