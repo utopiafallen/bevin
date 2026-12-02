@@ -179,6 +179,57 @@ func (a *App) restartRunningContainers(ctx context.Context) []string {
 	return done
 }
 
+// stopAllContainers stops every RUNNING user environment on bevin shutdown:
+// the containers are host-side services / compute systems (systemd units,
+// HCS) that would otherwise outlive the server and keep consuming host
+// resources with nothing to manage them. Storage is preserved (Stop, not
+// Remove) — the environments come back on the next boot. Mirrors
+// restartRunningContainers' parallel pattern, with a tighter bound: the
+// shutdown path must not hang on one wedged environment.
+func (a *App) stopAllContainers() {
+	bk := a.sandboxBackend()
+	if bk == nil {
+		return
+	}
+	handles, ok := a.userHandles()
+	if !ok {
+		log.Printf("bevin: shutdown: could not list users for the container stop")
+		return
+	}
+	var running []string
+	for _, h := range handles {
+		if info, err := bk.Status(context.Background(), h); err == nil && info.State == sandbox.StateRunning {
+			running = append(running, h)
+		}
+	}
+	if len(running) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed []string
+	for _, h := range running {
+		wg.Add(1)
+		go func(h string) {
+			defer wg.Done()
+			if _, err := bk.Stop(ctx, h); err != nil {
+				log.Printf("bevin: shutdown: stop container %s: %v", h, err)
+				mu.Lock()
+				failed = append(failed, h)
+				mu.Unlock()
+			}
+		}(h)
+	}
+	wg.Wait()
+	if len(failed) == 0 {
+		log.Printf("bevin: shutdown: stopped %d user container(s): %v", len(running), running)
+	} else {
+		log.Printf("bevin: shutdown: stopped %d of %d user container(s), failed: %v", len(running)-len(failed), len(running), failed)
+	}
+}
+
 // notifyRestarted emails a user that their environment was restarted for a
 // system reconfiguration (in-flight work was interrupted — check it). This is
 // the user affordance for the fact that a limit change kills in-flight work.

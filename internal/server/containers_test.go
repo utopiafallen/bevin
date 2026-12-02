@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agent"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/sandbox"
 )
@@ -361,5 +362,37 @@ func TestAdminConfigSaveRestartsOnLimitChange(t *testing.T) {
 	}
 	if fake.wasRestarted("alice") {
 		t.Fatal("a disk-only change must not restart the environment")
+	}
+}
+
+// TestAppCloseStopsContainers — App.Close (bevin shutdown) stops every
+// RUNNING user environment (a host-side container must not outlive the
+// server) and leaves stopped ones alone.
+func TestAppCloseStopsContainers(t *testing.T) {
+	a, srv := testApp(t, config.Email{})
+	fake := &fakeSandbox{running: map[string]bool{"alice": true, "bob": true, "carol": false}}
+	a.sandboxBk = fake
+	// Close() also tears down the agent (stores + browsers) — a zero-value
+	// agent is enough here (nil crons/browser manager, empty stores).
+	a.ag = &agent.Agent{}
+	for _, h := range []string{"alice", "bob", "carol"} {
+		if _, err := srv.CreateUser(h, h, "user"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a.Close()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	stopped := map[string]bool{}
+	for _, h := range fake.stopped {
+		stopped[h] = true
+	}
+	if !stopped["alice"] || !stopped["bob"] {
+		t.Fatalf("stopped = %v, want both running environments stopped", fake.stopped)
+	}
+	if stopped["carol"] {
+		t.Fatalf("stopped = %v, carol was not running and must not be stopped", fake.stopped)
 	}
 }

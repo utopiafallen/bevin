@@ -275,7 +275,11 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 // ServeHTTP implements http.Handler.
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.mux.ServeHTTP(w, r) }
 
-// Close releases per-user stores.
+// Close releases per-user stores and stops every running user container
+// (the server-shutdown cleanup: a browser child or a host-side container
+// must not outlive the server). The containers go BEFORE the agent close:
+// in-flight work that notices the stopped environment can still persist
+// its result while the per-user stores are open.
 func (a *App) Close() {
 	if a.supCancel != nil {
 		a.supCancel()
@@ -286,6 +290,7 @@ func (a *App) Close() {
 	if a.agentMailCancel != nil {
 		a.agentMailCancel()
 	}
+	a.stopAllContainers()
 	a.ag.Close()
 }
 
