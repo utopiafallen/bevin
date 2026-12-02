@@ -108,14 +108,21 @@ func (a *Agent) summarize(ctx context.Context, p provider.Provider, modelID, pre
 // from/to token counts) once the summary is stored — so the UI shows an
 // animated indicator that settles into a persistent marker. nil for
 // non-streaming turns (there is no viewer for the indicator).
-func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle string, conv *store.Conversation, p provider.Provider, actualTokens int, prof profile.Profile, force bool, emit func(provider.Chunk) error) error {
+//
+// It returns (from, to, compacted, err): the pre/post prompt sizes in
+// tokens (the marker's "from X to Y") and whether a summary was actually
+// stored. compacted is false for the no-ops (under budget, nothing older
+// to fold, an empty summary) — the callers that only care about the error
+// ignore the rest, and the compact_context tool reports the outcome
+// honestly.
+func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle string, conv *store.Conversation, p provider.Provider, actualTokens int, prof profile.Profile, force bool, emit func(provider.Chunk) error) (int, int, bool, error) {
 	hist, err := us.ListMessages(conv.ID)
 	if err != nil {
-		return err
+		return 0, 0, false, err
 	}
 	tcMap, err := toolCallsForMessages(us, hist)
 	if err != nil {
-		return err
+		return 0, 0, false, err
 	}
 	tokens := actualTokens
 	if tokens <= 0 {
@@ -125,14 +132,14 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	}
 	if !force && tokens <= summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) {
 		// Under budget (and not a forced overflow backstop) — nothing to do.
-		return nil
+		return 0, 0, false, nil
 	}
 	prevSummary, messages := latestSummaryAndMessages(hist)
 	if len(messages) <= prof.KeepLastMessages {
 		// Nothing older to fold — the last KeepLastMessages messages are
 		// always kept verbatim (the chat resumes exactly where it left
 		// off). Leave it.
-		return nil
+		return 0, 0, false, nil
 	}
 	// Summarize the older messages; the last KeepLastMessages stay as raw
 	// messages so the chat resumes exactly where it left off. The
@@ -153,15 +160,15 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	}
 	summary, err := a.summarize(ctx, p, a.modelAPIName(conv.ActiveModelID), prevSummary, prof.ReasoningEffortFor(conv.ReasoningEffort), prof, toSummarize, toolCallsSubset(tcMap, toSummarize), emit)
 	if err != nil {
-		return err
+		return 0, 0, false, err
 	}
 	if summary == "" {
-		return nil
+		return 0, 0, false, nil
 	}
 	modelID := conv.ActiveModelID
 	msg, err := us.AppendMessage(conv.ID, roleSummary, summary, "", "", &modelID)
 	if err != nil {
-		return err
+		return 0, 0, false, err
 	}
 	// Re-bake the profile section of the frozen system prompt (see the
 	// func doc): current profile KVs, core bytes untouched. The store is
@@ -170,11 +177,11 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	// prompt, not the stale one this conv was created with.
 	ptxt, err := us.ProfileText()
 	if err != nil {
-		return err
+		return 0, 0, false, err
 	}
 	if fresh := prompt.SystemPrompt(ptxt); fresh != conv.FrozenSystemPrompt {
 		if err := us.SetFrozenSystemPrompt(conv.ID, fresh); err != nil {
-			return err
+			return 0, 0, false, err
 		}
 		conv.FrozenSystemPrompt = fresh
 	}
@@ -196,7 +203,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	if emit != nil {
 		_ = emit(provider.Chunk{CompactionPhase: "done", CompactedFrom: from, CompactedTo: to, CompactedSummary: summary})
 	}
-	return nil
+	return from, to, true, nil
 }
 
 // modelMaxContext returns the model's max context in tokens (0 if unknown).

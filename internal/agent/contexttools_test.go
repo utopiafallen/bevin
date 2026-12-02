@@ -1,0 +1,405 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/utopiafallen/bevin/internal/provider"
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+// seedTurns appends n user/assistant pairs to the conversation (the
+// compact_context tests' foldable history — more than KeepLastMessages so a
+// forced compaction has older turns to fold).
+func seedTurns(t *testing.T, us *store.UserStore, convID, model string, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if _, err := us.AppendMessage(convID, roleUser, "seeded question", "", "", nil); err != nil {
+			t.Fatalf("seed AppendMessage(user) %d: %v", i, err)
+		}
+		if _, err := us.AppendMessage(convID, roleAssistant, "seeded answer", "", "", &model); err != nil {
+			t.Fatalf("seed AppendMessage(assistant) %d: %v", i, err)
+		}
+	}
+}
+
+// TestContextUsageTool verifies the context_usage tool reports the same
+// numbers the harness's compaction trigger consumes: the estimated prompt
+// size of the NEXT model call (built the way the live turn does — the tool
+// transcript included, like the context bar), the model's max context, and
+// the auto-compaction budget (summarizeBudget — the number the pre-compact
+// trigger compares against).
+func TestContextUsageTool(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	model := conv.ActiveModelID
+	// A tool transcript: the estimate must count the call's arguments +
+	// result (the largest part of a tool-using context).
+	if _, err := us.AppendMessage(convID, roleUser, "look things up", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	asst, err := us.AppendMessage(convID, roleAssistant, "checking", "", "", &model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigArgs := `{"query": "` + strings.Repeat("search term ", 40) + `"}` // ~500 chars
+	tcid, err := us.AppendToolCall(asst.ID, "web_search", bigArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.CompleteToolCall(tcid, strings.Repeat("tool output line. ", 200), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(convID, roleAssistant, "here is what I found", "", "", &model); err != nil {
+		t.Fatal(err)
+	}
+
+	tool, ok := a.tools.Get("context_usage")
+	if !ok {
+		t.Fatal("context_usage is not registered")
+	}
+	ctx := context.WithValue(context.Background(), ctxConversationKey, convID)
+	out, err := tool.Execute(ctx, "u1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	// The numbers: the live-turn estimate, over the 1000-token max, with
+	// the 800-token budget (80% of 1000, the general profile's fraction).
+	tokens, maxContext, budget, err := a.contextUsageStats("u1", convID)
+	if err != nil {
+		t.Fatalf("contextUsageStats: %v", err)
+	}
+	if maxContext != 1000 || budget != 800 {
+		t.Fatalf("maxContext=%d budget=%d, want 1000/800", maxContext, budget)
+	}
+	if tokens <= 0 {
+		t.Fatalf("tokens = %d, want > 0", tokens)
+	}
+	if !strings.Contains(out, fmt.Sprintf("%d / %d tokens", tokens, maxContext)) {
+		t.Fatalf("result = %q, want the %d / %d prompt/max pair", out, tokens, maxContext)
+	}
+	if !strings.Contains(out, fmt.Sprintf("automatic compaction fires at %d tokens", budget)) {
+		t.Fatalf("result = %q, want the %d-token auto-compaction budget", out, budget)
+	}
+	// The estimate counted the tool transcript (args + result, ~450
+	// tokens over the base prompt alone).
+	baseOnly := len(conv.FrozenSystemPrompt) / 4
+	if tokens < baseOnly+300 {
+		t.Fatalf("estimate = %d tokens (base ~%d) — the tool transcript was not counted", tokens, baseOnly)
+	}
+}
+
+// TestContextUsageToolNoConversation pins the defensive path: a call with
+// no running conversation in the ctx gets a result (never an error).
+func TestContextUsageToolNoConversation(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	tool, ok := a.tools.Get("context_usage")
+	if !ok {
+		t.Fatal("context_usage is not registered")
+	}
+	out, err := tool.Execute(context.Background(), "u1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Execute: %v (a missing conversation is a result, not an error)", err)
+	}
+	if !strings.Contains(out, "no conversation context") {
+		t.Fatalf("result = %q, want the no-conversation note", out)
+	}
+}
+
+// TestCompactContextToolMidTurn is the core path: a turn in which the
+// model calls compact_context. The compaction must run MID-turn (the
+// summarization meta-call, a summary row, the re-baked frozen prompt) and
+// the model's NEXT call must already carry the summary — the pre-emptive
+// free-up of room the tool exists for. The P7 row records the honest
+// from/to result.
+func TestCompactContextToolMidTurn(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	// > KeepLastMessages (5) turns: the forced compaction has older turns
+	// to fold. The seeded content is tiny (the estimate stays under the
+	// 800 budget — only the tool's forced compaction fires in this turn).
+	seedTurns(t, us, convID, conv.ActiveModelID, 6)
+
+	fp := &fakeProvider{
+		toolCalls:      []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},
+		summarizeReply: "the folded summary",
+		replies:        []string{"narration", "final"},
+	}
+	a.providers["m1"] = fp
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if reply != "final" {
+		t.Fatalf("reply = %q, want %q", reply, "final")
+	}
+	// A summary row was created by the forced compaction.
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var summaries int
+	for _, m := range msgs {
+		if m.Role == roleSummary {
+			summaries++
+		}
+	}
+	if summaries != 1 {
+		t.Fatalf("summaries = %d, want exactly 1 (the tool's forced compaction)", summaries)
+	}
+	// The MID-turn discriminator: the final chat call (the one that
+	// produced "final") already carried the summary as a second system
+	// part. If only the post-turn compact had fired, the final call would
+	// have been sent BEFORE the summary existed.
+	var lastChat *provider.ChatRequest
+	for i := range fp.allCalls() {
+		c := fp.allCalls()[i]
+		if !isSummarizeRequest(c) {
+			lastChat = &c
+		}
+	}
+	if lastChat == nil {
+		t.Fatal("no chat calls recorded")
+	}
+	if len(lastChat.System) < 2 {
+		t.Fatalf("final chat call System = %d parts, want >= 2 (frozen prompt + summary — the compaction fired mid-turn, before the final answer)", len(lastChat.System))
+	}
+	if !strings.Contains(lastChat.System[1].Text, "the folded summary") {
+		t.Fatalf("final chat call's summary framing = %q, want the tool compaction's summary folded in", lastChat.System[1].Text)
+	}
+	// The P7 row records the SUCCESS with the honest from/to result.
+	var toolRow int64
+	for _, m := range msgs {
+		if m.Role == roleAssistant && m.Content == "narration" {
+			toolRow = m.ID
+		}
+	}
+	if toolRow == 0 {
+		t.Fatal("the narration row (carrying the tool call) was not persisted")
+	}
+	rows, err := us.ToolCallsForMessage(toolRow)
+	if err != nil {
+		t.Fatalf("ToolCallsForMessage: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Tool != "compact_context" || !rows[0].Success {
+		t.Fatalf("P7 rows = %+v, want compact_context(success)", rows)
+	}
+	if !strings.Contains(rows[0].Result, "compacted from") {
+		t.Fatalf("P7 result = %q, want the from/to report", rows[0].Result)
+	}
+}
+
+// TestCompactContextToolNothingToFold pins the no-op: a fresh conversation
+// (only the current user message outside any summary — at the tail floor)
+// gets a clear "nothing to compact" result, no summary row, and no
+// summarization provider call (the force path must not burn a model call
+// for a context that is already minimal).
+func TestCompactContextToolNothingToFold(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	fp := &fakeProvider{
+		toolCalls: []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},
+		replies:   []string{"narration", "final"},
+	}
+	a.providers["m1"] = fp
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if reply != "final" {
+		t.Fatalf("reply = %q, want %q", reply, "final")
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range msgs {
+		if m.Role == roleSummary {
+			t.Fatalf("a summary row was created — nothing was foldable: %+v", m)
+		}
+	}
+	// Exactly two provider calls: the tool-call chat call + the final
+	// chat call. No summarization meta-call (the force path found no
+	// older turn to fold).
+	if got := fp.callCount(); got != 2 {
+		t.Fatalf("provider calls = %d, want 2 (no summarization for an at-floor context)", got)
+	}
+	var toolRow int64
+	for _, m := range msgs {
+		if m.Role == roleAssistant && m.Content == "narration" {
+			toolRow = m.ID
+		}
+	}
+	rows, err := us.ToolCallsForMessage(toolRow)
+	if err != nil {
+		t.Fatalf("ToolCallsForMessage: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Tool != "compact_context" || !rows[0].Success {
+		t.Fatalf("P7 rows = %+v, want compact_context(success)", rows)
+	}
+	if !strings.Contains(rows[0].Result, "nothing to compact") {
+		t.Fatalf("P7 result = %q, want the nothing-to-fold note", rows[0].Result)
+	}
+}
+
+// TestCompactContextEmitsCompactionIndicator verifies the emit plumbing:
+// a streaming turn's compact_context compaction emits the SAME live
+// indicator the budget-triggered path does (the "compaction" start + done
+// chunks the server turns into the UI's animated row) — via the turn's
+// emit carried on the ctx (ctxEmitKey), not a new event channel.
+func TestCompactContextEmitsCompactionIndicator(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	seedTurns(t, us, convID, conv.ActiveModelID, 6)
+
+	fp := &fakeProvider{
+		toolCalls:      []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},
+		summarizeReply: "the folded summary",
+		replies:        []string{"narration", "final"},
+	}
+	a.providers["m1"] = fp
+	var mu sync.Mutex
+	var chunks []provider.Chunk
+	_, reply, err := a.TurnStream(context.Background(), "u1", convID, "go", nil, nil, func(c provider.Chunk) error {
+		mu.Lock()
+		chunks = append(chunks, c)
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TurnStream: %v", err)
+	}
+	if reply != "final" {
+		t.Fatalf("reply = %q, want %q", reply, "final")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var sawStart, sawDone bool
+	var done provider.Chunk
+	for _, c := range chunks {
+		switch c.CompactionPhase {
+		case "start":
+			sawStart = true
+		case "done":
+			sawDone = true
+			done = c
+		}
+	}
+	if !sawStart || !sawDone {
+		t.Fatalf("compaction indicator chunks missing (sawStart=%v sawDone=%v) — the tool's compaction must stream the same indicator a budget-triggered one does", sawStart, sawDone)
+	}
+	if done.CompactedFrom <= 0 {
+		t.Fatalf("done chunk CompactedFrom = %d, want > 0 (the pre-compaction prompt size)", done.CompactedFrom)
+	}
+	if done.CompactedSummary != "the folded summary" {
+		t.Fatalf("done chunk CompactedSummary = %q, want the stored summary", done.CompactedSummary)
+	}
+	// Ordering: the indicator runs INSIDE the tool execution — after the
+	// call was issued, before it settled (the UI sees the compaction while
+	// the compact_context chip is still pending).
+	var order []int // 1=tool issued, 2=compaction start, 3=compaction done, 4=tool done
+	issued, doneIdx := false, false
+	for _, c := range chunks {
+		switch {
+		case c.ToolName == "compact_context" && !c.ToolDone:
+			issued = true
+			order = append(order, 1)
+		case c.CompactionPhase == "start":
+			order = append(order, 2)
+		case c.CompactionPhase == "done":
+			doneIdx = true
+			order = append(order, 3)
+		case c.ToolName == "compact_context" && c.ToolDone:
+			order = append(order, 4)
+		}
+	}
+	if !issued || !doneIdx {
+		t.Fatalf("tool indicator chunks missing (issued=%v done=%v)", issued, doneIdx)
+	}
+	want := []int{1, 2, 3, 4}
+	if len(order) != len(want) {
+		t.Fatalf("indicator order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("indicator order = %v, want %v (the compaction streams inside the tool execution)", order, want)
+		}
+	}
+}
+
+// TestCompactContextToolNoConversation pins the defensive path: a call
+// with no running conversation in the ctx gets a result (never an error)
+// and must not touch any store.
+func TestCompactContextToolNoConversation(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	tool, ok := a.tools.Get("compact_context")
+	if !ok {
+		t.Fatal("compact_context is not registered")
+	}
+	out, err := tool.Execute(context.Background(), "u1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Execute: %v (a missing conversation is a result, not an error)", err)
+	}
+	if !strings.Contains(out, "no conversation context") {
+		t.Fatalf("result = %q, want the no-conversation note", out)
+	}
+}

@@ -337,6 +337,16 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 	if err := registerDeviceTools(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register device tools: %w", err)
 	}
+	// The context tools (the design log's AGENT CONTEXT TOOLS section):
+	// the model's own surface over this conversation's context budget —
+	// context_usage (query) + compact_context (proactive compaction).
+	// Registered unconditionally like the others and appended LAST (the
+	// wire order is registration order — appending keeps every existing
+	// tool's prompt prefix position stable): every conversation carries
+	// its own context, task conversations included.
+	if err := registerContextTools(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register the context tools: %w", err)
+	}
 	// The turn-start awareness state (the roster/nudge/queue delivery —
 	// in-memory only: a restart re-announces the full roster, which is
 	// correct for a cold start).
@@ -1860,21 +1870,25 @@ func (a *Agent) UpdateConversation(handle, convID string, modelID, title, reason
 	return &s, nil
 }
 
-// ContextUsage reports what the conversation's NEXT turn would send: the
-// estimated prompt size in tokens (frozen system prompt + latest summary +
-// the raw turns since it, estimated exactly the way the request builder and
-// the compaction budget do) and the active model's total context window
-// (0 = unknown). The UI's context-window usage visualization reads it when
-// a conversation opens, then refines the numerator from each turn's
-// API-reported usage (the done event's usage.prompt_tokens).
-func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
+// contextUsageStats returns the numbers behind the context bar AND the
+// context_usage tool: the estimated prompt size of the NEXT model call
+// (frozen system prompt + latest summary + the raw turns since it,
+// estimated exactly the way the request builder and the compaction budget
+// do), the active model's total context window (0 = unknown), and the
+// budget at which the automatic compaction fires (summarizeBudget — the
+// same number the pre-compact trigger compares against, so the model sees
+// how much headroom an upcoming large read would consume). The UI's
+// context-window usage visualization reads it when a conversation opens,
+// then refines the numerator from each turn's API-reported usage (the done
+// event's usage.prompt_tokens).
+func (a *Agent) contextUsageStats(handle, convID string) (int, int, int, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, err
 	}
 	c, err := us.GetConversation(convID)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, err
 	}
 	// The context bar must count the ACTIVE SKILL SET the same way the
 	// live turn does (the block floats at the head of the request's
@@ -1882,7 +1896,7 @@ func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
 	skillBlock := a.activeSkillBlock(us, handle, convID)
 	hist, err := us.ListMessages(convID)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, err
 	}
 	prof := a.profileFor(c.ActiveModelID)
 	// Estimate EXACTLY the way the live turn does: with the P7 tool-call
@@ -1892,10 +1906,21 @@ func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
 	// low) once tool loops existed.
 	tcMap, err := toolCallsForMessages(us, hist)
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, err
 	}
 	_, tokens := buildRequest(c, hist, prof, tcMap, skillBlock)
-	return map[string]any{"tokens": tokens, "max_tokens": a.modelMaxContext(c.ActiveModelID)}, nil
+	maxContext := a.modelMaxContext(c.ActiveModelID)
+	return tokens, maxContext, summarizeBudget(maxContext, prof), nil
+}
+
+// ContextUsage returns the conversation's estimated prompt size + the
+// model's max context (the web context bar's numbers).
+func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
+	tokens, maxContext, _, err := a.contextUsageStats(handle, convID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"tokens": tokens, "max_tokens": maxContext}, nil
 }
 
 // ToolCallInfo is the display form of one tool call attached to an
@@ -2114,6 +2139,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// per-conversation state (remember's provenance) — harness plumbing,
 	// see memorytools.go.
 	ctx = context.WithValue(ctx, ctxConversationKey, convID)
+	// The turn's SSE writer rides the ctx the same way — the
+	// compact_context tool's compaction emits the live "Compacting
+	// context…" indicator through it (see ctxEmitKey; nil for
+	// non-streaming turns, where there is no viewer).
+	ctx = context.WithValue(ctx, ctxEmitKey, emit)
 	// The turn's attached images ride the ctx for the image_analyze
 	// executor (same harness plumbing; see imagetools.go). The set is
 	// MUTABLE and ALWAYS created (even for a turn with no user images —
@@ -2257,7 +2287,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if trigger > summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) {
 			// Pre-compact: the prompt is over budget before the call. Fold the
 			// older turns (incl. this message) into a summary so the call fits.
-			if cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, false, emit); cerr != nil {
+			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, false, emit); cerr != nil {
 				return conv.ID, "", cerr
 			}
 			// The prompt just shrank (or there was nothing to fold) — the
@@ -2303,7 +2333,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// too, the error surfaces.
 				compactRetried = true
 				lastUsage = 0
-				if cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, emit); cerr != nil {
+				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, emit); cerr != nil {
 					return conv.ID, "", err
 				}
 				continue
@@ -2488,7 +2518,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if res.Usage != nil && res.Usage.TotalTokens > actualTokens {
 		actualTokens = res.Usage.TotalTokens
 	}
-	if cerr := a.compactIfNeeded(ctx, us, handle, conv, p, actualTokens, prof, false, emit); cerr != nil {
+	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, actualTokens, prof, false, emit); cerr != nil {
 		log.Printf("compact after turn: %v", cerr)
 	}
 	return conv.ID, res.Text, nil
