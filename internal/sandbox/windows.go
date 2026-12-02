@@ -294,6 +294,25 @@ func (b *windowsBackend) Status(_ context.Context, handle string) (Info, error) 
 	return Info{handle, b.diskState(handle)}, nil
 }
 
+// containerState reports HCS's view of the named compute system (the
+// same owner-scoped query the Status dashboard uses). found=false when
+// the query cannot see the system — HCS unreachable, or the system
+// carries no Owner field — and the caller must NOT act on the running
+// bit in that case (a running system it cannot see must not be
+// terminated "for being a zombie").
+func (b *windowsBackend) containerState(id string) (found, running bool) {
+	props, err := hcsshim.GetContainers(hcsshim.ComputeSystemQuery{Owners: []string{hcsOwner}})
+	if err != nil {
+		return false, false
+	}
+	for _, p := range props {
+		if p.ID == id {
+			return true, p.State == "Running" && !p.Stopped
+		}
+	}
+	return false, false
+}
+
 // Stats reports the container's current usage (CPU-seconds + resident
 // memory) from HCS's container statistics. Only a RUNNING container has
 // live usage — a stopped/absent one reports zero.
@@ -332,23 +351,51 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 	id := b.containerID(handle)
 
 	// Reattach path: the compute system still exists (a bevin restart,
-	// or the container was left running/stopped on the host).
+	// or the container was left running/stopped on the host). A truly
+	// RUNNING system is a no-op success (its keepalive lives in the
+	// container and survived the bevin restart — no second one). A Start
+	// that is refused (INVALID_STATE) on a NON-running system is the
+	// zombie signature: the system is terminated but not yet garbage-
+	// collected, the object still opens, and only HCS's own GC would
+	// ever destroy it. Terminate the zombie NOW and recreate below
+	// instead of misreporting "running": waiting for the GC is what
+	// leaves the on-host rootfs stale (the CIM mount dropped, the
+	// UnionFS filter still attached — the dead union view the create
+	// path then finds; setupRootFS self-heals that state on the
+	// recreate too).
 	if c, err := hcsshim.OpenContainer(id); err == nil {
-		started := false
-		if err := c.Start(); err != nil && !alreadyRunning(err) {
+		found, running := b.containerState(id)
+		if found && running {
 			c.Close()
-			return Info{}, fmt.Errorf("starting the existing container failed: %w", err)
-		} else if err == nil {
-			started = true
+			return Info{handle, StateRunning}, nil
 		}
-		if started {
-			if err := b.startKeepalive(ctx, c, handle); err != nil {
+		if serr := c.Start(); serr == nil {
+			if kerr := b.startKeepalive(ctx, c, handle); kerr != nil {
 				c.Close()
-				return Info{}, err
+				return Info{}, kerr
 			}
+			c.Close()
+			return Info{handle, StateRunning}, nil
+		} else if !alreadyRunning(serr) {
+			c.Close()
+			return Info{}, fmt.Errorf("starting the existing container failed: %w", serr)
+		} else if found && !running {
+			// The state query PROVES the system is not running, yet
+			// Start was refused as invalid-state — the zombie.
+			if terr := c.Terminate(); terr != nil && !alreadyStopped(terr) && !operationPending(terr) {
+				c.Close()
+				return Info{}, fmt.Errorf("starting the existing container failed: %w", serr)
+			}
+			_ = c.WaitTimeout(60 * time.Second)
+			c.Close()
+			// Zombie terminated — fall through to the create path.
+		} else {
+			// The classifier says "already running" and the state
+			// query cannot prove otherwise (HCS unreachable, or the
+			// system carries no Owner field) — the no-op path.
+			c.Close()
+			return Info{handle, StateRunning}, nil
 		}
-		c.Close()
-		return Info{handle, StateRunning}, nil
 	} else if !notFound(err) {
 		return Info{}, fmt.Errorf("looking up the container failed: %w", err)
 	}
@@ -520,29 +567,68 @@ func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRo
 
 	// 3. The top CIM volume (idempotent: a live mount under the same
 	// deterministic GUID is reused).
-	if _, err := os.Stat(rfs.cimVol); err != nil {
-		vol, merr := cimfs.Mount(top.Cim, rfs.cimGUID, 0)
-		if merr != nil {
-			return nil, fmt.Errorf("mounting the base image's CIM failed: %w", merr)
-		}
-		rfs.cimVol = vol
+	if err := b.ensureCIMMounted(rfs, top); err != nil {
+		return nil, err
 	}
 
 	// 4. The UnionFS overlay: the top CIM's Files tree (RO) under the
 	// scratch volume (RW). A re-assembly (a Restart) finds the filter
 	// already attached — that error is then tolerated, and the sanity
 	// check below is what actually decides whether the rootfs is up.
-	attachErr := computestorage.AttachOverlayFilter(ctx, rfs.scratchVol, computestorage.LayerData{
+	attachErr := b.attachUnion(ctx, rfs)
+
+	// 5. The composed rootfs must present the OS (the CIM's Files carry
+	// the whole Windows tree through the fork chain). A failure means
+	// the union view is dead — the usual culprit is a STALE filter
+	// attachment: HCS's garbage collection of a destroyed compute
+	// system drops the CIM mount but leaves the UnionFS filter
+	// attached to the scratch volume, and a re-attach then answers
+	// already-exists over a view that composes nothing. Re-attaching
+	// never heals that — detach the filter, re-mount the CIM if the
+	// mount went too, attach FRESH, and re-check once.
+	if !rootfsUp(rfs) {
+		_ = computestorage.DetachOverlayFilter(ctx, rfs.scratchVol, "UnionFS")
+		if err := b.ensureCIMMounted(rfs, top); err != nil {
+			return nil, err
+		}
+		attachErr = b.attachUnion(ctx, rfs)
+		if !rootfsUp(rfs) {
+			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after a detach + fresh re-attach)", attachErr)
+		}
+	}
+	return rfs, nil
+}
+
+// ensureCIMMounted mounts the top CIM under the container's deterministic
+// GUID when the mount is missing (no-op when the volume is already there).
+func (b *windowsBackend) ensureCIMMounted(rfs *cimRootfs, top baseLayer) error {
+	if _, err := os.Stat(rfs.cimVol); err == nil {
+		return nil
+	}
+	vol, err := cimfs.Mount(top.Cim, rfs.cimGUID, 0)
+	if err != nil {
+		return fmt.Errorf("mounting the base image's CIM failed: %w", err)
+	}
+	rfs.cimVol = vol
+	return nil
+}
+
+// attachUnion attaches the container's UnionFS overlay (the top CIM's
+// Files tree, RO, under the scratch volume, RW). A filter that is
+// already attached answers ALREADY_EXISTS — the caller's sanity check
+// (rootfsUp) is the arbiter of whether the attached view is usable.
+func (b *windowsBackend) attachUnion(ctx context.Context, rfs *cimRootfs) error {
+	return computestorage.AttachOverlayFilter(ctx, rfs.scratchVol, computestorage.LayerData{
 		FilterType: "UnionFS",
 		Layers:     []computestorage.Layer{{Id: rfs.layerID, Path: filepath.Join(rfs.cimVol, "Files")}},
 	})
+}
 
-	// 5. The composed rootfs must present the OS (the CIM's Files carry
-	// the whole Windows tree through the fork chain).
-	if fi, serr := os.Stat(filepath.Join(rfs.scratchVol, "Windows", "System32", "cmd.exe")); serr != nil || !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v)", attachErr)
-	}
-	return rfs, nil
+// rootfsUp is the composed-rootfs sanity check: the CIM's Files carry the
+// whole Windows tree, so the OS must be present through the union view.
+func rootfsUp(rfs *cimRootfs) bool {
+	fi, err := os.Stat(filepath.Join(rfs.scratchVol, "Windows", "System32", "cmd.exe"))
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // teardownRootFS releases the container's on-host mounts (Remove — the
