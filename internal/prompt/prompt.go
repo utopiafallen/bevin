@@ -37,6 +37,8 @@ const (
 
 	coreUI = `Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose.`
 
+	coreWork = `Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
+
 	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Tool results are working data, not user facts: use them in the answer, then let them go.`
 
 	coreSkills = `Skills are reusable procedures (workflows, tool-like capabilities, conventions) you create and maintain; the user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global.`
@@ -62,7 +64,14 @@ const (
 // selective, user-understanding or short-term-durable world state, never a
 // transcript. The recurring memory-curation task (design log) enforces the
 // same standard on what has accumulated.
-const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreMemory + "\n\n" + coreSkills
+//
+// The work standard (coreWork) lives here for the same reason (policy in
+// the prompt, never in tool descriptions): it is base behavior for every
+// profile — act with tools rather than narrating intent, claim only what
+// was observed or checked, never present invented output as real, and
+// review one's own work before finishing (the review-verify loop; design
+// log 2026-12-01 "Base prompt — the work standard").
+const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreMemory + "\n\n" + coreSkills
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core
 // base text + the user-profile section (absent when profileText is empty —
