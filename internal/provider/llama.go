@@ -19,10 +19,13 @@ type Llama struct {
 	BaseURL string // e.g. http://127.0.0.1:8080/v1
 	APIKey  string
 	HTTP    *http.Client
+	// StreamHTTP serves the SSE model stream (no client-level timeout -
+	// see streamHTTP).
+	StreamHTTP *http.Client
 }
 
 func NewLlama(baseURL, apiKey string) *Llama {
-	return &Llama{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, HTTP: defaultHTTP()}
+	return &Llama{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, HTTP: defaultHTTP(), StreamHTTP: streamHTTP()}
 }
 
 func (l *Llama) Name() string { return "llama" }
@@ -94,7 +97,7 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 	if l.APIKey != "" {
 		req2.Header.Set("Authorization", "Bearer "+l.APIKey)
 	}
-	resp, err := l.HTTP.Do(req2)
+	resp, err := l.StreamHTTP.Do(req2)
 	if err != nil {
 		return nil, err
 	}

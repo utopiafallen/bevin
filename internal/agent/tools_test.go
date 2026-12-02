@@ -474,7 +474,7 @@ func TestTurnStreamExecutesToolCalls(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a.providers["m1"] = &provider.OpenAI{BaseURL: srv.URL, APIKey: "k", HTTP: &http.Client{}}
+	a.providers["m1"] = &provider.OpenAI{BaseURL: srv.URL, APIKey: "k", HTTP: &http.Client{}, StreamHTTP: &http.Client{}}
 
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {

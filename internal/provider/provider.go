@@ -197,3 +197,13 @@ type Provider interface {
 
 // defaultHTTP returns the shared http.Client used by providers.
 func defaultHTTP() *http.Client { return &http.Client{Timeout: 10 * time.Minute} }
+
+// streamHTTP returns the client for STREAMING model calls. A client-level
+// Timeout bounds the WHOLE request — for an SSE model stream that means the
+// stream's entire lifetime, so a slow first token (a long prefill) or a long
+// generation would be cut by bevin's own client mid-stream (the UI shows the
+// "Thinking…" animation die with a timeout error). Streaming carries no
+// client-level bound: the request's context is the only lifecycle (a turn
+// may legitimately run long — the same posture as the browser-facing stream,
+// which the Go server serves with no write timeout).
+func streamHTTP() *http.Client { return &http.Client{} }

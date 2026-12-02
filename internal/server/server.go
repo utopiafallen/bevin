@@ -1251,6 +1251,11 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"conversation_id": convID, "reply": reply})
 }
 
+// streamKeepalive is the chat stream's keepalive cadence (a var, not a
+// const, so the test can shorten it). The design log's stream idiom for
+// this endpoint: a keepalive comment every 15s.
+var streamKeepalive = 15 * time.Second
+
 // sendMessageStream streams a chat turn as SSE (text/event-stream). Each text
 // delta is a "message" event (JSON {delta, reasoning}); each tool call the
 // model issues is a "tool" event ({name}) with a matching "tool_done"
@@ -1264,6 +1269,13 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 // goes — the SSE stream is just a live view of it, and the emit stops writing
 // to a gone client instead of aborting the turn. The non-streaming
 // sendMessage remains for clients that don't want incremental updates.
+// While the turn waits (a queued scheduler slot, the model's prefill, a
+// long tool) the stream would otherwise sit SILENT — a silent stream looks
+// dead to the middle boxes, so a keepalive comment (streamKeepalive, the
+// design log's stream idiom; the nudge channel does the same) keeps the
+// connection breathing through reverse-proxy and carrier idle timeouts,
+// and the browser's "Thinking…" view alive until the first token or the
+// done event.
 func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
@@ -1306,7 +1318,45 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	writeEvent := sseEventWriter(w, flusher)
+	// The stream's write lock: the turn's emit writes from the handler
+	// goroutine (TurnStream is called synchronously below) while the
+	// keepalive writes from its own — the ResponseWriter is not safe for
+	// concurrent use, so every write + flush takes the lock.
+	var streamMu sync.Mutex
+	writeEvent := func(name string, payload any) error {
+		streamMu.Lock()
+		defer streamMu.Unlock()
+		return sseEventWriter(w, flusher)(name, payload)
+	}
+	// The keepalive goroutine: one ticker per stream, writing an SSE
+	// comment (comments carry no data — the client's event parser skips
+	// them, as it does the nudge channel's). It stops when the handler
+	// returns (turn done / rejected) or the client goes away (write
+	// error / request context done).
+	keepaliveStop := make(chan struct{})
+	defer close(keepaliveStop)
+	go func() {
+		ticker := time.NewTicker(streamKeepalive)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepaliveStop:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				streamMu.Lock()
+				_, err := w.Write([]byte(": keepalive\n\n"))
+				if err == nil {
+					flusher.Flush()
+				}
+				streamMu.Unlock()
+				if err != nil {
+					return // the client is gone; nothing left to breathe for
+				}
+			}
+		}
+	}()
 
 	// The emit callback is called synchronously (same goroutine as TurnStream),
 	// so capturing the final chunk's usage here is race-free.

@@ -24,10 +24,13 @@ type Anthropic struct {
 	BaseURL string // e.g. https://api.anthropic.com
 	APIKey  string
 	HTTP    *http.Client
+	// StreamHTTP serves the SSE model stream (no client-level timeout -
+	// see streamHTTP).
+	StreamHTTP *http.Client
 }
 
 func NewAnthropic(baseURL, apiKey string) *Anthropic {
-	return &Anthropic{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, HTTP: defaultHTTP()}
+	return &Anthropic{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, HTTP: defaultHTTP(), StreamHTTP: streamHTTP()}
 }
 
 func (a *Anthropic) Name() string { return "anthropic" }
@@ -129,6 +132,21 @@ func (a *Anthropic) header(req *http.Request) {
 
 func (a *Anthropic) doJSON(ctx context.Context, req *http.Request) (*http.Response, error) {
 	resp, err := a.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s: %s: %s", a.Name(), resp.Status, strings.TrimSpace(string(b)))
+	}
+	return resp, nil
+}
+
+// doStream is doJSON on the streaming client (no client-level timeout -
+// see streamHTTP).
+func (a *Anthropic) doStream(ctx context.Context, req *http.Request) (*http.Response, error) {
+	resp, err := a.StreamHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +333,7 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 	}
 	a.header(r)
 	r.Header.Set("Accept", "text/event-stream")
-	resp, err := a.doJSON(ctx, r)
+	resp, err := a.doStream(ctx, r)
 	if err != nil {
 		return nil, err
 	}

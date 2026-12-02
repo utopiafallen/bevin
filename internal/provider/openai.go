@@ -17,10 +17,13 @@ type OpenAI struct {
 	BaseURL string // e.g. https://api.openai.com/v1
 	APIKey  string
 	HTTP    *http.Client
+	// StreamHTTP serves the SSE model stream (no client-level timeout —
+	// see streamHTTP).
+	StreamHTTP *http.Client
 }
 
 func NewOpenAI(baseURL, apiKey string) *OpenAI {
-	return &OpenAI{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, HTTP: defaultHTTP()}
+	return &OpenAI{BaseURL: strings.TrimRight(baseURL, "/"), APIKey: apiKey, HTTP: defaultHTTP(), StreamHTTP: streamHTTP()}
 }
 
 func (o *OpenAI) Name() string { return "openai" }
@@ -77,7 +80,7 @@ func (o *OpenAI) Stream(ctx context.Context, model string, req ChatRequest, emit
 	if o.APIKey != "" {
 		req2.Header.Set("Authorization", "Bearer "+o.APIKey)
 	}
-	resp, err := o.HTTP.Do(req2)
+	resp, err := o.StreamHTTP.Do(req2)
 	if err != nil {
 		return nil, err
 	}
