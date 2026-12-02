@@ -99,6 +99,17 @@ var pageCleanerJS = `(() => {
     }
     return out;
   }
+  // An input's VALUE must never reach the element table (a typed password
+  // would become agent text — the browser-flow invariant, design log
+  // BROWSER FLOW): password inputs surface the literal "password",
+  // hidden/file inputs their type, other inputs (username, search boxes)
+  // keep the value.
+  function inputValue(el) {
+    const t = (el.type || 'text').toLowerCase();
+    if (t === 'password') return 'password';
+    if (t === 'hidden' || t === 'file') return t;
+    return el.value;
+  }
   function roleFor(tag, el) {
     switch (tag) {
       case 'a': return 'link';
@@ -146,10 +157,10 @@ var pageCleanerJS = `(() => {
     let name = (el.getAttribute('aria-label') || '').trim();
     if (!name) name = (el.getAttribute('title') || '').trim();
     if (!name && tag !== 'input') name = (el.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!name && tag === 'input') name = el.placeholder || el.value || el.name || el.type || 'input';
+    if (!name && tag === 'input') name = el.placeholder || inputValue(el) || el.name || el.type || 'input';
     if (!name && tag === 'label' && el.htmlFor) {
       const t = document.getElementById(el.htmlFor);
-      if (t && (t.placeholder || t.value)) name = t.placeholder || t.value;
+      if (t && (t.placeholder || inputValue(t))) name = t.placeholder || inputValue(t);
     }
     name = String(name).slice(0, 80);
     let selector;

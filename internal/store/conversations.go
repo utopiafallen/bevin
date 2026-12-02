@@ -167,7 +167,7 @@ func (s *UserStore) ConversationStats() (map[string]ConversationStats, error) {
 	rows, err := s.db.Query(`
 		SELECT conversation_id, COUNT(*), COALESCE(MAX(seq), -1)
 		FROM messages
-		WHERE role IN ('user','assistant','summary')
+		WHERE role IN ('user','assistant','summary','browser_flow')
 		GROUP BY conversation_id`)
 	if err != nil {
 		return nil, err
@@ -192,7 +192,7 @@ func (s *UserStore) ConversationStatsFor(convID string) (ConversationStats, erro
 	err := s.db.QueryRow(`
 		SELECT COUNT(*), COALESCE(MAX(seq), -1)
 		FROM messages
-		WHERE conversation_id = ? AND role IN ('user','assistant','summary')`, convID).Scan(&st.MessageCount, &st.MaxDisplaySeq)
+		WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow')`, convID).Scan(&st.MessageCount, &st.MaxDisplaySeq)
 	return st, err
 }
 
@@ -468,6 +468,21 @@ func (s *UserStore) SetMessageCompaction(id int64, from, to int) error {
 	return nil
 }
 
+// UpdateMessageContent rewrites a row's content in place (the browser-flow
+// card's status update: the row persists ONCE as "pending" and is stamped
+// completed/cancelled/timeout when the flow resolves — same seq, so the
+// nudge-then-pull sync updates the card in place on every device).
+func (s *UserStore) UpdateMessageContent(id int64, content string) error {
+	res, err := s.db.Exec(`UPDATE messages SET content = ? WHERE id = ?`, content, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *UserStore) GetMessage(id int64) (*Message, error) {
 	m := &Message{}
 	err := scanMsg(s.db.QueryRow(`SELECT `+msgCols+` FROM messages WHERE id = ?`, id), m)
@@ -503,15 +518,16 @@ func (s *UserStore) ListMessages(convID string) ([]Message, error) {
 // client prepends each page as it scrolls up). beforeSeq <= 0 means "no
 // cursor" (the newest page).
 //
-// Only the displayable roles (user/assistant/summary) count toward the page
-// size: check-in + system rows are model-facing internal rows the display path
+// Only the displayable roles (user/assistant/summary/browser_flow) count
+// toward the page size: check-in + system rows are model-facing internal
+// rows the display path
 // drops, so filtering here keeps "limit = N" meaning "N visible messages"
 // instead of N raw rows (which would render as far fewer).
 func (s *UserStore) ListMessagesPaged(convID string, limit, beforeSeq int) ([]Message, error) {
 	if limit <= 0 {
 		return s.ListMessages(convID)
 	}
-	query := `SELECT ` + msgCols + ` FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary')`
+	query := `SELECT ` + msgCols + ` FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow')`
 	args := []any{convID}
 	if beforeSeq > 0 {
 		query += ` AND seq < ?`
@@ -545,24 +561,24 @@ func (s *UserStore) ListMessagesPaged(convID string, limit, beforeSeq int) ([]Me
 }
 
 // MaxDisplaySeq returns the highest seq among the conversation's displayable
-// rows (user/assistant/summary) — -1 when it has none. The seq space starts
+// rows (user/assistant/summary/browser_flow) — -1 when it has none. The seq space starts
 // at 0 (AppendMessage's COALESCE(MAX(seq), -1) + 1), so a turn into a fresh
 // conversation must snapshot -1: a "no rows yet" of 0 would make the turn's
 // seq-0 row invisible to DisplaySeqsAfter, and the client's optimistic rows
 // would tag out of alignment (a duplicate user bubble on the first send).
 func (s *UserStore) MaxDisplaySeq(convID string) (int, error) {
 	var seq int
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), -1) FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary')`, convID).Scan(&seq)
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), -1) FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow')`, convID).Scan(&seq)
 	return seq, err
 }
 
 // DisplaySeqsAfter returns the seqs of the conversation's displayable rows
-// (user/assistant/summary) newer than afterSeq, in seq order — the
+// (user/assistant/summary/browser_flow) newer than afterSeq, in seq order —
 // multi-device done-event payload: the client tags the rows it rendered
 // optimistically (which have no seq until persisted) so a sync pull
 // recognizes them instead of rendering them twice.
 func (s *UserStore) DisplaySeqsAfter(convID string, afterSeq int) ([]int, error) {
-	rows, err := s.db.Query(`SELECT seq FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary') AND seq > ? ORDER BY seq ASC`, convID, afterSeq)
+	rows, err := s.db.Query(`SELECT seq FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow') AND seq > ? ORDER BY seq ASC`, convID, afterSeq)
 	if err != nil {
 		return nil, err
 	}

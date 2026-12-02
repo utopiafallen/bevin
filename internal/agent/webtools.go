@@ -52,15 +52,22 @@ func webBrowserWireDescription(wsEnabled bool) string {
 
 // registerWebBrowser registers the web_browser tool (the plan's WS5): ONE
 // tool, a single `command` arg over a fixed surface (openTab, navigate,
-// read, readItems, scroll, click, type, select, waitFor, listTabs,
-// closeTab). NO model-controlled JS execution (the evaluate command and
-// waitFor's expression mode were removed 2026-11-19 — a prompt-injected
-// page could route attacker code into the user's logged-in profile;
-// design log "evaluate REMOVED"). It is registered unconditionally — a
-// host without a desktop browser reports the tool as UNAVAILABLE at use
-// time (the neutral wording; the user is the one who installs a browser),
-// which the model relays to the user.
-func registerWebBrowser(r *ToolRegistry, bm *browser.Manager) error {
+// read, readItems, collect, scroll, click, type, select, waitFor,
+// listTabs, closeTab). NO model-controlled JS execution (the evaluate
+// command and waitFor's expression mode were removed 2026-11-19 — a
+// prompt-injected page could route attacker code into the user's
+// logged-in profile; design log "evaluate REMOVED"). It is registered
+// unconditionally — a host without a desktop browser reports the tool as
+// UNAVAILABLE at use time (the neutral wording; the user is the one who
+// installs a browser), which the model relays to the user.
+//
+// The agent (a) carries the browser-FLOW lockout: while the user's
+// browser is handed to them (a pending request_user_browser flow, ANY of
+// the user's conversations), every web_browser call — reads INCLUDED —
+// is refused at the harness, so the model has zero observation of the
+// login page (the design log's BROWSER FLOW invariant; the check sits in
+// the executor, not the description — the model cannot route around it).
+func registerWebBrowser(r *ToolRegistry, bm *browser.Manager, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "web_browser",
 		Description: webBrowserDescriptionBase,
@@ -85,7 +92,7 @@ func registerWebBrowser(r *ToolRegistry, bm *browser.Manager) error {
 			},
 			"required": []string{"command"},
 		},
-		Execute: executeWebBrowser(bm),
+		Execute: executeWebBrowser(bm, a),
 	})
 }
 
@@ -107,12 +114,25 @@ type webBrowserArgs struct {
 	TimeoutMS int               `json:"timeout_ms"`
 }
 
-// executeWebBrowser is the web_browser executor bound to the browser manager.
-func executeWebBrowser(bm *browser.Manager) func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+// executeWebBrowser is the web_browser executor bound to the browser
+// manager (+ the agent, for the browser-flow lockout — see
+// registerWebBrowser).
+func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	return func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 		var a webBrowserArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return fmt.Sprintf("invalid arguments: %v — the only required field is \"command\" (one of openTab, navigate, read, readItems, scroll, click, type, select, waitFor, listTabs, closeTab).", err), nil
+			return fmt.Sprintf("invalid arguments: %v — the only required field is \"command\" (one of openTab, navigate, read, readItems, collect, scroll, click, type, select, fill, waitFor, listTabs, closeTab).", err), nil
+		}
+		// The browser-flow lockout (the design log's BROWSER FLOW): while
+		// the user's browser is handed to the USER (a pending flow from
+		// ANY of the user's conversations), every web_browser call —
+		// reads INCLUDED — is refused at the harness: the model has zero
+		// observation of the login page, and cannot route around the
+		// check (it is here, not in the description).
+		if ag != nil {
+			if conv, locked := ag.ActiveFlowFor(handle); locked {
+				return fmt.Sprintf("the browser is locked: a login flow with the user is in progress (conversation %s) — web_browser, including reads, is unavailable until the user completes or cancels it. Work from other sources in the meantime.", conv), nil
+			}
 		}
 		// The per-user browser (lazy launch on first use). A host without a
 		// desktop browser lands here with the neutral unavailable report.

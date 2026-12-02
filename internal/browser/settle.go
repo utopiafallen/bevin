@@ -116,7 +116,15 @@ func (i *Instance) netCounterFor(session string) *netCounter {
 // Network-domain events to the per-session counters. Events for unknown
 // sessions (a tab closed mid-flight) and browser-level events are
 // dropped.
-func (i *Instance) handleNetEvent(sessionID, method string, _ json.RawMessage) {
+func (i *Instance) handleNetEvent(sessionID, method string, params json.RawMessage) {
+	// The screencast frame (the browser-flow relay, flow.go): routed
+	// BEFORE the session gate — it carries its own session id and the
+	// active cast decides. Non-blocking by contract (the read loop must
+	// never block or issue a CDP Call from the sink).
+	if method == "Page.screencastFrame" {
+		i.castRoute(params)
+		return
+	}
 	if sessionID == "" {
 		return
 	}

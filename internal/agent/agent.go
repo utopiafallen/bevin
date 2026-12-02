@@ -60,6 +60,17 @@ type Agent struct {
 	tools      *ToolRegistry
 	browserMgr *browser.Manager
 
+	// The user's pending browser flows (request_user_browser — the
+	// design log's BROWSER FLOW section): flows by flow id + the per-user
+	// active flow (the harness lockout: one flow per user, and while one
+	// is pending the user's browser is locked to the agent in EVERY
+	// conversation). BrowserFlowTimeout is the no-response ceiling
+	// (tests shorten it; <= 0 = the default).
+	flowMu             sync.Mutex
+	flows              map[string]*browserFlow
+	flowByUser         map[string]string
+	BrowserFlowTimeout time.Duration
+
 	// containerBk resolves the LIVE container backend (nil = a platform
 	// with no container backend, where the file tools answer
 	// "unavailable"). Set once at startup by the server; it resolves on
@@ -244,9 +255,20 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// web_browser call (lazy, per user); a host without a desktop browser
 	// simply gets the tool's "unavailable" result at use time.
 	a.browserMgr = browser.NewManager(dataDir)
+	a.flows = map[string]*browserFlow{}
+	a.flowByUser = map[string]string{}
 	a.tools = NewToolRegistry()
-	if err := registerWebBrowser(a.tools, a.browserMgr); err != nil {
+	if err := registerWebBrowser(a.tools, a.browserMgr, a); err != nil {
 		return nil, fmt.Errorf("register web_browser: %w", err)
+	}
+	// request_user_browser (the design log's BROWSER FLOW section): the
+	// model's surface over the human-ops gate — the blocking tool that
+	// hands the user's browser tab to the USER (card + streaming popup +
+	// per-user lockout). Registered unconditionally, like web_browser: a
+	// host without a desktop browser gets the tool's "unavailable"
+	// result at use time.
+	if err := registerBrowserFlow(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register request_user_browser: %w", err)
 	}
 	// web_search is registered unconditionally, like web_browser: a turn
 	// offers it only while the live config has it enabled + configured
@@ -1023,6 +1045,7 @@ func (a *Agent) Close() {
 		a.crons.stop() // stop the tick loop BEFORE closing the stores
 	}
 	if a.browserMgr != nil {
+		a.closeBrowserFlows(flowStatusClosed) // resolve pending flows (their blocked tools return)
 		a.browserMgr.Close()
 	}
 	a.mu.Lock()
@@ -2165,6 +2188,12 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			// with the compacted context (the summary) in a default-collapsed
 			// block. The from/to token sizes + the summary text ride along.
 			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, CompactedFrom: m.CompactedFrom, CompactedTo: m.CompactedTo})
+		case roleBrowserFlow:
+			// A browser-flow card (the design log's BROWSER FLOW): the
+			// content is the card's small JSON payload (text only — the
+			// relay invariant). The API layer injects the snapshot's served
+			// URL into it (getMessages), the same rule as the attachments.
+			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
 		}
 	}
 	return out

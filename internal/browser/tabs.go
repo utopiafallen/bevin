@@ -463,7 +463,12 @@ var elementCenterRefJS = `(() => {
     let n = norm(el.getAttribute("aria-label"));
     if (!n) n = norm(el.getAttribute("title"));
     if (!n && el.tagName.toLowerCase() !== "input") n = norm(el.textContent);
-    if (!n && el.tagName.toLowerCase() === "input") n = norm(el.placeholder || el.value || el.name || el.type || "input");
+    if (!n && el.tagName.toLowerCase() === "input") {
+      // Mirror of the read's name derivation (pageCleanerJS inputValue):
+      // a password input's value must never surface — "password" instead.
+      const it = (el.type || "text").toLowerCase();
+      n = norm(el.placeholder || (it === "password" ? "password" : it === "hidden" || it === "file" ? it : el.value) || el.name || el.type || "input");
+    }
     return String(n).slice(0, 80);
   }
   function pathOf(el) {

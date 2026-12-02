@@ -167,6 +167,24 @@ type Chunk struct {
 	CompactedFrom    int
 	CompactedTo      int
 	CompactedSummary string
+
+	// Harness-level browser-flow indicator (the backends never set these;
+	// the agent's flow coordinator emits them so the UI can render the
+	// "you're needed at the browser" card and settle it in place when the
+	// flow resolves). FlowPhase "pending" = the card was issued (FlowURL/
+	// FlowTitle describe the tab the user will be handed, FlowNote the
+	// model's one-line reason, FlowSnapshot the static preview's flow id);
+	// FlowPhase "completed" | "cancelled" | "timeout" | "closed" = the
+	// flow resolved (the card settles on the same row — FlowSeq is the
+	// persisted card row's seq, unchanged by the resolution).
+	// FlowID "" = the chunk is not a flow indicator.
+	FlowID       string
+	FlowPhase    string
+	FlowSeq      int
+	FlowURL      string
+	FlowTitle    string
+	FlowNote     string
+	FlowSnapshot string
 }
 
 // ModelInfo describes one model a backend serves, incl. its modalities.

@@ -475,6 +475,30 @@
             </div>
           </div>
 
+          <!-- The browser-flow popup (the design log's BROWSER FLOW): the
+               streaming view of the tab the agent handed to the user — a
+               live CDP screencast (frames over SSE) + the input relay
+               (clicks, keys, wheel, paste go straight to the tab, never
+               through the agent). Opened from a flow card's "Open
+               browser"; Complete / Cancel live on the CARD, so closing
+               the popup does not resolve the flow (the user can come
+               back to it). The stage holds keyboard focus while open. -->
+          <div id="flowPopup" hidden>
+            <div class="flow-popup">
+              <div class="flow-popup-head">
+                <span class="flow-popup-title"></span>
+                <span class="flow-popup-url"></span>
+                <span class="flow-popup-state live">live</span>
+                <button id="flowPopupClose" class="btn btn-ghost" type="button" style="margin-left:auto; padding:.1rem .6rem;" title="Close (the flow continues on its card)">&times;</button>
+              </div>
+              <div class="flow-stage" id="flowStage" tabindex="0">
+                <canvas id="flowCanvas"></canvas>
+                <div class="flow-hint" id="flowHint">Click and type to operate the page &mdash; paste works (Ctrl/Cmd+V). Nothing you type reaches the assistant.</div>
+                <div class="flow-banner" id="flowBanner" hidden></div>
+              </div>
+            </div>
+          </div>
+
           <section class="page-card" id="profilePage" style="display:none;">
             <div class="eyebrow">Profile</div>
             <h3 style="margin:.3rem 0 .2rem;">Your profile</h3>
@@ -570,6 +594,7 @@
         if (modelCardOpen) closeModelCard();
         var ap = $("attachPicker");
         if (ap && !ap.hidden) ap.hidden = true;
+        closeFlowPopup(); // the flow popup: the flow continues on its card
       }
     });
     // A resize to desktop closes a stale mobile drawer.
@@ -1036,6 +1061,333 @@
         compactionMarkerRow(true, from, to, contextText);
       }
     }
+
+    // ---- The browser flow: the card + the streaming popup (the design
+    // log's BROWSER FLOW). When the page the agent is on is behind a
+    // HUMAN-ONLY gate (a login form, a 2FA code, a CAPTCHA), its
+    // request_user_browser tool issues a CARD (a persisted browser_flow
+    // row) with a STATIC preview of the tab; the user opens the streaming
+    // POPUP (a live CDP screencast + the input relay) to operate the page,
+    // then Complete / Cancel on the card resolves the flow. The invariants
+    // the UI upholds: what the user types travels only the relay (never
+    // through the agent), and the card settles IN PLACE on resolve (the
+    // seq is unchanged — the sync pull updates the same row, no
+    // duplicate).
+    var FLOW_STATUS_LABEL = {
+      pending: "Waiting for you at the browser",
+      completed: "Completed",
+      cancelled: "Cancelled",
+      timeout: "Timed out — no response",
+      closed: "Interrupted"
+    };
+
+    // Builds the card row (history and live paths share it): the static
+    // preview + the tab's title/url + the note + the action row (Complete
+    // / Cancel while pending, the outcome label once settled). card is the
+    // payload (content JSON from history — snapshot_url injected by the
+    // API layer — or the live browser_flow event, which carries phase).
+    function buildFlowCard(card, iso, status) {
+      status = status || card.status || card.phase || "pending";
+      var row = document.createElement("div");
+      row.className = "msg msg-flow";
+      row.setAttribute("data-flow-id", card.id || "");
+      row.innerHTML =
+        '<div class="msg-head"><span class="who">bevin</span><span class="when"></span></div>' +
+        '<div class="flow-card">' +
+          '<img class="flow-snap" alt="Page preview">' +
+          '<div class="flow-meta">' +
+            '<div class="flow-title"></div>' +
+            '<div class="flow-url"></div>' +
+            '<div class="flow-note"></div>' +
+            '<div class="flow-actions"></div>' +
+            '<div class="flow-status" hidden></div>' +
+          '</div>' +
+        '</div>';
+      if (iso) {
+        var d = new Date(iso);
+        if (!isNaN(d)) {
+          var when = row.querySelector(".when");
+          when.textContent = fmtWhen(d);
+          when.title = d.toUTCString();
+        }
+      }
+      var snap = row.querySelector(".flow-snap");
+      // A dead flow (a server restart settles it "closed") has no served
+      // preview anymore — hide the broken frame; the terminal card needs
+      // no preview (only the pending card's preview matters).
+      snap.onerror = function () { snap.style.visibility = "hidden"; };
+      snap.src = card.snapshot_url || "";
+      row.querySelector(".flow-title").textContent = card.title || card.url || "browser page";
+      var urlEl = row.querySelector(".flow-url");
+      urlEl.textContent = card.url || "";
+      urlEl.title = card.url || "";
+      row.querySelector(".flow-note").textContent = card.note || "";
+      applyFlowStatus(row, status);
+      return row;
+    }
+
+    // (Re)renders the card's action row for its status: Complete / Cancel
+    // while pending, the outcome label once settled (in place — the same
+    // row, the same seq).
+    function applyFlowStatus(row, status) {
+      var actions = row.querySelector(".flow-actions");
+      var statusEl = row.querySelector(".flow-status");
+      actions.innerHTML = "";
+      if (status === "pending") {
+        row.classList.add("flow-pending");
+        statusEl.hidden = true;
+        var openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-primary";
+        openBtn.textContent = "Open browser";
+        openBtn.addEventListener("click", function () { openFlowPopup(row); });
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-ghost";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", function () {
+          var cid = row.getAttribute("data-conv");
+          var fid = row.getAttribute("data-flow-id");
+          if (cid && fid) finishFlow(cid, fid, "cancel", row);
+        });
+        actions.appendChild(openBtn);
+        actions.appendChild(cancelBtn);
+      } else {
+        row.classList.remove("flow-pending");
+        statusEl.className = "flow-status " + status;
+        statusEl.textContent = FLOW_STATUS_LABEL[status] || status;
+        statusEl.hidden = false;
+      }
+    }
+
+    // The card's buttons: POST the resolution to the server. The flow
+    // resolves (the lockout lifts, the blocked tool unblocks); the card
+    // settles locally right away (optimistic — the server's live event /
+    // sync pull confirms the same state on every device).
+    function finishFlow(cid, fid, action, row) {
+      fetch("/api/conversations/" + cid + "/browser-flows/" + fid + "/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: action })
+      }).then(function (r) {
+        if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+        applyFlowStatus(row, action === "complete" ? "completed" : "cancelled");
+        closeFlowPopup();
+      }).catch(function (e) { addErrorMsg("⚠ " + e.message); });
+    }
+
+    // ---- The streaming popup: the live view of the flow's tab. Frames
+    // ride an SSE stream (the server starts the screencast on first
+    // connect, stops it when the last viewer leaves); the captured input
+    // rides a POST per event straight to the tab (the filtered relay —
+    // no Runtime.evaluate, no network, no target management).
+    var flowPop = {
+      es: null,      // the open EventSource (null = closed)
+      cid: null, fid: null, row: null,
+      inputChain: Promise.resolve(), // keystrokes must not arrive out of order
+      scale: 1, ox: 0, oy: 0,        // the letterbox geometry (CSS px)
+      fw: 0, fh: 0,                  // the frame's device dimensions
+      gotFrame: false, resolved: false
+    };
+
+    function openFlowPopup(row) {
+      var cid = row.getAttribute("data-conv");
+      var fid = row.getAttribute("data-flow-id");
+      if (!cid || !fid || flowPop.es) return;
+      flowPop.cid = cid;
+      flowPop.fid = fid;
+      flowPop.row = row;
+      flowPop.gotFrame = false;
+      flowPop.resolved = false;
+      flowPop.scale = 1; flowPop.ox = 0; flowPop.oy = 0;
+      var pop = $("flowPopup");
+      pop.querySelector(".flow-popup-title").textContent =
+        (row.querySelector(".flow-title") || { textContent: "browser page" }).textContent;
+      pop.querySelector(".flow-popup-url").textContent =
+        (row.querySelector(".flow-url") || { textContent: "" }).textContent;
+      var stateEl = pop.querySelector(".flow-popup-state");
+      stateEl.textContent = "live";
+      stateEl.className = "flow-popup-state live";
+      $("flowBanner").hidden = true;
+      $("flowHint").hidden = false;
+      // Clear any stale frame (a previous popup's pixels).
+      var c0 = $("flowCanvas");
+      if (c0.width) c0.getContext("2d").clearRect(0, 0, c0.width, c0.height);
+      pop.hidden = false;
+      $("flowStage").focus();
+      var es = new EventSource("/api/conversations/" + cid + "/browser-flows/" + fid + "/stream");
+      flowPop.es = es;
+      es.addEventListener("frame", function (e) {
+        var p; try { p = JSON.parse(e.data); } catch (err) { return; }
+        flowPop.gotFrame = true;
+        flowPop.fw = p.w || 0;
+        flowPop.fh = p.h || 0;
+        var img = new Image();
+        img.onload = function () { if (flowPop.es === es) drawFlowFrame(img); };
+        img.onerror = function () {};
+        img.src = "data:image/jpeg;base64," + p.data;
+      });
+      es.addEventListener("status", function (e) {
+        var p; try { p = JSON.parse(e.data); } catch (err) { return; }
+        flowPop.resolved = true;
+        var stateEl = pop.querySelector(".flow-popup-state");
+        stateEl.textContent = FLOW_STATUS_LABEL[p.state] || p.state;
+        stateEl.className = "flow-popup-state done";
+        $("flowHint").hidden = true;
+        var b = $("flowBanner");
+        b.hidden = false;
+        b.textContent = (FLOW_STATUS_LABEL[p.state] || p.state) + " — the browser is back with the assistant.";
+        try { es.close(); } catch (err) {}
+        if (flowPop.es === es) flowPop.es = null;
+      });
+      es.onerror = function () {
+        // EventSource reconnects on its own; a dead flow (the server
+        // 404s the stream) ends it for good — say so instead of a blank
+        // stage (the card's state is the truth either way).
+        if (flowPop.es === es && !flowPop.resolved && !flowPop.gotFrame) {
+          $("flowHint").hidden = true;
+          var b = $("flowBanner");
+          b.hidden = false;
+          b.textContent = "The live view is unavailable — check the card's state.";
+        }
+      };
+    }
+
+    function closeFlowPopup() {
+      if ($("flowPopup").hidden) return;
+      $("flowPopup").hidden = true;
+      try { if (flowPop.es) flowPop.es.close(); } catch (e) {}
+      flowPop.es = null;
+      flowPop.cid = null;
+      flowPop.fid = null;
+      flowPop.row = null;
+      // An in-flight relay POST may still land; the server 404s a dead
+      // flow's input, so it is harmless.
+    }
+
+    // Paints one screencast frame (base64 JPEG) into the canvas,
+    // letterboxed to the stage while keeping the page's aspect ratio. The
+    // letterbox geometry (scale + offsets, in CSS px) is what the input
+    // mapping inverts to translate a pointer position into page
+    // coordinates.
+    function drawFlowFrame(img) {
+      var c = $("flowCanvas");
+      var stage = $("flowStage");
+      var dpr = window.devicePixelRatio || 1;
+      var cw = stage.clientWidth || 1, ch = stage.clientHeight || 1;
+      if (c.width !== Math.round(cw * dpr) || c.height !== Math.round(ch * dpr)) {
+        c.width = Math.round(cw * dpr);
+        c.height = Math.round(ch * dpr);
+      }
+      var ctx = c.getContext("2d");
+      var w = flowPop.fw || img.width, h = flowPop.fh || img.height;
+      if (!w || !h) return;
+      var scale = Math.min(c.width / w, c.height / h);
+      var dw = w * scale, dh = h * scale;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
+      flowPop.scale = scale / dpr;
+      flowPop.ox = (cw - w * flowPop.scale) / 2;
+      flowPop.oy = (ch - h * flowPop.scale) / 2;
+    }
+
+    // The CDP modifier bitmask (Alt=1, Ctrl=2, Meta/Command=4, Shift=8).
+    function flowModifiers(e) {
+      var m = 0;
+      if (e.altKey) m |= 1;
+      if (e.ctrlKey) m |= 2;
+      if (e.metaKey) m |= 4;
+      if (e.shiftKey) m |= 8;
+      return m;
+    }
+
+    // A pointer position in the canvas → the page's device coordinates
+    // (the letterbox geometry inverted).
+    function flowXY(e) {
+      var r = $("flowCanvas").getBoundingClientRect();
+      var x = e.clientX - r.left - flowPop.ox;
+      var y = e.clientY - r.top - flowPop.oy;
+      if (flowPop.scale > 0) { x /= flowPop.scale; y /= flowPop.scale; }
+      return { x: Math.max(0, x), y: Math.max(0, y) };
+    }
+
+    // One relayed input event → the tab (the filtered half of the relay).
+    // The in-order chain: a POST per event, never overlapped (out-of-order
+    // keystrokes would garble a typed password).
+    function sendFlowInput(body) {
+      if (!flowPop.es || !flowPop.cid) return;
+      var cid = flowPop.cid, fid = flowPop.fid;
+      flowPop.inputChain = flowPop.inputChain.then(function () {
+        return fetch("/api/conversations/" + cid + "/browser-flows/" + fid + "/input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        }).catch(function () {});
+      });
+    }
+
+    // The popup's input capture (attached once; every handler is a no-op
+    // while no popup is open — flowPop.es is the open guard).
+    (function () {
+      var stage = $("flowStage");
+      var canvas = $("flowCanvas");
+      var BUTTONS = { 0: "left", 1: "middle", 2: "right" };
+      canvas.addEventListener("mousedown", function (e) {
+        if (!flowPop.es) return;
+        e.preventDefault();
+        var xy = flowXY(e);
+        sendFlowInput({ kind: "mouse", type: "mousePressed", button: BUTTONS[e.button] || "left", click_count: e.detail || 1, x: xy.x, y: xy.y, modifiers: flowModifiers(e) });
+      });
+      canvas.addEventListener("mouseup", function (e) {
+        if (!flowPop.es) return;
+        e.preventDefault();
+        var xy = flowXY(e);
+        sendFlowInput({ kind: "mouse", type: "mouseReleased", button: BUTTONS[e.button] || "left", click_count: e.detail || 1, x: xy.x, y: xy.y, modifiers: flowModifiers(e) });
+      });
+      canvas.addEventListener("mousemove", function (e) {
+        if (!flowPop.es) return;
+        var xy = flowXY(e);
+        sendFlowInput({ kind: "mouse", type: "mouseMoved", x: xy.x, y: xy.y, modifiers: flowModifiers(e) });
+      });
+      canvas.addEventListener("wheel", function (e) {
+        if (!flowPop.es) return;
+        e.preventDefault();
+        var xy = flowXY(e);
+        sendFlowInput({ kind: "mouse", type: "mouseWheel", x: xy.x, y: xy.y, delta_x: e.deltaX, delta_y: e.deltaY, modifiers: flowModifiers(e) });
+      }, { passive: false });
+      // Right-click is RELAYED (button "right"), not the context menu.
+      canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+      // Keyboard: the stage holds focus while the popup is open. The CDP
+      // key pair is rawKeyDown + keyUp; a printable key carries its text
+      // (the character lands), a special key its name/code.
+      stage.addEventListener("keydown", function (e) {
+        if (!flowPop.es) return;
+        if (e.key === "Tab") return; // Tab leaves the stage (the popup's own navigation)
+        e.preventDefault();
+        var printable = e.key && e.key.length === 1;
+        sendFlowInput({ kind: "key", type: "rawKeyDown", key: e.key, code: e.code || "", text: printable ? e.key : "", windows_virtual_key_code: e.keyCode || 0, modifiers: flowModifiers(e) });
+      });
+      stage.addEventListener("keyup", function (e) {
+        if (!flowPop.es) return;
+        e.preventDefault();
+        sendFlowInput({ kind: "key", type: "keyUp", key: e.key, code: e.code || "", windows_virtual_key_code: e.keyCode || 0, modifiers: flowModifiers(e) });
+      });
+      // Paste: the realistic bank-login path (a value from the user's OWN
+      // device's password manager) — the text rides only the relay
+      // (Input.insertText), never the agent.
+      stage.addEventListener("paste", function (e) {
+        if (!flowPop.es) return;
+        e.preventDefault();
+        var text = (e.clipboardData || window.clipboardData).getData("text/plain");
+        if (text) sendFlowInput({ kind: "text", body: text });
+      });
+      $("flowPopupClose").addEventListener("click", closeFlowPopup);
+      // A click on the scrim (outside the popup) closes it — the flow
+      // continues on its card.
+      $("flowPopup").addEventListener("click", function (e) { if (e.target === this) closeFlowPopup(); });
+    })();
 
     // The available models (for the select) + the server default. The
     // conversation's ACTIVE model comes from the conversation itself
@@ -1956,6 +2308,24 @@
               } else if (p.phase === "done") {
                 settleCompactionRow(p.from, p.to, p.summary);
               }
+            } else if (evt === "browser_flow") {
+              // The browser-flow card (request_user_browser — the design
+              // log's BROWSER FLOW): the streaming tab sees the card the
+              // moment the flow is issued (phase "pending") and settles
+              // it IN PLACE on the same row (the seq is unchanged) when
+              // the flow resolves. The snapshot's served URL rides in the
+              // event (the API layer's job — the agent/store stay
+              // URL-free).
+              var flowEl = $("chatLog").querySelector('[data-seq="' + p.seq + '"]');
+              if (flowEl && flowEl.classList.contains("msg-flow")) {
+                applyFlowStatus(flowEl, p.phase);
+              } else {
+                var flowRow = buildFlowCard(p, null, p.phase);
+                flowRow.setAttribute("data-seq", String(p.seq));
+                flowRow.setAttribute("data-conv", convID || "");
+                $("chatLog").appendChild(flowRow);
+                scrollChat();
+              }
             } else if (evt === "done") {
               gotDone = true;
               settleAllToolRows(); // nothing may still be pulsing at stream end
@@ -2278,6 +2648,19 @@
         // summary row with no recorded tokens — the generic marker), with
         // the compacted context (the summary) in a collapsed block.
         compactionMarkerRow(true, m.compacted_from, m.compacted_to, m.content);
+      } else if (m.role === "browser_flow") {
+        // A browser-flow card (request_user_browser — the design log's
+        // BROWSER FLOW): the row persists the card's payload JSON (the
+        // snapshot's served URL is injected by the history endpoint, the
+        // API-layer rule — the agent/store stay URL-free). Pending cards
+        // keep their action buttons; settled ones render the outcome.
+        var fc = null;
+        try { fc = JSON.parse(m.content); } catch (e) { fc = null; }
+        if (fc && fc.id) {
+          var flowRow = buildFlowCard(fc, m.created_at);
+          flowRow.setAttribute("data-conv", convID || "");
+          log.appendChild(flowRow);
+        }
       }
       // Tag every element this row added (a message may add several — the
       // bubble + tool rows) with the persisted seq.
@@ -2486,6 +2869,22 @@
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
         msgs.forEach(function (m) {
+          if (m.role === "browser_flow") {
+            // The flow card settles IN PLACE (the seq is unchanged on
+            // resolve — an append would duplicate the row): update the
+            // on-screen card's state, render it when it isn't on screen
+            // yet (a card persisted while this tab was away).
+            var fex = log.querySelector('[data-seq="' + m.seq + '"]');
+            if (fex && fex.classList.contains("msg-flow")) {
+              var fcard = null;
+              try { fcard = JSON.parse(m.content); } catch (e) {}
+              if (fcard && fcard.id) applyFlowStatus(fex, fcard.status || "pending");
+              return;
+            }
+            renderHistoryMessage(m);
+            appended++;
+            return;
+          }
           if (log.querySelector('[data-seq="' + m.seq + '"]')) return; // already on screen
           if (m.role === "user") {
             // The optimistic copy of this row may still be on screen (an
@@ -2556,7 +2955,11 @@
         // persisted (empty) assistant row of its tool call — a tool-call
         // turn's display rows are [user, tool…, reply] in both worlds, so
         // the seqs map 1:1 only when the indicators are in the mapping.
-        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool") cands.push(c);
+        // The browser-flow card counts too: it is one of the turn's
+        // persisted display rows (its live copy already carries its
+        // data-seq from the browser_flow event — the mapping re-confirms
+        // it).
+        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow") cands.push(c);
       }
       if (cands.length !== seqs.length) return; // can't map — the sync pull reconciles
       cands.forEach(function (el, k) { el.setAttribute("data-seq", String(seqs[k])); });

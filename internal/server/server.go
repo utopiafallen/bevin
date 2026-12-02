@@ -358,6 +358,16 @@ func (a *App) routes() {
 	mux.HandleFunc("DELETE /api/jobs/{id}", a.chatGate(a.deleteJob))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", a.chatGate(a.getMessages))
 	mux.HandleFunc("GET /api/conversations/{id}/attachments/{att}", a.chatGate(a.getAttachment))
+	// The browser-flow surface (the design log's BROWSER FLOW): the card's
+	// static preview, the streaming popup (frame stream + input relay),
+	// and the card's buttons (complete/cancel). chatGate: the owner's own
+	// conversations; the flow endpoints re-check the flow's user +
+	// conversation (a flow is only reachable from the conversation that
+	// asked for it).
+	mux.HandleFunc("GET /api/conversations/{id}/browser-flows/{flow}/snapshot", a.chatGate(a.getBrowserFlowSnapshot))
+	mux.HandleFunc("GET /api/conversations/{id}/browser-flows/{flow}/stream", a.chatGate(a.streamBrowserFlow))
+	mux.HandleFunc("POST /api/conversations/{id}/browser-flows/{flow}/input", a.chatGate(a.postBrowserFlowInput))
+	mux.HandleFunc("POST /api/conversations/{id}/browser-flows/{flow}/finish", a.chatGate(a.postBrowserFlowFinish))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.chatGate(a.diskGate(a.sendMessage)))
 	mux.HandleFunc("POST /api/conversations/{id}/messages/stream", a.chatGate(a.diskGate(a.sendMessageStream)))
 	mux.HandleFunc("GET /api/email", a.requireAuth(a.emailAddress))
@@ -1002,6 +1012,26 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 			msgs[i].Attachments[j].URL = fmt.Sprintf("/api/conversations/%s/attachments/%d", id, msgs[i].Attachments[j].ID)
 		}
 	}
+	// The browser-flow cards (role browser_flow) carry a small JSON payload
+	// in their content (text only — the relay invariant: what the user
+	// types never reaches the agent). The preview's SERVED URL is injected
+	// here, the same API-layer rule as the attachments: the card row
+	// stores the snapshot's flow id, never the URL.
+	for i := range msgs {
+		if msgs[i].Role != "browser_flow" {
+			continue
+		}
+		var card map[string]any
+		if err := json.Unmarshal([]byte(msgs[i].Content), &card); err != nil {
+			continue
+		}
+		if fid, ok := card["snapshot"].(string); ok && fid != "" {
+			card["snapshot_url"] = fmt.Sprintf("/api/conversations/%s/browser-flows/%s/snapshot", id, fid)
+			if b, err := json.Marshal(card); err == nil {
+				msgs[i].Content = string(b)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
 }
 
@@ -1452,6 +1482,27 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			// return it would fall through to the message handler and be
 			// appended to the turn's reply (the compaction's thinking is not
 			// the reply).
+			return nil
+		}
+		// The browser-flow card (the design log's BROWSER FLOW): the
+		// streaming tab renders the card the moment the flow is issued
+		// (phase "pending") and settles it IN PLACE on the same row when
+		// it resolves (completed/cancelled/timeout/closed — the seq is
+		// unchanged). The snapshot id rides through; the URL shape is
+		// injected HERE, the API layer (the history endpoint does the
+		// same — the agent/store stay URL-free). The payload is text
+		// only: what the user types never reaches the agent.
+		if c.FlowID != "" {
+			_ = writeEvent("browser_flow", map[string]any{
+				"id":           c.FlowID,
+				"seq":          c.FlowSeq,
+				"phase":        c.FlowPhase,
+				"url":          c.FlowURL,
+				"title":        c.FlowTitle,
+				"note":         c.FlowNote,
+				"snapshot":     c.FlowSnapshot,
+				"snapshot_url": fmt.Sprintf("/api/conversations/%s/browser-flows/%s/snapshot", id, c.FlowSnapshot),
+			})
 			return nil
 		}
 		if c.ToolName != "" {

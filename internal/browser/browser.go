@@ -61,6 +61,9 @@ var detectBrowser = Detect
 // flagged (restarted) so a tab-less call right after can say what
 // happened instead of the misleading "no tab yet" (see ResolveTab).
 func (m *Manager) ForUser(ctx context.Context, handle string) (*Instance, error) {
+	if ForUserOverride != nil {
+		return ForUserOverride(m.dataDir, handle)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	replacing := false
@@ -110,6 +113,39 @@ func (m *Manager) Instances() int {
 	return len(m.instances)
 }
 
+// FlowsDir is the user's browser-flow artifact dir (<data>/browser/<handle>/
+// flows — the card's snapshot JPEGs live there, per flow id). Created on
+// demand; it rides the browser data's per-user isolation (the profile's
+// parent).
+func (m *Manager) FlowsDir(handle string) string {
+	return filepath.Join(m.dataDir, "browser", handle, "flows")
+}
+
+// ForUserOverride, when non-nil, replaces Manager.ForUser's launch path
+// (TEST SEAM: the agent-package flow tests drive a fake CDP-backed
+// instance — no real browser on the test host). It receives the manager's
+// data dir (a fake may derive paths from it) and returns the instance the
+// manager will hand out.
+var ForUserOverride func(dataDir, handle string) (*Instance, error)
+
+// NewTestInstance assembles an Instance around an existing CDP connection
+// (TEST SEAM: builds one against a fake CDP endpoint instead of launching
+// a browser; convTab pre-seeds the per-conversation working tabs).
+func NewTestInstance(cdp *Client, port int, profileDir string, convTab map[string]string) *Instance {
+	if convTab == nil {
+		convTab = map[string]string{}
+	}
+	return &Instance{
+		cdp:        cdp,
+		port:       port,
+		profileDir: profileDir,
+		convTab:    convTab,
+		convRead:   map[string]map[int]elementRef{},
+		sessions:   map[string]string{},
+		netState:   map[string]*netCounter{},
+	}
+}
+
 // Instance is one user's dedicated browser: the child process + its CDP
 // connection + the per-user tab state. The instance is shared by ALL of the
 // user's conversations (one visible browser per user), so the
@@ -140,6 +176,12 @@ type Instance struct {
 	convRead map[string]map[int]elementRef // conversation id → its last Read's #N element table
 	sessions map[string]string             // tab target id → CDP session id
 	netState map[string]*netCounter        // session id → in-flight request counter (the settle signal)
+
+	// The single active screencast (the browser-flow relay's live half —
+	// see flow.go). castMu guards cast (Start/Stop race each other and
+	// the event sink).
+	castMu sync.Mutex
+	cast   *castState
 
 	closeOnce sync.Once
 }
@@ -272,10 +314,11 @@ func httpGet(ctx context.Context, url string) ([]byte, error) {
 // closing the browser window takes the endpoint down with it).
 func (i *Instance) alive() bool { return i.cdp.Alive() }
 
-// Close tears the instance down: the CDP connection, then the browser
-// process tree. Idempotent.
+// Close tears the instance down: the screencast (if a flow is live), the
+// CDP connection, then the browser process tree. Idempotent.
 func (i *Instance) Close() {
 	i.closeOnce.Do(func() {
+		_ = i.StopScreencast(context.Background())
 		if i.cdp != nil {
 			i.cdp.Close()
 		}
