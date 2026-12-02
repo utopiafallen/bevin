@@ -64,13 +64,13 @@ type Service struct {
 	priv    ed25519.PrivateKey
 	keyErr  error
 
-	codeMu  sync.Mutex
-	codes   map[string]pairCode
+	codeMu sync.Mutex
+	codes  map[string]pairCode
 
 	hub *Hub
 
-	jobMu  sync.Mutex
-	jobs   map[string]string // nodeID+"\x00"+job → convID
+	jobMu sync.Mutex
+	jobs  map[string]string // nodeID+"\x00"+job → convID
 
 	wakeMu sync.Mutex
 	wake   func(handle, convID, wakeText string)

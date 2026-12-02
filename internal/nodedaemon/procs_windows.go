@@ -29,7 +29,7 @@ type procEntry32W struct {
 }
 
 var (
-	kernel32          = syscall.NewLazyDLL("kernel32.dll")
+	kernel32           = syscall.NewLazyDLL("kernel32.dll")
 	procCreateSnapshot = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32First = kernel32.NewProc("Process32FirstW")
 	procProcess32Next  = kernel32.NewProc("Process32NextW")

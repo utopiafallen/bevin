@@ -14,14 +14,14 @@ import (
 // DeviceView is one device in the user's device list (the devices page +
 // the agent's devices tool render from the same shape).
 type DeviceView struct {
-	Name     string               `json:"name"`
-	ID       string               `json:"id"`
-	OS       string               `json:"os"`
-	Caps     []string             `json:"caps"`
-	Online   bool                 `json:"online"`
-	LastSeen string               `json:"last_seen"`
-	Created  string               `json:"created_at"`
-	Presence *nodeproto.Presence  `json:"presence,omitempty"`
+	Name     string              `json:"name"`
+	ID       string              `json:"id"`
+	OS       string              `json:"os"`
+	Caps     []string            `json:"caps"`
+	Online   bool                `json:"online"`
+	LastSeen string              `json:"last_seen"`
+	Created  string              `json:"created_at"`
+	Presence *nodeproto.Presence `json:"presence,omitempty"`
 }
 
 // Devices returns the user's paired devices (store rows) with the hub's

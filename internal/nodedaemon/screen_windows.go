@@ -24,18 +24,18 @@ func screenSupported() bool { return true }
 // The GDI/user32 surface bevin uses (x/sys/windows does not wrap these —
 // raw LazyDLL, pure Go, the toolhelp precedent in procs_windows.go).
 var (
-	user32   = syscall.NewLazyDLL("user32.dll")
-	gdi32    = syscall.NewLazyDLL("gdi32.dll")
-	procGetDC          = user32.NewProc("GetDC")
-	procReleaseDC      = user32.NewProc("ReleaseDC")
-	procGetSysMetrics  = user32.NewProc("GetSystemMetrics")
-	procCreateCompDC   = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC       = gdi32.NewProc("DeleteDC")
-	procCreateCompBmp  = gdi32.NewProc("CreateCompatibleBitmap")
-	procDeleteObject   = gdi32.NewProc("DeleteObject")
-	procSelectObject   = gdi32.NewProc("SelectObject")
-	procBitBlt         = gdi32.NewProc("BitBlt")
-	procGetDIBits      = gdi32.NewProc("GetDIBits")
+	user32            = syscall.NewLazyDLL("user32.dll")
+	gdi32             = syscall.NewLazyDLL("gdi32.dll")
+	procGetDC         = user32.NewProc("GetDC")
+	procReleaseDC     = user32.NewProc("ReleaseDC")
+	procGetSysMetrics = user32.NewProc("GetSystemMetrics")
+	procCreateCompDC  = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC      = gdi32.NewProc("DeleteDC")
+	procCreateCompBmp = gdi32.NewProc("CreateCompatibleBitmap")
+	procDeleteObject  = gdi32.NewProc("DeleteObject")
+	procSelectObject  = gdi32.NewProc("SelectObject")
+	procBitBlt        = gdi32.NewProc("BitBlt")
+	procGetDIBits     = gdi32.NewProc("GetDIBits")
 )
 
 const (
@@ -48,17 +48,17 @@ const (
 
 // bitmapInfoHeader is the DIB header for GetDIBits (32bpp).
 type bitmapInfoHeader struct {
-	BiSize           uint32
-	BiWidth          int32
-	BiHeight         int32 // negative = top-down
-	BiPlanes         uint16
-	BiBitCount       uint16
-	BiCompression    uint32
-	BiSizeImage      uint32
-	BiXPelsPerMeter  int32
-	BiYPelsPerMeter  int32
-	BiClrUsed        uint32
-	BiClrImportant   uint32
+	BiSize          uint32
+	BiWidth         int32
+	BiHeight        int32 // negative = top-down
+	BiPlanes        uint16
+	BiBitCount      uint16
+	BiCompression   uint32
+	BiSizeImage     uint32
+	BiXPelsPerMeter int32
+	BiYPelsPerMeter int32
+	BiClrUsed       uint32
+	BiClrImportant  uint32
 }
 
 // captureScreen captures the PRIMARY monitor at native resolution (GDI

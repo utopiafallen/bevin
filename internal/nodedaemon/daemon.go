@@ -39,14 +39,14 @@ const (
 
 // Daemon is one running node.
 type Daemon struct {
-	dir      string
-	st       *State
-	priv     ed25519.PrivateKey
+	dir       string
+	st        *State
+	priv      ed25519.PrivateKey
 	serverPub ed25519.PublicKey
-	insecure bool   // -allow-insecure-local (a plain http base URI)
-	verbose  bool
+	insecure  bool // -allow-insecure-local (a plain http base URI)
+	verbose   bool
 
-	wmu    sync.Mutex // serializes WS writes (nhooyr conns are not write-safe)
+	wmu    sync.Mutex           // serializes WS writes (nhooyr conns are not write-safe)
 	events chan nodeproto.Event // local events (the event port's pushes)
 }
 
@@ -375,7 +375,7 @@ loop:
 		return errors.New("connection closed")
 	}
 	return serr
-	}
+}
 
 // writeFrame serializes all WS writes (the conn is not write-safe).
 func (d *Daemon) writeFrame(ctx context.Context, c *websocket.Conn, v any) error {

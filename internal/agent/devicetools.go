@@ -47,11 +47,11 @@ type NodeBridge struct {
 // deviceToolNames are the six device tools (the wire filter + the
 // registration share this list so the two can't drift).
 var deviceToolNames = map[string]bool{
-	"devices":         true,
-	"device_launch":   true,
-	"device_app":      true,
-	"device_screen":   true,
-	"device_file":     true,
+	"devices":          true,
+	"device_launch":    true,
+	"device_app":       true,
+	"device_screen":    true,
+	"device_file":      true,
 	"device_shortcuts": true,
 }
 
@@ -93,13 +93,13 @@ func deviceResultText(raw json.RawMessage) string {
 func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 	tools := []Tool{
 		{
-			Name: "devices",
+			Name:        "devices",
 			Description: "List the user's paired devices: the machines bevin can reach (their names, online state, OS, granted capabilities, and the machine's current picture — running apps, installed app connectors, launch shortcuts). Call this FIRST to see what is reachable before using the device_* tools.",
-			Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
-			Execute:    a.toolDevices,
+			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+			Execute:     a.toolDevices,
 		},
 		{
-			Name: "device_launch",
+			Name:        "device_launch",
 			Description: "Launch a saved shortcut on a paired device (the command runs DETACHED on the machine — the call returns once the process has started, e.g. starting Blender). device = the device's name (see devices), shortcut = a saved shortcut's name (see device_shortcuts), args = optional text substituted for {args} in the shortcut command.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -113,22 +113,22 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 			Execute: a.toolDeviceLaunch,
 		},
 		{
-			Name: "device_app",
+			Name:        "device_app",
 			Description: "Invoke an app connector's capability on a paired device (the bridge that drives an app ON that machine — e.g. Blender's connector running a bpy action). device = the device's name, connector = the connector's name (see the devices listing's connectors), capability = the connector's capability name (from its info), args = the capability's JSON arguments (an object).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"device":       map[string]any{"type": "string", "description": "the device's name"},
-					"connector":    map[string]any{"type": "string", "description": "the app connector's name"},
-					"capability":   map[string]any{"type": "string", "description": "the connector capability to invoke"},
-					"args":         map[string]any{"type": "object", "description": "the capability's JSON arguments"},
+					"device":     map[string]any{"type": "string", "description": "the device's name"},
+					"connector":  map[string]any{"type": "string", "description": "the app connector's name"},
+					"capability": map[string]any{"type": "string", "description": "the connector capability to invoke"},
+					"args":       map[string]any{"type": "object", "description": "the capability's JSON arguments"},
 				},
 				"required": []string{"device", "connector", "capability"},
 			},
 			Execute: a.toolDeviceApp,
 		},
 		{
-			Name: "device_screen",
+			Name:        "device_screen",
 			Description: "Capture a paired device's display at NATIVE resolution (never downscaled — the capture is as large as the display is) and attach it to this conversation's turn: the result names the image number, and image_analyze sees the pixels (call image_analyze with that number to describe/inspect them). device = the device's name.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -140,7 +140,7 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 			Execute: a.toolDeviceScreen,
 		},
 		{
-			Name: "device_file",
+			Name:        "device_file",
 			Description: "Read, write, or list files on a paired device (restricted to the device's configured allowlisted directories). device = the device's name, op = 'read' | 'write' | 'list', path = the file or directory path, offset/limit = byte range for a read (a full read is capped at 256 KiB — narrow with offset/limit), content = the text for a write.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -157,7 +157,7 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 			Execute: a.toolDeviceFile,
 		},
 		{
-			Name: "device_shortcuts",
+			Name:        "device_shortcuts",
 			Description: "List, add, or remove launch shortcuts on a paired device (named commands device_launch can start — e.g. a 'blender' shortcut for the Blender executable; you MAY add new ones when the user names an app they want bevin to launch). device = the device's name, op = 'list' | 'add' | 'remove', name = the shortcut's name (add/remove), command = the command line for an add (may contain {args}).",
 			Parameters: map[string]any{
 				"type": "object",

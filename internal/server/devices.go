@@ -114,7 +114,7 @@ func (a *App) deviceUpdate(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	name := r.PathValue("name")
 	var req struct {
-		Name *string  `json:"name"`
+		Name *string   `json:"name"`
 		Caps *[]string `json:"caps"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || (req.Name == nil && req.Caps == nil) {
