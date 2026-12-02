@@ -37,11 +37,43 @@ import (
 // from it.
 const natSubnetPrefix = "172.68.0.0/16"
 
+// natGateway is the NAT network's default gateway (the host-side NAT
+// address — HCN reserves it for the network, so an auto-assigned endpoint
+// never takes it). It is the subnet's 0.0.0.0/0 route's NextHop; hcsshim's
+// Create() validates this client-side — a prefixed subnet without a
+// default route is a "no default gateway" error that breaks container
+// startup (the 2026-12-02 netfix).
+const natGateway = "172.68.0.1"
+
 // natNetworkName / natEndpointName are the deterministic HCN resource names
 // for a container's networking (a recreate reuses them).
 func (b *windowsBackend) natNetworkName(handle string) string { return "bevin-" + handle + "-net" }
 func (b *windowsBackend) natEndpointName(handle string) string {
 	return "bevin-" + handle + "-ep"
+}
+
+// natNetworkSpec builds the container's NAT network definition. A named
+// function so the shape is unit-testable: hcsshim's Create() validates it
+// client-side (a prefixed subnet must carry a default route with a
+// NextHop — without one, network creation fails with "no default gateway"
+// and the container never starts). The route's NextHop is the network's
+// gateway; HCN keeps it for the host-side NAT interface and auto-assigns
+// the endpoint a different address from the same subnet.
+func natNetworkSpec(name string) *hcn.HostComputeNetwork {
+	return &hcn.HostComputeNetwork{
+		Name: name,
+		Type: hcn.NAT,
+		Ipams: []hcn.Ipam{{
+			Type: "Static",
+			Subnets: []hcn.Subnet{{
+				IpAddressPrefix: natSubnetPrefix,
+				Routes: []hcn.Route{{
+					NextHop:           natGateway,
+					DestinationPrefix: "0.0.0.0/0",
+				}},
+			}},
+		}},
+	}
 }
 
 // loadNetState / saveNetState read + write the networking ids from the
@@ -78,14 +110,7 @@ func (b *windowsBackend) setupNetwork(handle string) (networkID, endpointID, nam
 		}
 	}
 	if networkID == "" {
-		net := &hcn.HostComputeNetwork{
-			Name: b.natNetworkName(handle),
-			Type: hcn.NAT,
-			Ipams: []hcn.Ipam{{
-				Type:    "Static",
-				Subnets: []hcn.Subnet{{IpAddressPrefix: natSubnetPrefix}},
-			}},
-		}
+		net := natNetworkSpec(b.natNetworkName(handle))
 		created, e := net.Create()
 		if e != nil {
 			// A same-name network may already exist (a prior run
