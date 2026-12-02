@@ -52,7 +52,7 @@
   </button>
   <button class="mobile-brand" id="roomBtn" type="button" title="Conversation" aria-label="Conversation"><img src="/logo-mark.svg" alt=""><span class="mobile-brand-label">bevin</span></button>
   <button class="mobile-top-btn mobile-top-center" id="mobileWorkspaceBtn" type="button" title="Workspaces" aria-label="Workspaces"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg></button>
-  <button class="mobile-top-btn mobile-top-right" id="mobileSearchBtn" type="button" title="Search everything" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.3-4.3"></path></svg></button>
+  <button class="mobile-top-btn mobile-top-right" id="mobileSearchBtn" type="button" title="Search" aria-label="Search"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.3-4.3"></path></svg></button>
 
   <div class="app">
     <!-- The icon rail: the always-visible collapsed sidebar. One icon per
@@ -70,7 +70,7 @@
         <button class="rail-btn" id="chatsBtn" type="button" title="Chats" aria-label="Chats" aria-expanded="false">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
         </button>
-        <button class="rail-btn" id="searchBtn" type="button" title="Search everything" aria-label="Search">
+        <button class="rail-btn" id="searchBtn" type="button" title="Search" aria-label="Search">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.3-4.3"></path></svg>
         </button>
         <button class="rail-btn" id="workspaceBtn" type="button" title="Workspaces" aria-label="Workspaces">
@@ -397,8 +397,9 @@
                chat). Two groups: ACTIVE (jobs that can still fire —
                including paused ones) and FINISHED (fired one-shots, kept
                for their outcome; deleting clears them). A row opens the
-               detail (definition + hook source + run history); a run's
-               transcript opens in the modal conversation view below. -->
+               detail MODAL (definition + hook source + run history); a
+               run's transcript opens in the modal conversation view above
+               it. -->
           <section class="page-card" id="jobsPage" style="display:none;">
             <div class="eyebrow">Jobs</div>
             <h3 style="margin:.3rem 0 .2rem;">Jobs</h3>
@@ -415,7 +416,6 @@
               <h4>Finished</h4>
               <div id="jobsFinishedList" class="jobs-list"></div>
             </div>
-            <div id="jobsDetail" class="profile-section" hidden></div>
             <span id="jobsMsg" class="muted" style="font-size:.85rem;"></span>
           </section>
 
@@ -452,6 +452,26 @@
                 <button id="jobConvClose" class="btn btn-ghost" type="button" style="margin-left:auto; padding:.1rem .6rem;" title="Close transcript">&times;</button>
               </div>
               <div id="jobConvBody"></div>
+            </div>
+          </div>
+
+          <!-- The job detail modal (design log: JOBS — 2026-12-02 update:
+               the detail opens as a modal, not inline below the groups):
+               the read-only definition (schedule, action, hook source in a
+               <pre>) + the run history + the kill switches. z 65: above
+               the page, below the transcript modal (z 70 — it opens from
+               the detail's run rows). Same close paths as the other
+               modals: the ×, a scrim click, Escape (innermost first). -->
+          <div id="jobDetailModal" hidden>
+            <div class="job-detail-modal">
+              <div class="job-detail-modal-head">
+                <span class="eyebrow">Job</span>
+                <b id="jobDetailTitle" style="font-size:.95rem;"></b>
+                <span id="jobDetailID" class="muted" style="font-size:.75rem;"></span>
+                <span id="jobDetailChips"></span>
+                <button id="jobDetailClose" class="btn btn-ghost" type="button" style="margin-left:auto; padding:.1rem .6rem;" title="Close detail">&times;</button>
+              </div>
+              <div id="jobDetailBody"></div>
             </div>
           </div>
 
@@ -654,6 +674,21 @@
     // localizes to the browser's current locale.
     function fmtWhen(d) {
       try { return d.toLocaleString(); } catch (e) { return d.toISOString(); }
+    }
+
+    // relWhen: the compact relative form for the chat list's meta line
+    // ("2h ago") — the same idiom as the jobs board's jobRelTime, but
+    // Date-based (the conversation timestamps arrive as RFC3339 strings,
+    // not unix). Beyond a day it falls back to a short locale date so the
+    // line stays condensed; the FULL timestamp stays on the hover tooltip.
+    function relWhen(d) {
+      if (!d) return "";
+      var s = Math.floor((Date.now() - d.getTime()) / 1000);
+      if (s < 5) return "just now";
+      if (s < 60) return s + "s ago";
+      if (s < 3600) return Math.floor(s / 60) + "m ago";
+      if (s < 86400) return Math.floor(s / 3600) + "h ago";
+      try { return d.toLocaleString([], { month: "short", day: "numeric" }); } catch (e) { return ""; }
     }
 
     var me = null;
@@ -2763,7 +2798,6 @@
     // newest first — flipping the arrow is the reversible step).
     function defaultSortDir(mode) { return mode === "az" ? "asc" : "desc"; }
     var archivedOpen = false;        // the archived section is collapsed by default
-    var expandedConvs = {};          // conv id -> true (its row shows the metadata line)
 
     // The label the row renders (the rolling purpose in place of the
     // title — the list-label rule).
@@ -2815,10 +2849,14 @@
       try { localStorage.setItem("bevin-seen-" + convID, String(historyNewestSeq)); } catch (e) {}
     }
 
-    // Renders one conversation row (both sections share it). Line 1 =
-    // [unread dot] label [when] [expand chevron] [action]; line 2 (the
-    // row's EXPANDED state) = the metadata (workspace · last updated ·
-    // message count).
+    // Renders one conversation row (both sections share it) — a
+    // DOUBLE-HEIGHT CARD (design log: CHAT LIST — 2026-12-02): line 1 =
+    // [unread dot] label [actions], the label wrapping up to two lines
+    // (the old single-line strip truncated the title "as to be useless");
+    // line 2 is ALWAYS visible (no expand/collapse) — the condensed
+    // metadata: when · N msgs · workspace (messages abbreviated to "msgs",
+    // each part omitted when it has nothing to say). The full timestamp
+    // stays on the hover tooltip.
     function buildConvRow(c, archived) {
       var row = document.createElement("div");
       row.className = "conv-row" + (c.id === convID ? " open" : "");
@@ -2836,28 +2874,9 @@
       var title = document.createElement("div");
       title.className = "conv-label";
       title.textContent = convLabel(c);
-      title.title = convLabel(c); // full text on hover (the cell truncates)
+      title.title = convLabel(c); // full text on hover (the cell clamps at two lines)
       line1.appendChild(title);
-      var when = document.createElement("div");
-      when.className = "conv-when";
       var dts = parseUtc(c.last_activity_at) || parseUtc(c.created_at);
-      when.textContent = dts ? fmtWhen(dts) : "";
-      if (dts) when.title = dts.toUTCString();
-      line1.appendChild(when);
-      // The expand chevron (toggles the metadata line — the row's two
-      // rows, for the workspace / last-updated / message-count metadata).
-      var exp = document.createElement("button");
-      exp.type = "button";
-      exp.className = "conv-act";
-      exp.textContent = expandedConvs[c.id] ? "▴" : "▾";
-      exp.title = expandedConvs[c.id] ? "Hide details" : "Show details (workspace, last updated, message count)";
-      exp.addEventListener("click", function (e) {
-        e.stopPropagation();
-        if (expandedConvs[c.id]) delete expandedConvs[c.id];
-        else expandedConvs[c.id] = true;
-        renderConvLists();
-      });
-      line1.appendChild(exp);
       if (archived) {
         // Archived rows: restore (back to the active section) + delete
         // (the old × — the history-destroying path, with its confirm).
@@ -2893,22 +2912,25 @@
         line1.appendChild(arch);
       }
       row.appendChild(line1);
-      if (expandedConvs[c.id]) {
-        // Line 2: the metadata (workspace · last updated · message count).
-        var meta = document.createElement("div");
-        meta.className = "conv-meta";
-        var wsName = c.workspace_id ? (wsTitles[c.workspace_id] || c.workspace_id) : "no workspace";
-        [
-          wsName,
-          dts ? "updated " + fmtWhen(dts) : "never updated",
-          (c.message_count || 0) + " " + (c.message_count === 1 ? "message" : "messages")
-        ].forEach(function (t) {
-          var s = document.createElement("span");
-          s.textContent = t;
-          meta.appendChild(s);
-        });
-        row.appendChild(meta);
+      // Line 2: the condensed metadata — when · N msgs · workspace.
+      var meta = document.createElement("div");
+      meta.className = "conv-meta";
+      function bit(text, tip) {
+        var s = document.createElement("span");
+        s.textContent = text;
+        if (tip) s.title = tip;
+        return s;
       }
+      if (dts) meta.appendChild(bit(relWhen(dts), fmtWhen(dts) + " — " + dts.toUTCString()));
+      if (c.message_count > 0) meta.appendChild(bit(c.message_count + (c.message_count === 1 ? " msg" : " msgs")));
+      if (c.workspace_id) {
+        var wsName = wsTitles[c.workspace_id] || c.workspace_id;
+        meta.appendChild(bit(wsName, "Workspace: " + wsName));
+      }
+      for (var mi = 0; mi < meta.children.length; mi++) {
+        if (mi > 0) meta.insertBefore(document.createTextNode(" \u00b7 "), meta.children[mi]);
+      }
+      row.appendChild(meta);
       row.addEventListener("click", function () {
         // A row ALWAYS opens that conversation — including the already-open
         // one when we're on another page (profile/search/workspace):
@@ -3811,11 +3833,12 @@
     //
     // Two groups: ACTIVE (jobs that can still fire — including paused
     // ones, which show "paused") and FINISHED (fired one-shots, kept for
-    // their outcome; deleting clears them). A row opens the detail
+    // their outcome; deleting clears them). A row opens the DETAIL MODAL
     // (definition + hook source + run history); a run's transcript opens
-    // in the modal conversation view (the real #chatCard, moved in).
+    // in the transcript modal above it (the real #chatCard, moved in).
     // ------------------------------------------------------------------
     var jobsDetailID = null;       // the job whose detail is open (null = list only)
+    var jobsDetailRendered = null; // the id whose detail content is in the modal (null = empty)
     var jobsLoading = false;       // re-entrancy guard (SSE job nudge bursts)
     var jobsCache = [];            // the last list fetch (row re-highlight)
     var transcriptConv = null;     // the run conversation in the modal (null = closed)
@@ -4031,22 +4054,30 @@
       jobsLoading = false;
     }
 
-    // openJobDetail: the detail view (definition + hook + runs). It
+    // openJobDetail: the detail MODAL (definition + hook + runs). It
     // refetches under loadJobs' list pass (the list has no run history)
     // and on a row click; the id check on the response keeps a stale
-    // fetch from rendering under a newer detail.
+    // fetch from rendering under a newer detail. Opening a NEW job resets
+    // the modal to a loading state; re-opening the SAME job (a list
+    // nudge) keeps its content until the fresh data lands.
     async function openJobDetail(id) {
       jobsDetailID = id;
       jobsMarkActive();
-      var box = $("jobsDetail");
-      box.hidden = false;
+      if (jobsDetailRendered !== id) {
+        jobsDetailRendered = id;
+        $("jobDetailTitle").textContent = "";
+        $("jobDetailID").textContent = "";
+        $("jobDetailChips").textContent = "";
+        var body0 = $("jobDetailBody");
+        body0.innerHTML = "";
+        body0.appendChild(jobEmpty("Loading…"));
+      }
+      $("jobDetailModal").hidden = false;
       try {
         var r = await fetch("/api/jobs/" + encodeURIComponent(id));
         if (r.status === 404) {
           // The job is gone (deleted in chat): close the detail.
-          jobsDetailID = null;
-          box.hidden = true;
-          jobsMarkActive();
+          closeJobDetail();
           return;
         }
         if (!r.ok) throw new Error("HTTP " + r.status);
@@ -4054,28 +4085,42 @@
         if (jobsDetailID !== id) return; // a newer detail was opened
         renderJobDetail(d.job, d.runs || []);
       } catch (err) {
+        if (jobsDetailID !== id) return;
+        jobsDetailRendered = null; // a list nudge retries the load
+        var box = $("jobDetailBody");
         box.innerHTML = "";
         box.appendChild(jobEmpty("⚠ Could not load the job: " + err.message));
       }
     }
 
-    function renderJobDetail(j, runs) {
-      var box = $("jobsDetail");
-      box.hidden = false;
-      box.innerHTML = "";
+    // closeJobDetail: hide the modal and drop its state (a re-open resets
+    // to the loading state).
+    function closeJobDetail() {
+      jobsDetailID = null;
+      jobsDetailRendered = null;
+      $("jobDetailModal").hidden = true;
+      $("jobDetailTitle").textContent = "";
+      $("jobDetailID").textContent = "";
+      $("jobDetailChips").textContent = "";
+      $("jobDetailBody").innerHTML = "";
+      jobsMarkActive();
+    }
+    $("jobDetailClose").addEventListener("click", closeJobDetail);
+    $("jobDetailModal").addEventListener("click", function (e) {
+      if (e.target === this) closeJobDetail(); // a click on the scrim
+    });
 
-      var h = document.createElement("div");
-      h.className = "job-detail-head";
-      var t = document.createElement("b");
-      t.textContent = j.name;
-      h.appendChild(t);
-      var idsp = document.createElement("span");
-      idsp.className = "muted";
-      idsp.style.fontSize = "0.75rem";
-      idsp.textContent = " " + j.id;
-      h.appendChild(idsp);
-      if (j.owner === "system") h.appendChild(jobChip("built-in"));
-      box.appendChild(h);
+    function renderJobDetail(j, runs) {
+      // The header lives in the modal's (non-scrolling) head row: the name
+      // stays visible while the run history scrolls.
+      $("jobDetailTitle").textContent = j.name;
+      $("jobDetailID").textContent = j.id;
+      var chips = $("jobDetailChips");
+      chips.textContent = "";
+      if (j.owner === "system") chips.appendChild(jobChip("built-in"));
+
+      var box = $("jobDetailBody");
+      box.innerHTML = "";
 
       var st = document.createElement("div");
       st.className = "job-detail-state";
@@ -4202,7 +4247,7 @@
       cl.type = "button";
       cl.className = "btn btn-ghost";
       cl.textContent = "Close";
-      cl.addEventListener("click", function () { jobsDetailID = null; $("jobsDetail").hidden = true; jobsMarkActive(); });
+      cl.addEventListener("click", function () { closeJobDetail(); });
       acts.appendChild(cl);
       box.appendChild(acts);
     }
@@ -4236,7 +4281,7 @@
         alert("the delete failed: " + err.message);
         return;
       }
-      if (jobsDetailID === id) jobsDetailID = null;
+      if (jobsDetailID === id) closeJobDetail();
       loadJobs();
     }
 
@@ -4316,8 +4361,11 @@
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && skillModalOpen) closeSkillModal();
       // The job transcript modal: the innermost overlay first (the model
-      // card above it gets its Escape in the global handler).
+      // card above it gets its Escape in the global handler). The job
+      // DETAIL modal sits under the transcript (z 65 < 70), so it gets the
+      // next Escape out.
       if (transcriptConv) closeJobTranscript();
+      else if (!$("jobDetailModal").hidden) closeJobDetail();
     });
 
     async function deleteSkill(scope, s) {

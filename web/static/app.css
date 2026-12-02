@@ -179,20 +179,34 @@ body.panel-chats .panel { display: flex; }
 .panel-sort-mode, .panel-sort-dir { cursor: pointer; padding: 0.05rem 0.3rem; border-radius: 5px; }
 .panel-sort-mode:hover, .panel-sort-dir:hover { background: var(--surface-2); color: var(--text); }
 
-/* A conversation row: line 1 = the label + the actions; line 2 (the row's
-   EXPANDED state, toggled by its chevron) = the metadata (workspace, last
-   updated, message count). The unread dot marks conversations with
-   persisted messages beyond this device's read watermark. */
-.conv-row { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 0.35rem; cursor: pointer; overflow: hidden; }
+/* A conversation row — a DOUBLE-HEIGHT CARD (design log: CHAT LIST,
+   2026-12-02, user request, on top of the CHAT ARCHIVE sections): line 1
+   = the unread dot + the label (wrapping up to two lines — the old
+   single-line strip truncated the title "as to be useless") + the row's
+   actions; line 2 is ALWAYS visible (no expand/collapse) — the condensed
+   metadata: when · N msgs · workspace, each part omitted when it has
+   nothing to say. The unread dot marks conversations with persisted
+   messages beyond this device's read watermark. */
+.conv-row { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 0.4rem; cursor: pointer; overflow: hidden; }
 .conv-row.open, .conv-row:hover { background: var(--hover, rgba(127,127,127,.08)); }
-.conv-line1 { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.5rem; }
-.conv-unread { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--danger); }
-.conv-label { flex: 1; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv-when { font-size: 0.72rem; color: var(--text-muted); white-space: nowrap; }
+.conv-line1 { display: flex; align-items: flex-start; gap: 0.5rem; padding: 0.45rem 0.5rem 0.1rem; }
+.conv-unread { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--danger); margin-top: 0.42rem; }
+.conv-label {
+  flex: 1; min-width: 0;
+  font-size: 0.92rem; font-weight: 600; line-height: 1.3;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .conv-act { border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 0.85rem; padding: 0 0.3rem; line-height: 1.5; border-radius: 5px; flex: none; }
 .conv-act:hover { background: var(--surface-2); color: var(--text); }
 .conv-act-danger:hover { color: var(--danger); }
-.conv-meta { display: flex; flex-wrap: wrap; gap: 0.1rem 0.9rem; font-size: 0.72rem; color: var(--text-muted); padding: 0 0.5rem 0.4rem 0.5rem; }
+.conv-meta {
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 0.4rem;
+  font-size: 0.72rem; color: var(--text-muted);
+  white-space: nowrap; overflow: hidden;
+  padding: 0 0.5rem 0.45rem;
+}
+.conv-meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---- mobile: the floating top bar (always visible) ----
    Left: hamburger + the current-conversation button (#roomBtn, was the bevin
@@ -782,9 +796,35 @@ body.page-chat .column { max-width: none; }
 .job-actions { display: flex; gap: 0.25rem; flex: none; }
 .job-actions .btn { padding: 0.12rem 0.5rem; font-size: 0.75rem; }
 
-/* the detail (below the groups, same page) */
-.job-detail { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 0.8rem; }
-.job-detail-head b { font-size: 1.02rem; }
+/* the job detail MODAL (design log: JOBS — 2026-12-02: the detail opens
+   as a modal, not inline below the groups): the read-only definition +
+   the run history. Visibility is the `hidden` attribute; the overlay's
+   display lives HERE with an explicit [hidden] guard (the UA [hidden]
+   rule loses to any author display rule — the .btn pitfall). z 65: above
+   the page, below the transcript modal (z 70 — it opens from the
+   detail's run rows). */
+#jobDetailModal {
+  position: fixed; inset: 0; z-index: 65;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(51, 41, 28, .45);
+}
+#jobDetailModal[hidden] { display: none; }
+.job-detail-modal {
+  display: flex; flex-direction: column;
+  width: min(52rem, 92vw); height: 85vh;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 40px rgba(51, 41, 28, .35);
+  overflow: hidden;
+}
+.job-detail-modal-head {
+  display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap;
+  padding: 0.55rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.job-detail-modal-head b { font-size: 1.02rem; }
+#jobDetailBody { flex: 1; min-height: 0; overflow-y: auto; padding: 0.7rem 0.9rem 0.9rem; }
 .job-detail-state { font-size: 0.85rem; color: var(--text-muted); margin: 0.2rem 0 0.4rem; }
 .job-detail-desc { font-size: 0.88rem; margin: 0 0 0.3rem; white-space: pre-wrap; }
 .job-detail-label {
