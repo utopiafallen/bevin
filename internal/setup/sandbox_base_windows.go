@@ -47,6 +47,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +58,7 @@ import (
 	"syscall"
 
 	"github.com/Microsoft/go-winio/vhd"
+	"github.com/Microsoft/hcsshim"
 	"github.com/Microsoft/hcsshim/computestorage"
 	cimlayer "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
 	"golang.org/x/sys/windows"
@@ -381,7 +383,25 @@ func ensureScratchTemplate(ctx context.Context, baseDir string) error {
 	// live host 2026-12-02.)
 	tplDir := filepath.Join(baseDir, "scratch-template")
 	if scratchTemplateReady(baseDir) {
-		return nil
+		// A present template can still be BROKEN: the diff VHD bakes
+		// in the base VHD's path at creation (go-winio's CreateDiffVhd
+		// stores it as the parent location hint), so a template built
+		// at a different path — the 2026-12-02 nested-path bug wrote
+		// it under sandboxes/sandboxes/base/ and the manual recovery
+		// moved it — has a dangling hint and copies of it cannot
+		// activate. A marker recording where the pair was built
+		// catches a move; a missing marker (an older build or a manual
+		// repair) is verified with an activation probe before
+		// accepting the template.
+		if err := templateAt(tplDir); err != nil {
+			// Rebuild in place: the broken pair is replaced by a fresh
+			// one built at the current (reader-aligned) path.
+			_ = os.RemoveAll(filepath.Join(tplDir, scratchBaseVHDName))
+			_ = os.RemoveAll(filepath.Join(tplDir, scratchDiffVHDName))
+			_ = os.RemoveAll(templateMarkerPath(tplDir))
+		} else {
+			return nil
+		}
 	}
 	if err := os.MkdirAll(tplDir, 0o755); err != nil {
 		return err
@@ -428,7 +448,95 @@ func ensureScratchTemplate(ctx context.Context, baseDir string) error {
 	if err := vhd.CreateDiffVhd(diffVHD, baseVHD, scratchVHDBlockSizeInMB); err != nil {
 		return fail(fmt.Errorf("creating the differencing VHD: %w", err))
 	}
-	return nil
+	// 3. The location marker: the diff's parent hint is frozen to this
+	// path, so a future run verifies the template was built here before
+	// trusting it (a moved template is rebuilt instead of poisoning
+	// every scratch copy).
+	return writeTemplateMarker(tplDir)
+}
+
+const templateMarkerName = "template.json"
+
+// templateMarkerPath is the template's build-location marker.
+func templateMarkerPath(tplDir string) string {
+	return filepath.Join(tplDir, templateMarkerName)
+}
+
+// writeTemplateMarker records where the template pair was built.
+func writeTemplateMarker(tplDir string) error {
+	data, err := json.Marshal(struct{ Path string }{Path: tplDir})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(templateMarkerPath(tplDir), data, 0o644)
+}
+
+// templateAt verifies a PRESENT template is usable at tplDir: the
+// marker must name this path, or (no marker — an older build or a
+// manual repair) an activation probe must confirm the diff's parent
+// hint still resolves. A verified marker-less template gets its marker
+// written.
+func templateAt(tplDir string) error {
+	marker := templateMarkerPath(tplDir)
+	if data, err := os.ReadFile(marker); err == nil {
+		var m struct{ Path string }
+		if err := json.Unmarshal(data, &m); err == nil && m.Path == tplDir {
+			return nil // built here — good
+		}
+		return fmt.Errorf("the scratch template was built at %q, not %q", m.Path, tplDir)
+	}
+	if templateProbeable(tplDir) {
+		if err := writeTemplateMarker(tplDir); err != nil {
+			return err
+		}
+		return nil
+	}
+	return errors.New("the scratch template cannot be activated (its parent VHD is missing or moved)")
+}
+
+// copyFile copies src to dst (a full byte copy — the template diff is
+// a few MB).
+func copyFile(dst, src string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+// templateProbeable copies the template diff into a throwaway layer at
+// the same relative depth as a real user scratch (<base>/../_tplprobe/
+// scratch-home/scratch — the diff's relative parent layout) and
+// activates it. Always cleans up.
+func templateProbeable(tplDir string) bool {
+	// tplDir = <data>/sandboxes/base/scratch-template — a user scratch
+	// home sits at <data>/sandboxes/<handle>/scratch-home, so the probe
+	// home goes under <data>/sandboxes too.
+	probeHome := filepath.Join(filepath.Dir(filepath.Dir(tplDir)), "_tplprobe", "scratch-home")
+	layerDir := filepath.Join(probeHome, "scratch")
+	defer os.RemoveAll(filepath.Dir(probeHome))
+	if err := os.MkdirAll(layerDir, 0o755); err != nil {
+		return false
+	}
+	if err := copyFile(filepath.Join(layerDir, "sandbox.vhdx"), filepath.Join(tplDir, scratchDiffVHDName)); err != nil {
+		return false
+	}
+	di := hcsshim.DriverInfo{HomeDir: probeHome}
+	if err := hcsshim.ActivateLayer(di, "scratch"); err != nil {
+		return false
+	}
+	_ = hcsshim.DeactivateLayer(di, "scratch")
+	return true
 }
 
 // layerImported reports whether a layer's CIM import is COMPLETE (the

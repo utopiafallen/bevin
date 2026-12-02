@@ -592,11 +592,83 @@ func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRo
 			return nil, err
 		}
 		attachErr = b.attachUnion(ctx, rfs)
+	}
+	if !rootfsUp(rfs) {
+		// Second-level heal: the stale state is tied to the SCRATCH
+		// VOLUME ITSELF — re-attaching to it keeps answering
+		// already-exists under any CIM identity and any rotated
+		// volume GUID, while a FRESH scratch volume from the same
+		// template attaches cleanly (live host 2026-12-02: the
+		// volume's content/registration survived HCS's GC of a
+		// destroyed compute system — a state the reference flow
+		// (containerd) never reaches, because it attaches a fresh
+		// scratch volume every time). Replace the scratch VHDX with a
+		// fresh template copy; the old one is preserved in place as a
+		// timestamped backup (the user's persistent environment —
+		// their real data is the separate C:\data bind mount,
+		// untouched).
+		if rerr := b.resetScratch(ctx, handle, rfs); rerr != nil {
+			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v; scratch reset: %v)", attachErr, rerr)
+		}
+		attachErr = b.attachUnion(ctx, rfs)
 		if !rootfsUp(rfs) {
-			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after a detach + fresh re-attach)", attachErr)
+			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after a fresh scratch install)", attachErr)
 		}
 	}
 	return rfs, nil
+}
+
+// resetScratch replaces the container's scratch VHDX with a fresh copy
+// of the provisioned template (releasing the stale layer first). The
+// stale VHDX is preserved in place as sandbox.vhdx.stale-<unix> (the
+// user's persistent environment — installed packages, HOME — survives
+// in the backup; an admin can restore it by renaming it back). A guard
+// marker (scratch-home/.scratch-reset) stops a reset storm: if a fresh
+// scratch was installed within the last day and the attach STILL
+// fails, the failure is not the stale-scratch condition — fail loudly
+// instead of looping.
+func (b *windowsBackend) resetScratch(ctx context.Context, handle string, rfs *cimRootfs) error {
+	home := b.scratchHomeDir(handle)
+	layerDir := b.scratchLayerDir(handle)
+	sandboxVHD := filepath.Join(layerDir, scratchVHDName)
+	marker := filepath.Join(home, ".scratch-reset")
+	if fi, err := os.Stat(marker); err == nil && time.Since(fi.ModTime()) < 24*time.Hour {
+		return errors.New("a fresh scratch was already installed in the last day and still fails — this is not the stale-scratch condition; needs manual inspection")
+	}
+	// Release the stale layer: detach any filter the failed attach
+	// left behind, then deactivate so the VHD file can be replaced.
+	if rfs.scratchVol != "" {
+		_ = computestorage.DetachOverlayFilter(ctx, rfs.scratchVol, "UnionFS")
+	}
+	di := hcsshim.DriverInfo{HomeDir: home}
+	if err := hcsshim.DeactivateLayer(di, rfs.scratchID); err != nil {
+		return fmt.Errorf("releasing the stale scratch: %w", err)
+	}
+	// Preserve the stale VHDX in place (a rename — no copy of a
+	// potentially multi-GB file).
+	if _, err := os.Stat(sandboxVHD); err == nil {
+		backup := fmt.Sprintf("%s.stale-%d", sandboxVHD, time.Now().Unix())
+		if rerr := os.Rename(sandboxVHD, backup); rerr != nil {
+			return fmt.Errorf("backing up the stale scratch: %w", rerr)
+		}
+		_ = os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0o644)
+	}
+	if err := copyFile(sandboxVHD, b.scratchTemplateVHD()); err != nil {
+		return fmt.Errorf("installing a fresh scratch from the template: %w", err)
+	}
+	if err := os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0o644); err != nil {
+		return err
+	}
+	// Reactivate: the fresh layer comes up as a NEW volume identity.
+	if err := hcsshim.ActivateLayer(di, rfs.scratchID); err != nil {
+		return fmt.Errorf("mounting the fresh scratch: %w", err)
+	}
+	vol, err := hcsshim.GetLayerMountPath(di, rfs.scratchID)
+	if err != nil {
+		return fmt.Errorf("mounting the fresh scratch: %w", err)
+	}
+	rfs.scratchVol = vol
+	return nil
 }
 
 // ensureCIMMounted mounts the top CIM under the container's deterministic
