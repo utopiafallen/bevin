@@ -300,6 +300,11 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 	// Auto-ensure (the exec tool's path — the check runs in the user's
 	// OWN persistent environment; Ensure is a re-attach when it is
 	// already running).
+	if cs.a.envDenied(handle) {
+		cs.closeCommandRun(us, handle, j.ID, "error",
+			"the admin account has no user environment (the admin does not participate as a regular user)", "", "", oneShot)
+		return
+	}
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		cs.closeCommandRun(us, handle, j.ID, "error", commandFailReason(ctx, err, cfg.TimeoutSec), "", "", oneShot)
 		return

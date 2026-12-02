@@ -97,6 +97,9 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	// Auto-ensure on first use: the target is the user's OWN persistent
 	// per-user environment (the scoping that makes it "the user's
 	// environment" — isolation + persistence from the runtime).
+	if a.envDenied(handle) {
+		return "the admin account has no user environment (the admin does not participate as a regular user) — this tool is unavailable.", nil
+	}
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		return "the user's environment could not be started: " + err.Error() + " — tell the user their environment needs attention.", nil
 	}

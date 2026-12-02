@@ -17,11 +17,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -246,6 +248,17 @@ func (ts *taskSystem) resolveTaskModel(task *store.Task) string {
 	return ts.pickAnyMainModel()
 }
 
+// taskRunDeadline bounds a background task's run. A task stuck somewhere
+// unreachable (a lost scheduler wakeup, a hung connection) that never
+// settles holds its cron job's skip-while-running gate FOREVER (live
+// 2026-12-02: a task whose turn parked with no slot, no socket and zero
+// CPU deadlocked its cron job's gate until a server restart). The deadline
+// cancels the run's ctx, which settles it (canceled — a terminal state)
+// wherever it is parked: a yield, a model call, a tool. Interactive turns
+// have no deadline (the user is the watchdog); a task is background work
+// — a bound is correct. A var so tests can shorten it.
+var taskRunDeadline = time.Hour
+
 // run is the task's lifecycle: CAS the start, resolve the model + create
 // the owned conversation (dispatch time — see the task model rule), run the
 // work as a normal agent turn, and settle the terminal state (done /
@@ -273,7 +286,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 	if err := us.TransitionTask(taskID, "todo", "in-progress"); err != nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), taskRunDeadline)
 	ts.mu.Lock()
 	ts.running[taskID] = cancel
 	ts.mu.Unlock()
@@ -334,6 +347,12 @@ func (ts *taskSystem) run(handle, taskID string) {
 	case ctx.Err() != nil:
 		// Canceled (StopTask): whatever ran stays in the task
 		// conversation (the audit trail); no summary is posted.
+		// A deadline (not a StopTask) is the watchdog's verdict — record
+		// it: a run that outlived taskRunDeadline is a bug or a hung
+		// dependency, and the task conversation should say so.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			_, _ = us.AppendMessage(convID, roleAssistant, "The run was stopped: it outlived the task deadline ("+taskRunDeadline.String()+").", "", "", nil)
+		}
 		_ = us.TransitionTask(taskID, "in-progress", "canceled")
 	case terr != nil:
 		// Infra/model failure: the task is blocked, and its card status

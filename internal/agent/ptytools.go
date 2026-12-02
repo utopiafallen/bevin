@@ -383,6 +383,9 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 		return ptyUnavailable(), nil
 	}
 	// Auto-ensure (the exec contract: the environment starts on first use).
+	if a.envDenied(handle) {
+		return "the admin account has no user environment (the admin does not participate as a regular user) — this tool is unavailable.", nil
+	}
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		return "the user's environment could not be started: " + err.Error() + " — report the task blocked (advance_task) saying the environment needs attention.", nil
 	}

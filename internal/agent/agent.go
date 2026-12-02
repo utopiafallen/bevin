@@ -64,6 +64,14 @@ type Agent struct {
 	// every use because the backend is (re)built on config save.
 	containerBk func() sandbox.Backend
 
+	// userRole resolves a handle's role from the server's user table
+	// (server.db — the agent's per-user stores carry no roles). The
+	// environment gate (envDenied) mirrors the sandbox HTTP API's "admin
+	// does not participate as a regular user" rule into the agent's
+	// tools, so an agent or cron turn for the admin never auto-creates
+	// the admin container. Nil = no one is denied (tests, pre-wiring).
+	userRole func(handle string) string
+
 	// quotaLedger is the persisted tool-quota counter (the server's
 	// server.db — the S2 rows) behind the geo tools' fail-closed
 	// paid-tier boundary: a restart cannot reset what has been billed
@@ -718,6 +726,25 @@ func (a *Agent) SetContainerBackend(resolve func() sandbox.Backend) {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
 	a.containerBk = resolve
+}
+
+// SetUserRoleLookup wires the handle→role resolver (the server's user
+// table) into the environment gate — see the userRole field.
+func (a *Agent) SetUserRoleLookup(f func(handle string) string) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	a.userRole = f
+}
+
+// envDenied reports whether the handle may not have an execution
+// environment: the admin does not participate as a regular user (the
+// sandbox HTTP API's rule, mirrored into the agent tools — a cron or
+// agent turn for the admin must never auto-create the admin container).
+func (a *Agent) envDenied(handle string) bool {
+	a.cfgMu.Lock()
+	f := a.userRole
+	a.cfgMu.Unlock()
+	return f != nil && f(handle) == "admin"
 }
 
 // containerBackend resolves the live container backend (nil = unavailable).
@@ -2115,6 +2142,21 @@ func stoppedNotice(np *noProgress) string {
 	return b.String()
 }
 
+// persistTurnFailure leaves a visible marker when a turn dies on an
+// unrecoverable error (a failed model call, a failed compaction). Without
+// it the error only reaches the server console and the (possibly already
+// gone) stream — the conversation would show a user message and then
+// SILENCE, indistinguishable from "still thinking" (live 2026-12-02: a
+// model-stream failure left a turn with no final reply and no trace of
+// why). Task-owned conversations are skipped: the task runner settles
+// them with its own (job-framed) "The run failed" row.
+func (a *Agent) persistTurnFailure(us *store.UserStore, conv *store.Conversation, err error) {
+	if conv.OwnerTaskID != nil && *conv.OwnerTaskID != "" {
+		return
+	}
+	_, _ = us.AppendMessage(conv.ID, roleAssistant, "The reply failed: "+err.Error(), "", "", nil)
+}
+
 // Every conversation row persisted below goes through the user store's
 // AppendMessage, which fires the multi-device nudge (UserStore.AfterAppend,
 // wired to NotifyMessage in userStore) — a nudge is owed for ANY persisted
@@ -2288,6 +2330,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// Pre-compact: the prompt is over budget before the call. Fold the
 			// older turns (incl. this message) into a summary so the call fits.
 			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, false, emit); cerr != nil {
+				a.persistTurnFailure(us, conv, cerr)
 				return conv.ID, "", cerr
 			}
 			// The prompt just shrank (or there was nothing to fold) — the
@@ -2334,10 +2377,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				compactRetried = true
 				lastUsage = 0
 				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, emit); cerr != nil {
+					a.persistTurnFailure(us, conv, err)
 					return conv.ID, "", err
 				}
 				continue
 			}
+			a.persistTurnFailure(us, conv, err)
 			return conv.ID, "", err
 		}
 		// A successful call proves the model is available again — re-enable it

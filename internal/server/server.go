@@ -219,6 +219,17 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// parallel conversations). The resolver tracks the LIVE backend across
 	// config-save rebuilds.
 	a.ag.SetContainerBackend(func() sandbox.Backend { return a.sandboxBackend() })
+	// Wire the user-role lookup into the agent tools' environment gate
+	// (the "admin does not participate as a regular user" rule the
+	// sandbox HTTP API enforces — the agent tools mirror it so a cron or
+	// agent turn for the admin never auto-creates the admin container).
+	a.ag.SetUserRoleLookup(func(h string) string {
+		u, err := a.srv.GetUser(h)
+		if err != nil {
+			return ""
+		}
+		return u.Role
+	})
 	// Wire the persisted geo quota ledger (server.db — the S2 rows): the
 	// geo tools' fail-closed paid-tier boundary must survive a restart (a
 	// restarted process must not think the month's free calls are
