@@ -129,7 +129,11 @@ func (a *Agent) spawnTask(ctx context.Context, handle string, spec TaskSpec) (*s
 		m := spec.Model
 		model = &m
 	}
-	if spec.MemStart > 0 && spec.MemEnd >= spec.MemStart {
+	// The curation range (the title-scoped watermark's carrier): stored
+	// when it is non-empty — MemEnd > 0 and the closed bounds hold.
+	// MemStart 0 is legal: the skill-curation pass carries no per-skill
+	// id range (its mem_end is the fire-time max updated_at watermark).
+	if spec.MemEnd > 0 && spec.MemStart >= 0 && spec.MemStart <= spec.MemEnd {
 		s, e := spec.MemStart, spec.MemEnd
 		memStart, memEnd = &s, &e
 	}

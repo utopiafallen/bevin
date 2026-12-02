@@ -255,6 +255,12 @@ func goToStarlark(v any) (starlark.Value, error) {
 			elems = append(elems, sv)
 		}
 		return starlark.NewList(elems), nil
+	case []string:
+		elems := make([]starlark.Value, 0, len(v))
+		for _, e := range v {
+			elems = append(elems, strVal(e))
+		}
+		return starlark.NewList(elems), nil
 	case map[string]any:
 		d := starlark.NewDict(len(v))
 		for k, e := range v {

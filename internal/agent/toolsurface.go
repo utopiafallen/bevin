@@ -52,8 +52,11 @@ func (a *Agent) syncToolSurface(us *store.UserStore) {
 		return
 	}
 	var prev []string
-	if json.Unmarshal([]byte(stored), &prev) != nil {
-		prev = nil // unreadable: treat as the baseline (no diff)
+	if err := json.Unmarshal([]byte(stored), &prev); err != nil {
+		// Unreadable: treat it as unset — re-record the baseline (no
+		// diff), never a spurious "everything added" pass.
+		_ = us.SetUserState(store.UserStateKeyToolSurface, string(curJSON))
+		return
 	}
 	diff := toolSurfaceDiff{
 		Removed: []string{},
