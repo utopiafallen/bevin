@@ -14,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/utopiafallen/bevin/internal/browser"
 	"github.com/utopiafallen/bevin/internal/config"
@@ -193,7 +195,10 @@ type Agent struct {
 }
 
 // New builds an Agent from a loaded config. It fails if no model is enabled.
-func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
+// The optional options are applied BEFORE the boot built-ins sync + catch-up
+// tick run (the end of New), so anything the boot pass needs (the role
+// lookup for the admin curation exclusion) is in place for it.
+func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, error) {
 	// The aux pool ids are a derived relationship (config.AssignAuxPoolIDs
 	// normally runs in Validate); re-derive defensively so a config that
 	// skipped validation still carries correct pool keys.
@@ -204,6 +209,9 @@ func New(cfg *config.ServerConfig, dataDir string) (*Agent, error) {
 		providers:   map[string]provider.Provider{},
 		users:       map[string]*store.UserStore{},
 		ptySessions: map[string]map[string]bool{},
+	}
+	for _, o := range opts {
+		o(a)
 	}
 	a.sched = NewScheduler(a.modelSlots)
 	for _, m := range cfg.Models {
@@ -728,6 +736,21 @@ func (a *Agent) SetContainerBackend(resolve func() sandbox.Backend) {
 	a.containerBk = resolve
 }
 
+// Option configures an Agent at construction, BEFORE the boot built-ins sync
+// + catch-up tick run (the end of New). Use it for anything the boot pass
+// must see (the role lookup for the admin curation exclusion).
+type Option func(*Agent)
+
+// WithRoleLookup wires the handle→role resolver before the boot built-ins
+// sync: the curation built-ins are per-user, but admin does not participate
+// as a regular user, and the exclusion needs the role at sync time — before
+// the boot catch-up tick can fire a curation task. The server also keeps
+// calling SetUserRoleLookup after New (idempotent — same field) for the live
+// env-gate reads.
+func WithRoleLookup(f func(handle string) string) Option {
+	return func(a *Agent) { a.userRole = f }
+}
+
 // SetUserRoleLookup wires the handle→role resolver (the server's user
 // table) into the environment gate — see the userRole field.
 func (a *Agent) SetUserRoleLookup(f func(handle string) string) {
@@ -1017,7 +1040,7 @@ func (a *Agent) userStore(handle string) (*store.UserStore, error) {
 	// syncBuiltins covers the users that exist already; this covers a
 	// user created mid-session — no restart for the built-ins).
 	if a.crons != nil {
-		a.crons.syncBuiltinsFor(us)
+		a.crons.syncBuiltinsFor(handle, us)
 	}
 	return us, nil
 }
@@ -1455,14 +1478,77 @@ func (a *Agent) ModelAvailable(ref string) bool {
 
 // indexMessage embeds + upserts a persisted message into the user's vector
 // collection (best-effort — a failure is logged, never fatal to the turn).
+// A connection-class failure (the embedder / Qdrant sidecar is not reachable
+// yet — the boot race where a turn indexes before the sidecar supervisor has
+// brought the loopback sidecars up) is retried in the background with
+// backoff, so the message still lands in the index once the sidecar is up
+// instead of being silently dropped from it.
 func (a *Agent) indexMessage(ctx context.Context, handle string, msg *store.Message, title string) {
 	vi := a.vectorIndex()
 	if vi == nil {
 		return
 	}
 	if err := vi.IndexMessage(ctx, handle, *msg, title); err != nil {
+		if isSidecarDown(err) {
+			go a.retryIndex(handle, msg, title)
+			return
+		}
 		logVectorIndexError("index", err)
 	}
+}
+
+// retryIndex re-attempts one message's index with backoff after a
+// connection-class failure — the sidecar is presumably still coming up. It
+// uses a fresh context (the turn's context may be canceled by a client
+// disconnect, but the index must still land once the sidecar is up). A
+// non-connection failure (a real index bug) is logged and not retried.
+func (a *Agent) retryIndex(handle string, msg *store.Message, title string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	backoff := 2 * time.Second
+	for i := 0; i < 30; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		vi := a.vectorIndex()
+		if vi == nil {
+			return
+		}
+		if err := vi.IndexMessage(ctx, handle, *msg, title); err != nil {
+			if !isSidecarDown(err) {
+				logVectorIndexError("index (retry)", err)
+				return
+			}
+			if backoff < 10*time.Second { // still down — double the backoff, capped
+				backoff *= 2
+			}
+			continue
+		}
+		return // the index landed
+	}
+	logVectorIndexError("index (retry: gave up)", context.DeadlineExceeded)
+}
+
+// isSidecarDown reports whether err is a connection-class failure (the
+// embedder / Qdrant sidecar is not reachable — the boot race where a turn
+// indexes before the sidecar supervisor has brought the loopback sidecars
+// up). Connection failures are retried; a real index failure (a bad model
+// response, a dimension mismatch) is surfaced immediately.
+func isSidecarDown(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "connection refused") ||
+		strings.Contains(s, "actively refused") ||
+		strings.Contains(s, "connectex") ||
+		strings.Contains(s, "no connection could be made")
 }
 
 // SearchConversations semantically searches the user's conversation history

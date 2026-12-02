@@ -299,7 +299,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
 					"log_path":         map[string]any{"type": "string", "description": "log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
 					"command":          map[string]any{"type": "string", "description": "command action: the command line (the environment's shell interprets it) — fixed at creation"},
-					"cwd":              map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute: /... on linux, C:\\... on windows; default: the mapped data dir)"},
+					"cwd":              map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute path; default: the mapped data dir)"},
 					"timeout_seconds":  map[string]any{"type": "integer", "description": fmt.Sprintf("command action: max run time in seconds (default %d, max %d)", commandTimeoutDefaultSec, commandTimeoutMaxSec)},
 					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
 					"task_signal":      map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},

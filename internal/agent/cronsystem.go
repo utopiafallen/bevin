@@ -851,7 +851,7 @@ func (cs *cronSystem) syncBuiltins() {
 		if err != nil {
 			continue
 		}
-		cs.syncBuiltinsFor(us)
+		cs.syncBuiltinsFor(e.Name(), us)
 	}
 }
 
@@ -859,8 +859,20 @@ func (cs *cronSystem) syncBuiltins() {
 // first open, so a user created mid-session gets the built-ins without
 // a restart. The tool-surface sync rides the same path (its state is
 // per user store; the startup loop and the first open both reach it).
-func (cs *cronSystem) syncBuiltinsFor(us *store.UserStore) {
-	_ = us.UpsertCronJob(curationCronJobDef())
-	_ = us.UpsertCronJob(skillCurationCronJobDef())
+//
+// The curation built-ins are per-user conveniences; admin does not
+// participate as a regular user, so it is excluded (its boot curation fired
+// at startup and fought the user's in-progress turn for the model slot —
+// and, before the environment gate, auto-created the admin container). Any
+// pre-existing rows are DELETED (the upgrade path from before the
+// exclusion — a restart cannot re-arm them).
+func (cs *cronSystem) syncBuiltinsFor(handle string, us *store.UserStore) {
+	if cs.a.envDenied(handle) {
+		_ = us.DeleteCronJob(curationCronJobID)
+		_ = us.DeleteCronJob(skillCurationCronJobID)
+	} else {
+		_ = us.UpsertCronJob(curationCronJobDef())
+		_ = us.UpsertCronJob(skillCurationCronJobDef())
+	}
 	cs.a.syncToolSurface(us)
 }

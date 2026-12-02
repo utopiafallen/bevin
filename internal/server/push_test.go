@@ -180,8 +180,9 @@ func TestPushSendDeliversAndPrunes(t *testing.T) {
 		mu.Lock()
 		gotAuth = r.Header.Get("Authorization")
 		gotBody = string(buf)
+		status := code // read under the lock (the test flips it at the 410 step)
 		mu.Unlock()
-		w.WriteHeader(code)
+		w.WriteHeader(status)
 	}))
 	defer fake.Close()
 

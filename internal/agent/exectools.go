@@ -42,7 +42,7 @@ type execArgs struct {
 func registerExecTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "exec",
-		Description: "Run a NON-INTERACTIVE command in the user's persistent environment (a full OS: Ubuntu 26.04 LTS on linux, Windows Server 2025 LTSC on windows — install what you need; it persists across restarts). Pass non-interactive flags where they exist (apt: -y; DEBIAN_FRONTEND=noninteractive); if the command may prompt, use interactive_exec instead. Returns the exit code, stdout and stderr — a non-zero exit is a result, not an error.",
+		Description: "Run a NON-INTERACTIVE command in the user's persistent environment (a full OS — install what you need; it persists across restarts). Pass non-interactive flags where they exist; if the command may prompt, use interactive_exec instead. Returns the exit code, stdout and stderr — a non-zero exit is a result, not an error.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -52,7 +52,7 @@ func registerExecTool(r *ToolRegistry, a *Agent) error {
 				},
 				"cwd": map[string]any{
 					"type":        "string",
-					"description": "working directory inside the environment (absolute: /... on linux, C:\\... on windows; default: the mapped data dir)",
+					"description": "working directory inside the environment (absolute path; default: the mapped data dir)",
 				},
 				"timeout_seconds": map[string]any{
 					"type":        "integer",

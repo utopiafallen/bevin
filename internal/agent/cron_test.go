@@ -411,7 +411,7 @@ func TestCronSyncBuiltinsPreservesClock(t *testing.T) {
 	_ = userJob
 
 	// The re-sync (a later first-open / boot pass over the same store).
-	a.crons.syncBuiltinsFor(us)
+	a.crons.syncBuiltinsFor("u1", us)
 
 	bi, err := us.GetCronJob(curationCronJobID)
 	if err != nil {

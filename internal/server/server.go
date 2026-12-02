@@ -128,7 +128,21 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	if err != nil {
 		return nil, err
 	}
-	ag, err := agent.New(cfg, dataDir)
+	// The handle→role resolver (the server's user table — the agent's
+	// per-user stores carry no roles). It is passed to agent.New so the
+	// boot built-ins sync + catch-up tick can EXCLUDE admin's curation
+	// built-ins before they can fire, and re-wired below via
+	// SetUserRoleLookup for the live environment-gate reads (idempotent —
+	// the same field). The closure captures srv (stable for the App's
+	// life), so it is usable even during agent.New's boot pass.
+	roleLookup := func(h string) string {
+		u, err := srv.GetUser(h)
+		if err != nil {
+			return ""
+		}
+		return u.Role
+	}
+	ag, err := agent.New(cfg, dataDir, agent.WithRoleLookup(roleLookup))
 	if err != nil {
 		return nil, err
 	}
@@ -223,13 +237,9 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// (the "admin does not participate as a regular user" rule the
 	// sandbox HTTP API enforces — the agent tools mirror it so a cron or
 	// agent turn for the admin never auto-creates the admin container).
-	a.ag.SetUserRoleLookup(func(h string) string {
-		u, err := a.srv.GetUser(h)
-		if err != nil {
-			return ""
-		}
-		return u.Role
-	})
+	// Re-wires the SAME resolver passed to agent.New (idempotent — the
+	// boot pass already saw it; this keeps it for the live gate reads).
+	a.ag.SetUserRoleLookup(roleLookup)
 	// Wire the persisted geo quota ledger (server.db — the S2 rows): the
 	// geo tools' fail-closed paid-tier boundary must survive a restart (a
 	// restarted process must not think the month's free calls are

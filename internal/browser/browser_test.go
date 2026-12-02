@@ -331,6 +331,7 @@ func TestCDPClientAgainstFakeEndpoint(t *testing.T) {
 // hang. (The server-side conn is closed directly: httptest's Close tears
 // down the listener but leaves an already-upgraded connection serving.)
 func TestCDPClientDeadAfterServerGone(t *testing.T) {
+	var mu sync.Mutex
 	var serverConn *websocket.Conn
 	var gotConn sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -338,7 +339,11 @@ func TestCDPClientDeadAfterServerGone(t *testing.T) {
 		if err != nil {
 			return
 		}
-		gotConn.Do(func() { serverConn = c })
+		gotConn.Do(func() {
+			mu.Lock()
+			serverConn = c
+			mu.Unlock()
+		})
 		// A no-op reader: keep the connection alive until the test closes it.
 		for {
 			if _, _, err := c.Read(r.Context()); err != nil {
@@ -355,16 +360,24 @@ func TestCDPClientDeadAfterServerGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	// Wait for the server side to hold the connection.
+	// Wait for the server side to hold the connection (read under the lock —
+	// the write happens in the handler goroutine).
 	deadline := time.Now().Add(5 * time.Second)
-	for serverConn == nil && time.Now().Before(deadline) {
+	var held *websocket.Conn
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		held = serverConn
+		mu.Unlock()
+		if held != nil {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if serverConn == nil {
+	if held == nil {
 		t.Fatal("the server never accepted the connection")
 	}
 	// The endpoint dies (the browser process going away looks like this).
-	serverConn.Close(websocket.StatusGoingAway, "bye")
+	held.Close(websocket.StatusGoingAway, "bye")
 
 	// The next call must fail (not hang): the read loop sees the close.
 	if _, err := c.Call(ctx, "", "Runtime.evaluate", nil); err == nil {

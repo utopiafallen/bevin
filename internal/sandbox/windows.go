@@ -126,6 +126,15 @@ type windowsState struct {
 	// CIM), so the baseline is small at creation and the cap effectively
 	// counts everything the container writes.
 	BaseBytes int64 `json:"base_bytes"`
+	// The container's HCN networking ids (the NAT network, the NAT
+	// endpoint, and the host namespace — see windows_network.go).
+	// Persisted so a bevin restart reuses them (no HCN leak) and Remove
+	// can delete them. "" when the networking has not been created yet
+	// (a pre-networking container — setupNetwork creates it on the next
+	// (re)create).
+	NetNetworkID   string `json:"net_network_id,omitempty"`
+	NetEndpointID  string `json:"net_endpoint_id,omitempty"`
+	NetNamespaceID string `json:"net_namespace_id,omitempty"`
 }
 
 func (b *windowsBackend) statePath(handle string) string {
@@ -743,6 +752,13 @@ func (b *windowsBackend) buildConfig(ctx context.Context, handle string) (string
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return "", err
 	}
+	// The container's networking (the HCN NAT endpoint's namespace —
+	// without it a process-isolated container is offline: zero network
+	// adapters). Created once + persisted, so a recreate reuses it.
+	_, _, namespaceID, err := b.setupNetwork(handle)
+	if err != nil {
+		return "", fmt.Errorf("setting up the container's networking failed: %w", err)
+	}
 	processor := &hcsv2Processor{}
 	if b.cfg.Cores > 0 {
 		processor.Count = int32(b.cfg.Cores)
@@ -779,6 +795,10 @@ func (b *windowsBackend) buildConfig(ctx context.Context, handle string) (string
 					StringValue: "2147483647",
 				}},
 			},
+			// The HCN namespace the container's processes join (the NAT
+			// endpoint's namespace — see windows_network.go): the
+			// container's internet path.
+			Networking: &hcsv2Networking{Namespace: namespaceID},
 		},
 	}
 	docJSON, err := json.Marshal(doc)
@@ -854,6 +874,16 @@ type hcsv2Container struct {
 	Memory            *hcsv2Memory           `json:"Memory,omitempty"`
 	MappedDirectories []hcsv2MappedDirectory `json:"MappedDirectories,omitempty"`
 	RegistryChanges   *hcsv2RegistryChanges  `json:"RegistryChanges,omitempty"`
+	// Networking attaches the container's processes to an HCN namespace
+	// (the NAT endpoint's namespace — see windows_network.go). Without
+	// it a process-isolated container has NO network (zero adapters).
+	Networking *hcsv2Networking `json:"Networking,omitempty"`
+}
+
+// hcsv2Networking is the v2 (2.1) networking block — the HCN namespace
+// GUID the container's processes join (hcsschema's schema2 Networking).
+type hcsv2Networking struct {
+	Namespace string `json:"Namespace,omitempty"`
 }
 
 type hcsv2ComputeSystem struct {
@@ -1380,6 +1410,10 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 	if rfs, rerr := b.rootfsFor(handle); rerr == nil {
 		b.teardownRootFS(rfs)
 	}
+	// Release the container's HCN networking (the NAT network + endpoint +
+	// namespace) — otherwise RemoveAll would leave them orphaned on the
+	// host. Tolerant of already-gone resources.
+	b.teardownNetwork(handle)
 	if err := os.RemoveAll(UserSandboxDir(b.dataDir, handle)); err != nil {
 		return fmt.Errorf("removing the container storage failed: %w", err)
 	}
