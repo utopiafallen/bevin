@@ -146,6 +146,29 @@ func TestShortcutsCRUD(t *testing.T) {
 	}
 }
 
+// TestDefaultCaps: no -caps flag = everything the platform can serve
+// (screen absent where the build has no capture path).
+func TestDefaultCaps(t *testing.T) {
+	full := defaultCaps(true)
+	if len(full) != len(nodeproto.AllCaps) {
+		t.Fatalf("defaultCaps(true) = %v, want all %d caps", full, len(nodeproto.AllCaps))
+	}
+	noScreen := defaultCaps(false)
+	for _, c := range noScreen {
+		if c == nodeproto.CapScreen {
+			t.Fatal("screen offered where the build has no capture path")
+		}
+	}
+	if len(noScreen) != len(nodeproto.AllCaps)-1 {
+		t.Fatalf("defaultCaps(false) = %v, want all but screen", noScreen)
+	}
+	// An explicit request still filters (bogus dropped, order kept).
+	got := FilterCapsForRequest([]string{"bogus", nodeproto.CapFile, nodeproto.CapFile})
+	if len(got) != 1 || got[0] != nodeproto.CapFile {
+		t.Fatalf("FilterCapsForRequest = %v", got)
+	}
+}
+
 // TestFileContainment: the file surface refuses paths outside the
 // allowlisted directories (the device_file tool's whole trust story).
 func TestFileContainment(t *testing.T) {

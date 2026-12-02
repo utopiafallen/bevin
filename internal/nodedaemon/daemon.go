@@ -107,7 +107,7 @@ func (d *Daemon) Pair(ctx context.Context, code, name string, caps []string) err
 	if err != nil {
 		return err
 	}
-	caps = nodeproto.FilterCaps(caps)
+	caps = FilterCapsForRequest(caps)
 	priv, pub, err := stKeypair(seed)
 	if err != nil {
 		return err

@@ -65,6 +65,10 @@ var ValidCaps = map[string]bool{
 	CapShortcuts: true,
 }
 
+// AllCaps is every grantable capability (pairing's default when the user
+// requests nothing).
+var AllCaps = []string{CapStatus, CapLaunch, CapApp, CapScreen, CapFile, CapShortcuts}
+
 // FilterCaps keeps only the grantable caps, preserving order and dropping
 // duplicates (pairing intersects the requested set with this).
 func FilterCaps(caps []string) []string {

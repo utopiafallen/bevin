@@ -34,6 +34,32 @@ const maxWriteBytes = 8 * 1024 * 1024
 // connectorInfoTimeout bounds a /bevin/info ping (presence liveness).
 const connectorInfoTimeout = 5 * time.Second
 
+// defaultCaps is what the node requests when the user passes no -caps:
+// everything this platform can ACTUALLY serve (screen is absent where the
+// build has no capture path — the node is the authority on its grants, so
+// it should not advertise a capability it would refuse). Pure in
+// screenOK so it's testable off-platform.
+func defaultCaps(screenOK bool) []string {
+	out := make([]string, 0, len(nodeproto.AllCaps))
+	for _, c := range nodeproto.AllCaps {
+		if c == nodeproto.CapScreen && !screenOK {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// FilterCapsForRequest resolves the pairing cap request: empty = the
+// platform's full default set (the flag's documented "default: all" — all
+// the platform can serve), otherwise the filtered requested set.
+func FilterCapsForRequest(caps []string) []string {
+	if len(caps) == 0 {
+		caps = defaultCaps(screenSupported())
+	}
+	return nodeproto.FilterCaps(caps)
+}
+
 // capStatus answers {filter?} with the machine's picture: the (filtered,
 // capped) process list, the connector liveness (a /bevin/info ping each),
 // and the launch shortcuts.
