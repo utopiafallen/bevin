@@ -1679,13 +1679,29 @@ type ConversationSummary struct {
 	// WORKSPACE LOADING section) — the UI renders it on the list row +
 	// the conversation's workspace picker. "" = no workspace.
 	WorkspaceID string `json:"workspace_id"`
+	// ArchivedAt: when the conversation was closed into the list's
+	// archived section (the CHAT ARCHIVE section) — "" = active.
+	ArchivedAt string `json:"archived_at,omitempty"`
+	// MessageCount: the conversation's displayable message rows
+	// (user/assistant/summary — what the chat log renders): the list
+	// row's metadata.
+	MessageCount int `json:"message_count"`
+	// MaxDisplaySeq: the newest displayable seq (the client's unread
+	// watermark — a row shows its dot while its stored watermark is
+	// behind this) — -1 when the conversation has no display rows.
+	MaxDisplaySeq int `json:"max_display_seq"`
 }
 
 // conversationSummary builds a ConversationSummary from a store conversation,
 // resolving the display name (the user-facing model identity) from the
-// concrete active model ID.
+// concrete active model ID. The row's message stats are filled by the
+// callers (Conversations batches them, Conversation fetches its one).
 func (a *Agent) conversationSummary(c store.Conversation) ConversationSummary {
-	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: c.WorkspaceID}
+	archivedAt := ""
+	if c.ArchivedAt != nil {
+		archivedAt = *c.ArchivedAt
+	}
+	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: c.WorkspaceID, ArchivedAt: archivedAt, MaxDisplaySeq: -1}
 }
 
 // Conversations lists the user's conversations, most recently active
@@ -1703,12 +1719,23 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The rows' message stats in one pass (the list row's metadata: the
+	// message count + the unread watermark).
+	stats, err := us.ConversationStats()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]ConversationSummary, 0, len(convos))
 	for _, c := range convos {
 		if c.OwnerTaskID != nil {
 			continue // task substrate — board-only
 		}
-		out = append(out, a.conversationSummary(c))
+		s := a.conversationSummary(c)
+		if st, ok := stats[c.ID]; ok {
+			s.MessageCount = st.MessageCount
+			s.MaxDisplaySeq = st.MaxDisplaySeq
+		}
+		out = append(out, s)
 	}
 	return out, nil
 }
@@ -1726,6 +1753,12 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 		return nil, err
 	}
 	s := a.conversationSummary(*c)
+	st, err := us.ConversationStatsFor(convID)
+	if err != nil {
+		return nil, err
+	}
+	s.MessageCount = st.MessageCount
+	s.MaxDisplaySeq = st.MaxDisplaySeq
 	return &s, nil
 }
 
@@ -1737,7 +1770,7 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 // turn keeps the model + effort it started on (the scheduler already queued
 // it in that model's pool). Returns the updated summary. store.ErrNotFound
 // when the conversation is not in the user's store.
-func (a *Agent) UpdateConversation(handle, convID string, modelID, title, reasoningEffort, workspaceID *string) (*ConversationSummary, error) {
+func (a *Agent) UpdateConversation(handle, convID string, modelID, title, reasoningEffort, workspaceID *string, archived *bool) (*ConversationSummary, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return nil, err
@@ -1806,11 +1839,24 @@ func (a *Agent) UpdateConversation(handle, convID string, modelID, title, reason
 			}
 		}
 	}
+	// The archive stamp (the CHAT ARCHIVE section): visibility only —
+	// the conversation keeps everything and stays usable.
+	if archived != nil {
+		if err := us.SetConversationArchived(convID, *archived); err != nil {
+			return nil, err
+		}
+	}
 	c, err := us.GetConversation(convID)
 	if err != nil {
 		return nil, err
 	}
 	s := a.conversationSummary(*c)
+	st, err := us.ConversationStatsFor(convID)
+	if err != nil {
+		return nil, err
+	}
+	s.MessageCount = st.MessageCount
+	s.MaxDisplaySeq = st.MaxDisplaySeq
 	return &s, nil
 }
 

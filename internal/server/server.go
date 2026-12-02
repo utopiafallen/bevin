@@ -825,11 +825,13 @@ func (a *App) getConversation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"conversation": summary, "context": ctxUsage})
 }
 
-// updateConversation changes a conversation's model, title, and/or
-// reasoning-effort choice (at least one required). The model must be available
-// right now; the effort must be one of the (possibly new) model's profile
-// levels. Both take effect on the next turn (an in-flight turn keeps its
-// model + effort).
+// updateConversation changes a conversation's model, title, reasoning-
+// effort choice, workspace pointer, and/or archive state (at least one
+// required). The model must be available right now; the effort must be
+// one of the (possibly new) model's profile levels. Both take effect on
+// the next turn (an in-flight turn keeps its model + effort). archived
+// (the CHAT ARCHIVE section) closes the conversation into the list's
+// archived section (true) or restores it (false).
 func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	var req struct {
@@ -837,9 +839,10 @@ func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 		Title           *string `json:"title"`
 		ReasoningEffort *string `json:"reasoning_effort"`
 		WorkspaceID     *string `json:"workspace_id"`
+		Archived        *bool   `json:"archived"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.ModelID == nil && req.Title == nil && req.ReasoningEffort == nil && req.WorkspaceID == nil) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide model_id and/or title and/or reasoning_effort and/or workspace_id"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.ModelID == nil && req.Title == nil && req.ReasoningEffort == nil && req.WorkspaceID == nil && req.Archived == nil) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide model_id and/or title and/or reasoning_effort and/or workspace_id and/or archived"})
 		return
 	}
 	if req.WorkspaceID != nil && *req.WorkspaceID != "" {
@@ -892,7 +895,7 @@ func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	summary, err := a.ag.UpdateConversation(u.Handle, r.PathValue("id"), req.ModelID, req.Title, req.ReasoningEffort, req.WorkspaceID)
+	summary, err := a.ag.UpdateConversation(u.Handle, r.PathValue("id"), req.ModelID, req.Title, req.ReasoningEffort, req.WorkspaceID, req.Archived)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
 		return

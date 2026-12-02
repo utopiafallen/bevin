@@ -39,12 +39,18 @@ type Conversation struct {
 	// SkillSet: the conversation's ACTIVE SKILL SET (the design log's
 	// SKILL SYSTEM section) — the identifiers of the skills the
 	// conversation has loaded (a JSON array of "global:<name>" /
-	// "ws:<workspace>:<name>" keys, empty = none). IDENTIFIERS ONLY — the
-	// request's skill block is rebuilt from them on every request (the
-	// content re-read from the store / .SKILLS file), so the loaded
+	// "ws:<workspace>:<name>" keys, empty = none). IDENTIFIERS ONLY —
+	// the request's skill block is rebuilt from them on every request
+	// (the content re-read from the store / .SKILLS file), so the loaded
 	// context survives a bevin restart: the set is state, not a runtime
 	// handle.
 	SkillSet string `json:"skill_set"`
+	// ArchivedAt: when the conversation was CLOSED into the chat list's
+	// archived section (the design log's CHAT ARCHIVE section) — nil =
+	// active. Visibility only: an archived conversation keeps its
+	// messages and stays openable/sendable (a restore clears the stamp);
+	// only a DELETE destroys the history.
+	ArchivedAt *string `json:"archived_at,omitempty"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -62,10 +68,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, archived_at`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.ArchivedAt)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -141,6 +147,75 @@ func (s *UserStore) ListConversations() ([]Conversation, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// ConversationStats is one conversation's display-row stats (the chat
+// list's row metadata): MessageCount = its displayable message rows
+// (user/assistant/summary — what the chat log renders), MaxDisplaySeq =
+// the newest of them (the client's unread watermark — -1 when it has
+// none).
+type ConversationStats struct {
+	MessageCount  int
+	MaxDisplaySeq int
+}
+
+// ConversationStats returns every conversation's display-row stats in a
+// single pass (one GROUP BY over the messages — the chat list needs one
+// count + watermark per row, and the per-user store holds a personal
+// number of conversations, so a batch beats N+1 round-trips).
+func (s *UserStore) ConversationStats() (map[string]ConversationStats, error) {
+	rows, err := s.db.Query(`
+		SELECT conversation_id, COUNT(*), COALESCE(MAX(seq), -1)
+		FROM messages
+		WHERE role IN ('user','assistant','summary')
+		GROUP BY conversation_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]ConversationStats)
+	for rows.Next() {
+		var id string
+		var st ConversationStats
+		if err := rows.Scan(&id, &st.MessageCount, &st.MaxDisplaySeq); err != nil {
+			return nil, err
+		}
+		out[id] = st
+	}
+	return out, rows.Err()
+}
+
+// ConversationStatsFor returns one conversation's display-row stats
+// (the single-conversation path — the list endpoint's per-row fetch).
+func (s *UserStore) ConversationStatsFor(convID string) (ConversationStats, error) {
+	var st ConversationStats
+	err := s.db.QueryRow(`
+		SELECT COUNT(*), COALESCE(MAX(seq), -1)
+		FROM messages
+		WHERE conversation_id = ? AND role IN ('user','assistant','summary')`, convID).Scan(&st.MessageCount, &st.MaxDisplaySeq)
+	return st, err
+}
+
+// SetConversationArchived closes a conversation into the chat list's
+// archived section (archived=true stamps the current time) or restores
+// it (archived=false clears the stamp). Visibility only: nothing else
+// about the row changes — messages, skill set, workspace pointer, and
+// KV cache are untouched, and an archived conversation stays openable
+// and sendable. store.ErrNotFound when the conversation is missing.
+func (s *UserStore) SetConversationArchived(id string, archived bool) error {
+	var at *string
+	if archived {
+		t := nowUTC()
+		at = &t
+	}
+	res, err := s.db.Exec(`UPDATE conversations SET archived_at = ? WHERE id = ?`, at, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetConversationModel changes the conversation's active model. (The in-flight

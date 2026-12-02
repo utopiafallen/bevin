@@ -931,6 +931,145 @@ func TestConversationManagement(t *testing.T) {
 	}
 }
 
+// TestConversationArchive — the chat list's archive (the design log's CHAT
+// ARCHIVE section): PATCH archived=true closes a conversation into the
+// list's archived section (a timestamped stamp — it stays listed,
+// readable, and sendable: visibility only), archived=false restores it,
+// and DELETE stays the history-destroying path (it works on archived
+// rows too). The list rows carry the row metadata the UI renders (the
+// message count + the unread watermark).
+func TestConversationArchive(t *testing.T) {
+	a, _, _ := twoModelApp(t)
+
+	mkConv := func(title string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]string{"title": title}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("create %q code = %d body=%s", title, w.Code, w.Body.String())
+		}
+		var res map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return res["id"].(string)
+	}
+	c := mkConv("to archive")
+
+	// A turn gives it displayable rows (user + assistant) — the row
+	// metadata + watermark the list carries.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+c+"/messages/stream", "tok-bob", map[string]string{"message": "hi there"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("turn code = %d body=%s", w.Code, w.Body.String())
+	}
+
+	patch := func(body map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, newRequestAs(http.MethodPatch, "/api/conversations/"+c, "tok-bob", body))
+		return rec
+	}
+
+	// The list row carries the metadata: 2 displayable messages, newest
+	// seq 1, not archived.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations", "tok-bob", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list code = %d body=%s", w.Code, w.Body.String())
+	}
+	var list struct {
+		Conversations []struct {
+			ID            string `json:"id"`
+			MessageCount  int    `json:"message_count"`
+			MaxDisplaySeq int    `json:"max_display_seq"`
+			ArchivedAt    string `json:"archived_at"`
+		} `json:"conversations"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Conversations) != 1 || list.Conversations[0].ID != c {
+		t.Fatalf("list = %+v, want one row", list)
+	}
+	row := list.Conversations[0]
+	if row.MessageCount != 2 || row.MaxDisplaySeq != 1 || row.ArchivedAt != "" {
+		t.Fatalf("row metadata = %+v, want {count 2, seq 1, not archived}", row)
+	}
+
+	// Close it: archived=true stamps the row.
+	w = patch(map[string]any{"archived": true})
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive code = %d body=%s", w.Code, w.Body.String())
+	}
+	var up struct {
+		Conversation struct {
+			ArchivedAt string `json:"archived_at"`
+		} `json:"conversation"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &up); err != nil {
+		t.Fatal(err)
+	}
+	if up.Conversation.ArchivedAt == "" {
+		t.Fatalf("archived row = %+v, want a timestamp", up)
+	}
+	// The list still shows it (with the stamp) — the UI splits the
+	// sections client-side on it.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations", "tok-bob", nil))
+	_ = json.Unmarshal(w.Body.Bytes(), &list)
+	if len(list.Conversations) != 1 || list.Conversations[0].ArchivedAt == "" {
+		t.Fatalf("list after archive = %+v, want the row with its stamp", list)
+	}
+	// An archived conversation is still readable (archiving is
+	// visibility only).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+c+"/messages", "tok-bob", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archived messages code = %d, want 200", w.Code)
+	}
+
+	// Restore: archived=false clears the stamp. (A fresh decode target —
+	// the response omits the blank field, so re-unmarshaling into the
+	// stamped struct above would keep the stale value.)
+	w = patch(map[string]any{"archived": false})
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore code = %d body=%s", w.Code, w.Body.String())
+	}
+	var up2 struct {
+		Conversation struct {
+			ArchivedAt string `json:"archived_at"`
+		} `json:"conversation"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &up2); err != nil {
+		t.Fatal(err)
+	}
+	if up2.Conversation.ArchivedAt != "" {
+		t.Fatalf("restored row = %+v, want no stamp", up2)
+	}
+
+	// A null archived (no other field) is an empty patch: 400.
+	w = patch(map[string]any{"archived": nil})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("null archived code = %d, want 400", w.Code)
+	}
+
+	// Delete stays the history-destroying path — on an archived row.
+	w = patch(map[string]any{"archived": true})
+	if w.Code != http.StatusOK {
+		t.Fatalf("re-archive code = %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/conversations/"+c, "tok-bob", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete archived code = %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations", "tok-bob", nil))
+	_ = json.Unmarshal(w.Body.Bytes(), &list)
+	if len(list.Conversations) != 0 {
+		t.Fatalf("list after delete = %+v, want empty", list)
+	}
+}
+
 // reasoningModelApp builds twoModelApp's setup with m2 under the qwen3.8
 // profile (the one with the low/medium/xhigh reasoning-effort control) —
 // the create-with-effort tests need a model with a real effort set.

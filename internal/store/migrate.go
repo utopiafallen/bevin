@@ -268,23 +268,39 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		// conversation delete takes its attachments with it.
 		version: 15,
 		up: `
-		CREATE TABLE IF NOT EXISTS attachments (
-			id         INTEGER PRIMARY KEY AUTOINCREMENT,
-			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-			kind       TEXT NOT NULL,
-			ord        INTEGER NOT NULL DEFAULT 1,
-			name       TEXT NOT NULL DEFAULT '',
-			mime       TEXT NOT NULL DEFAULT '',
-			size       INTEGER NOT NULL DEFAULT 0,
-			sha256     TEXT NOT NULL DEFAULT '',
-			rel_path   TEXT NOT NULL DEFAULT '',
-			payload    TEXT NOT NULL DEFAULT '',
-			source     TEXT NOT NULL DEFAULT 'upload',
-			node       INTEGER NOT NULL DEFAULT 0,
-			created_at TEXT NOT NULL
-		);
-		CREATE INDEX IF NOT EXISTS idx_att_message ON attachments(message_id);
-		`,
+			CREATE TABLE IF NOT EXISTS attachments (
+				id         INTEGER PRIMARY KEY AUTOINCREMENT,
+				message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				kind       TEXT NOT NULL,
+				ord        INTEGER NOT NULL DEFAULT 1,
+				name       TEXT NOT NULL DEFAULT '',
+				mime       TEXT NOT NULL DEFAULT '',
+				size       INTEGER NOT NULL DEFAULT 0,
+				sha256     TEXT NOT NULL DEFAULT '',
+				rel_path   TEXT NOT NULL DEFAULT '',
+				payload    TEXT NOT NULL DEFAULT '',
+				source     TEXT NOT NULL DEFAULT 'upload',
+				node       INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_att_message ON attachments(message_id);
+			`,
+	},
+	{
+		// v16 (2026-12-01): conversations.archived_at — the chat list's
+		// ARCHIVE (the design log's CHAT ARCHIVE section): a closed
+		// conversation (the list row's × on an ACTIVE row) moves to the
+		// list's archived section instead of being deleted. NULL =
+		// active; the timestamp = when it was closed (the section's
+		// order is last activity, not this). Archiving is VISIBILITY,
+		// not a lifecycle change — the row keeps its messages, skill
+		// set, workspace pointer, and KV cache, and stays openable and
+		// sendable from the archived section (a restore clears the
+		// stamp). DELETE stays the only history-destroying path.
+		version: 16,
+		up: `
+			ALTER TABLE conversations ADD COLUMN archived_at TEXT;
+			`,
 	},
 }
 

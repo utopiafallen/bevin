@@ -114,9 +114,29 @@
       <div class="panel-newchat">
         <button class="btn btn-primary" id="panelNewChatBtn" type="button" title="Start a new conversation">New chat</button>
       </div>
+      <div class="panel-search">
+        <input id="convSearchInput" type="search" placeholder="Filter chats — title, purpose, workspace" aria-label="Filter chats">
+      </div>
+      <!-- The two list sections share the panel height and scroll
+           INDEPENDENTLY (each list scrolls under its own fixed header).
+           The archived section is collapsed by default (its header
+           toggles it); a search that matches archived chats shows it. -->
       <div class="panel-scroll">
-        <div class="sb-section">Conversations</div>
-        <div id="historyList" class="sb-history"></div>
+        <section class="panel-sec panel-sec-active" id="activeSec">
+          <div class="sb-section panel-sec-head">
+            <span>Active</span>
+            <span class="panel-sort" id="activeSort" title="Sort the active conversations — click the mode to change it, the arrow to flip the order">
+              <span class="panel-sort-mode" id="activeSortMode" title="Sort by (click to change)">A–Z</span><span class="panel-sort-dir" id="activeSortDir" title="Flip the order (click)">↓</span>
+            </span>
+          </div>
+          <div class="panel-sec-list" id="historyList"></div>
+        </section>
+        <section class="panel-sec" id="archivedSec">
+          <div class="sb-section panel-sec-head" id="archivedHead" role="button" tabindex="0" title="Show or hide the archived conversations">
+            <span>Archived</span><span class="panel-sec-count" id="archivedCount"></span><span class="panel-sec-chev" id="archivedChev">▸</span>
+          </div>
+          <div class="panel-sec-list" id="archivedList" hidden></div>
+        </section>
       </div>
     </aside>
 
@@ -2249,6 +2269,7 @@
         historyOldestSeq = (d.messages && d.messages.length) ? d.messages[0].seq : null;
         historyNewestSeq = (d.messages && d.messages.length) ? d.messages[d.messages.length - 1].seq : null;
         historyHasMore = !!d.has_more;
+        markConvSeen(); // opening the conversation reads its history (the unread dot clears)
         scrollChat();
       } catch (e) { /* history is a convenience — never block the chat */ }
     }
@@ -2472,6 +2493,7 @@
           }
           var last = msgs[msgs.length - 1];
           if (last.seq > (historyNewestSeq || 0)) historyNewestSeq = last.seq;
+          markConvSeen(); // the new rows are on screen: the watermark advances
           scrollChat(); // wasAtBottom — keep pinned (re-measured after the append)
         }
       } catch (e) { /* a sync is a convenience — never break the view */ }
@@ -2506,6 +2528,7 @@
       var mx = historyNewestSeq || 0;
       seqs.forEach(function (s) { if (s > mx) mx = s; });
       historyNewestSeq = mx;
+      markConvSeen(); // the turn's rows are on screen: the watermark advances
     }
 
     // First-time onboarding ("Meet Bevin"): a regular user who has not
@@ -2695,19 +2718,351 @@
     });
 
     // Conversation history: the per-user list (GET /api/conversations),
-    // most recently active first, rendered in the chats panel. A row opens
-    // that conversation (the same open path as a fresh page load); its ×
-    // deletes it (message rows + indexed vectors, server-side). The store's
-    // timestamps are UTC "YYYY-MM-DD HH:MM:SS" — parseUtc normalizes them
-    // for the local display.
+    // rendered in the chats panel's two sections — ACTIVE and ARCHIVED
+    // (the design log's CHAT ARCHIVE section). A row's × on an ACTIVE row
+    // CLOSES the conversation (archives it — the history stays on disk);
+    // the × on an ARCHIVED row is the old delete (the history is gone).
+    // The search box (below the new-chat button) filters BOTH lists by
+    // title / purpose / workspace name; the active list's sort control
+    // cycles a-z / last updated / last created, each direction flippable
+    // (reversible, persisted).
+    //
+    // The store's timestamps are RFC3339 UTC ("…Z") on the wire; parseUtc
+    // normalizes them for the local display (it also tolerates the legacy
+    // space-separated "YYYY-MM-DD HH:MM:SS" form).
     function parseUtc(s) {
       if (!s) return null;
-      var d = new Date(String(s).replace(" ", "T") + "Z");
+      var str = String(s).trim();
+      if (str.indexOf("T") === -1) {
+        str = str.replace(" ", "T") + "Z";
+      }
+      var d = new Date(str);
       return isNaN(d) ? null : d;
     }
 
+    // ---- the panel list state (client-side: the server returns the whole
+    // list, the panel splits it into the sections, then filters + sorts).
+    var convSearchQ = "";            // the search box's filter
+    var convSortModes = ["az", "updated", "created"];
+    var convSortModeLabels = { az: "A–Z", updated: "Updated", created: "Created" };
+    // The sort choice (mode + direction). Default = the list's natural
+    // order (last updated, newest first); persisted across sessions.
+    var convSort = (function () {
+      try {
+        var parts = String(localStorage.getItem("bevin-conv-sort") || "").split(":");
+        if (parts.length === 2 && convSortModes.indexOf(parts[0]) !== -1 && (parts[1] === "asc" || parts[1] === "desc")) {
+          return { mode: parts[0], dir: parts[1] };
+        }
+      } catch (e) {}
+      return { mode: "updated", dir: "desc" };
+    })();
+    function saveConvSort() {
+      try { localStorage.setItem("bevin-conv-sort", convSort.mode + ":" + convSort.dir); } catch (e) {}
+    }
+    // Each mode's natural direction (a-z ascending; the recency modes
+    // newest first — flipping the arrow is the reversible step).
+    function defaultSortDir(mode) { return mode === "az" ? "asc" : "desc"; }
+    var archivedOpen = false;        // the archived section is collapsed by default
+    var expandedConvs = {};          // conv id -> true (its row shows the metadata line)
+
+    // The label the row renders (the rolling purpose in place of the
+    // title — the list-label rule).
+    function convLabel(c) { return c.purpose || c.title || "(untitled)"; }
+
+    // The panel search's match: title, purpose, or the loaded workspace's
+    // name (case-insensitive substring).
+    function convMatches(c, q) {
+      if (!q) return true;
+      q = q.toLowerCase();
+      var ws = c.workspace_id ? (wsTitles[c.workspace_id] || c.workspace_id) : "";
+      return (c.title || "").toLowerCase().indexOf(q) !== -1
+        || (c.purpose || "").toLowerCase().indexOf(q) !== -1
+        || ws.toLowerCase().indexOf(q) !== -1;
+    }
+
+    // The active list's sort key (the store's UTC "YYYY-MM-DD HH:MM:SS"
+    // strings compare lexicographically = chronologically; a-z sorts the
+    // label, lowercased).
+    function convSortKey(c) {
+      if (convSort.mode === "az") return convLabel(c).toLowerCase();
+      return convSort.mode === "updated" ? (c.last_activity_at || "") : (c.created_at || "");
+    }
+    function sortConvs(convs) {
+      var s = convs.slice();
+      var mul = convSort.dir === "asc" ? 1 : -1;
+      s.sort(function (a, b) {
+        var ka = convSortKey(a), kb = convSortKey(b);
+        if (ka < kb) return -mul;
+        if (ka > kb) return mul;
+        return 0;
+      });
+      return s;
+    }
+
+    // The unread dot: the conversation has persisted DISPLAYABLE messages
+    // beyond this device's read watermark (the newest seq this device
+    // rendered — markConvSeen advances it as the conversation's history
+    // is pulled). The watermark is a per-device fact (localStorage, per
+    // conversation): "unread" is a device state, not a server one.
+    function convSeenSeq(id) {
+      try {
+        var v = parseInt(localStorage.getItem("bevin-seen-" + id), 10);
+        return isNaN(v) ? -1 : v;
+      } catch (e) { return -1; }
+    }
+    function markConvSeen() {
+      if (!convID || historyNewestSeq === null) return;
+      try { localStorage.setItem("bevin-seen-" + convID, String(historyNewestSeq)); } catch (e) {}
+    }
+
+    // Renders one conversation row (both sections share it). Line 1 =
+    // [unread dot] label [when] [expand chevron] [action]; line 2 (the
+    // row's EXPANDED state) = the metadata (workspace · last updated ·
+    // message count).
+    function buildConvRow(c, archived) {
+      var row = document.createElement("div");
+      row.className = "conv-row" + (c.id === convID ? " open" : "");
+      var line1 = document.createElement("div");
+      line1.className = "conv-line1";
+      // The unread dot (the list row's max display seq is ahead of this
+      // device's read watermark).
+      var maxSeq = typeof c.max_display_seq === "number" ? c.max_display_seq : -1;
+      if (maxSeq > convSeenSeq(c.id)) {
+        var dot = document.createElement("span");
+        dot.className = "conv-unread";
+        dot.title = "Unread updates";
+        line1.appendChild(dot);
+      }
+      var title = document.createElement("div");
+      title.className = "conv-label";
+      title.textContent = convLabel(c);
+      title.title = convLabel(c); // full text on hover (the cell truncates)
+      line1.appendChild(title);
+      var when = document.createElement("div");
+      when.className = "conv-when";
+      var dts = parseUtc(c.last_activity_at) || parseUtc(c.created_at);
+      when.textContent = dts ? fmtWhen(dts) : "";
+      if (dts) when.title = dts.toUTCString();
+      line1.appendChild(when);
+      // The expand chevron (toggles the metadata line — the row's two
+      // rows, for the workspace / last-updated / message-count metadata).
+      var exp = document.createElement("button");
+      exp.type = "button";
+      exp.className = "conv-act";
+      exp.textContent = expandedConvs[c.id] ? "▴" : "▾";
+      exp.title = expandedConvs[c.id] ? "Hide details" : "Show details (workspace, last updated, message count)";
+      exp.addEventListener("click", function (e) {
+        e.stopPropagation();
+        if (expandedConvs[c.id]) delete expandedConvs[c.id];
+        else expandedConvs[c.id] = true;
+        renderConvLists();
+      });
+      line1.appendChild(exp);
+      if (archived) {
+        // Archived rows: restore (back to the active section) + delete
+        // (the old × — the history-destroying path, with its confirm).
+        var restore = document.createElement("button");
+        restore.type = "button";
+        restore.className = "conv-act";
+        restore.textContent = "↩";
+        restore.title = "Restore to the active list";
+        restore.addEventListener("click", function (e) {
+          e.stopPropagation();
+          patchConv(c.id, { archived: false });
+        });
+        line1.appendChild(restore);
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "conv-act conv-act-danger";
+        del.textContent = "×";
+        del.title = "Delete this conversation";
+        del.addEventListener("click", function (e) { deleteConvRow(e, c); });
+        line1.appendChild(del);
+      } else {
+        // Active rows: × CLOSES the conversation (the archive — the
+        // history stays; this replaces the old delete for active rows).
+        var arch = document.createElement("button");
+        arch.type = "button";
+        arch.className = "conv-act";
+        arch.textContent = "×";
+        arch.title = "Close (archive) this conversation — it moves to Archived; its history stays";
+        arch.addEventListener("click", function (e) {
+          e.stopPropagation();
+          patchConv(c.id, { archived: true });
+        });
+        line1.appendChild(arch);
+      }
+      row.appendChild(line1);
+      if (expandedConvs[c.id]) {
+        // Line 2: the metadata (workspace · last updated · message count).
+        var meta = document.createElement("div");
+        meta.className = "conv-meta";
+        var wsName = c.workspace_id ? (wsTitles[c.workspace_id] || c.workspace_id) : "no workspace";
+        [
+          wsName,
+          dts ? "updated " + fmtWhen(dts) : "never updated",
+          (c.message_count || 0) + " " + (c.message_count === 1 ? "message" : "messages")
+        ].forEach(function (t) {
+          var s = document.createElement("span");
+          s.textContent = t;
+          meta.appendChild(s);
+        });
+        row.appendChild(meta);
+      }
+      row.addEventListener("click", function () {
+        // A row ALWAYS opens that conversation — including the already-open
+        // one when we're on another page (profile/search/workspace):
+        // convID persists across page switches, so the plain id check
+        // left the user stranded off the chat page with no way back.
+        if (c.id !== convID || page !== "chat") openConversation(c.id);
+        if (isMobileNav()) closeNav(); // picking a conversation returns to the chat (mobile drawer)
+      });
+      return row;
+    }
+
+    // The panel's search + sort controls.
+    $("convSearchInput").addEventListener("input", function () {
+      convSearchQ = this.value.trim();
+      renderConvLists();
+    });
+    $("activeSortMode").addEventListener("click", function (e) {
+      e.stopPropagation();
+      var mode = convSortModes[(convSortModes.indexOf(convSort.mode) + 1) % convSortModes.length];
+      convSort = { mode: mode, dir: defaultSortDir(mode) };
+      saveConvSort();
+      renderConvLists();
+    });
+    $("activeSortDir").addEventListener("click", function (e) {
+      e.stopPropagation();
+      convSort.dir = convSort.dir === "asc" ? "desc" : "asc";
+      saveConvSort();
+      renderConvLists();
+    });
+    function setArchivedSection(open) {
+      archivedOpen = open;
+      $("archivedSec").classList.toggle("panel-sec-open", open);
+      $("archivedChev").textContent = open ? "▾" : "▸";
+    }
+    // The archived section's header toggles it (collapsed by default; the
+    // choice is per-session).
+    $("archivedHead").addEventListener("click", function () {
+      setArchivedSection(!archivedOpen);
+      renderConvLists();
+    });
+    $("archivedHead").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setArchivedSection(!archivedOpen);
+        renderConvLists();
+      }
+    });
+
+    // Splits convSummaries into the two sections (the archive stamp),
+    // applies the search filter + the active sort, and renders both
+    // lists. A search that matches archived chats SHOWS that section
+    // (a filter must not hide its own results); clearing it returns to
+    // the user's toggle.
+    function renderConvLists() {
+      var activeBox = $("historyList");
+      var archBox = $("archivedList");
+      var convs = convSummaries || [];
+      var active = [];
+      var archived = [];
+      convs.forEach(function (c) {
+        (c.archived_at ? archived : active).push(c);
+      });
+      active = sortConvs(active);
+      var q = convSearchQ;
+      var activeHits = q ? active.filter(function (c) { return convMatches(c, q); }) : active;
+      var archHits = q ? archived.filter(function (c) { return convMatches(c, q); }) : archived;
+      // The archived section's visibility: the user's toggle, or a search
+      // that matched something in it.
+      var archVisible = archivedOpen || (q && archHits.length > 0);
+      $("archivedSec").classList.toggle("panel-sec-open", archVisible);
+      $("archivedChev").textContent = archVisible ? "▾" : "▸";
+      $("archivedList").hidden = !archVisible;
+      $("archivedCount").textContent = archived.length ? String(archived.length) : "";
+      // The sort control's current mode + direction.
+      $("activeSortMode").textContent = convSortModeLabels[convSort.mode] || convSort.mode;
+      $("activeSortDir").textContent = convSort.dir === "asc" ? "↑" : "↓";
+      // The active list.
+      activeBox.innerHTML = "";
+      if (!activeHits.length) {
+        var msg = q ? "no conversations match." : (convs.length ? "" : "no conversations yet.");
+        if (msg) {
+          var p = document.createElement("p");
+          p.className = "muted";
+          p.style.cssText = "font-size:.85rem; margin:0;";
+          p.textContent = msg;
+          activeBox.appendChild(p);
+        }
+      }
+      activeHits.forEach(function (c) { activeBox.appendChild(buildConvRow(c, false)); });
+      // The archived list.
+      archBox.innerHTML = "";
+      if (archVisible && !archHits.length) {
+        var p2 = document.createElement("p");
+        p2.className = "muted";
+        p2.style.cssText = "font-size:.85rem; margin:0;";
+        p2.textContent = q ? "no archived conversations match." : "nothing archived.";
+        archBox.appendChild(p2);
+      }
+      archHits.forEach(function (c) { archBox.appendChild(buildConvRow(c, true)); });
+    }
+
+    // One PATCH against a conversation (archive / restore). Both are
+    // reversible and non-destructive — no confirm.
+    function patchConv(id, body) {
+      fetch("/api/conversations/" + id, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }).then(function (rr) {
+        if (rr.ok) {
+          refreshHistory();
+          return;
+        }
+        return rr.json().then(function (je) {
+          throw new Error((je && je.error) || ("HTTP " + rr.status));
+        }).catch(function (e) {
+          if (e instanceof SyntaxError) throw new Error("HTTP " + rr.status);
+          throw e;
+        });
+      }).catch(function (err) { alert("Could not update the conversation: " + err.message); });
+    }
+
+    // The delete (the archived rows' × — the history-destroying path;
+    // the confirm before it goes).
+    function deleteConvRow(e, c) {
+      e.stopPropagation();
+      // A conversation with an in-flight turn can't be deleted (its
+      // turn is writing to it); any other conversation can.
+      if (streamingConvs[c.id]) return;
+      if (!confirm("Delete this conversation? Its messages cannot be recovered.")) return;
+      fetch("/api/conversations/" + c.id, { method: "DELETE" }).then(function (rr) {
+        if (rr.ok) {
+          if (c.id === convID) { // it was the open one: start fresh
+            convID = null;
+            try { localStorage.removeItem("bevin-conv"); } catch (e2) {}
+            $("chatLog").innerHTML = "";
+            addNote("Conversation deleted.");
+            loadConvMeta();
+          }
+          refreshHistory();
+          return;
+        }
+        return rr.json().then(function (je) {
+          throw new Error((je && je.error) || ("HTTP " + rr.status));
+        }).catch(function (e) {
+          if (e instanceof SyntaxError) throw new Error("HTTP " + rr.status); // non-JSON error body
+          throw e;
+        });
+      }).catch(function (err) { alert("Could not delete: " + err.message); });
+    }
+
+    // Re-fetches the list (the event channel's list nudge, after a send,
+    // after a row action) and renders the sections.
     async function refreshHistory() {
-      var box = $("historyList");
       try {
         var r = await fetch("/api/conversations");
         if (!r.ok) throw new Error("HTTP " + r.status);
@@ -2717,89 +3072,9 @@
         convSummaries = convs;
         loadScopes(); // the search page's scope dropdowns (sanctioned sources)
         loadConvScopes();
-        box.innerHTML = "";
-        if (!convs.length) {
-          box.innerHTML = '<p class="muted" style="font-size:.85rem; margin:0;">no conversations yet.</p>';
-          return;
-        }
-        convs.forEach(function (c) {
-          var row = document.createElement("div");
-          row.style.cssText = "display:flex; align-items:center; gap:.5rem; padding:.4rem .5rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.35rem; cursor:pointer;" +
-            (c.id === convID ? " background:var(--hover, rgba(127,127,127,.08));" : "");
-          row.onmouseenter = function () { row.style.background = "var(--hover, rgba(127,127,127,.08));"; };
-          row.onmouseleave = function () {
-            row.style.background = c.id === convID ? "var(--hover, rgba(127,127,127,.08))" : "";
-          };
-          var title = document.createElement("div");
-          title.style.cssText = "flex:1; font-size:.9rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
-          // The label is the ROLLING PURPOSE (set_purpose) in place of the
-          // title — "a title that has nothing to do with the current state
-          // of the conversation is not useful"; the title stays the
-          // pre-purpose fallback (the first turns, before the first
-          // purpose check lands).
-          var label = c.purpose || c.title || "(untitled)";
-          title.textContent = label;
-          if (c.purpose) title.title = c.purpose; // full text on hover (the cell truncates)
-          var when = document.createElement("div");
-          when.style.cssText = "font-size:.72rem; color:var(--muted, #666); white-space:nowrap;";
-          var dts = parseUtc(c.last_activity_at) || parseUtc(c.created_at);
-          when.textContent = dts ? fmtWhen(dts) : "";
-          if (dts) when.title = dts.toUTCString();
-          var del = document.createElement("button");
-          del.type = "button";
-          del.className = "btn btn-ghost";
-          del.style.cssText = "padding:0 .45rem; line-height:1.5; font-size:.85rem;";
-          del.textContent = "×";
-          del.title = "Delete this conversation";
-          del.addEventListener("click", function (e) {
-            e.stopPropagation();
-            // A conversation with an in-flight turn can't be deleted (its
-            // turn is writing to it); any other conversation can.
-            if (streamingConvs[c.id]) return;
-            if (!confirm("Delete this conversation? Its messages cannot be recovered.")) return;
-            fetch("/api/conversations/" + c.id, { method: "DELETE" }).then(function (rr) {
-              if (rr.ok) {
-                if (c.id === convID) { // it was the open one: start fresh
-                  convID = null;
-                  try { localStorage.removeItem("bevin-conv"); } catch (e2) {}
-                  $("chatLog").innerHTML = "";
-                  addNote("Conversation deleted.");
-                  loadConvMeta();
-                }
-                refreshHistory();
-                return;
-              }
-              return rr.json().then(function (je) {
-                throw new Error((je && je.error) || ("HTTP " + rr.status));
-              }).catch(function (e) {
-                if (e instanceof SyntaxError) throw new Error("HTTP " + rr.status); // non-JSON error body
-                throw e;
-              });
-            }).catch(function (err) { alert("Could not delete: " + err.message); });
-          });
-          row.addEventListener("click", function () {
-            // A row ALWAYS opens that conversation — including the already-open
-            // one when we're on another page (profile/search/workspace):
-            // convID persists across page switches, so the plain id check
-            // left the user stranded off the chat page with no way back.
-            if (c.id !== convID || page !== "chat") openConversation(c.id);
-            if (isMobileNav()) closeNav(); // picking a conversation returns to the chat (mobile drawer)
-          });
-          row.appendChild(title);
-          if (c.workspace_id) {
-            // The loaded workspace (WORKSPACE LOADING) — the label the
-            // list shows; the chat's picker is the control.
-            var ws = document.createElement("div");
-            ws.style.cssText = "font-size:.72rem; color:var(--muted, #666); white-space:nowrap; max-width:9rem; overflow:hidden; text-overflow:ellipsis;";
-            ws.textContent = wsTitles[c.workspace_id] || c.workspace_id;
-            ws.title = "Workspace: " + ws.textContent;
-            row.appendChild(ws);
-          }
-          row.appendChild(when);
-          row.appendChild(del);
-          box.appendChild(row);
-        });
+        renderConvLists();
       } catch (err) {
+        var box = $("historyList");
         box.innerHTML = "";
         var p = document.createElement("p");
         p.style.cssText = "font-size:.85rem; color:var(--danger, #c0392b); margin:0;";
