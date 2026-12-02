@@ -379,11 +379,18 @@ func ensureScratchTemplate(ctx context.Context, baseDir string) error {
 	if _, err := os.Stat(diffVHD); err == nil {
 		return nil // concurrent run finished it
 	}
-	defer func() {
-		// A failed run leaves no partial template behind.
+	// A failed run leaves no partial template behind — cleanup on the
+	// error paths ONLY: a defer would run on the success return too and
+	// delete the template the run just created (which is exactly what
+	// the live host hit 2026-12-02: every re-provisioner pass created
+	// the 10 GiB base + diff, deleted both, and SandboxBaseReady could
+	// never return true — the "base image missing or stale" loop that
+	// never ended).
+	fail := func(err error) error {
 		os.RemoveAll(baseVHD)
 		os.RemoveAll(diffVHD)
-	}()
+		return err
+	}
 	// 1. The base: an empty VHD, formatted NTFS (the format step needs
 	// a write access to the disk — the elevated setup provides it).
 	params := &vhd.CreateVirtualDiskParameters{
@@ -395,19 +402,19 @@ func ensureScratchTemplate(ctx context.Context, baseDir string) error {
 	}
 	h, err := vhd.CreateVirtualDisk(baseVHD, vhd.VirtualDiskAccessNone, vhd.CreateVirtualDiskFlagNone, params)
 	if err != nil {
-		return fmt.Errorf("creating the base VHD: %w", err)
+		return fail(fmt.Errorf("creating the base VHD: %w", err))
 	}
 	ferr := computestorage.FormatWritableLayerVhd(ctx, windows.Handle(h))
 	cerr := syscall.CloseHandle(syscall.Handle(h))
 	if ferr != nil {
-		return fmt.Errorf("formatting the base VHD (NTFS): %w", ferr)
+		return fail(fmt.Errorf("formatting the base VHD (NTFS): %w", ferr))
 	}
 	if cerr != nil {
-		return fmt.Errorf("closing the base VHD: %w", cerr)
+		return fail(fmt.Errorf("closing the base VHD: %w", cerr))
 	}
 	// 2. The diff VHD copied per container.
 	if err := vhd.CreateDiffVhd(diffVHD, baseVHD, scratchVHDBlockSizeInMB); err != nil {
-		return fmt.Errorf("creating the differencing VHD: %w", err)
+		return fail(fmt.Errorf("creating the differencing VHD: %w", err))
 	}
 	return nil
 }
