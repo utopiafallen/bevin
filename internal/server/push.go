@@ -100,7 +100,21 @@ func (a *App) pushSend(handle string, title, body, convID, jobID, kind string) {
 				Endpoint: s.Endpoint,
 				Keys:     webpush.Keys{P256dh: s.P256dh, Auth: s.Auth},
 			}, &webpush.Options{
-				TTL:             60 * 60,
+				// TTL = 4 weeks (the push service's max, the web-push
+				// spec's ceiling): the subscribed device is a personal
+				// machine that is often OFF at send time, and the old
+				// 1-hour TTL made such a push DISCARD rather than
+				// deliver-on-wake — a notification for a personal
+				// assistant arriving on next boot beats never arriving
+				// (the SW's per-conversation tag dedupe keeps the OS
+				// stack to the newest turn).
+				TTL: 4 * 7 * 24 * 60 * 60,
+				// High urgency: a turn completion is an interactive
+				// event the user is waiting on — the push services'
+				// default "normal" priority is for background sync,
+				// not a message app (high = deliver now, and admit
+				// device-state exceptions like low battery).
+				Urgency:         webpush.UrgencyHigh,
 				Subscriber:      subject,
 				VAPIDPublicKey:  pub,
 				VAPIDPrivateKey: priv,
