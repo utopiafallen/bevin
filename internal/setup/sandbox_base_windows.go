@@ -160,6 +160,11 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return err
 	}
+	// One-time cleanup: a 2026-11-29 path bug wrote the scratch template
+	// into a doubly-nested sandboxes/sandboxes/base/scratch-template the
+	// readers never saw. The correct-path template replaces it — drop the
+	// stray tree (a 10 GiB base VHD + its diff) so it doesn't linger.
+	os.RemoveAll(filepath.Join(filepath.Dir(baseDir), "sandboxes", "base", scratchTemplateDirName))
 
 	manifestDigest, err := resolveManifestDigest(ctx)
 	if err != nil {
@@ -367,7 +372,14 @@ func scratchTemplateReady(baseDir string) bool {
 
 // ensureScratchTemplate creates the template when missing (idempotent).
 func ensureScratchTemplate(ctx context.Context, baseDir string) error {
-	tplDir := ScratchTemplateDir(filepath.Dir(baseDir))
+	// Same path the readiness check and the backend read:
+	// <base>/scratch-template. (The old call passed
+	// filepath.Dir(baseDir) to ScratchTemplateDir, which re-joins
+	// sandboxes/base and wrote the template into a doubly-nested
+	// sandboxes/sandboxes/base/scratch-template the readers never saw —
+	// the 'base image missing or stale' loop that could never end,
+	// live host 2026-12-02.)
+	tplDir := filepath.Join(baseDir, "scratch-template")
 	if scratchTemplateReady(baseDir) {
 		return nil
 	}
