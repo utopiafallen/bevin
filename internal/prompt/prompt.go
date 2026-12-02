@@ -41,7 +41,7 @@ const (
 
 	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Tool results are working data, not user facts: use them in the answer, then let them go.`
 
-	coreSkills = `Skills are reusable procedures (workflows, tool-like capabilities, conventions) you create and maintain; the user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global.`
+	coreSkills = `Skills are repeatable procedures (workflows, tool-like capabilities, conventions) you create and maintain — durable facts belong in remember, not a skill. The user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global. Proactively create a skill when you have just worked out a non-trivial, repeatable procedure worth redoing the same way.`
 )
 
 // Base is the frozen core of the system prompt for conversations.
@@ -71,6 +71,12 @@ const (
 // was observed or checked, never present invented output as real, and
 // review one's own work before finishing (the review-verify loop; design
 // log 2026-12-01 "Base prompt — the work standard").
+//
+// coreSkills carries the skill/memory taxonomy (skills = repeatable
+// procedure; durable facts → remember) + the proactive-creation
+// one-liner (design log: SKILL SYSTEM) — the prompt's half of the split;
+// the skill-authoring harness skill and the curation pass state the same
+// test.
 const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreMemory + "\n\n" + coreSkills
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core

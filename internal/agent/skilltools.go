@@ -19,15 +19,20 @@ import (
 //
 // A workspace-local skill is one JSON file in the workspace's .SKILLS
 // folder, mirroring the global (P10) row's fields: name, description,
-// content, created_at, updated_at. The file name is the slug of the name
-// (a collision between two different names gets a numeric suffix).
+// content, created_at, updated_at + the load telemetry (load_count /
+// last_loaded_at — the design log's SKILL SYSTEM section; omitempty so
+// files written before the fields exist parse clean). The file name is
+// the slug of the name (a collision between two different names gets a
+// numeric suffix).
 
 type wsSkillFile struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Content     string `json:"content"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	Content      string `json:"content"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+	LoadCount    int    `json:"load_count,omitempty"`
+	LastLoadedAt string `json:"last_loaded_at,omitempty"`
 }
 
 func skillSlug(name string) string {
@@ -699,11 +704,76 @@ func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawM
 	if err != nil {
 		return "could not record the load in this conversation: " + err.Error(), nil
 	}
+	a.recordSkillLoad(us, handle, ref)
 	note := "it is now part of your context on every turn until skill_unload"
 	if !fresh {
 		note = "it was already loaded"
 	}
 	return fmt.Sprintf("loaded skill %q (%s) into this conversation — %s.\n\n%s\n\n%s", f.Name, skillTierLabel(ref), note, f.Description, f.Content), nil
+}
+
+// ---- load telemetry (the design log's SKILL SYSTEM section) ----
+
+// recordSkillLoad records one successful load against the skill's TIER:
+// the P10 columns (global), the .SKILLS file's fields (workspace), the
+// user_state harness_skill_loads map (harness — release-atomic, no store
+// row). Best-effort: telemetry must not fail the load (the unused
+// heuristic degrades gracefully on a missing stamp).
+func (a *Agent) recordSkillLoad(us *store.UserStore, handle string, ref skillRef) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	switch ref.tier {
+	case "global":
+		_ = us.RecordSkillLoad(ref.name)
+	case "workspace":
+		dir := a.wsSkillsDir(handle, ref.wsID)
+		for _, f := range listWsSkills(dir) {
+			if f.Name == ref.name {
+				f.LoadCount++
+				f.LastLoadedAt = now
+				_ = writeWsSkill(dir, f)
+				break
+			}
+		}
+	case "harness":
+		a.bumpHarnessSkillLoad(us, ref.name, now)
+	}
+}
+
+// harnessSkillLoad is one harness skill's telemetry entry (the
+// user_state harness_skill_loads map value).
+type harnessSkillLoad struct {
+	Count int    `json:"count"`
+	Last  string `json:"last"`
+}
+
+// harnessSkillLoads reads the harness tier's load map (an empty map when
+// unset or corrupt — telemetry, not truth).
+func harnessSkillLoads(us *store.UserStore) map[string]harnessSkillLoad {
+	loads := map[string]harnessSkillLoad{}
+	v, ok, err := us.GetUserState(store.UserStateKeyHarnessSkillLoads)
+	if err != nil || !ok {
+		return loads
+	}
+	if json.Unmarshal([]byte(v), &loads) != nil {
+		return map[string]harnessSkillLoad{}
+	}
+	return loads
+}
+
+// bumpHarnessSkillLoad bumps one harness skill's entry in the map. A
+// lost update under concurrent loads is acceptable (approximate
+// telemetry).
+func (a *Agent) bumpHarnessSkillLoad(us *store.UserStore, name, now string) {
+	loads := harnessSkillLoads(us)
+	e := loads[name]
+	e.Count++
+	e.Last = now
+	loads[name] = e
+	b, err := json.Marshal(loads)
+	if err != nil {
+		return
+	}
+	_ = us.SetUserState(store.UserStateKeyHarnessSkillLoads, string(b))
 }
 
 func (a *Agent) execSkillUnload(ctx context.Context, handle string, args json.RawMessage) (string, error) {
@@ -790,6 +860,72 @@ func (a *Agent) hiddenHarnessNames(handle string) map[string]bool {
 	return m
 }
 
+// ---- the create-time near-dup gate (advisory) ----
+
+// skillCandidatesForCreate is the near-dup candidate set for a create
+// (the design log's SKILL SYSTEM write gate): the target tier's existing
+// skills + the harness names (same tier + the floor).
+func (a *Agent) skillCandidatesForCreate(us *store.UserStore, handle, tier, wsID string) []wsSkillFile {
+	var out []wsSkillFile
+	if tier == "global" {
+		if list, err := us.ListSkills(); err == nil {
+			for _, sk := range list {
+				out = append(out, wsSkillFile{Name: sk.Name, Description: sk.Description})
+			}
+		}
+	} else if wsID != "" {
+		for _, f := range listWsSkills(a.wsSkillsDir(handle, wsID)) {
+			out = append(out, wsSkillFile{Name: f.Name, Description: f.Description})
+		}
+	}
+	for _, hs := range skills.All() {
+		out = append(out, wsSkillFile{Name: hs.Name, Description: hs.Description})
+	}
+	return out
+}
+
+// nearDupSkill reports the best candidate whose lowercased
+// name+description tokens reach the Jaccard threshold against the new
+// skill's (the advisory's match) — ("", 0) when none does.
+func nearDupSkill(candidates []wsSkillFile, name, description string) (string, float64) {
+	want := tokenSet(name + " " + description)
+	best, bestScore := "", 0.0
+	for _, c := range candidates {
+		if c.Name == name {
+			continue
+		}
+		if s := jaccard(tokenSet(c.Name+" "+c.Description), want); s > bestScore {
+			best, bestScore = c.Name, s
+		}
+	}
+	if bestScore >= skillNearDupJaccard {
+		return best, bestScore
+	}
+	return "", 0
+}
+
+func tokenSet(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields(strings.ToLower(s)) {
+		m[t] = true
+	}
+	return m
+}
+
+// jaccard is |A∩B| / |A∪B| over token sets (0 when either is empty).
+func jaccard(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for t := range a {
+		if b[t] {
+			inter++
+		}
+	}
+	return float64(inter) / float64(len(a)+len(b)-inter)
+}
+
 func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ca struct {
 		Name        string `json:"name"`
@@ -812,6 +948,10 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 	}
 	if content == "" {
 		return "content is required", nil
+	}
+	// The SIZE CAP (the design log's SKILL SYSTEM write gate).
+	if len(content) > skillContentMaxBytes {
+		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory)", len(content), skillContentMaxBytes), nil
 	}
 	// The design's name-reservation: a harness skill's name can't be taken
 	// (the floor is read-only; the agent builds on it with a differently
@@ -842,6 +982,14 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 			tier = "workspace"
 		}
 	}
+	// The NEAR-DUP gate (the design log's SKILL SYSTEM write gate):
+	// ADVISORY only — surfaced in the create result, never a refusal
+	// (the remember near-dup pattern; the curation pass performs the
+	// actual merge).
+	var dupNote string
+	if dupName, _ := nearDupSkill(a.skillCandidatesForCreate(us, handle, tier, wsID), name, desc); dupName != "" {
+		dupNote = fmt.Sprintf(" Note: it resembles the existing skill %q — skill_edit that one instead, or the curation pass will consolidate them.", dupName)
+	}
 	switch tier {
 	case "global":
 		if _, err := us.GetSkillByName(name); err == nil {
@@ -850,7 +998,7 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 		if _, err := us.CreateSkill(name, desc, content, nil); err != nil {
 			return "could not save the skill: " + err.Error(), nil
 		}
-		return fmt.Sprintf("created global skill %q — available to all of the user's conversations via skill_search", name), nil
+		return fmt.Sprintf("created global skill %q — available to all of the user's conversations via skill_search%s", name, dupNote), nil
 	case "workspace":
 		if wsID == "" {
 			if loaded := a.loadedWorkspace(handle, convID); loaded != "" {
@@ -870,7 +1018,7 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 		if err := writeWsSkill(dir, wsSkillFile{Name: name, Description: desc, Content: content, CreatedAt: now, UpdatedAt: now}); err != nil {
 			return "could not write the skill file: " + err.Error(), nil
 		}
-		return fmt.Sprintf("created skill %q in workspace %s — available while that workspace is loaded", name, wsID), nil
+		return fmt.Sprintf("created skill %q in workspace %s — available while that workspace is loaded%s", name, wsID, dupNote), nil
 	default:
 		return `tier must be "global" or "workspace"`, nil
 	}
@@ -896,6 +1044,10 @@ func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawM
 	}
 	if ca.Description != "" && len(ca.Description) > 500 {
 		return "description is too long (<=500 chars)", nil
+	}
+	// The SIZE CAP (the design log's SKILL SYSTEM write gate).
+	if ca.Content != "" && len(ca.Content) > skillContentMaxBytes {
+		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory)", len(ca.Content), skillContentMaxBytes), nil
 	}
 	if a.diskIsFrozen(handle) {
 		return "the user is over their disk cap — editing skills is paused. Ask them to free up disk space first.", nil

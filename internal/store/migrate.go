@@ -302,6 +302,21 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE conversations ADD COLUMN archived_at TEXT;
 			`,
 	},
+	{
+		// v17 (2026-12-02): skills load tracking (the design log's
+		// SKILL SYSTEM section): per-skill LOAD TELEMETRY for the
+		// global tier — load_count (total successful skill_loads) +
+		// last_loaded_at (the most recent one; '' = never loaded). The
+		// workspace tier carries the same two fields in its .SKILLS
+		// files, the harness tier (release-atomic — no store row) in
+		// the user_state harness_skill_loads map. The skill-curation
+		// pass's unused heuristic reads these.
+		version: 17,
+		up: `
+			ALTER TABLE skills ADD COLUMN load_count INTEGER NOT NULL DEFAULT 0;
+			ALTER TABLE skills ADD COLUMN last_loaded_at TEXT NOT NULL DEFAULT '';
+			`,
+	},
 }
 
 // currentSchemaVersion is the schema this build produces: the base (v1) plus

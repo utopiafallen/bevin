@@ -234,6 +234,15 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 		if t, err := us.GetTask(taskID); err == nil && isTerminalTaskState(t.State) {
 			cs.clearInFlight(j.ID, taskID)
 			_ = us.FinishCronRun(j.ID, now)
+			// The skill-curation pass's DONE settles the pending
+			// tool-surface diff (the design log's SKILL SYSTEM
+			// consumption): the curator had the full current tool
+			// surface, so the stale-reference signal is spent. A
+			// blocked/canceled task leaves the diff — the next tick
+			// re-fires (retry).
+			if j.ID == skillCurationCronJobID && t.State == "done" {
+				_ = us.DeleteUserState(store.UserStateKeyToolSurfaceChanged)
+			}
 		} else {
 			reason := "previous instance still running"
 			if taskID != "" {
@@ -848,7 +857,10 @@ func (cs *cronSystem) syncBuiltins() {
 
 // syncBuiltinsFor is the per-store sync — also called from userStore on
 // first open, so a user created mid-session gets the built-ins without
-// a restart.
+// a restart. The tool-surface sync rides the same path (its state is
+// per user store; the startup loop and the first open both reach it).
 func (cs *cronSystem) syncBuiltinsFor(us *store.UserStore) {
 	_ = us.UpsertCronJob(curationCronJobDef())
+	_ = us.UpsertCronJob(skillCurationCronJobDef())
+	cs.a.syncToolSurface(us)
 }

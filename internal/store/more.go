@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 )
 
 func boolInt(b bool) int {
@@ -129,13 +130,15 @@ func (s *UserStore) RecordAudit(kind, detail string) error {
 // ---- P10 skill (user-global) ----
 
 type Skill struct {
-	ID          int64   `json:"id"`
-	Name        string  `json:"name"`
-	Description string  `json:"description"`
-	Content     string  `json:"content"`
-	CreatedAt   string  `json:"created_at"`
-	UpdatedAt   string  `json:"updated_at"`
-	MemoryRefs  []int64 `json:"memory_refs,omitempty"`
+	ID           int64   `json:"id"`
+	Name         string  `json:"name"`
+	Description  string  `json:"description"`
+	Content      string  `json:"content"`
+	CreatedAt    string  `json:"created_at"`
+	UpdatedAt    string  `json:"updated_at"`
+	LoadCount    int64   `json:"load_count"`
+	LastLoadedAt string  `json:"last_loaded_at"`
+	MemoryRefs   []int64 `json:"memory_refs,omitempty"`
 }
 
 func (s *UserStore) CreateSkill(name, description, content string, memoryRefs []int64) (*Skill, error) {
@@ -155,7 +158,7 @@ func (s *UserStore) CreateSkill(name, description, content string, memoryRefs []
 }
 
 func (s *UserStore) ListSkills() ([]Skill, error) {
-	rows, err := s.db.Query(`SELECT id, name, description, content, created_at, updated_at FROM skills ORDER BY name`)
+	rows, err := s.db.Query(`SELECT id, name, description, content, created_at, updated_at, load_count, last_loaded_at FROM skills ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +166,7 @@ func (s *UserStore) ListSkills() ([]Skill, error) {
 	var out []Skill
 	for rows.Next() {
 		var sk Skill
-		if err := rows.Scan(&sk.ID, &sk.Name, &sk.Description, &sk.Content, &sk.CreatedAt, &sk.UpdatedAt); err != nil {
+		if err := rows.Scan(&sk.ID, &sk.Name, &sk.Description, &sk.Content, &sk.CreatedAt, &sk.UpdatedAt, &sk.LoadCount, &sk.LastLoadedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, sk)
@@ -173,8 +176,8 @@ func (s *UserStore) ListSkills() ([]Skill, error) {
 
 func (s *UserStore) GetSkillByName(name string) (*Skill, error) {
 	sk := &Skill{}
-	err := s.db.QueryRow(`SELECT id, name, description, content, created_at, updated_at FROM skills WHERE name = ?`, name).
-		Scan(&sk.ID, &sk.Name, &sk.Description, &sk.Content, &sk.CreatedAt, &sk.UpdatedAt)
+	err := s.db.QueryRow(`SELECT id, name, description, content, created_at, updated_at, load_count, last_loaded_at FROM skills WHERE name = ?`, name).
+		Scan(&sk.ID, &sk.Name, &sk.Description, &sk.Content, &sk.CreatedAt, &sk.UpdatedAt, &sk.LoadCount, &sk.LastLoadedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -228,6 +231,40 @@ func (s *UserStore) DeleteSkill(name string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// RecordSkillLoad records one successful skill_load for a global skill
+// (the design log's SKILL SYSTEM load telemetry): the counter bumps and
+// the last-load stamp is refreshed. ErrNotFound when no skill has the
+// name (callers record only loads they just resolved).
+func (s *UserStore) RecordSkillLoad(name string) error {
+	res, err := s.db.Exec(`UPDATE skills SET load_count = load_count + 1, last_loaded_at = ? WHERE name = ?`, nowUTC(), name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MaxSkillUpdatedAt returns the newest global skill's updated_at as unix
+// seconds (0 when the user has no global skills): one half of the
+// skill-curation hook's change trigger (the workspace tier's .SKILLS
+// files are maxed by the caller — see the agent's hook env).
+func (s *UserStore) MaxSkillUpdatedAt() (int64, error) {
+	var ts sql.NullString
+	if err := s.db.QueryRow(`SELECT MAX(updated_at) FROM skills`).Scan(&ts); err != nil {
+		return 0, err
+	}
+	if !ts.Valid {
+		return 0, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, ts.String)
+	if err != nil {
+		return 0, err
+	}
+	return t.Unix(), nil
 }
 
 // ---- P11 workspace ----

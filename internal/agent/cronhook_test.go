@@ -13,19 +13,22 @@ import (
 // stubHookEnv is the test stand-in for cronHookEnv: every capability is a
 // plain field, so a test sets exactly what its hook calls.
 type stubHookEnv struct {
-	nowVal         int64
-	maxMemID       int64
-	watermark      int64
-	watermarkErr   error
-	curationActive bool
-	taskCounts     map[string]int
-	queueLens      map[string]int
-	httpStatus     int
-	httpBody       string
-	httpErr        error
-	diskFree       int
-	fsRoot         string // file_read/file_mtime/dir_list resolve under here
-	fsErr          error
+	nowVal                int64
+	maxMemID              int64
+	watermark             int64
+	watermarkErr          error
+	curationActive        bool
+	taskCounts            map[string]int
+	queueLens             map[string]int
+	httpStatus            int
+	httpBody              string
+	httpErr               error
+	diskFree              int
+	fsRoot                string // file_read/file_mtime/dir_list resolve under here
+	fsErr                 error
+	maxSkillUpdated       int64
+	skillCurationState    map[string]any
+	skillCurationStateErr error
 }
 
 func (s *stubHookEnv) Now() int64 {
@@ -38,7 +41,11 @@ func (s *stubHookEnv) MaxMemoryID() (int64, error)             { return s.maxMem
 func (s *stubHookEnv) CurationWatermark(string) (int64, error) { return s.watermark, s.watermarkErr }
 func (s *stubHookEnv) CurationActive(string) (bool, error)     { return s.curationActive, nil }
 func (s *stubHookEnv) TaskCount(state string) (int, error)     { return s.taskCounts[state], nil }
-func (s *stubHookEnv) ModelQueueLen(model string) int          { return s.queueLens[model] }
+func (s *stubHookEnv) MaxSkillUpdatedAt() (int64, error)       { return s.maxSkillUpdated, nil }
+func (s *stubHookEnv) SkillCurationState() (map[string]any, error) {
+	return s.skillCurationState, s.skillCurationStateErr
+}
+func (s *stubHookEnv) ModelQueueLen(model string) int { return s.queueLens[model] }
 func (s *stubHookEnv) HTTPGet(url string) (int, string, error) {
 	return s.httpStatus, s.httpBody, s.httpErr
 }

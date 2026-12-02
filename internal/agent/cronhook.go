@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -60,6 +62,16 @@ type hookEnv interface {
 	CurationWatermark(title string) (int64, error)
 	CurationActive(title string) (bool, error)
 	TaskCount(state string) (int, error)
+	// MaxSkillUpdatedAt — the newest user-skill updated_at as unix
+	// seconds (global rows + every workspace's .SKILLS files; the
+	// harness tier is release-atomic, excluded — the skill-curation
+	// hook's change trigger).
+	MaxSkillUpdatedAt() (int64, error)
+	// SkillCurationState — the skill-curation hook's state bundle:
+	// {diff (null when no tool-surface change is pending), unused (the
+	// heuristic's key list, all three tiers), tools (the current
+	// harness tool names)}.
+	SkillCurationState() (map[string]any, error)
 	// Model pool load: busy slots + queued jobs for the model (0 = no pool
 	// seen yet).
 	ModelQueueLen(model string) int
@@ -119,6 +131,20 @@ func bevinModule(env hookEnv) starlark.Value {
 				return nil, err
 			}
 			return int64Val(n), nil
+		})),
+		"max_skill_updated": starlark.NewBuiltin("bevin.max_skill_updated", zeroArg("bevin.max_skill_updated", func() (starlark.Value, error) {
+			n, err := env.MaxSkillUpdatedAt()
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(n), nil
+		})),
+		"skill_curation_state": starlark.NewBuiltin("bevin.skill_curation_state", zeroArg("bevin.skill_curation_state", func() (starlark.Value, error) {
+			m, err := env.SkillCurationState()
+			if err != nil {
+				return nil, err
+			}
+			return goToStarlark(m)
 		})),
 		"curation_watermark": starlark.NewBuiltin("bevin.curation_watermark", oneStr("bevin.curation_watermark", "title", func(title string) (starlark.Value, error) {
 			n, err := env.CurationWatermark(title)
@@ -493,6 +519,97 @@ func (e *cronHookEnv) TaskCount(state string) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// MaxSkillUpdatedAt (the skill-curation hook's change trigger): the
+// newest updated_at across the GLOBAL rows + every workspace's .SKILLS
+// files (the harness tier is release-atomic — excluded; build changes
+// reach skills through the tool-surface diff). 0 = no user skill.
+func (e *cronHookEnv) MaxSkillUpdatedAt() (int64, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return 0, err
+	}
+	max := int64(0)
+	if n, err := us.MaxSkillUpdatedAt(); err != nil {
+		return 0, err
+	} else if n > max {
+		max = n
+	}
+	wss, err := us.ListWorkspaces()
+	if err != nil {
+		return 0, err
+	}
+	for _, w := range wss {
+		for _, f := range listWsSkills(e.a.wsSkillsDir(e.handle, w.ID)) {
+			if f.UpdatedAt == "" {
+				continue
+			}
+			t, err := time.Parse(time.RFC3339Nano, f.UpdatedAt)
+			if err != nil {
+				continue // a corrupt stamp is skipped, not an error
+			}
+			if u := t.Unix(); u > max {
+				max = u
+			}
+		}
+	}
+	return max, nil
+}
+
+// SkillCurationState assembles the skill-curation hook's state bundle
+// (the design log's SKILL SYSTEM section): the pending tool-surface
+// diff (null when none), the unused heuristic's key list (all three
+// tiers), and the current tool names (the pass's repair surface).
+func (e *cronHookEnv) SkillCurationState() (map[string]any, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return nil, err
+	}
+	var diff any
+	if d := pendingToolSurfaceDiff(us); d != nil {
+		diff = map[string]any{"removed": d.Removed, "added": d.Added, "at": d.At}
+	}
+	return map[string]any{
+		"diff":   diff,
+		"unused": e.unusedSkillKeys(us),
+		"tools":  e.a.tools.Names(),
+	}, nil
+}
+
+// unusedSkillKeys applies the unused heuristic (the tunable starting
+// values in skillcuration.go) across all three tiers, keyed like the
+// conversation active set: "global:<name>", "ws:<wsID>:<name>",
+// "harness:<name>" (a harness skill with no load record is included —
+// never loaded = unused; the pass can only report it, the user hides).
+func (e *cronHookEnv) unusedSkillKeys(us *store.UserStore) []string {
+	now := time.Now()
+	var out []string
+	if list, err := us.ListSkills(); err == nil {
+		for _, sk := range list {
+			if skillUnused(sk.LoadCount, sk.LastLoadedAt, now) {
+				out = append(out, "global:"+sk.Name)
+			}
+		}
+	}
+	if wss, err := us.ListWorkspaces(); err == nil {
+		for _, w := range wss {
+			for _, f := range listWsSkills(e.a.wsSkillsDir(e.handle, w.ID)) {
+				if skillUnused(int64(f.LoadCount), f.LastLoadedAt, now) {
+					out = append(out, "ws:"+w.ID+":"+f.Name)
+				}
+			}
+		}
+	}
+	loads := harnessSkillLoads(us)
+	for _, name := range skills.Names() {
+		e := loads[name]
+		if skillUnused(int64(e.Count), e.Last, now) {
+			out = append(out, "harness:"+name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (e *cronHookEnv) ModelQueueLen(model string) int {

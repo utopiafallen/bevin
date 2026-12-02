@@ -36,6 +36,26 @@ const UserStateKeyOnboardingConv = "onboarding_conversation"
 // regardless).
 const UserStateKeyHiddenHarnessSkills = "hidden_harness_skills"
 
+// UserStateKeyToolSurface holds the harness TOOL SURFACE this store last
+// saw: the sorted tool-name list as JSON (the design log's SKILL SYSTEM
+// tool-surface diff). The startup sync compares it against the build's
+// registry and records a pending diff when it moved.
+const UserStateKeyToolSurface = "tool_surface"
+
+// UserStateKeyToolSurfaceChanged holds the PENDING tool-surface diff
+// ({removed: [], added: [], at: ts}) the startup sync wrote because the
+// surface moved since the last sync: the skill-curation hook's trigger.
+// CONSUMED (deleted) when the skill-curation task settles done — a
+// blocked/canceled task leaves it, so the next pass re-fires (retry).
+const UserStateKeyToolSurfaceChanged = "tool_surface_changed"
+
+// UserStateKeyHarnessSkillLoads holds the HARNESS TIER's load telemetry
+// (the design log's SKILL SYSTEM load telemetry): a JSON map of skill
+// name → {count, last}. The harness skills are release-atomic (no store
+// row) — the global tier is the P10 columns, the workspace tier the
+// .SKILLS files.
+const UserStateKeyHarnessSkillLoads = "harness_skill_loads"
+
 // GetUserState returns the value for key (ok = false when unset).
 func (s *UserStore) GetUserState(key string) (value string, ok bool, err error) {
 	err = s.db.QueryRow(`SELECT value FROM user_state WHERE key = ?`, key).Scan(&value)
@@ -56,6 +76,16 @@ func (s *UserStore) SetUserState(key, value string) error {
 		key, value)
 	if err != nil {
 		return fmt.Errorf("set user state %q: %w", key, err)
+	}
+	return nil
+}
+
+// DeleteUserState removes key (a no-op when unset — consumption of a row
+// that may already be gone, e.g. the tool-surface diff on a pass that
+// fired without a pending diff).
+func (s *UserStore) DeleteUserState(key string) error {
+	if _, err := s.db.Exec(`DELETE FROM user_state WHERE key = ?`, key); err != nil {
+		return fmt.Errorf("delete user state %q: %w", key, err)
 	}
 	return nil
 }
