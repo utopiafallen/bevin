@@ -46,11 +46,17 @@ func registerContextTools(r *ToolRegistry, a *Agent) error {
 	}
 	return r.Register(Tool{
 		Name: "compact_context",
-		// The description carries the USAGE guidance (user directive): the
-		// tool exists to be triggered proactively — a topic shift, a large
-		// file ahead — not only when the budget is close.
+		// The description carries the USAGE guidance (user directive,
+		// refined 2026-12-02 against anchoring): the read trigger is a
+		// HEADROOM COMPARISON, not a size label — "large" left to model
+		// judgement over-triggers (compaction costs a summarization call,
+		// folds lossily, and breaks the prefix), so the rule is "would it
+		// fit in what remains" grounded in context_usage, with the
+		// asymmetric default: when in doubt, don't compact (the automatic
+		// backstop handles it).
 		Description: "Compact this conversation's context now: fold the older turns into a summary (the most recent messages stay verbatim), freeing tokens. " +
-			"Trigger it proactively whenever you want headroom for upcoming work — the conversation's topic is shifting, or you are about to read a large file or fetch a large page — instead of waiting for the automatic compaction near the context limit.",
+			"Trigger it proactively when upcoming work needs more room than remains: the conversation's topic is shifting, or you are about to ingest content (a file, a fetched page) whose size would leave little headroom — " +
+			"check context_usage first, and compact only when the work won't fit in what remains.",
 		Parameters: map[string]any{"type": "object"},
 		Execute:    a.execCompactContext,
 	})
