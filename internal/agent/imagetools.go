@@ -44,11 +44,16 @@ import (
 // image_analyze executor; the PERSISTENT copy (disk file + P20 row) is
 // written in the same turn step (persistTurnAttachments — attachments.go).
 // Name + MimeType ride the result text, the UI's optimistic render, and
-// the stored row.
+// the stored row. Source/Node mark the P20 row's provenance: the user's
+// uploads are the default (""); a device_screen capture is "device" (the
+// P20 row's source upload|device — the capturing device's name rides in
+// Name, "screenshot-<device>").
 type TurnImage struct {
 	Name     string
 	MimeType string
 	Data     []byte
+	Source   string // "" = upload | "device"
+	Node     int    // capturing device ordinal (the P20 row's v1 value: 0)
 }
 
 // turnImageSet is one turn's image set: the user's attachments at turn

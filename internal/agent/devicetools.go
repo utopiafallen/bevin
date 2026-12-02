@@ -293,6 +293,7 @@ func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.R
 		Name:     "screenshot-" + v.Device,
 		MimeType: scr.Mime,
 		Data:     data,
+		Source:   "device", // the P20 row's provenance (the device name rides in Name)
 	})
 	if !ok {
 		return "", fmt.Errorf("the screen capture could not be attached to this turn (no turn context)")

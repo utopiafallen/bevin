@@ -2070,11 +2070,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	ctx = context.WithValue(ctx, ctxConversationKey, convID)
 	// The turn's attached images ride the ctx for the image_analyze
 	// executor (same harness plumbing; see imagetools.go). The set is
-	// MUTABLE: a device_screen capture joins it mid-turn (addTurnImage),
-	// so a capture is analyzable in the same turn it was taken.
-	if len(images) > 0 {
-		ctx = context.WithValue(ctx, ctxTurnImagesKey, newTurnImageSet(images))
-	}
+	// MUTABLE and ALWAYS created (even for a turn with no user images —
+	// a device_screen capture must be attachable on any turn): a capture
+	// joins mid-turn (addTurnImage), so it is analyzable in the same turn
+	// it was taken AND lands in the turn's persisted attachments.
+	ctx = context.WithValue(ctx, ctxTurnImagesKey, newTurnImageSet(images))
 	us, err := a.userStore(handle)
 	if err != nil {
 		return "", "", err
@@ -2121,8 +2121,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
 	// persistent store now (the disk file + P20 row per image, the P20
 	// location row for a shared location — best-effort, see
-	// persistTurnAttachments).
-	a.persistTurnAttachments(handle, convID, userMsg, images, loc)
+	// persistTurnAttachments). THE FULL SET: turn-start uploads plus any
+	// device_screen captures that joined mid-turn (the conversation must
+	// be replayable, not just inspectable — a capture is part of the turn).
+	a.persistTurnAttachments(handle, convID, userMsg, turnImagesFromContext(ctx), loc)
 	// Turn-start awareness (concurrent-instances, layers 2+4): this
 	// conversation is in-flight for the turn's duration (its siblings'
 	// rosters show it as running), and the roster delta + queued sibling

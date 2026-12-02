@@ -159,6 +159,79 @@ func TestPersistTurnAttachments(t *testing.T) {
 	}
 }
 
+// TestPersistTurnAttachmentsDeviceCapture pins the BEVIN NODE
+// adaptation: a device_screen capture that joins the turn MID-turn
+// (source "device") persists with the turn's other attachments — ord
+// after the uploads, P20 row provenance, exact bytes on disk. The
+// conversation is replayable, not just inspectable: the capture is part
+// of the turn that took it.
+func TestPersistTurnAttachmentsDeviceCapture(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+
+	const handle = "u1"
+	us, err := a.userStore(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("t", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := us.AppendMessage(conv.ID, roleUser, "look at my screen", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The turn's set the way runTurn builds it: the user's upload at
+	// turn start, the capture joining mid-turn via addTurnImage (the
+	// device_screen path).
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet([]TurnImage{
+		{Name: "a.png", MimeType: "image/png", Data: []byte("AAA")},
+	}))
+	n, ok := addTurnImage(ctx, TurnImage{Name: "screenshot-studio", MimeType: "image/png", Data: []byte("SCREEN"), Source: "device"})
+	if !ok || n != 2 {
+		t.Fatalf("mid-turn capture: n=%d ok=%v, want 2/true", n, ok)
+	}
+
+	// The runTurn persist seam: the FULL set from the ctx (not just the
+	// turn-start slice).
+	full := turnImagesFromContext(ctx)
+	if len(full) != 2 {
+		t.Fatalf("full set = %d, want 2 (upload + capture)", len(full))
+	}
+	a.persistTurnAttachments(handle, conv.ID, msg, full, nil)
+
+	rows, err := us.AttachmentsForMessage(msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2: %+v", len(rows), rows)
+	}
+	for _, r := range rows {
+		switch r.Ord {
+		case 1:
+			if r.Source != "upload" {
+				t.Fatalf("upload row source = %q, want upload", r.Source)
+			}
+		case 2:
+			if r.Source != "device" || r.Name != "screenshot-studio" {
+				t.Fatalf("capture row = %+v, want source=device name=screenshot-studio", r)
+			}
+		}
+	}
+	// The capture's bytes on disk (exact).
+	rel := filepath.Join(conv.ID, fmt.Sprintf("%d-2.png", msg.Seq))
+	data, err := os.ReadFile(filepath.Join(dir, "users", handle, "attachments", rel))
+	if err != nil {
+		t.Fatalf("capture file missing at %s: %v", rel, err)
+	}
+	if string(data) != "SCREEN" {
+		t.Fatalf("capture bytes = %q, want SCREEN", data)
+	}
+}
+
 // TestDeleteConversationRemovesAttachments pins the delete sweep: removing
 // the conversation removes its attachment directory (the disk half) — the
 // P20 rows go with the conversation via the cascade (store test).

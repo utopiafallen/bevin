@@ -106,6 +106,8 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 			Size:    int64(len(im.Data)),
 			SHA256:  hex.EncodeToString(sum[:]),
 			RelPath: rel,
+			Source:  im.Source, // "" → the store's "upload" default; device captures carry "device"
+			Node:    im.Node,
 		})
 		if perr != nil {
 			// The file is on disk but the row never landed: remove the
