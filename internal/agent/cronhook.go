@@ -72,6 +72,18 @@ type hookEnv interface {
 	// heuristic's key list, all three tiers), tools (the current
 	// harness tool names)}.
 	SkillCurationState() (map[string]any, error)
+	// MaxDocMtime — the newest mtime across the user's AGENT-created
+	// docs as unix seconds (the doc-curation pass's mem_end anchor,
+	// the same watermark shape as MaxSkillUpdatedAt). 0 = no agent doc.
+	MaxDocMtime() (int64, error)
+	// DocCurationWorkSet — the doc-curation hook's working set: the
+	// agent-created docs past BOTH windows (mtime older than
+	// graceDays; never curated or last_curated_at older than
+	// recurateDays), newest first, capped. JSON-shaped dicts
+	// {id, workspace_id, workspace_title, path, mtime (unix; 0 =
+	// unstamped), last_curated_at (unix; 0 = never)}; an empty list
+	// (not None) when nothing is due.
+	DocCurationWorkSet(graceDays, recurateDays, limit int) ([]map[string]any, error)
 	// Model pool load: busy slots + queued jobs for the model (0 = no pool
 	// seen yet).
 	ModelQueueLen(model string) int
@@ -139,6 +151,37 @@ func bevinModule(env hookEnv) starlark.Value {
 			}
 			return int64Val(n), nil
 		})),
+		"max_doc_mtime": starlark.NewBuiltin("bevin.max_doc_mtime", zeroArg("bevin.max_doc_mtime", func() (starlark.Value, error) {
+			n, err := env.MaxDocMtime()
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(n), nil
+		})),
+		"doc_work_set": starlark.NewBuiltin("bevin.doc_work_set", func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			_ = thread
+			_ = b
+			if len(args) != 3 || len(kwargs) != 0 {
+				return nil, errors.New("bevin.doc_work_set takes exactly three arguments (modified_older_than_days, curated_older_than_days, limit)")
+			}
+			vals := make([]int, 3)
+			for i, a := range args {
+				n, ok := a.(starlark.Int)
+				if !ok {
+					return nil, fmt.Errorf("bevin.doc_work_set: argument %d must be an int", i+1)
+				}
+				v, ok := n.Int64()
+				if !ok || v <= 0 {
+					return nil, fmt.Errorf("bevin.doc_work_set: argument %d must be a positive int", i+1)
+				}
+				vals[i] = int(v)
+			}
+			out, err := env.DocCurationWorkSet(vals[0], vals[1], vals[2])
+			if err != nil {
+				return nil, err
+			}
+			return goToStarlark(out)
+		}),
 		"skill_curation_state": starlark.NewBuiltin("bevin.skill_curation_state", zeroArg("bevin.skill_curation_state", func() (starlark.Value, error) {
 			m, err := env.SkillCurationState()
 			if err != nil {
@@ -259,6 +302,16 @@ func goToStarlark(v any) (starlark.Value, error) {
 		elems := make([]starlark.Value, 0, len(v))
 		for _, e := range v {
 			elems = append(elems, strVal(e))
+		}
+		return starlark.NewList(elems), nil
+	case []map[string]any:
+		elems := make([]starlark.Value, 0, len(v))
+		for _, e := range v {
+			sv, err := goToStarlark(e)
+			if err != nil {
+				return nil, err
+			}
+			elems = append(elems, sv)
 		}
 		return starlark.NewList(elems), nil
 	case map[string]any:
@@ -625,6 +678,74 @@ func (e *cronHookEnv) ModelQueueLen(model string) int {
 		return 0
 	}
 	return p.Busy + len(p.Waiting)
+}
+
+// MaxDocMtime (the doc-curation pass's mem_end anchor): the newest mtime
+// across the user's agent-created docs (the store's MAX query; 0 = none).
+func (e *cronHookEnv) MaxDocMtime() (int64, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return 0, err
+	}
+	return us.MaxDocMtime()
+}
+
+// DocCurationWorkSet (the doc-curation hook's working set): the store's
+// both-windows query with the day windows converted to unix cutoffs
+// (policy in the HOOK's arguments — the window values live in the
+// script, like the memory-curation threshold). The workspace titles are
+// resolved here (one ListWorkspaces; a handful of rows) so the hook can
+// render the task's file list and the model can navigate.
+func (e *cronHookEnv) DocCurationWorkSet(graceDays, recurateDays, limit int) ([]map[string]any, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	day := int64(24 * time.Hour / time.Second)
+	// The cutoffs ride the query as RFC3339 strings (the columns' type —
+	// see AgentDocsDueForCuration's note on the integer-cutoff trap).
+	graceCut := time.Unix(now-int64(graceDays)*day, 0).UTC().Format(time.RFC3339Nano)
+	recutCut := time.Unix(now-int64(recurateDays)*day, 0).UTC().Format(time.RFC3339Nano)
+	files, err := us.AgentDocsDueForCuration(graceCut, recutCut, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(files))
+	if len(files) == 0 {
+		return out, nil // an empty list, not None (the hook's `if not ws`)
+	}
+	titles := map[string]string{}
+	if wss, err := us.ListWorkspaces(); err == nil {
+		for _, w := range wss {
+			titles[w.ID] = w.Title
+		}
+	}
+	for _, f := range files {
+		out = append(out, map[string]any{
+			"id":              f.ID,
+			"workspace_id":    f.WorkspaceID,
+			"workspace_title": titles[f.WorkspaceID],
+			"path":            f.RelativePath,
+			"mtime":           stampUnix(f.Mtime),
+			"last_curated_at": stampUnix(f.LastCuratedAt),
+		})
+	}
+	return out, nil
+}
+
+// stampUnix renders an RFC3339 stamp as unix seconds for the hook (0
+// when unset/unparseable — a corrupt stamp reads as "never", which is
+// the safe direction: the file stays curatable).
+func stampUnix(s *string) int64 {
+	if s == nil || *s == "" {
+		return 0
+	}
+	t, err := time.Parse(time.RFC3339Nano, *s)
+	if err != nil {
+		return 0
+	}
+	return t.Unix()
 }
 
 func (e *cronHookEnv) httpDo(url string) (int, []byte, error) {

@@ -317,6 +317,21 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE skills ADD COLUMN last_loaded_at TEXT NOT NULL DEFAULT '';
 			`,
 	},
+	{
+		// v18 (2026-12-02): workspace_files mtime + last_curated_at (the
+		// design log's KNOWLEDGE CLASSES section): mtime is the file's
+		// LAST MODIFICATION (RFC3339, set at index time and refreshed on
+		// drift) — the doc-curation grace window measures from it (a doc
+		// being actively worked on gets a fresh window); last_curated_at
+		// is the doc-curation pass's per-file stamp (written only by the
+		// pass on a DONE settle; only agent-created docs ever get one —
+		// the 4-week no-recurate window).
+		version: 18,
+		up: `
+			ALTER TABLE workspace_files ADD COLUMN mtime TEXT;
+			ALTER TABLE workspace_files ADD COLUMN last_curated_at TEXT;
+			`,
+	},
 }
 
 // currentSchemaVersion is the schema this build produces: the base (v1) plus

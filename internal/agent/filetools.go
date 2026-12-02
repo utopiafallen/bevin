@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/utopiafallen/bevin/internal/sandbox"
 )
@@ -138,10 +139,23 @@ func (a *Agent) refreshWorkspaceFileMeta(handle, containerPath, dataDir string, 
 		return // custom folder: not the mapped default layout
 	}
 	sum := sha256.Sum256(content)
-	if err := us.UpsertWorkspaceFile(ws.ID, path.Base(wsRel), wsRel, int64(len(content)), hex.EncodeToString(sum[:]), "agent", "doc"); err != nil {
+	if err := us.UpsertWorkspaceFile(ws.ID, path.Base(wsRel), wsRel, int64(len(content)), hex.EncodeToString(sum[:]), "agent", "doc", nowUTC()); err != nil {
 		log.Printf("edit_file metadata: %v", err)
+		return
 	}
+	// File content ingestion (the design log's KNOWLEDGE CLASSES section):
+	// the agent's own write is the primary ingest point — chunk + embed +
+	// upsert the points now so the nudge's file leg and the workspace
+	// search see the change without waiting for the drift sweep.
+	// Best-effort, like the metadata (a file that is on disk but not
+	// indexed is a sweep miss, never a failed edit).
+	a.ingestWorkspaceFileAfterWrite(handle, ws.ID, wsRel, content)
 }
+
+// nowUTC is the agent-side RFC3339 stamp for the P12 mtime (the store's
+// own nowUTC is unexported; the format must match the store's — the
+// curation windows parse it with time.RFC3339Nano).
+func nowUTC() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 // execEditFile — edit_file.
 func (a *Agent) execEditFile(ctx context.Context, handle string, args json.RawMessage) (string, error) {

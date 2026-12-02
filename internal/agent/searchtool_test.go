@@ -55,7 +55,7 @@ func seedSearchFixtures(t *testing.T, a *Agent, handle string) (convA, convB str
 	}
 	wsID = ws.ID
 	for _, name := range []string{"zephyr-notes.md", "other.txt"} {
-		if _, err := us.AddWorkspaceFile(wsID, name, name, "text/plain", 10, "", "user", "doc"); err != nil {
+		if _, err := us.AddWorkspaceFile(wsID, name, name, "text/plain", 10, "", "user", "doc", ""); err != nil {
 			t.Fatalf("AddWorkspaceFile %s: %v", name, err)
 		}
 	}
@@ -95,8 +95,11 @@ func TestSearchAllScopes(t *testing.T) {
 	if _, ok := out["conversations_scope"]; ok {
 		t.Fatal("conversations_scope in the response, want it gone (the dropdown uses /api/conversations)")
 	}
-	if _, ok := out["workspaces"]; ok {
-		t.Fatal("workspaces in the response, want it gone (the dropdown uses /api/workspaces)")
+	// The WORKSPACES search leg (the design log's KNOWLEDGE CLASSES
+	// section): ranked title/description matches. Empty here (the test
+	// agent has no embedder and "zephyr" matches no fixture title).
+	if got := anySlice[workspaceHit](out["workspaces"]); len(got) != 0 {
+		t.Fatalf("unscoped workspaces = %v, want empty (no title/description match)", got)
 	}
 
 	// Conversation scope: the memory leg narrows to that conversation's

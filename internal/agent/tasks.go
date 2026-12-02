@@ -372,6 +372,15 @@ func (ts *taskSystem) run(handle, taskID string) {
 			state = intent.state
 		}
 		_ = us.TransitionTask(taskID, "in-progress", state)
+		// The doc-curation pass's settlement (the design log's
+		// KNOWLEDGE CLASSES section): a DONE pass inspected every file
+		// in its fire-time working set (edited ones and judged-fine
+		// ones alike) — stamp them, re-arming the 4-week window.
+		// Blocked/canceled never reaches here (the stash stays; the
+		// retry re-fires the fresh working set).
+		if state == "done" && task.Title == DocCurationTaskTitle {
+			a.settleDocCuration(handle, us)
+		}
 		// The completion summary (audit trail + "what the agent learned"):
 		// the task's final reply (its advance_task note, when given,
 		// posted ahead of it), posted to the origin conversation when one

@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"math"
 	"strings"
@@ -64,6 +65,37 @@ type SearchHit struct {
 	ModelID        string  `json:"model_id,omitempty"`
 	Score          float64 `json:"score"`
 }
+
+// FileHit is one semantically-matched workspace-file chunk (the file
+// content leg — the design log's KNOWLEDGE CLASSES section). The point's
+// payload carries the file's identity (workspace + path) and the chunk
+// text; the score is the raw cosine (the nudge's per-leg threshold
+// applies to it directly).
+type FileHit struct {
+	WorkspaceID string  `json:"workspace_id"`
+	Path        string  `json:"path"`
+	Name        string  `json:"name,omitempty"`
+	Chunk       int     `json:"chunk"`
+	Content     string  `json:"content"` // the matched chunk's text
+	Score       float64 `json:"score"`
+}
+
+const (
+	// fileEmbedRuneBudget: the FILE chunk budget — the embedder's FULL
+	// window (the user's directive: 8k-token chunks, the embedding
+	// model's 8192-token window). Runes, not bytes/4: the gemma-family
+	// tokenizer maps ~1:1 or less from rune to token, so the rune count
+	// is an upper bound on the token count (the same proxy the
+	// conversation chunker uses; there it is HALF the window for the
+	// 2× margin, but a file chunk is a standalone point — it fits its
+	// own call, no prefix to share the budget with).
+	fileEmbedRuneBudget = config.EmbeddingMaxTokens
+	// fileEmbedOverlapRunes: the overlap between consecutive windows for
+	// a non-heading cut (a boundary mid-sentence loses context without
+	// it; a heading cut is a clean seam and gets none — the next chunk
+	// starts at the heading).
+	fileEmbedOverlapRunes = 512
+)
 
 // vectorIndex embeds + indexes conversation messages per user.
 type vectorIndex struct {
@@ -157,6 +189,16 @@ func (v *vectorIndex) SearchInConversation(ctx context.Context, handle, conversa
 // equality on the given payload keys). must == nil (or empty) is an
 // unfiltered search.
 func (v *vectorIndex) SearchFilter(ctx context.Context, handle, query string, limit int, must map[string]string) ([]SearchHit, error) {
+	return v.SearchFilterEx(ctx, handle, query, limit, must, nil)
+}
+
+// SearchFilterEx is SearchFilter with BOTH filter directions: must
+// (exact-match equality, a Qdrant "must") and mustNot (exact-match
+// exclusion, a Qdrant "must_not"). The relevance nudge's conversation
+// leg uses mustNot to keep the running conversation's own points out of
+// the global search (its recent turns are already in context). Both nil
+// (or empty) is an unfiltered search.
+func (v *vectorIndex) SearchFilterEx(ctx context.Context, handle, query string, limit int, must, mustNot map[string]string) ([]SearchHit, error) {
 	chunks := chunkForEmbedding(query)
 	inputs := make([]string, len(chunks))
 	for i, c := range chunks {
@@ -166,7 +208,7 @@ func (v *vectorIndex) SearchFilter(ctx context.Context, handle, query string, li
 	if err != nil {
 		return nil, err
 	}
-	hits, err := v.qd.SearchFilter(ctx, v.collection(handle), vec, limit, must)
+	hits, err := v.qd.SearchFilterEx(ctx, v.collection(handle), vec, limit, must, mustNot)
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +218,195 @@ func (v *vectorIndex) SearchFilter(ctx context.Context, handle, query string, li
 		out = append(out, ph)
 	}
 	return out, nil
+}
+
+// filePointID is a file chunk's deterministic point id: the FNV-1a 64 of
+// "<rowID>:<chunk>" (a Qdrant point id must be integer; the row id +
+// chunk index identify the chunk, so re-ingesting the same file
+// overwrites the same points). Message ids are small positive integers
+// (the SQLite autoincrement) — an FNV-64 hash sits at ~2^63, so a
+// collision with a message point is astronomically unlikely within one
+// user's collection.
+func filePointID(rowID int64, chunk int) int64 {
+	h := fnv64a(fmt.Sprintf("wf:%d:%d", rowID, chunk))
+	return int64(h)
+}
+
+// IndexFile chunks the file content, embeds every chunk, and upserts the
+// points (payload: kind=file + the file's identity + the chunk text).
+// One embedding call carries all chunks (the local embedder batches).
+// The caller has already written the metadata row (this is the content
+// half of the ingestion). The workspace title rides each chunk's input
+// (the same document-prefix pattern as the conversation leg).
+func (v *vectorIndex) IndexFile(ctx context.Context, handle string, wf store.WorkspaceFile, content, workspaceTitle string) error {
+	chunks := chunkFileDoc(content)
+	if len(chunks) == 0 {
+		return nil
+	}
+	inputs := make([]string, len(chunks))
+	for i, c := range chunks {
+		inputs[i] = "title: " + workspaceTitle + " | path: " + wf.RelativePath + " | text: " + c
+	}
+	vecs, err := v.emb.Embed(ctx, v.embModel, inputs)
+	if err != nil {
+		return fmt.Errorf("embed file: %w", err)
+	}
+	if len(vecs) != len(inputs) {
+		return fmt.Errorf("embed file: %d vectors for %d chunks", len(vecs), len(inputs))
+	}
+	coll := v.collection(handle)
+	if err := v.ensureCollection(ctx, coll, vecs[0]); err != nil {
+		return err
+	}
+	pts := make([]qdrant.Point, len(chunks))
+	for i, c := range chunks {
+		pts[i] = qdrant.Point{
+			ID:     filePointID(wf.ID, i),
+			Vector: vecs[i],
+			Payload: map[string]any{
+				"kind":         "file",
+				"workspace_id": wf.WorkspaceID,
+				"path":         wf.RelativePath,
+				"name":         wf.Name,
+				"chunk":        i,
+				"content":      c,
+			},
+		}
+	}
+	return v.qd.Upsert(ctx, coll, pts)
+}
+
+// DeleteFile removes one file's points (a re-ingest clears the stale
+// chunk set first — a shrunken file would otherwise keep its old tail
+// chunks; a deletion removes them for good). The payload match (kind +
+// workspace + path) is exact: two workspaces can share a relative path.
+func (v *vectorIndex) DeleteFile(ctx context.Context, handle, workspaceID, relPath string) error {
+	if v.qd == nil {
+		return nil
+	}
+	return v.qd.DeleteByFilter(ctx, v.collection(handle), map[string]string{
+		"kind":         "file",
+		"workspace_id": workspaceID,
+		"path":         relPath,
+	})
+}
+
+// DeleteWorkspaceFiles removes a whole workspace's points (the
+// workspace-delete cascade — the P12 rows go via the FK, the points
+// follow).
+func (v *vectorIndex) DeleteWorkspaceFiles(ctx context.Context, handle, workspaceID string) error {
+	if v.qd == nil {
+		return nil
+	}
+	return v.qd.DeleteByFilter(ctx, v.collection(handle), map[string]string{
+		"kind":         "file",
+		"workspace_id": workspaceID,
+	})
+}
+
+// SearchFiles is the file CONTENT leg: the query's nearest file-chunk
+// points (all workspaces, or one when workspaceID != ""). The query is
+// encoded like the conversation leg's (the search prefix) — file chunks
+// are indexed as documents, the same family.
+func (v *vectorIndex) SearchFiles(ctx context.Context, handle, query, workspaceID string, limit int) ([]FileHit, error) {
+	must := map[string]string{"kind": "file"}
+	if workspaceID != "" {
+		must["workspace_id"] = workspaceID
+	}
+	vec, err := v.embedInputs(ctx, []string{queryPrefix + query})
+	if err != nil {
+		return nil, err
+	}
+	hits, err := v.qd.SearchFilter(ctx, v.collection(handle), vec, limit, must)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileHit, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, FileHit{
+			WorkspaceID: str(h.Payload["workspace_id"]),
+			Path:        str(h.Payload["path"]),
+			Name:        str(h.Payload["name"]),
+			Chunk:       int64to(h.Payload["chunk"]),
+			Content:     str(h.Payload["content"]),
+			Score:       h.Score,
+		})
+	}
+	return out, nil
+}
+
+// chunkFileDoc splits file content into windows of at most
+// fileEmbedRuneBudget runes. A window ends at the LAST markdown heading
+// start (a line opening with "#") inside it when there is one (a clean
+// seam — the next chunk starts at the heading); otherwise at the last
+// whitespace (with fileEmbedOverlapRunes of overlap, so a mid-sentence
+// boundary keeps context); otherwise a hard cut. Content that fits comes
+// back as a single piece (the common path for docs at this budget).
+func chunkFileDoc(content string) []string {
+	rs := []rune(content)
+	if len(rs) <= fileEmbedRuneBudget {
+		if strings.TrimSpace(content) == "" {
+			return nil
+		}
+		return []string{content}
+	}
+	var chunks []string
+	for start := 0; start < len(rs); {
+		end := start + fileEmbedRuneBudget
+		if end > len(rs) {
+			end = len(rs)
+		}
+		cut, nextStart := fileWindowCut(rs, start, end)
+		chunks = append(chunks, string(rs[start:cut]))
+		if nextStart <= start || nextStart >= len(rs) {
+			break
+		}
+		start = nextStart
+	}
+	out := chunks[:0]
+	for _, c := range chunks {
+		if strings.TrimSpace(c) != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// fileWindowCut finds where a window [start, end) ends: the last heading
+// start inside (start, end] — the next window then starts exactly there
+// (clean seam, no overlap) — else the last whitespace with the overlap
+// backing up, else a hard cut at end.
+func fileWindowCut(rs []rune, start, end int) (cut, nextStart int) {
+	for i := end; i > start; i-- {
+		if i < len(rs) && rs[i] == '#' && (i == 0 || rs[i-1] == '\n') {
+			// An ATX heading start: a run of 1-6 '#' at line start,
+			// followed by a space (or the very end of the content). The
+			// run matters — "## " must not be mistaken for a level-1
+			// heading with a '#' in its text, and 7+ '#' is not a
+			// heading at all (it is code/prose).
+			j := i
+			for j < len(rs) && rs[j] == '#' {
+				j++
+			}
+			if j-i <= 6 && (j >= len(rs) || rs[j] == ' ') {
+				// The window ends before it; the next starts at it
+				// (a clean seam, no overlap).
+				return i, i
+			}
+		}
+	}
+	// No heading in the window: break at the last whitespace.
+	for i := end - 1; i > start; i-- {
+		if unicode.IsSpace(rs[i]) {
+			cut = i
+			nextStart = cut - fileEmbedOverlapRunes
+			if nextStart <= start {
+				nextStart = cut
+			}
+			return cut, nextStart
+		}
+	}
+	return end, end
 }
 
 // chunkForEmbedding splits content into pieces of at most
@@ -279,6 +510,15 @@ func (v *vectorIndex) ensureCollection(ctx context.Context, name string, vec []f
 func str(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+// fnv64a is the FNV-1a 64-bit hash (the file point id's deterministic
+// mapping — the standard library's, no crypto needed: the id only has to
+// be stable for the same row+chunk, not collision-resistant).
+func fnv64a(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
 }
 
 func int64to(v any) int {

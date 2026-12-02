@@ -534,6 +534,17 @@ func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.Cro
 		if me, ok := toInt64ContextValue(memEnd); ok {
 			spec.MemEnd = me
 		}
+		// The doc-curation pass's fire-time working set (the settle's
+		// stamp list — stashed in user_state, not left to the capped
+		// audit context: see stashDocCurationWorkSet). The stash goes
+		// down BEFORE the spawn: dispatch starts the run on its own
+		// goroutine, and a fast DONE must never settle (and read the
+		// stash) before it exists.
+		if j.ID == docCurationCronJobID {
+			if err := stashDocCurationWorkSet(us, res.Context); err != nil {
+				return "", err
+			}
+		}
 		task, err := cs.a.spawnTask(context.Background(), handle, spec)
 		if err != nil {
 			return "", err
@@ -870,9 +881,11 @@ func (cs *cronSystem) syncBuiltinsFor(handle string, us *store.UserStore) {
 	if cs.a.envDenied(handle) {
 		_ = us.DeleteCronJob(curationCronJobID)
 		_ = us.DeleteCronJob(skillCurationCronJobID)
+		_ = us.DeleteCronJob(docCurationCronJobID)
 	} else {
 		_ = us.UpsertCronJob(curationCronJobDef())
 		_ = us.UpsertCronJob(skillCurationCronJobDef())
+		_ = us.UpsertCronJob(docCurationCronJobDef())
 	}
 	cs.a.syncToolSurface(us)
 }

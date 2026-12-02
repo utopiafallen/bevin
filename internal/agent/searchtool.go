@@ -30,6 +30,9 @@ const (
 	// (the model can open the conversation for the full text — the snippet
 	// is for recognition + context, not a copy of history).
 	searchToolMaxSnippet = 240
+	// searchFileSnippet caps a FILE CONTENT hit's chunk in the result (the
+	// model can edit_file/read the doc for the full text).
+	searchFileSnippet    = 300
 	searchToolDefaultTop = 10
 	searchToolMaxTop     = 25
 )
@@ -37,7 +40,7 @@ const (
 func registerSearchTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "user_data_search",
-		Description: `Search the user's own data. Memory results carry the memory id (#N) — the id forget and remember's supersede_id need. Optional scopes: "conversation" (a conversation id) restricts the conversation and memory results to that conversation; "workspace" (a workspace id) restricts the file results to that workspace.`,
+		Description: `Search the user's own data. Memory results carry the memory id (#N) — the id forget and remember's supersede_id need. Searches file CONTENT (ingested docs — what they say), not just file names; the WORKSPACES section answers "does a workspace already cover this?" (file domain knowledge under the matching workspace before creating a new one). Optional scopes: "conversation" (a conversation id) restricts the conversation and memory results to that conversation; "workspace" (a workspace id) restricts the file results to that workspace.`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -160,6 +163,55 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 			default:
 				fmt.Fprintf(&b, "- %s\n", f.Name)
 			}
+		}
+		b.WriteString("\n")
+	}
+	if fcHits := anySlice[FileHit](out["file_content"]); len(fcHits) > 0 {
+		label := "FILE CONTENT (semantic — what the docs say"
+		if p.Workspace != "" {
+			label += ", this workspace"
+		}
+		label += ")"
+		b.WriteString(label + "\n")
+		titles := map[string]string{}
+		for _, h := range fcHits {
+			anyHit = true
+			wsLabel := ""
+			if h.WorkspaceID != "" {
+				t, ok := titles[h.WorkspaceID]
+				if !ok {
+					if ustore, err := a.userStore(handle); err == nil {
+						if w, err := ustore.GetWorkspace(h.WorkspaceID); err == nil {
+							t = w.Title
+						}
+					}
+					titles[h.WorkspaceID] = t
+				}
+				if t != "" {
+					wsLabel = t + " / "
+				}
+			}
+			chunk := ""
+			if h.Chunk > 0 {
+				chunk = fmt.Sprintf(" (chunk %d)", h.Chunk+1)
+			}
+			fmt.Fprintf(&b, "- %s%s%s [%d%%] %s\n", wsLabel, h.Path, chunk, int64(h.Score*100+0.5), snippet(h.Content, searchFileSnippet))
+		}
+		b.WriteString("\n")
+	}
+	if wsHits := anySlice[workspaceHit](out["workspaces"]); len(wsHits) > 0 {
+		b.WriteString("WORKSPACES (title/description match — does a workspace already cover this?)\n")
+		for _, h := range wsHits {
+			anyHit = true
+			sig := fmt.Sprintf("%.0f%%", h.Score*100)
+			if h.Lexical {
+				sig += ", words matched"
+			}
+			desc := snippet(h.Workspace.Description, 160)
+			if desc != "" {
+				desc = " — " + desc
+			}
+			fmt.Fprintf(&b, "- %q (%s)%s\n", h.Workspace.Title, sig, desc)
 		}
 		b.WriteString("\n")
 	}

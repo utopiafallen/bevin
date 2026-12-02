@@ -462,20 +462,28 @@ type WorkspaceFile struct {
 	Source       string  `json:"source"` // user | agent
 	Kind         string  `json:"kind"`   // doc | asset
 	Ingested     bool    `json:"ingested"`
+	// Mtime: the file's last modification (RFC3339; set at index time,
+	// refreshed on drift) — the doc-curation grace window's clock. NULL
+	// on rows indexed before v18 (treated as AddedAt where a time is
+	// needed).
+	Mtime *string `json:"mtime,omitempty"`
+	// LastCuratedAt: the doc-curation pass's per-file stamp (written only
+	// by the pass on a DONE settle; only agent docs ever get one).
+	LastCuratedAt *string `json:"last_curated_at,omitempty"`
 }
 
-const wfCols = `id, workspace_id, name, relative_path, mime, size, hash, added_at, source, kind, ingested`
+const wfCols = `id, workspace_id, name, relative_path, mime, size, hash, added_at, source, kind, ingested, mtime, last_curated_at`
 
 func scanWF(rs interface{ Scan(...any) error }, f *WorkspaceFile) error {
 	var ok int
-	if err := rs.Scan(&f.ID, &f.WorkspaceID, &f.Name, &f.RelativePath, &f.Mime, &f.Size, &f.Hash, &f.AddedAt, &f.Source, &f.Kind, &ok); err != nil {
+	if err := rs.Scan(&f.ID, &f.WorkspaceID, &f.Name, &f.RelativePath, &f.Mime, &f.Size, &f.Hash, &f.AddedAt, &f.Source, &f.Kind, &ok, &f.Mtime, &f.LastCuratedAt); err != nil {
 		return err
 	}
 	f.Ingested = ok == 1
 	return nil
 }
 
-func (s *UserStore) AddWorkspaceFile(wsid, name, relPath, mime string, size int64, hash string, source, kind string) (*WorkspaceFile, error) {
+func (s *UserStore) AddWorkspaceFile(wsid, name, relPath, mime string, size int64, hash, source, kind, mtime string) (*WorkspaceFile, error) {
 	if source == "" {
 		source = "user"
 	}
@@ -483,43 +491,70 @@ func (s *UserStore) AddWorkspaceFile(wsid, name, relPath, mime string, size int6
 		kind = "doc"
 	}
 	now := nowUTC()
-	var mimeCol, hashCol any
+	var mimeCol, hashCol, mtimeCol any
 	if mime != "" {
 		mimeCol = mime
 	}
 	if hash != "" {
 		hashCol = hash
 	}
-	res, err := s.db.Exec(`INSERT INTO workspace_files (workspace_id, name, relative_path, mime, size, hash, added_at, source, kind) VALUES (?,?,?,?,?,?,?,?,?)`,
-		wsid, name, relPath, mimeCol, size, hashCol, now, source, kind)
+	if mtime == "" {
+		mtime = now
+	}
+	mtimeCol = mtime
+	res, err := s.db.Exec(`INSERT INTO workspace_files (workspace_id, name, relative_path, mime, size, hash, added_at, source, kind, mtime) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		wsid, name, relPath, mimeCol, size, hashCol, now, source, kind, mtimeCol)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &WorkspaceFile{ID: id, WorkspaceID: wsid, Name: name, RelativePath: relPath, Size: size, AddedAt: now, Source: source, Kind: kind}, nil
+	return &WorkspaceFile{ID: id, WorkspaceID: wsid, Name: name, RelativePath: relPath, Size: size, AddedAt: now, Source: source, Kind: kind, Mtime: &mtime}, nil
 }
 
 // UpsertWorkspaceFile records an AGENT-side file write (the file tools):
-// it refreshes the size + hash (and name) of the existing metadata row at
-// relative_path, or inserts one — so search/ingest sees the change without
-// a duplicate row. source/kind are recorded (agent writes are text docs).
-func (s *UserStore) UpsertWorkspaceFile(wsid, name, relPath string, size int64, hash, source, kind string) error {
+// it refreshes the size + hash + mtime (and name) of the existing metadata
+// row at relative_path, or inserts one — so search/ingest sees the change
+// without a duplicate row. source/kind are recorded ONCE (at insert) and
+// frozen for the file's lifetime — an update never rewrites provenance (a
+// user-created file the agent later edits stays a user file; the
+// doc-curation scope keys on it). mtime is the write time (the grace
+// window's clock).
+func (s *UserStore) UpsertWorkspaceFile(wsid, name, relPath string, size int64, hash, source, kind, mtime string) error {
 	if source == "" {
 		source = "agent"
 	}
 	if kind == "" {
 		kind = "doc"
 	}
+	if mtime == "" {
+		mtime = nowUTC()
+	}
 	var id int64
 	err := s.db.QueryRow(`SELECT id FROM workspace_files WHERE workspace_id = ? AND relative_path = ?`, wsid, relPath).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		_, err = s.AddWorkspaceFile(wsid, name, relPath, "", size, hash, source, kind)
+		_, err = s.AddWorkspaceFile(wsid, name, relPath, "", size, hash, source, kind, mtime)
 		return err
 	} else if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE workspace_files SET name = ?, size = ?, hash = ? WHERE id = ?`, name, size, hash, id)
+	_, err = s.db.Exec(`UPDATE workspace_files SET name = ?, size = ?, hash = ?, mtime = ? WHERE id = ?`, name, size, hash, mtime, id)
 	return err
+}
+
+// TouchWorkspaceFileHash refreshes ONLY the hash + size + mtime of the
+// metadata row at relPath (the ingestion sweep's drift path: the content
+// changed, the name is unchanged). The file is gone when the row is not
+// found (the caller deletes it).
+func (s *UserStore) TouchWorkspaceFileHash(wsid, relPath string, size int64, hash, mtime string) error {
+	res, err := s.db.Exec(`UPDATE workspace_files SET size = ?, hash = ?, mtime = ? WHERE workspace_id = ? AND relative_path = ?`,
+		size, hash, mtime, wsid, relPath)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *UserStore) ListWorkspaceFiles(wsid string) ([]WorkspaceFile, error) {
@@ -567,6 +602,104 @@ func (s *UserStore) SearchWorkspaceFiles(wsid, query string, limit int) ([]Works
 func (s *UserStore) SetWorkspaceFileIngested(id int64, ingested bool) error {
 	_, err := s.db.Exec(`UPDATE workspace_files SET ingested = ? WHERE id = ?`, boolInt(ingested), id)
 	return err
+}
+
+// MarkDocCurated stamps the doc-curation pass's per-file record (written
+// only by the pass on a DONE settle — the 4-week no-recurate window).
+// Only agent-created docs are ever marked; a missing row is a no-op
+// (the file may have gone between the fire and the settle).
+func (s *UserStore) MarkDocCurated(wsid, relPath, at string) error {
+	_, err := s.db.Exec(`UPDATE workspace_files SET last_curated_at = ? WHERE workspace_id = ? AND relative_path = ? AND source = 'agent'`, at, wsid, relPath)
+	return err
+}
+
+// AgentDocsDueForCuration is the doc-curation pass's working set (the
+// design log's KNOWLEDGE CLASSES section): the AGENT-created docs (source
+// = 'agent' — provenance is frozen for the file's lifetime, user docs
+// never appear here) that are BOTH
+//
+//   - older than the grace window: mtime before graceCutoff (a doc being
+//     actively worked on gets a fresh window — the pass never touches a
+//     file modified within the last 2 weeks); AND
+//   - stale under the re-curation window: never curated, or
+//     last_curated_at before recurateCutoff (a curated doc waits 4 weeks).
+//
+// Newest first, capped — the cap bounds the pass even on the first run
+// over an accumulated corpus (the rest rolls forward pass by pass: each
+// settle stamps the pass's files, so the working set shrinks). mtime-less
+// rows (pre-v18) order on added_at. The cutoffs are RFC3339 strings (the
+// columns' type — an integer cutoff would compare wrong against the
+// text stamps: SQLite affinity converts it to a string and "2026-..."
+// never sorts before "176...").
+func (s *UserStore) AgentDocsDueForCuration(graceCutoff, recurateCutoff string, cap int) ([]WorkspaceFile, error) {
+	if cap <= 0 {
+		cap = 20
+	}
+	rows, err := s.db.Query(`SELECT `+wfCols+` FROM workspace_files
+		WHERE source = 'agent'
+		  AND COALESCE(mtime, added_at) < ?
+		  AND (last_curated_at IS NULL OR last_curated_at < ?)
+		ORDER BY COALESCE(mtime, added_at) DESC
+		LIMIT ?`, graceCutoff, recurateCutoff, cap)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkspaceFile
+	for rows.Next() {
+		var f WorkspaceFile
+		if err := scanWF(rows, &f); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// MaxDocMtime is the newest mtime across the user's AGENT-created docs
+// (unix seconds; the doc-curation hook's change trigger, the same
+// watermark shape as MaxSkillUpdatedAt). 0 = no agent doc. Pre-v18 rows
+// (mtime NULL) fall back on added_at.
+func (s *UserStore) MaxDocMtime() (int64, error) {
+	var max int64
+	rows, err := s.db.Query(`SELECT COALESCE(mtime, added_at) FROM workspace_files WHERE source = 'agent'`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return 0, err
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, t)
+		if err != nil {
+			continue // a corrupt stamp is skipped, not an error
+		}
+		if u := parsed.Unix(); u > max {
+			max = u
+		}
+	}
+	return max, rows.Err()
+}
+
+// IngestedDocCount is the number of workspace files flagged ingested
+// (the relevance nudge's data-presence gate: a store with no memories,
+// no ingested docs, and few indexed messages is not worth a per-turn
+// embed + search).
+func (s *UserStore) IngestedDocCount() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM workspace_files WHERE ingested = 1`).Scan(&n)
+	return n, err
+}
+
+// IndexedMessageCount is the number of INDEXED conversation rows (user +
+// assistant — the roles the vector index stores; the nudge gate's third
+// leg).
+func (s *UserStore) IndexedMessageCount() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE role IN ('user', 'assistant')`).Scan(&n)
+	return n, err
 }
 
 // DeleteWorkspaceFile removes a file's metadata (used on retraction into .dni).

@@ -555,7 +555,7 @@ func (a *App) uploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		strings.HasPrefix(mimeDet, "audio/") || strings.HasPrefix(mimeDet, "font/") {
 		kind = "asset"
 	}
-	if _, err := us.AddWorkspaceFile(ws.ID, name, rel, mimeDet, written, hex.EncodeToString(hasher.Sum(nil)), "user", kind); err != nil {
+	if _, err := us.AddWorkspaceFile(ws.ID, name, rel, mimeDet, written, hex.EncodeToString(hasher.Sum(nil)), "user", kind, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		log.Printf("workspace upload metadata: %v", err) // the file is on disk; metadata is best-effort
 	}
 	refreshWorkspaceSize(us, ws)

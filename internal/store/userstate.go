@@ -56,6 +56,17 @@ const UserStateKeyToolSurfaceChanged = "tool_surface_changed"
 // .SKILLS files.
 const UserStateKeyHarnessSkillLoads = "harness_skill_loads"
 
+// UserStateKeyDocCurationWorkSet holds the doc-curation pass's FIRE-TIME
+// working set (the design log's KNOWLEDGE CLASSES section): a JSON array
+// of {workspace_id, path} pairs. The hook's context rides the audit row
+// capped (a 20-file list can outgrow the cap), so the settle path reads
+// the working set from HERE, not the audit: on fire the engine stashes
+// the exact list it handed the task; when the pass settles DONE the
+// settle stamps every listed file last_curated_at and consumes the row.
+// A blocked/canceled pass leaves it (retried) — the next fire overwrites
+// it with the fresh working set.
+const UserStateKeyDocCurationWorkSet = "doc_curation_work_set"
+
 // GetUserState returns the value for key (ok = false when unset).
 func (s *UserStore) GetUserState(key string) (value string, ok bool, err error) {
 	err = s.db.QueryRow(`SELECT value FROM user_state WHERE key = ?`, key).Scan(&value)

@@ -107,6 +107,14 @@ type Agent struct {
 	// a job never queues behind itself). See cronsystem.go.
 	crons *cronSystem
 
+	// ingestCancel stops the file-content ingestion sweep (design log:
+	// KNOWLEDGE CLASSES — the periodic disk ↔ P12 ↔ Qdrant drift pass,
+	// see filingest.go). Set in New; called from Close before the
+	// stores close. Nil only in the zero Agent (tests that build one by
+	// hand).
+	ingestCtx    context.Context
+	ingestCancel context.CancelFunc
+
 	// ptySessions is the task-bound pty session tracker (the design log's
 	// WS2 contract: a pty session's lifetime is bound to its task — task
 	// end, whatever the outcome, ends the sessions). conversation id →
@@ -382,6 +390,13 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	a.crons.syncBuiltins()
 	a.crons.tick()
 	go a.crons.run()
+	// The file-content ingestion sweep (design log: KNOWLEDGE CLASSES):
+	// the periodic drift pass (disk ↔ P12 rows ↔ Qdrant points). It runs
+	// even without a vector index configured yet — a config save can
+	// enable the embedder later (buildVectorIndex is refreshed), and the
+	// sweep's passes are no-ops until a.vec exists.
+	a.ingestCtx, a.ingestCancel = context.WithCancel(context.Background())
+	a.startIngestSweep(a.ingestCtx)
 	return a, nil
 }
 
@@ -1001,6 +1016,9 @@ func isContextOverflow(err error) bool {
 // browser (the server-shutdown cleanup trigger — a browser child must not
 // outlive the server).
 func (a *Agent) Close() {
+	if a.ingestCancel != nil {
+		a.ingestCancel() // stop the file-ingest sweep BEFORE the stores close
+	}
 	if a.crons != nil {
 		a.crons.stop() // stop the tick loop BEFORE closing the stores
 	}
@@ -1651,6 +1669,8 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 		"memories":      []any{},
 		"profile":       []any{},
 		"workspace":     []any{},
+		"file_content":  []any{},
+		"workspaces":    []any{},
 	}
 	if conversationID != "" {
 		if hits, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
@@ -1698,6 +1718,25 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 			return nil, err
 		}
 		out["workspace"] = files
+	}
+	// THE FILE CONTENT leg (the design log's KNOWLEDGE CLASSES section):
+	// ingested doc chunks, semantic — the domain-knowledge corpus (the
+	// workspace metadata leg above matches names/paths; this one matches
+	// WHAT THE DOCS SAY). Scoped to the workspace when one is named,
+	// global otherwise; best-effort like the conversation leg (an
+	// unconfigured index or a sidecar blip leaves the other sources
+	// intact).
+	if vi := a.vectorIndex(); vi != nil {
+		if hits, err := vi.SearchFiles(ctx, handle, query, workspaceID, limit); err == nil && len(hits) > 0 {
+			out["file_content"] = hits
+		}
+	}
+	// THE WORKSPACES leg: title + description, hybrid (lexical + Go-side
+	// semantic over the handful of rows — the memories precedent). Always
+	// global, like the profile: "does a workspace already cover this?"
+	// has no conversation/workspace scope of its own.
+	if wsHits := a.searchWorkspaces(ctx, us, query, limit); len(wsHits) > 0 {
+		out["workspaces"] = wsHits
 	}
 	return out, nil
 }
@@ -2336,7 +2375,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// when any of them is new (see announceTurnStart).
 	a.enterInflight(handle, convID)
 	defer a.leaveInflight(handle, convID)
-	if err := a.announceTurnStart(us, handle, convID, conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, handle, convID, userText, conv); err != nil {
 		return conv.ID, "", err
 	}
 	// The conversation's active model's profile drives the request builder

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -51,6 +52,12 @@ type rosterState struct {
 	// purposeTurns: convID -> user turns since the last set_purpose (the
 	// nudge cadence counter; reset by the tool call itself).
 	purposeTurns map[string]int
+	// nudgeSeen: convID -> the relevance-hint hit keys already announced
+	// to it (the relevance nudge's delta snapshot — the roster delta
+	// idiom: the same hit set is not re-nudged every turn). Ephemeral,
+	// like the rest of this state (a restart re-nudges, which is correct
+	// for a cold start).
+	nudgeSeen map[string]map[string]bool
 }
 
 func newRosterState() *rosterState {
@@ -58,6 +65,7 @@ func newRosterState() *rosterState {
 		inflight:     map[string]map[string]bool{},
 		snap:         map[string]map[string]string{},
 		purposeTurns: map[string]int{},
+		nudgeSeen:    map[string]map[string]bool{},
 	}
 }
 
@@ -144,13 +152,15 @@ func rosterLine(c store.Conversation, state string) string {
 // message is persisted: it computes (a) the roster delta — which sibling
 // lines changed since this conversation's last announcement, (b) the
 // messages the siblings queued to this conversation (delivered NOW, at this
-// user turn — v1 never spawns work for an idle recipient), and (c) the
-// purpose nudge (when due). If any part is non-empty, ONE roleCheckin row
-// is appended (in the model's request, filtered from the UI); the roster
-// snapshot updates when the roster part was announced, and the queued
-// messages are marked delivered only after the append succeeded (a failed
-// append leaves them queued for the next turn).
-func (a *Agent) announceTurnStart(us *store.UserStore, handle, convID string, self *store.Conversation) error {
+// user turn — v1 never spawns work for an idle recipient), (c) the
+// purpose nudge (when due), and (d) the relevance nudge (the design log's
+// KNOWLEDGE CLASSES section — the global pre-search over the user's raw
+// latest message, delta-only). If any part is non-empty, ONE roleCheckin
+// row is appended (in the model's request, filtered from the UI); the
+// roster snapshot updates when the roster part was announced, and the
+// queued messages are marked delivered only after the append succeeded (a
+// failed append leaves them queued for the next turn).
+func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, handle, convID, userText string, self *store.Conversation) error {
 	convs, err := us.ListConversations()
 	if err != nil {
 		return err
@@ -230,6 +240,41 @@ func (a *Agent) announceTurnStart(us *store.UserStore, handle, convID string, se
 			nudgeLine = "PURPOSE CHECK: this conversation has no stated purpose — call set_purpose to state it (a short phrase, goal-first). It labels this conversation in the user's chat list and on your siblings' roster."
 		} else {
 			nudgeLine = fmt.Sprintf("PURPOSE CHECK: the stated purpose is %d turns old — if what this conversation is doing has drifted, call set_purpose to refresh it.", turns)
+		}
+	}
+
+	// The relevance nudge (the design log's KNOWLEDGE CLASSES section):
+	// the global pre-search over the user's raw latest message — a hint
+	// that possibly relevant data exists (memories, other conversations'
+	// turns, doc chunks), with the query that was run so the agent can
+	// re-search differently. Delta-only: hits this conversation has
+	// already been nudged about are not re-nudged (the nudgeSeen
+	// snapshot). Best-effort: a search failure is a missed hint, never a
+	// failed turn.
+	if hits := a.relevanceNudge(ctx, us, handle, convID, userText); len(hits) > 0 {
+		a.roster.mu.Lock()
+		seen := a.roster.nudgeSeen[convID]
+		if seen == nil {
+			seen = map[string]bool{}
+			a.roster.nudgeSeen[convID] = seen
+		}
+		fresh := make([]nudgeHit, 0, len(hits))
+		for _, h := range hits {
+			if !seen[h.key] {
+				fresh = append(fresh, h)
+			}
+		}
+		for _, h := range fresh {
+			seen[h.key] = true
+		}
+		a.roster.mu.Unlock()
+		if len(fresh) > 0 {
+			relevanceLine := renderNudge(userText, fresh)
+			if nudgeLine == "" {
+				nudgeLine = relevanceLine
+			} else {
+				nudgeLine += "\n\n" + relevanceLine
+			}
 		}
 	}
 

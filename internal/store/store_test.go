@@ -329,7 +329,7 @@ func TestWorkspaceAndFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddWorkspaceFile(ws.ID, "notes.md", "notes.md", "text/markdown", 123, "abc", "user", "doc"); err != nil {
+	if _, err := s.AddWorkspaceFile(ws.ID, "notes.md", "notes.md", "text/markdown", 123, "abc", "user", "doc", ""); err != nil {
 		t.Fatal(err)
 	}
 	files, err := s.ListWorkspaceFiles(ws.ID)
@@ -716,7 +716,7 @@ func TestWorkspaceDeleteCascade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"a.txt", "docs/one.txt", "docs/two.txt"} {
-		if _, err := s.AddWorkspaceFile(ws.ID, p, p, "text/plain", 10, "", "user", "doc"); err != nil {
+		if _, err := s.AddWorkspaceFile(ws.ID, p, p, "text/plain", 10, "", "user", "doc", ""); err != nil {
 			t.Fatal(err)
 		}
 	}

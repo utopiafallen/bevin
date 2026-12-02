@@ -29,6 +29,9 @@ type stubHookEnv struct {
 	maxSkillUpdated       int64
 	skillCurationState    map[string]any
 	skillCurationStateErr error
+	maxDocMtime           int64
+	docWorkSet            []map[string]any
+	docWorkSetErr         error
 }
 
 func (s *stubHookEnv) Now() int64 {
@@ -44,6 +47,16 @@ func (s *stubHookEnv) TaskCount(state string) (int, error)     { return s.taskCo
 func (s *stubHookEnv) MaxSkillUpdatedAt() (int64, error)       { return s.maxSkillUpdated, nil }
 func (s *stubHookEnv) SkillCurationState() (map[string]any, error) {
 	return s.skillCurationState, s.skillCurationStateErr
+}
+func (s *stubHookEnv) MaxDocMtime() (int64, error) { return s.maxDocMtime, nil }
+func (s *stubHookEnv) DocCurationWorkSet(graceDays, recurateDays, limit int) ([]map[string]any, error) {
+	if s.docWorkSetErr != nil {
+		return nil, s.docWorkSetErr
+	}
+	if len(s.docWorkSet) > limit {
+		return s.docWorkSet[:limit], nil
+	}
+	return s.docWorkSet, nil
 }
 func (s *stubHookEnv) ModelQueueLen(model string) int { return s.queueLens[model] }
 func (s *stubHookEnv) HTTPGet(url string) (int, string, error) {

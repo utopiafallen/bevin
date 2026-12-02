@@ -565,7 +565,7 @@ func TestUpsertWorkspaceFileStore(t *testing.T) {
 		t.Fatalf("ListWorkspaces: %+v, %v", ws, err)
 	}
 	// Insert path.
-	if err := us.UpsertWorkspaceFile(ws[0].ID, "a.md", "a.md", 10, "hash1", "agent", "doc"); err != nil {
+	if err := us.UpsertWorkspaceFile(ws[0].ID, "a.md", "a.md", 10, "hash1", "agent", "doc", ""); err != nil {
 		t.Fatalf("Upsert insert: %v", err)
 	}
 	rows, _ := us.ListWorkspaceFiles(ws[0].ID)
@@ -573,7 +573,7 @@ func TestUpsertWorkspaceFileStore(t *testing.T) {
 		t.Fatalf("insert row: %+v", rows)
 	}
 	// Refresh path: same relative_path → the row updates, no duplicate.
-	if err := us.UpsertWorkspaceFile(ws[0].ID, "a.md", "a.md", 25, "hash2", "agent", "doc"); err != nil {
+	if err := us.UpsertWorkspaceFile(ws[0].ID, "a.md", "a.md", 25, "hash2", "agent", "doc", ""); err != nil {
 		t.Fatalf("Upsert refresh: %v", err)
 	}
 	rows, _ = us.ListWorkspaceFiles(ws[0].ID)

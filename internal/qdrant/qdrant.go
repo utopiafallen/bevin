@@ -152,28 +152,37 @@ func (c *Client) DeletePoints(ctx context.Context, name string, ids []int64) err
 // Search returns the limit nearest vectors (cosine, as the collection is
 // created) with their payloads.
 func (c *Client) Search(ctx context.Context, name string, vector []float32, limit int) ([]Hit, error) {
-	return c.SearchFilter(ctx, name, vector, limit, nil)
+	return c.SearchFilterEx(ctx, name, vector, limit, nil, nil)
 }
 
 // SearchFilter is Search with an optional payload filter: exact-match
 // equality on the given payload keys (a Qdrant "must" match). must == nil
 // (or empty) is an unfiltered search.
 func (c *Client) SearchFilter(ctx context.Context, name string, vector []float32, limit int, must map[string]string) ([]Hit, error) {
+	return c.SearchFilterEx(ctx, name, vector, limit, must, nil)
+}
+
+// SearchFilterEx is Search with both filter directions: must (exact-match
+// equality, a Qdrant "must") and mustNot (exact-match exclusion, a Qdrant
+// "must_not" — e.g. the relevance nudge's conversation leg keeps the
+// running conversation's own points out of the global search). Both nil
+// (or empty) is an unfiltered search.
+func (c *Client) SearchFilterEx(ctx context.Context, name string, vector []float32, limit int, must, mustNot map[string]string) ([]Hit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	req := map[string]any{
 		"vector": vector, "limit": limit, "with_payload": true,
 	}
-	if len(must) > 0 {
-		entries := make([]map[string]any, 0, len(must))
-		for k, v := range must {
-			entries = append(entries, map[string]any{
-				"key":   k,
-				"match": map[string]any{"value": v},
-			})
+	if len(must) > 0 || len(mustNot) > 0 {
+		cond := map[string]any{}
+		if len(must) > 0 {
+			cond["must"] = matchEntries(must)
 		}
-		req["filter"] = map[string]any{"must": entries}
+		if len(mustNot) > 0 {
+			cond["must_not"] = matchEntries(mustNot)
+		}
+		req["filter"] = cond
 	}
 	body, _ := json.Marshal(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/collections/"+name+"/points/search", bytes.NewReader(body))
@@ -201,6 +210,50 @@ func (c *Client) SearchFilter(ctx context.Context, name string, vector []float32
 		return nil, err
 	}
 	return sr.Result, nil
+}
+
+// DeleteByFilter removes the points whose payload matches every key in
+// must (exact-match equality — the file ingestion's delete paths: a
+// re-ingested file's stale chunk points, a deleted file's, a deleted
+// workspace's). An empty filter is a no-op; a missing collection is a
+// no-op, not an error (nothing to delete).
+func (c *Client) DeleteByFilter(ctx context.Context, name string, must map[string]string) error {
+	if len(must) == 0 {
+		return nil
+	}
+	body, _ := json.Marshal(map[string]any{
+		"filter": map[string]any{"must": matchEntries(must)},
+	})
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/collections/"+name+"/points/delete?wait=true", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(r)
+	if err != nil {
+		return err
+	}
+	ioClose(resp.Body)
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("qdrant: delete by filter %s: %s", name, resp.Status)
+	}
+	return nil
+}
+
+// matchEntries renders the payload-key equality matches (one Qdrant
+// "match" entry per key) shared by the search and delete filters.
+func matchEntries(kv map[string]string) []map[string]any {
+	entries := make([]map[string]any, 0, len(kv))
+	for k, v := range kv {
+		entries = append(entries, map[string]any{
+			"key":   k,
+			"match": map[string]any{"value": v},
+		})
+	}
+	return entries
 }
 
 func ioClose(b interface{ Close() error }) { _ = b.Close() }
