@@ -65,7 +65,6 @@ type fakeExecCall struct {
 	Handle  string
 	Command string
 	Cwd     string
-	Env     map[string]string
 	Timeout time.Duration
 }
 
@@ -86,11 +85,11 @@ func (f *fakeContainerBackend) Ensure(_ context.Context, handle string) (sandbox
 	return sandbox.Info{Handle: handle, State: sandbox.StateRunning}, nil
 }
 func (f *fakeContainerBackend) Exec(ctx context.Context, handle, command string, timeout time.Duration) (sandbox.Result, error) {
-	return f.ExecIn(ctx, handle, command, "", nil, timeout)
+	return f.ExecIn(ctx, handle, command, "", timeout)
 }
-func (f *fakeContainerBackend) ExecIn(ctx context.Context, handle, command, cwd string, env map[string]string, timeout time.Duration) (sandbox.Result, error) {
+func (f *fakeContainerBackend) ExecIn(ctx context.Context, handle, command, cwd string, timeout time.Duration) (sandbox.Result, error) {
 	f.mu.Lock()
-	f.execCalls = append(f.execCalls, fakeExecCall{Handle: handle, Command: command, Cwd: cwd, Env: env, Timeout: timeout})
+	f.execCalls = append(f.execCalls, fakeExecCall{Handle: handle, Command: command, Cwd: cwd, Timeout: timeout})
 	block := f.execBlock
 	f.mu.Unlock()
 	// The blocking exec (a run held in flight): wait for the release,

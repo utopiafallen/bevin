@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/utopiafallen/bevin/internal/profile"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -135,8 +136,14 @@ func TestContextUsageToolNoConversation(t *testing.T) {
 func TestCompactContextToolMidTurn(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
-	if cfg.Models[0].MaxContext != 1000 {
-		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	// Calibration: the seed's estimate (frozen system prompt + tool
+	// schemas + the tiny seeds, ≈850) must stay under the budget (1200),
+	// so the pre-turn compaction stays QUIET — only the tool's forced
+	// compaction fires in this turn. If the base prompt or the tool set
+	// grows past the margin, raise MaxContext.
+	cfg.Models[0].MaxContext = 1500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
+		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
 	}
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {
@@ -293,8 +300,14 @@ func TestCompactContextToolNothingToFold(t *testing.T) {
 func TestCompactContextEmitsCompactionIndicator(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
-	if cfg.Models[0].MaxContext != 1000 {
-		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	// Calibration: the seed's estimate (frozen system prompt + tool
+	// schemas + the tiny seeds, ≈850) must stay under the budget (1200),
+	// so the pre-turn compaction stays QUIET — only the tool's forced
+	// compaction emits the indicator in this turn. If the base prompt
+	// or the tool set grows past the margin, raise MaxContext.
+	cfg.Models[0].MaxContext = 1500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
+		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
 	}
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {

@@ -29,7 +29,6 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/utopiafallen/bevin/internal/agent"
@@ -40,7 +39,7 @@ import (
 
 // The vault's limits (v1's spec): env-safe names double as env var
 // names (the vault package enforces), values cap at 16 KiB, 200 entries
-// per user, and the substitution caps at 32 injections per command.
+// per user, and the substitution caps at 32 references per command.
 const (
 	vaultMaxValueBytes = 16 * 1024
 	vaultMaxEntries    = 200
@@ -52,28 +51,22 @@ const (
 const vaultKeyFile = "vault.key"
 
 // vaultService is the agent.VaultService implementation: the server
-// store (the ciphertext rows) + the vault key (the encryption) + the
-// container OS (the expansion syntax: $NAME on linux, %NAME% on
-// windows — the container matches the host's OS).
+// store (the ciphertext rows) + the vault key (the encryption).
 type vaultService struct {
-	srv     *store.ServerStore
-	key     *vault.Key
-	windows bool
+	srv *store.ServerStore
+	key *vault.Key
 }
 
 // newVaultService builds the vault service. A MISSING key = the vault
 // is unavailable (v1's rule: a clear "unavailable" state, never a
 // plaintext fallback, never a silent re-key) — the caller keeps a nil
-// service and the agent answers "unavailable". The container matches
-// the host's OS (the linux containers run on the linux host, the
-// windows containers on the windows host), so runtime.GOOS picks the
-// expansion syntax.
+// service and the agent answers "unavailable".
 func newVaultService(dataDir string, srv *store.ServerStore) (*vaultService, error) {
 	key, err := vault.LoadOrCreateKey(filepath.Join(dataDir, vaultKeyFile))
 	if err != nil {
 		return nil, err
 	}
-	return &vaultService{srv: srv, key: key, windows: runtime.GOOS == "windows"}, nil
+	return &vaultService{srv: srv, key: key}, nil
 }
 
 // ListMeta returns the user's entries' public shapes (the vault_list
@@ -98,13 +91,13 @@ func (s *vaultService) ListMeta(handle string) ([]agent.VaultMeta, error) {
 // each entry's binding against the command (the allowlist — a binary
 // must be the execution target, a domain must be reached, a service
 // through its surface), and rewrites each satisfied reference to the
-// backend's env-var expansion. The returned env is the value injection
-// (the sandbox's ExecIn process env). A refusal is an error — the
-// caller must not run the command.
-func (s *vaultService) Resolve(handle, conversation, command string) (string, map[string]string, []string, error) {
+// LITERAL secret text (the value rides in the command text; the shell
+// binds it to an env var only if the command itself assigns one). A
+// refusal is an error — the caller must not run the command.
+func (s *vaultService) Resolve(handle, conversation, command string) (string, []string, error) {
 	rows, err := s.srv.ListVault(handle)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, err
 	}
 	byName := make(map[string]*store.VaultRow, len(rows))
 	for _, r := range rows {
@@ -118,7 +111,7 @@ func (s *vaultService) Resolve(handle, conversation, command string) (string, ma
 		value, err := s.key.Decrypt(r.Value)
 		if err != nil {
 			// A decrypt failure is a REFUSAL (the row is corrupt or the
-			// key rotated) — never a guess, never an empty injection.
+			// key rotated) — never a guess, never an empty substitution.
 			return vault.Entry{}, "", false
 		}
 		entry := vault.Entry{
@@ -127,39 +120,51 @@ func (s *vaultService) Resolve(handle, conversation, command string) (string, ma
 		}
 		return entry, value, true
 	}
-	expand := func(name string) string {
-		if s.windows {
-			return "%" + name + "%"
-		}
-		return "$" + name
-	}
-	sub, resolved, err := vault.Substitute(command, resolve, expand)
+	sub, used, err := vault.Substitute(command, resolve, true)
 	if err != nil {
 		// The error names the entry (never the value — the vault
 		// package's contract). The command is not run.
-		return "", nil, nil, err
+		return "", nil, err
 	}
-	if len(resolved) > vaultMaxInjections {
-		return "", nil, nil, fmt.Errorf("the command references %d vault entries — the cap is %d per command", len(resolved), vaultMaxInjections)
+	if len(used) > vaultMaxInjections {
+		return "", nil, fmt.Errorf("the command references %d vault entries — the cap is %d per command", len(used), vaultMaxInjections)
 	}
-	if len(resolved) == 0 {
-		return sub, nil, nil, nil
+	if len(used) == 0 {
+		return sub, nil, nil
 	}
-	env := make(map[string]string, len(resolved))
-	var used []string
 	digest := sha256.Sum256([]byte(command))
-	for _, rs := range resolved {
-		env[rs.Entry.Name] = rs.Value
-		used = append(used, rs.Entry.Name)
+	for _, name := range used {
 		// The audit row: WHEN, WHICH entry, WHERE (the conversation),
 		// and a command DIGEST (16 hex chars — the command's identity,
 		// never its text: the text may contain OTHER user data). The
 		// value is never in the row.
-		_ = s.srv.LogVaultAccess(handle, rs.Entry.Name, conversation,
-			"cmd="+hex.EncodeToString(digest[:8])+" via="+rs.Target)
-		_ = s.srv.TouchVaultUse(handle, rs.Entry.Name)
+		_ = s.srv.LogVaultAccess(handle, name, conversation,
+			"cmd="+hex.EncodeToString(digest[:8])+" via="+byName[name].Target)
+		_ = s.srv.TouchVaultUse(handle, name)
 	}
-	return sub, env, used, nil
+	return sub, used, nil
+}
+
+// Redact is the harness's result guard (the CREDENTIAL VAULT design):
+// every known value of the user's vault is replaced in text by the
+// entry's key name ([REDACTED:NAME]) before the text reaches the model
+// (a tool result, a task prompt, an audit row the model reads). The
+// user's own surfaces (their vault section, their cron logs, their
+// notify pushes) do not pass through this.
+func (s *vaultService) Redact(handle, text string) (string, bool) {
+	rows, err := s.srv.ListVault(handle)
+	if err != nil || len(rows) == 0 || text == "" {
+		return text, false
+	}
+	pairs := make([]vault.RedactPair, 0, len(rows))
+	for _, r := range rows {
+		value, err := s.key.Decrypt(r.Value)
+		if err != nil {
+			continue // an undecryptable value cannot match anything
+		}
+		pairs = append(pairs, vault.RedactPair{Name: r.Name, Value: value})
+	}
+	return vault.RedactText(text, pairs)
 }
 
 // Save stores/rotates the user's entry (the card's Complete + the vault
@@ -392,8 +397,81 @@ func (a *App) postVaultFlowComplete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	f.Complete()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
+	// The PLAINTEXT-PASTE FLOW (the CREDENTIAL VAULT design): the user
+	// may have pasted this credential into chat BEFORE the card — the
+	// plaintext is still in the transcript the model reads. The value
+	// is known ONLY in this moment (the form POST — the invariant
+	// keeps it out of every stored path), so the sweep runs HERE,
+	// before the card resolves: every message row + tool-call row
+	// (args/result) carrying it is rewritten to the @vault:NAME
+	// reference. The messages_fts trigger follows the content updates.
+	rewritten := a.sanitizePastedCredential(f.ConvID(), u.Handle, name, req.Value)
+	if rewritten > 0 {
+		f.CompleteNoted(fmt.Sprintf("Note: the harness replaced the plaintext in %d earlier message/tool-call row(s) with @vault:%s — the conversation history no longer contains the pasted value; do not repeat it, use the reference.", rewritten, name))
+	} else {
+		f.Complete()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "rewritten": rewritten})
+}
+
+// sanitizePastedCredential is the paste flow's sweep (called from the
+// card's complete endpoint, the one moment the value is in memory):
+// it replaces the freshly-saved value with the @vault:NAME reference
+// in every conversation message row and every tool-call row (the args
+// the model built with the pasted value, the results that echoed it)
+// that carries it. The value must be long enough to be identifiable
+// (the redaction guard's rule — a short value matches ordinary text).
+// Returns the number of rewritten rows; best effort (a store failure
+// returns 0 — the entry is saved either way and the card resolves).
+func (a *App) sanitizePastedCredential(convID, handle, name, value string) int {
+	if value == "" || len(value) < vault.RedactMinValueLen {
+		return 0
+	}
+	ref := vault.RefToken + name
+	us, err := a.ag.UserStoreFor(handle)
+	if err != nil {
+		return 0
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		return 0
+	}
+	rewritten := 0
+	var assistantIDs []int64
+	for i := range msgs {
+		if msgs[i].Role == "assistant" {
+			assistantIDs = append(assistantIDs, msgs[i].ID)
+		}
+		if strings.Contains(msgs[i].Content, value) {
+			if err := us.UpdateMessageContent(msgs[i].ID, strings.ReplaceAll(msgs[i].Content, value, ref)); err == nil {
+				rewritten++
+			}
+		}
+	}
+	tcs, err := us.ToolCallsForMessages(assistantIDs)
+	if err != nil {
+		return rewritten
+	}
+	for _, group := range tcs {
+		for i := range group {
+			changed := false
+			args, result := group[i].Args, group[i].Result
+			if strings.Contains(args, value) {
+				args = strings.ReplaceAll(args, value, ref)
+				changed = true
+			}
+			if strings.Contains(result, value) {
+				result = strings.ReplaceAll(result, value, ref)
+				changed = true
+			}
+			if changed {
+				if err := us.UpdateToolCallText(group[i].ID, args, result); err == nil {
+					rewritten++
+				}
+			}
+		}
+	}
+	return rewritten
 }
 
 // postVaultFlowCancel is the card's Cancel button (the tool returns the

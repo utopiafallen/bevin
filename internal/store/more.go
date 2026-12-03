@@ -53,6 +53,22 @@ func (s *UserStore) CompleteToolCall(id int64, result string, success bool) erro
 	return err
 }
 
+// UpdateToolCallText rewrites a tool-call row's args + result in place
+// (the PLAINTEXT-PASTE FLOW's retroactive rewrite — the vault card's
+// complete endpoint replaces a pasted credential in the rows the
+// transcript rebuild re-sends to the model; the message rows are the
+// sibling UpdateMessageContent's job).
+func (s *UserStore) UpdateToolCallText(id int64, args, result string) error {
+	res, err := s.db.Exec(`UPDATE tool_calls SET args = ?, result = ? WHERE id = ?`, args, result, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *UserStore) ToolCallsForMessage(messageID int64) ([]ToolCall, error) {
 	rows, err := s.db.Query(`SELECT id, message_id, tool, args, result, success, created_at FROM tool_calls WHERE message_id = ? ORDER BY id`, messageID)
 	if err != nil {

@@ -528,19 +528,16 @@ func TestLinuxExecIn(t *testing.T) {
 		t.Fatalf("Ensure: %v", err)
 	}
 	const cwd = "/data/workspaces/abc123"
-	res, err := b.ExecIn(ctx, "alice", "pwd", cwd, map[string]string{"VAULT_TEST_VAR": "s3cret"}, 10*time.Second)
+	res, err := b.ExecIn(ctx, "alice", "pwd", cwd, 10*time.Second)
 	if err != nil {
 		t.Fatalf("ExecIn: %v", err)
 	}
 	if res.Stdout != "stdout-line\n" || res.ExitCode != 0 {
 		t.Fatalf("result = %+v, want the captured output", res)
 	}
-	// The systemd-run invocation carried --working-directory <cwd> + the
-	// process environment (--environment=K=V — the vault's
-	// substitution path).
+	// The systemd-run invocation carried --working-directory <cwd>.
 	fake.mu.Lock()
 	found := false
-	foundEnv := false
 	for _, c := range fake.calls {
 		if c[0] != "systemd-run" {
 			continue
@@ -549,21 +546,15 @@ func TestLinuxExecIn(t *testing.T) {
 			if a == "--working-directory" && i+1 < len(c) && c[i+1] == cwd {
 				found = true
 			}
-			if a == "--environment=VAULT_TEST_VAR=s3cret" {
-				foundEnv = true
-			}
 		}
 	}
 	fake.mu.Unlock()
 	if !found {
 		t.Fatalf("no systemd-run call with --working-directory %s: %v", cwd, fake.calls)
 	}
-	if !foundEnv {
-		t.Fatalf("no systemd-run call with the injected env --environment=VAULT_TEST_VAR=s3cret: %v", fake.calls)
-	}
 	// A relative working directory is rejected (container paths are
 	// absolute).
-	if _, err := b.ExecIn(ctx, "alice", "pwd", "relative/path", nil, 10*time.Second); err == nil {
+	if _, err := b.ExecIn(ctx, "alice", "pwd", "relative/path", 10*time.Second); err == nil {
 		t.Fatal("relative cwd accepted, want an error")
 	}
 	if got := b.ContainerDataDir(); got != "/data" {

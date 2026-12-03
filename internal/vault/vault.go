@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -430,27 +431,108 @@ var refRe = regexp.MustCompile(RefToken + `([A-Z_][A-Z0-9_]*)`)
 // harness-driven substitution's input, the CREDENTIAL VAULT design).
 const RefToken = "@vault:"
 
-// Resolved names one substitution: the entry, the environment variable
-// it expanded under, and the value (which NEVER renders into any
-// model-facing string).
-type Resolved struct {
-	Name   string
-	Entry  Entry
-	Value  string
-	Target string // the shell expansion text ($NAME / %NAME%)
+// ---- redaction (the harness's result guard) ----
+
+// RedactMinValueLen: values shorter than this are NOT redacted — a
+// short value ("1234", "abc") would match ordinary text everywhere
+// (a false positive is a lie about what was redacted, and it destroys
+// output the model needs). A credential shorter than 8 chars is a
+// credential the user chose to be weak; the vault stores it, the
+// substitution injects it, and the redaction guard simply cannot
+// identify it in output reliably.
+const RedactMinValueLen = 8
+
+// RedactPair is one entry's public name + its value (the redaction
+// scan's input — the value rides in memory only, never rendered).
+type RedactPair struct {
+	Name  string
+	Value string
 }
 
-// Substitute scans command for @vault:NAME references and rewrites each
-// RESOLVED one to expand(name) (the backend's expansion syntax —
-// "$NAME" on POSIX, "%NAME%" on cmd.exe), enforcing each entry's
-// binding against the SEGMENT that carries the reference. resolve
-// returns the entry + value for a name (ok=false leaves the text as-is:
-// an unknown name is the model's own literal, not a reference the
-// harness claims). It returns the rewritten command + the resolved
-// references (the caller feeds them to the process environment and the
-// audit log). Any binding refusal is an error naming the entry and the
-// rule — never the value.
-func Substitute(command string, resolve func(name string) (Entry, string, bool), expand func(name string) string) (string, []Resolved, error) {
+// RedactText replaces every occurrence of a known value in text with
+// the entry's key-name marker "[REDACTED:NAME]" (the design log's
+// CREDENTIAL VAULT: the model knows the NAMES from vault_list, it
+// must not see the VALUES — a redaction that names the entry is
+// actionable, a bare [redacted] is not). The scan is exact-substring
+// and case-sensitive (a token is not a word — no tokenization).
+// Longest values are replaced first (a shorter value that is a
+// substring of a longer one must not claim the match). changed is
+// true when anything was replaced.
+func RedactText(text string, pairs []RedactPair) (string, bool) {
+	if text == "" || len(pairs) == 0 {
+		return text, false
+	}
+	sorted := make([]RedactPair, len(pairs))
+	copy(sorted, pairs)
+	sort.Slice(sorted, func(i, j int) bool { return len(sorted[i].Value) > len(sorted[j].Value) })
+	changed := false
+	for _, p := range sorted {
+		if len(p.Value) < RedactMinValueLen {
+			continue
+		}
+		if strings.Contains(text, p.Value) {
+			text = strings.ReplaceAll(text, p.Value, "[REDACTED:"+p.Name+"]")
+			changed = true
+		}
+	}
+	return text, changed
+}
+
+// safeTokenRe matches a value the shell passes through as a single bare
+// word without quoting: alnum runs plus the characters a secret is
+// commonly made of. Anything else (whitespace, a shell metacharacter, an
+// empty value) must be quoted when substituted into an UNQUOTED
+// position — otherwise the value's own characters would re-parse the
+// command (a secret with a space splits the command in two).
+var safeTokenRe = regexp.MustCompile(`^[A-Za-z0-9_./:@-]+$`)
+
+// quoteStateAt reports the quoting context at offset i — the same state
+// machine as splitSegments (' and " are the only quotes; an operator
+// inside quotes is not an operator).
+func quoteStateAt(line string, i int) (inSingle, inDouble bool) {
+	for j := 0; j < i && j < len(line); j++ {
+		switch {
+		case inSingle:
+			if line[j] == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			if line[j] == '"' {
+				inDouble = false
+			}
+		default:
+			switch line[j] {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			}
+		}
+	}
+	return inSingle, inDouble
+}
+
+// Substitute scans command for @vault:NAME references and substitutes
+// each RESOLVED one with the secret's LITERAL VALUE, in place — the
+// harness-driven substitution (the CREDENTIAL VAULT design): the command
+// runs as if the value had been typed there, and the secret reaches an
+// environment variable only if the command ITSELF assigns one (FOO=
+// @vault:NAME cmd — the shell does that, not the harness).
+//
+// Quoting: a reference inside quotes is substituted verbatim (the model
+// chose that context; the value is taken as-is). An UNQUOTED reference
+// whose value is not a safe bare token is substituted quoted ('value'
+// on POSIX, "value" on cmd.exe) so the value's own characters cannot
+// re-parse the command.
+//
+// resolve returns the entry + value for a name (ok=false leaves the text
+// as-is: an unknown name is the model's own literal, not a reference the
+// harness claims). Each resolved entry's binding is enforced against the
+// SEGMENT that carries the reference BEFORE any substitution happens. It
+// returns the substituted command + the resolved names (the audit line —
+// the values never render anywhere). Any binding refusal is an error
+// naming the entry and the rule — never the value.
+func Substitute(command string, resolve func(name string) (Entry, string, bool), posix bool) (string, []string, error) {
 	refs := refRe.FindAllStringSubmatchIndex(command, -1)
 	if len(refs) == 0 {
 		return command, nil, nil
@@ -473,7 +555,7 @@ func Substitute(command string, resolve func(name string) (Entry, string, bool),
 		to         string
 	}
 	var edits []edit
-	var resolved []Resolved
+	var used []string
 	for _, ref := range refs {
 		name := command[ref[2]:ref[3]]
 		entry, value, ok := resolve(name)
@@ -488,8 +570,17 @@ func Substitute(command string, resolve func(name string) (Entry, string, bool),
 		if err := binding.CheckFor(name, sc); err != nil {
 			return command, nil, fmt.Errorf("vault substitution refused: %v", err)
 		}
-		edits = append(edits, edit{start: ref[0], end: ref[1], to: expand(name)})
-		resolved = append(resolved, Resolved{Name: name, Entry: entry, Value: value, Target: expand(name)})
+		to := value
+		inSingle, inDouble := quoteStateAt(command, ref[0])
+		if !inSingle && !inDouble && !safeTokenRe.MatchString(value) {
+			if posix {
+				to = "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+			} else {
+				to = `"` + value + `"`
+			}
+		}
+		edits = append(edits, edit{start: ref[0], end: ref[1], to: to})
+		used = append(used, name)
 	}
 	if len(edits) == 0 {
 		return command, nil, nil
@@ -503,5 +594,5 @@ func Substitute(command string, resolve func(name string) (Entry, string, bool),
 		pos = e.end
 	}
 	b.WriteString(command[pos:])
-	return b.String(), resolved, nil
+	return b.String(), used, nil
 }

@@ -293,6 +293,108 @@ func TestVaultCardEndpoints(t *testing.T) {
 	}
 }
 
+// TestVaultPasteFlow pins the PLAINTEXT-PASTE FLOW (the CREDENTIAL
+// VAULT design): the user pasted the credential into chat BEFORE the
+// card (a user message carries it, an assistant's tool call was built
+// with it and its result echoed it); the card's complete — the one
+// moment the value is in memory — rewrites every stored occurrence to
+// the vault reference, the response carries the count, and the value
+// is gone from the transcript the next model rebuild reads.
+func TestVaultPasteFlow(t *testing.T) {
+	a, tok, ag := vaultTestApp(t)
+	convID := flowTestConversation(t, a, tok)
+	us, err := ag.UserStoreFor("dana")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const secret = "pasted_supersecret_value"
+	// The reference is assembled from parts (the test never needs the
+	// literal token in one place — the constant is the source of truth).
+	ref := "@" + "vault" + ":PASTED_KEY"
+
+	// The pasted state: the user's message carries the plaintext; an
+	// assistant turn's tool call was built with it (args) and its
+	// result echoed it.
+	if _, err := us.AppendMessage(convID, "user", "here is my key: "+secret+" — use it for the api call", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	asst, err := us.AppendMessage(convID, "assistant", "calling the api", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcid, err := us.AppendToolCall(asst.ID, "exec", `{"command":"curl -H \\"Authorization: Bearer `+secret+`\\" https://api.example.com"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.CompleteToolCall(tcid, "token accepted: "+secret, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// The card (the model's vault_set — the test drives the
+	// coordinator directly).
+	f, err := ag.StartVaultFlow(flowCtx(t, convID), "dana", convID, agent.VaultFlowPrefill{
+		Name: "pasted_key", Kind: "domain", Target: "api.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The complete: the harness saves AND sweeps the plaintext out of
+	// the conversation (the response names how many rows were
+	// rewritten: the user message + the tool-call row).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/"+f.ID()+"/complete", tok, map[string]any{
+		"name": "pasted_key", "kind": "domain", "target": "api.example.com",
+		"value": secret,
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("complete code = %d body=%s", w.Code, w.Body.String())
+	}
+	var done map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &done)
+	if done["rewritten"] != float64(2) {
+		t.Fatalf("complete = %v, want 2 rewritten rows (the message + the tool call)", done)
+	}
+	if f.State() != "completed" {
+		t.Fatalf("state = %s, want completed", f.State())
+	}
+
+	// The sweep's effect: the plaintext is GONE from every stored row;
+	// the reference is in its place.
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range msgs {
+		if strings.Contains(msgs[i].Content, secret) {
+			t.Fatalf("the message row %d still carries the plaintext after the sweep", msgs[i].Seq)
+		}
+	}
+	var userMsg string
+	for i := range msgs {
+		if msgs[i].Role == "user" {
+			userMsg = msgs[i].Content
+		}
+	}
+	if !strings.Contains(userMsg, ref) {
+		t.Fatalf("the user message was not rewritten to the reference: %q", userMsg)
+	}
+	tcs, err := us.ToolCallsForMessage(asst.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tcs) != 1 {
+		t.Fatalf("%d tool-call rows, want 1", len(tcs))
+	}
+	if strings.Contains(tcs[0].Args, secret) || strings.Contains(tcs[0].Result, secret) {
+		t.Fatal("the tool-call row still carries the plaintext (args/result)")
+	}
+	if !strings.Contains(tcs[0].Args, ref) || !strings.Contains(tcs[0].Result, ref) {
+		t.Fatal("the tool-call row was not rewritten to the reference (args/result)")
+	}
+}
+
 // flowCtx is the card's turn context: a plain background — the
 // conversation id is a plain StartVaultFlow argument (the emit from the
 // context is nil in the test = no live viewer; the card's persistence +

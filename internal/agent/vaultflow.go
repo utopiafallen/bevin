@@ -73,14 +73,24 @@ type VaultService interface {
 	// ListMeta returns the user's entries' public shapes (names/labels/
 	// bindings — never values).
 	ListMeta(handle string) ([]VaultMeta, error)
-	// Resolve substitutes the command's @vault:NAME references (the
-	// harness-driven substitution — the CREDENTIAL VAULT design): it
-	// returns the substituted command, the env vars to inject (the
-	// resolved values, named by the entries' env-safe names), and the
-	// resolved names (for the result's audit line). A REFUSAL (the
-	// binding's allowlist is not satisfied by the command) is an error
-	// — the caller must not run the command.
-	Resolve(handle, conversation, command string) (substituted string, env map[string]string, used []string, err error)
+	// Resolve substitutes the command's @vault:NAME references with the
+	// entries' LITERAL VALUES, in place (the harness-driven
+	// substitution — the CREDENTIAL VAULT design): the command runs as
+	// if the value had been typed there, and the secret reaches an
+	// environment variable only if the command itself assigns one. It
+	// returns the substituted command + the resolved names (for the
+	// result's audit line). A REFUSAL (the binding's allowlist is not
+	// satisfied by the command) is an error — the caller must not run
+	// the command.
+	Resolve(handle, conversation, command string) (substituted string, used []string, err error)
+	// Redact removes the user's vault values from text before it
+	// reaches the model (the harness's result guard — the CREDENTIAL
+	// VAULT design): every occurrence of a known value is replaced by
+	// "[REDACTED:NAME]" (the entry's key name — the model knows the
+	// names from vault_list, it must not see the values). changed is
+	// true when anything was replaced. A no-op (fast path) when the
+	// user has no entries.
+	Redact(handle, text string) (string, bool)
 	// Save stores/rotates the user's entry (the card's Complete button
 	// + the vault section's add form — both are USER actions, never
 	// agent actions).
@@ -125,6 +135,10 @@ type Vault interface {
 	// SAVE ITSELF is the endpoint's job (it holds the value + the
 	// vault store); it calls Complete only after the save succeeded.
 	Complete()
+	// CompleteNoted is Complete + a note appended to the tool result
+	// (the PLAINTEXT-PASTE FLOW: the endpoint's rewrite count, so the
+	// model knows the conversation history changed underneath it).
+	CompleteNoted(note string)
 	// Cancel resolves the card as "the user declined" (the tool returns
 	// the graceful-failure result).
 	Cancel()
@@ -142,11 +156,15 @@ type vaultFlow struct {
 	emit   func(provider.Chunk) error // the turn's SSE writer (nil = no live viewer)
 	a      *Agent
 
-	mu       sync.Mutex
-	card     vaultCard
-	state    string // pending → one terminal state
-	doneOnce sync.Once
-	done     chan struct{}
+	mu    sync.Mutex
+	card  vaultCard
+	state string // pending → one terminal state
+	// completeNote: the endpoint's note for the tool result (the
+	// paste flow's rewrite count) — set under mu before Complete,
+	// read by the tool AFTER the wait (the done close orders it).
+	completeNote string
+	doneOnce     sync.Once
+	done         chan struct{}
 }
 
 // VaultFlowPrefill is the card's prefill (the model's vault_set args —
@@ -315,6 +333,16 @@ func (f *vaultFlow) ConvID() string { return f.convID }
 // endpoint calls it AFTER the save succeeded — see Vault.Complete).
 func (f *vaultFlow) Complete() { f.Finish(flowStatusCompleted) }
 
+// CompleteNoted is Complete + the tool result's note (the paste flow's
+// rewrite count — the endpoint sets it right before resolving, so the
+// done close orders the write ahead of the tool's read).
+func (f *vaultFlow) CompleteNoted(note string) {
+	f.mu.Lock()
+	f.completeNote = note
+	f.mu.Unlock()
+	f.Complete()
+}
+
 // Cancel resolves the card as "the user declined" (the tool returns the
 // graceful-failure result).
 func (f *vaultFlow) Cancel() { f.Finish(flowStatusCancelled) }
@@ -405,11 +433,9 @@ func (a *Agent) closeVaultFlows(state string) {
 func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name: "vault_list",
-		Description: "List this user's credential-vault entries: names, labels, and bindings (what each secret is allowed to reach: a binary, a domain, or a service). " +
-			"Values are NEVER shown — the vault is write-only for you. " +
-			"To use a secret in a command, write the reference @vault:NAME in the command text (the harness substitutes it at run time and injects it as the environment variable NAME); " +
-			"the command must also involve the entry's binding (a bound binary must be the command's program, a bound domain must be reached, a bound service through its surface) or the run is refused. " +
-			"To add a new secret, call vault_set. To remove one, call vault_delete.",
+		Description: "List this user's vault entries: names, labels, bindings (the allowlist each secret may reach). Values are never shown. " +
+			"To use a secret, write @vault:NAME in the command text — the harness substitutes the secret in place at run time (it becomes an env var only if the command itself assigns one, e.g. FOO=@vault:NAME cmd); the command must satisfy the binding, or the run is refused. " +
+			"If the user pastes a credential into chat, do not use or repeat it — save it via vault_set; on completion the harness removes the plaintext from the conversation.",
 		Parameters: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
@@ -420,18 +446,15 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name: "vault_set",
-		Description: "Ask the USER to save a credential into the vault — a BLOCKING card with an input form, prefilled from your args (name, label, binding); the user types the secret's value into the card and the harness stores it. " +
-			"YOU never see the value: it goes from the user's form straight to the vault — it never enters the chat, never becomes a tool result. " +
-			"The tool blocks until the user completes the card (the result names the saved entry), cancels it (a graceful failure — proceed without the secret or another way), or stops responding (10-minute timeout — the user can still add the entry later from the vault section). " +
-			"Use it when a command needs a credential the user must supply: a git token, an API key, a deploy token. " +
-			"The binding is the secret's ALLOWLIST (the harness enforces it on every use): kind \"binary\" = the secret may only be injected into runs whose PROGRAM is that binary (target the program name, e.g. \"gh\" or \"git\"); " +
-			"kind \"domain\" = the command must reach that host (target the host, e.g. \"api.exa.ai\"); kind \"service\" = the command must reach the service through one of its surfaces (target the service name, targets the hosts/binaries it is reached through, e.g. target \"exa\", targets [\"api.exa.ai\", \"exa-cli\"]). " +
-			"Prefill every field you can determine (the name in VAULT_NAME form, the label a human phrase, the binding from how the secret will be used); the user can adjust anything on the card before saving. " +
-			"Re-saving an existing name ROTATES it (the old value is replaced).",
+		Description: "Blocking card: the USER saves a credential to the vault. The form prefills from your args (name, label, binding); the user types the value, which goes form → vault and never enters chat or any tool result. " +
+			"Use it when a command needs a user-supplied secret, or when the user pasted one into chat — then do not use or repeat the pasted value; on completion the harness replaces it in the conversation with @vault:NAME. " +
+			"Blocks until the card completes (the result names the entry), is cancelled (a graceful failure), or times out at 10 minutes (the user can add it later from the vault section). " +
+			"The binding is the secret's allowlist, enforced on every use: \"binary\" = the command's program is the target (e.g. \"gh\"); \"domain\" = the command reaches the host (e.g. \"api.exa.ai\"); \"service\" = the command reaches the target through one of its surfaces (targets). " +
+			"Prefill everything you can determine; the user can adjust on the card. Re-saving a name rotates the value.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"name":    map[string]any{"type": "string", "description": "the entry's name — also the env var name the secret is injected as: uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT, EXA_API_KEY)"},
+				"name":    map[string]any{"type": "string", "description": "the entry's name — also how the secret is referenced in commands (@vault:NAME): uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT, EXA_API_KEY)"},
 				"label":   map[string]any{"type": "string", "description": "a short human label for the vault UI (e.g. \"GitHub PAT — fine-grained, repo read\")"},
 				"kind":    map[string]any{"type": "string", "enum": []string{"binary", "domain", "service"}, "description": "what the secret is bound to (its allowlist)"},
 				"target":  map[string]any{"type": "string", "description": "the binding's target: the program name (kind binary), the host (kind domain), the service name (kind service)"},
@@ -534,7 +557,11 @@ func (a *Agent) execVaultSet(ctx context.Context, handle string, args json.RawMe
 	name := f.card.Name
 	switch state {
 	case flowStatusCompleted:
-		return fmt.Sprintf("the user saved the vault entry %s (bound: %s %s). It is available now — reference it as @vault:%s in a command that satisfies its binding. The value was never shown to you and will never be.", name, f.card.Kind, f.card.Target, name), nil
+		res := fmt.Sprintf("the user saved the vault entry %s (bound: %s %s). It is available now — reference it as @vault:%s in a command that satisfies its binding. The value was never shown to you and will never be.", name, f.card.Kind, f.card.Target, name)
+		if f.completeNote != "" {
+			res += " " + f.completeNote
+		}
+		return res, nil
 	case flowStatusCancelled:
 		return fmt.Sprintf("the user declined to save the vault entry %s — they chose not to proceed. No entry was stored. Proceed without the secret (or find another way); the user can still add it later from the vault section.", name), nil
 	case flowStatusTimeout:

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/config"
+	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/sandbox"
 	"github.com/utopiafallen/bevin/internal/store"
 	"github.com/utopiafallen/bevin/internal/vault"
@@ -26,14 +27,14 @@ import (
 
 // fakeVaultSvc is the test's VaultService: in-memory entries, Resolve
 // applies the vault package's real Substitute (the binding enforcement
+// under test), Redact applies the real RedactText (the result guard
 // under test), Save/Delete are the in-memory maps.
 type fakeVaultSvc struct {
 	mu       sync.Mutex
 	entries  map[string]vault.Entry
 	values   map[string]string
-	audit    []string                     // "name:conversation" per resolution
-	refusals []string                     // the refusal errors (the test asserts on them)
-	usedEnv  map[string]map[string]string // conversation → the injected env keys
+	audit    []string // "name:conversation" per resolution
+	refusals []string // the refusal errors (the test asserts on them)
 }
 
 func newFakeVaultSvc() *fakeVaultSvc {
@@ -53,7 +54,7 @@ func (f *fakeVaultSvc) ListMeta(handle string) ([]VaultMeta, error) {
 	return out, nil
 }
 
-func (f *fakeVaultSvc) Resolve(handle, conversation, command string) (string, map[string]string, []string, error) {
+func (f *fakeVaultSvc) Resolve(handle, conversation, command string) (string, []string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	resolve := func(name string) (vault.Entry, string, bool) {
@@ -63,27 +64,31 @@ func (f *fakeVaultSvc) Resolve(handle, conversation, command string) (string, ma
 		}
 		return e, f.values[name], true
 	}
-	sub, resolved, err := vault.Substitute(command, resolve, func(name string) string { return "$" + name })
+	sub, used, err := vault.Substitute(command, resolve, true)
 	if err != nil {
 		f.refusals = append(f.refusals, conversation+"/"+command+" → "+err.Error())
-		return "", nil, nil, err
+		return "", nil, err
 	}
-	env := map[string]string{}
-	var used []string
-	for _, rs := range resolved {
-		env[rs.Entry.Name] = rs.Value
-		used = append(used, rs.Entry.Name)
-		f.audit = append(f.audit, rs.Entry.Name+":"+conversation)
+	for _, n := range used {
+		f.audit = append(f.audit, n+":"+conversation)
 	}
-	if f.usedEnv == nil {
-		f.usedEnv = map[string]map[string]string{}
+	return sub, used, nil
+}
+
+// Redact is the real guard's semantics over the fake's entries (the
+// agent's chokepoint test asserts the MODEL sees the marker, not the
+// value — the shared function is the single source of truth).
+func (f *fakeVaultSvc) Redact(handle, text string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if text == "" || len(f.entries) == 0 {
+		return text, false
 	}
-	keys := map[string]string{}
-	for k := range env {
-		keys[k] = ""
+	pairs := make([]vault.RedactPair, 0, len(f.entries))
+	for n, e := range f.entries {
+		pairs = append(pairs, vault.RedactPair{Name: e.Name, Value: f.values[n]})
 	}
-	f.usedEnv[conversation] = keys
-	return sub, env, used, nil
+	return vault.RedactText(text, pairs)
 }
 
 func (f *fakeVaultSvc) Save(handle, name, label, kind, target string, targets []string, value string) error {
@@ -418,16 +423,18 @@ func TestVaultToolsSurface(t *testing.T) {
 }
 
 // TestVaultExecSeam pins the substitution seam in the exec tool: a
-// satisfied binding resolves (the command's ref is rewritten to the env
-// expansion, the value is injected into the exec env, the audit line
-// names the entry); an unsatisfied binding REFUSES (the command is not
-// run — the refusal names the entry's binding rule).
+// satisfied binding resolves (the command's ref is rewritten to the
+// LITERAL secret text — the value rides in the command, the audit line
+// names the entry, nothing is injected into the exec env); an
+// unsatisfied binding REFUSES (the command is not run — the refusal
+// names the entry's binding rule).
 func TestVaultExecSeam(t *testing.T) {
 	svc := newFakeVaultSvc()
 	a := vaultTestAgent(t, svc)
 	bk := newFakeContainerBackend()
 	a.containerBk = func() sandbox.Backend { return bk }
-	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, "ghp_secretvalue")
+	secret := "ghp_supersecret123"
+	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, secret)
 
 	// Satisfied: gh is the execution target.
 	out, err := a.execExec(context.Background(), "alice", mustJSON(map[string]any{
@@ -443,17 +450,17 @@ func TestVaultExecSeam(t *testing.T) {
 		t.Fatalf("exec ran %d times, want 1", len(bk.execCalls))
 	}
 	call := bk.execCalls[0]
-	if !strings.Contains(call.Command, "$GH_PAT") {
-		t.Fatalf("the command still carries the ref or lost the expansion: %q", call.Command)
+	if strings.Contains(call.Command, vault.RefToken) {
+		t.Fatalf("the ref survived the substitution: %q", call.Command)
 	}
-	if strings.Contains(call.Command, "ghp_secretvalue") {
-		t.Fatal("the VALUE is in the command line — it must ride the env, not the text")
-	}
-	if call.Env["GH_PAT"] != "ghp_secretvalue" {
-		t.Fatalf("the exec env = %v, want GH_PAT injected", call.Env)
+	if !strings.Contains(call.Command, secret) {
+		t.Fatalf("the command does not carry the LITERAL value: %q", call.Command)
 	}
 	if !strings.Contains(out, "vault: substituted @vault:GH_PAT") {
 		t.Fatalf("the result lacks the audit line: %s", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("the VALUE is in the tool result — the redaction guard failed: %s", out)
 	}
 
 	// Refused: curl is NOT the bound binary — the command is not run.
@@ -471,8 +478,7 @@ func TestVaultExecSeam(t *testing.T) {
 		t.Fatalf("the refused command RAN (%d exec calls) — the allowlist has no teeth", len(bk.execCalls))
 	}
 
-	// A plain command (no ref) runs with NO env (the common path,
-	// unchanged).
+	// A plain command (no ref) runs unchanged (the common path).
 	bk.execCalls = nil
 	_, err = a.execExec(context.Background(), "alice", mustJSON(map[string]any{"command": "echo hi"}))
 	if err != nil {
@@ -481,8 +487,59 @@ func TestVaultExecSeam(t *testing.T) {
 	if len(bk.execCalls) != 1 {
 		t.Fatalf("plain command did not run")
 	}
-	if bk.execCalls[0].Env != nil {
-		t.Fatalf("a ref-free command got an env (%v) — the common path changed", bk.execCalls[0].Env)
+}
+
+// TestVaultRedactsToolResults pins the harness's result guard (the
+// CREDENTIAL VAULT design): a vault value in a tool result is replaced
+// by the entry's key name BEFORE the result reaches the model — the
+// chokepoint is executeToolCall (the single point where every tool
+// result is born), on both the success and the error path; a clean
+// result passes through untouched (no false positive).
+func TestVaultRedactsToolResults(t *testing.T) {
+	svc := newFakeVaultSvc()
+	a := vaultTestAgent(t, svc)
+	secret := "ghp_supersecret123"
+	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, secret)
+
+	register := func(name, out string, err error) {
+		t.Helper()
+		_ = a.tools.Register(Tool{
+			Name: name, Description: "test tool",
+			Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+			Execute: func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+				return out, err
+			},
+		})
+	}
+	register("leaky_ok", "token="+secret+" end", nil)
+	register("leaky_err", "", errors.New("rejected: "+secret))
+	register("leaky_clean", "all good", nil)
+
+	out, ok := a.executeToolCall(context.Background(), "alice", provider.ToolCall{Name: "leaky_ok", Arguments: "{}"})
+	if !ok {
+		t.Fatal("the ok path reported a failure")
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("the VALUE reached the model: %s", out)
+	}
+	if !strings.Contains(out, "[REDACTED:GH_PAT]") {
+		t.Fatalf("the key-name marker is missing: %s", out)
+	}
+
+	out, ok = a.executeToolCall(context.Background(), "alice", provider.ToolCall{Name: "leaky_err", Arguments: "{}"})
+	if ok {
+		t.Fatal("the error path reported success")
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("the VALUE reached the model via the error path: %s", out)
+	}
+	if !strings.Contains(out, "[REDACTED:GH_PAT]") {
+		t.Fatalf("the key-name marker is missing (error path): %s", out)
+	}
+
+	out, _ = a.executeToolCall(context.Background(), "alice", provider.ToolCall{Name: "leaky_clean", Arguments: "{}"})
+	if out != "all good" {
+		t.Fatalf("a clean result was mangled: %q", out)
 	}
 }
 

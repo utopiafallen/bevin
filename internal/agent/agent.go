@@ -2866,10 +2866,27 @@ func (a *Agent) executeToolCall(ctx context.Context, handle string, tc provider.
 		return fmt.Sprintf("unknown tool %q — the available tools are: %s. Use one of those instead.", tc.Name, strings.Join(a.tools.Names(), ", ")), false
 	}
 	out, err := t.Execute(ctx, handle, json.RawMessage(tc.Arguments))
+	// The harness's redaction guard (the CREDENTIAL VAULT design): a
+	// vault value in a tool result must never reach the model — it is
+	// replaced by the entry's key name ([REDACTED:NAME]) before the
+	// result is persisted or sent (the store row, the transcript
+	// rebuild, and the UI all read the redacted text).
+	out = a.redactForModel(handle, out)
 	if err != nil {
-		return fmt.Sprintf("tool %s failed: %v — check the arguments against the tool's schema and try again, or answer from what you already have.", tc.Name, err), false
+		return a.redactForModel(handle, fmt.Sprintf("tool %s failed: %v — check the arguments against the tool's schema and try again, or answer from what you already have.", tc.Name, err)), false
 	}
 	return out, true
+}
+
+// redactForModel removes the user's vault values from a tool result
+// (nil-safe: no vault service = nothing to redact; no entries = the
+// fast path).
+func (a *Agent) redactForModel(handle, text string) string {
+	if a.vaultSvc == nil || text == "" {
+		return text
+	}
+	out, _ := a.vaultSvc.Redact(handle, text)
+	return out
 }
 
 // PoolStatus is one pool as seen by the admin dashboard: the slot count +

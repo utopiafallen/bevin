@@ -39,6 +39,8 @@ const (
 
 	coreWork = `Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
 
+	coreVault = `Credentials never leave the vault: if the user pastes one (a password, token, API key) into chat, do not use, repeat, or write it anywhere — save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes the pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
+
 	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Tool results are working data, not user facts: use them in the answer, then let them go.`
 
 	coreSkills = `Skills are repeatable procedures (workflows, tool-like capabilities, conventions) you create and maintain — durable facts belong in remember, not a skill. The user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global. Proactively create a skill when you have just worked out a non-trivial, repeatable procedure worth redoing the same way. The harness ships method skills for whole kinds of work — load the matching one (skill_search, then skill_load) before starting non-trivial work of that kind: code (coding work on a project) and research (research questions).`
@@ -72,12 +74,20 @@ const (
 // review one's own work before finishing (the review-verify loop; design
 // log 2026-12-01 "Base prompt — the work standard").
 //
+// The credential standard (coreVault) is the same split for the vault
+// (design log's CREDENTIAL VAULT — v3): pasted credentials are never
+// used, repeated, or written — they go through vault_set (the card),
+// are referenced as @vault:NAME in commands, and the harness owns the
+// three guarantees (run-time substitution, result redaction, plaintext
+// removal from history). The vault tools' descriptions carry the
+// mechanics; this is the policy.
+//
 // coreSkills carries the skill/memory taxonomy (skills = repeatable
 // procedure; durable facts → remember) + the proactive-creation
 // one-liner (design log: SKILL SYSTEM) — the prompt's half of the split;
 // the skill-authoring harness skill and the curation pass state the same
 // test.
-const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreMemory + "\n\n" + coreSkills
+const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreMemory + "\n\n" + coreSkills
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core
 // base text + the user-profile section (absent when profileText is empty —

@@ -317,18 +317,16 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 	// conversation). A refusal fails the run (the command is not run
 	// with an unresolved ref).
 	command := cfg.Command
-	var env map[string]string
 	if cs.a.vaultSvc != nil && strings.Contains(command, vault.RefToken) {
-		sub, resolvedEnv, _, err := cs.a.vaultSvc.Resolve(handle, "cron:"+j.ID, command)
+		sub, _, err := cs.a.vaultSvc.Resolve(handle, "cron:"+j.ID, command)
 		if err != nil {
 			cs.closeCommandRun(us, handle, j.ID, "error",
 				"vault substitution refused — the command was not run: "+err.Error(), "", "", oneShot)
 			return
 		}
 		command = sub
-		env = resolvedEnv
 	}
-	resExec, err := bk.ExecIn(ctx, handle, command, cfg.Cwd, env, time.Duration(cfg.TimeoutSec)*time.Second)
+	resExec, err := bk.ExecIn(ctx, handle, command, cfg.Cwd, time.Duration(cfg.TimeoutSec)*time.Second)
 	if err != nil {
 		// A hard failure (no partial output to report — the backend
 		// returns an empty result on a timeout/cancel).
@@ -336,6 +334,15 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 		return
 	}
 	output := capCommandOutput(combinedCommandOutput(resExec))
+	// The harness's redaction guard (the CREDENTIAL VAULT design): a
+	// vault value in the output must not reach the MODEL (the task
+	// prompt) or the AUDIT row (an admin surface) — redact to the
+	// entry's name there. The log file + the notify push are the
+	// USER's own surfaces (their secret, their device): raw.
+	redacted := output
+	if cs.a.vaultSvc != nil {
+		redacted, _ = cs.a.vaultSvc.Redact(handle, redacted)
+	}
 
 	// finish closes the audit row (status + reason + captured output +
 	// the task link) and releases the in-flight mark — straight, or
@@ -347,7 +354,7 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 		if r := strings.TrimSpace(res.Reason); r != "" && !strings.Contains(reason, r) {
 			reason += " — " + r
 		}
-		cs.closeCommandRun(us, handle, j.ID, status, reason, output, taskID, oneShot)
+		cs.closeCommandRun(us, handle, j.ID, status, reason, redacted, taskID, oneShot)
 	}
 
 	switch cfg.OutputPolicy {
@@ -388,7 +395,7 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 			finish("fired", cfg.TaskSignal.noSignalReason(resExec.ExitCode), "")
 			return
 		}
-		taskID, err := cs.commandSpawnTask(handle, cfg, res, output)
+		taskID, err := cs.commandSpawnTask(handle, cfg, res, redacted)
 		if err != nil {
 			finish("error", "task spawn: "+err.Error(), "")
 			return
