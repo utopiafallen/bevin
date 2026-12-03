@@ -549,13 +549,14 @@ func TestLlamaSlotCache(t *testing.T) {
 }
 
 // // TestLlamaConversationCacheDelete verifies the conversation-delete KV-cache
-// cleanup on the llama provider: deleting a conversation issues the slot's
-// delete action on the slot the conversation was pinned to (clearing the
-// in-memory cache + removing the on-disk file) AND clears bevin's slot tracking
-// (so the conversation is never restored again, and the slot's "last
-// conversation" resets so the next conversation restores its own cache — not the
-// deleted one's). A delete of a conversation that was never pinned to this
-// server is a no-op (no slot action).
+// cleanup on the llama provider: deleting a conversation issues the delete
+// action for its cache file AND clears bevin's slot tracking (so the
+// conversation is never restored again, and the slot's "last conversation"
+// resets so the next conversation restores its own cache — not the deleted
+// one's). The fork's delete action is slot-agnostic (it removes the named
+// file and never touches any slot's in-memory KV state), so the delete is
+// issued UNCONDITIONALLY — even for a conversation that was never pinned to
+// this server (a missing file is a server-side no-op).
 func TestLlamaConversationCacheDelete(t *testing.T) {
 	type slotCall struct {
 		action   string
@@ -652,12 +653,18 @@ func TestLlamaConversationCacheDelete(t *testing.T) {
 		t.Fatalf("post-delete convA's first completed turn must save a fresh on-disk entry, calls = %+v", got)
 	}
 
-	// Deleting a conversation that was never pinned to this server: a no-op
-	// (no slot action).
+	// Deleting a conversation that was never pinned to this server: the
+	// delete is still issued (the fork's delete action is slot-agnostic —
+	// a missing file is a server-side no-op, and after a bevin restart
+	// nothing is remembered, so unconditional is the only gap-free rule).
 	before := len(snapshot())
 	DeleteLlamaConversationCache(context.Background(), srv.URL, "neverPinned", "")
-	if after := snapshot(); len(after) != before {
-		t.Fatalf("deleting an unpinned conversation must not issue any slot action, calls = %+v", after)
+	after := snapshot()
+	if len(after) != before+1 {
+		t.Fatalf("deleting an unpinned conversation must issue exactly one delete (slot-agnostic), calls = %+v", after)
+	}
+	if got := after[len(after)-1]; got.action != "delete" || got.filename != "cache_conv_neverPinned.bin" {
+		t.Fatalf("the unpinned delete must target the conversation's cache file, got %+v", got)
 	}
 }
 

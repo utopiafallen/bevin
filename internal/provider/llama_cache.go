@@ -248,32 +248,38 @@ func (l *Llama) restoreSlotCache(ctx context.Context, slot int, filename string)
 	l.slotAction(ctx, "restore", slot, map[string]any{"filename": filename}, "restore", filename)
 }
 
-// deleteSlotCache deletes a slot's KV cache (POST /slots/{id}?action=delete) —
-// it clears the slot's in-memory KV cache AND removes the on-disk cache file
-// (the fork's delete action owns the filesystem). Best-effort: a deferred/
-// unavailable slot or a server failure is logged, never fatal.
+// deleteSlotCache deletes a conversation's on-disk KV cache file on the
+// server (POST /slots/{id}?action=delete). The fork's delete action is
+// SLOT-AGNOSTIC: it removes the named file and never touches any slot's
+// in-memory KV state, so any valid slot id serves as the address (slot 0
+// always exists). Best-effort: a server failure is logged, never fatal.
 func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) {
 	filename := cacheFile(convID)
 	l.slotAction(ctx, "delete", slot, map[string]any{"filename": filename}, "delete", filename)
 }
 
-// DeleteLlamaConversationCache deletes a conversation's KV cache on the llama
-// server at baseURL — the conversation-delete path. It clears bevin's slot
-// tracking for the conversation (so it is never restored again) and issues the
-// slot's delete action on the slot the conversation was pinned to, so the llama
-// server releases the conversation's KV cache — both the in-memory slot cache
-// and the on-disk cache file (the fork's delete action owns the filesystem). It
-// is a no-op when the conversation was never pinned to a slot on this server.
-// Best-effort: the delete failure is logged, never returned. Called once per
-// distinct llama server (baseURL) when a conversation is deleted.
+// DeleteLlamaConversationCache deletes a conversation's on-disk KV cache on
+// the llama server at baseURL — the conversation delete/archive cleanup
+// path. It issues the delete action UNCONDITIONALLY (any llama provider —
+// the cache could have been saved there earlier in the conversation's life,
+// and after a bevin restart nothing is remembered): the fork's delete action
+// is slot-agnostic — it removes the named file and never touches any slot's
+// in-memory KV state — so no pinning information is needed, and a missing
+// file is a server-side no-op. It also clears bevin's slot tracking for the
+// conversation (so its cache is never restored again) and, when the
+// conversation was last served by a slot, resets that slot's "last
+// conversation" so the slot's next conversation restores ITS OWN cache
+// instead of the always-save rule re-saving the closed conversation's
+// in-memory KV back to disk (the one path that would resurrect the
+// deleted file). Best-effort: the delete failure is logged, never
+// returned. Called once per distinct llama server (baseURL).
 func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey string) {
 	if convID == "" {
 		return
 	}
 	sc := slotCacheFor(baseURL)
 	sc.mu.Lock()
-	slot, pinned := sc.convSlot[convID]
-	if pinned {
+	if slot, pinned := sc.convSlot[convID]; pinned {
 		delete(sc.convSlot, convID)
 		// Reset the slot's "last conversation" so the next conversation to
 		// run on this slot restores ITS OWN cache (not the deleted one's).
@@ -282,10 +288,7 @@ func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey s
 		}
 	}
 	sc.mu.Unlock()
-	if !pinned {
-		return
-	}
-	NewLlama(baseURL, apiKey).deleteSlotCache(ctx, slot, convID)
+	NewLlama(baseURL, apiKey).deleteSlotCache(ctx, 0, convID)
 }
 
 // slotAction issues a native slot API call at the server root:
