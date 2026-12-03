@@ -213,6 +213,113 @@ func TestFlowToolContract(t *testing.T) {
 	}
 }
 
+// TestFlowWaitParksWhileQueueBusy is the pool-starvation proof with the REAL
+// scheduler: a single-slot pool, a flow-waiting turn (A) and a queued turn (B).
+// A's wait must PARK (yield the slot at its chunk boundary, re-queued at the
+// FIFO tail) while B is waiting — B runs while A's flow is pending — and A
+// resumes when the slot comes back (its flow then resolves). Without the
+// chunked yield, A pins the only slot for the whole (10-minute) wait and B
+// starves behind it.
+func TestFlowWaitParksWhileQueueBusy(t *testing.T) {
+	a, cfg, dir := newTestAgent(t)
+	defer a.Close()
+	_ = dir
+	modelID := cfg.Models[0].ID // "m1" — one slot
+
+	// A's conversation (the flow's home) in the store, active model m1 —
+	// flowYieldIfBusy resolves the pool from the conversation.
+	us, err := a.UserStoreFor("alice")
+	if err != nil {
+		t.Fatalf("UserStoreFor: %v", err)
+	}
+	conv, err := us.CreateConversation("bank", modelID)
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	f := testFlow(t, a, "f1", "alice", conv.ID)
+
+	aStarted := make(chan struct{})
+	aDone := make(chan string, 1)
+	bStarted := make(chan struct{})
+	bDone := make(chan struct{})
+
+	ctx := context.Background()
+	// Job A: holds the slot, then waits on the pending flow (the yield seam —
+	// exactly what the request_user_browser executor does). Submit is
+	// synchronous (it blocks until the job finishes — the agent submits
+	// turns from a goroutine), so run it in one.
+	go func() {
+		if err := a.sched.Submit(ctx, JobInfo{Handle: "alice", ConvID: conv.ID, ModelID: modelID}, func(ctx context.Context) error {
+			close(aStarted)
+			state := f.waitYielding(ctx, 5*time.Millisecond, a.flowYieldIfBusy(ctx, "alice", conv.ID))
+			aDone <- state
+			return nil
+		}); err != nil {
+			t.Errorf("submit A: %v", err)
+		}
+	}()
+
+	<-aStarted
+	// Job B: same pool — queues behind A (the only slot is held).
+	go func() {
+		if err := a.sched.Submit(ctx, JobInfo{Handle: "bob", ConvID: "convB", ModelID: modelID}, func(ctx context.Context) error {
+			close(bStarted)
+			time.Sleep(20 * time.Millisecond) // some work
+			close(bDone)
+			return nil
+		}); err != nil {
+			t.Errorf("submit B: %v", err)
+		}
+	}()
+
+	// B may only start if A PARKED (yielded the slot at its chunk boundary
+	// while the queue was busy): the pool has one slot, and the only release
+	// paths are run-completion (A can't finish — the flow is still pending)
+	// or a yield. That is the whole point of the fix: without it, A pins the
+	// only slot for the whole (10-minute) wait and B starves behind it.
+	select {
+	case <-bStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("B never started — A's flow wait pinned the pool's only slot (the starvation this fix removes)")
+	}
+	if l := a.sched.Load()[modelID]; l.Busy != 1 {
+		t.Fatalf("pool busy = %d while B runs — want exactly 1 (B; A is parked, not running)", l.Busy)
+	}
+	// Sample the pool's own accounting for B's whole run: the single-slot
+	// pool must never show more than one busy job (A parked inside yield()
+	// is NOT busy — the scheduler released its slot before granting B).
+	for i := 0; i < 25 && !bDoneClosed(t, bDone); i++ {
+		if l := a.sched.Load()[modelID]; l.Busy > 1 {
+			t.Fatalf("pool busy = %d — the single-slot pool must never run two at once", l.Busy)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	<-bDone
+	// B is done: the slot is free — A re-acquires (FIFO tail = the head now)
+	// and the flow resolves.
+	f.Finish(flowStatusCompleted)
+	select {
+	case state := <-aDone:
+		if state != flowStatusCompleted {
+			t.Fatalf("A's wait = %q — want completed", state)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("A never resumed after the slot freed")
+	}
+}
+
+// bDoneClosed polls a closed-once channel (non-blocking).
+func bDoneClosed(t *testing.T, ch <-chan struct{}) bool {
+	t.Helper()
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 // TestFlowID pins the id shape (time-ordered + random — the card payload's
 // name and the artifact dir's): unique, non-empty, and stable in width
 // (the dir name must not grow unboundedly).
@@ -224,5 +331,96 @@ func TestFlowID(t *testing.T) {
 			t.Fatalf("flow id = %q (iteration %d) — want unique, bounded, non-empty", id, i)
 		}
 		seen[id] = true
+	}
+}
+
+// TestFlowWaitYieldsTheSlot pins the pool-starvation fix: a pending flow's
+// wait is CHUNKED — at each chunk boundary the wait offers the turn's slot
+// to the pool (the yielder is called), and the resolution is still observed
+// (the yield never swallows done). Without the chunking, a 10-minute wait
+// pins the model slot (the tier-2 yield fires only at a batch boundary,
+// AFTER the blocking call returns) and starves every queued turn of the
+// pool.
+func TestFlowWaitYieldsTheSlot(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+	_ = dir
+	f := testFlow(t, a, "f1", "alice", "convA")
+
+	var mu sync.Mutex
+	yields := 0
+	yieldIfBusy := func() error {
+		mu.Lock()
+		yields++
+		mu.Unlock()
+		return nil
+	}
+
+	// The resolution lands mid-wait (after at least one chunk boundary).
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		f.Finish(flowStatusCompleted)
+	}()
+
+	state := f.waitYielding(context.Background(), 5*time.Millisecond, yieldIfBusy)
+	if state != flowStatusCompleted {
+		t.Fatalf("state = %q — want completed (the yield must not swallow the resolution)", state)
+	}
+	mu.Lock()
+	n := yields
+	mu.Unlock()
+	if n < 1 {
+		t.Fatalf("yields = %d — the wait must offer the slot at its chunk boundaries", n)
+	}
+}
+
+// TestFlowWaitYieldCanceled pins the parked-cancel path: a yielder that
+// fails (the turn's context canceled while parked) returns the FLOW's
+// state (still pending — the flow continues, the user can still resolve
+// it), never an error to the turn.
+func TestFlowWaitYieldCanceled(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+	_ = dir
+	f := testFlow(t, a, "f1", "alice", "convA")
+
+	state := f.waitYielding(context.Background(), 5*time.Millisecond,
+		func() error { return context.Canceled })
+	if state != flowStatusPending {
+		t.Fatalf("state = %q — want pending (the flow continues after a canceled turn)", state)
+	}
+	// The flow is fully alive: it still resolves normally.
+	f.Finish(flowStatusCompleted)
+	if got := f.State(); got != flowStatusCompleted {
+		t.Fatalf("post-cancel resolution = %q — want completed", got)
+	}
+}
+
+// TestFlowWaitPlain pins the no-scheduler path (a direct call, or a
+// conversation whose model the pool doesn't know): a nil yielder is a
+// plain wait — no chunking, no yields, resolution still observed.
+func TestFlowWaitPlain(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+	_ = dir
+	f := testFlow(t, a, "f1", "alice", "convA")
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		f.Finish(flowStatusCancelled)
+	}()
+	if got := f.Wait(context.Background()); got != flowStatusCancelled {
+		t.Fatalf("Wait = %q — want cancelled", got)
+	}
+}
+
+// TestFlowYieldIfBusyNilWithoutScheduler pins the yielder's nil path: a
+// context that is not a scheduler job carries no yield (a direct call is a
+// plain wait — the nil yieldIfBusy contract in waitYielding).
+func TestFlowYieldIfBusyNilWithoutScheduler(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+	_ = dir
+	if got := a.flowYieldIfBusy(context.Background(), "alice", "convA"); got != nil {
+		t.Fatalf("flowYieldIfBusy(plain ctx) = non-nil — want nil (no scheduler job = plain wait)")
 	}
 }

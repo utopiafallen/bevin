@@ -306,15 +306,47 @@ func (a *Agent) FlowSnapshot(id string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(a.browserMgr.FlowsDir(f.handle), f.id, "snapshot.jpg"))
 }
 
+// flowWaitChunk: the flow wait's chunk (the slot is offered up at each
+// chunk boundary while the pool's queue is busy — see waitYielding).
+const flowWaitChunk = 15 * time.Second
+
 // Wait blocks until the flow resolves (or the turn's context ends — the
 // flow CONTINUES: the user can still complete it while the agent works
 // elsewhere or the turn was interrupted). Returns the state.
 func (f *browserFlow) Wait(ctx context.Context) string {
-	select {
-	case <-f.done:
-	case <-ctx.Done():
+	return f.waitYielding(ctx, flowWaitChunk, nil)
+}
+
+// waitYielding is the Wait with the slot-yield seam. The flow's wait is up
+// to ten minutes, and a turn holds its model slot for its WHOLE lifetime —
+// the tier-2 cooperative yield fires only at a batch boundary (AFTER the
+// tool batch runs), so a blocking tool inside the batch would otherwise pin
+// the slot for the entire wait and starve every other queued turn of the
+// pool (a single-slot model = the whole user's agent). So the wait is
+// chunked: at each chunk boundary, yieldIfBusy may park the turn (tier 2:
+// release the slot, re-queue at the pool's FIFO tail, re-acquire). Parking
+// costs the turn nothing — the flow's state lives in the coordinator, not
+// in this goroutine: resolution is observed at the next wake, and the wait
+// adds NO latency to the resolution (done is checked first, at every
+// wake). yieldIfBusy is nil = a plain wait (a direct call, no scheduler).
+func (f *browserFlow) waitYielding(ctx context.Context, chunk time.Duration, yieldIfBusy func() error) string {
+	for {
+		select {
+		case <-f.done:
+			return f.State()
+		case <-ctx.Done():
+			return f.State() // the flow continues (the user can still resolve it)
+		case <-time.After(chunk):
+		}
+		if yieldIfBusy != nil {
+			// A yield error means the turn's context was canceled while
+			// parked — the same semantics as ctx.Done above (the flow
+			// continues).
+			if yerr := yieldIfBusy(); yerr != nil {
+				return f.State()
+			}
+		}
 	}
-	return f.State()
 }
 
 // State is the flow's current state.
@@ -555,7 +587,11 @@ func (a *Agent) execRequestUserBrowser(ctx context.Context, handle string, args 
 	if err != nil {
 		return fmt.Sprintf("could not start the browser flow: %v", err), nil
 	}
-	state := f.Wait(ctx)
+	// The wait must not pin the pool (the tier-2 yield only fires at a
+	// batch boundary, AFTER this blocking call returns — see waitYielding):
+	// at the wait's chunk boundaries, the turn yields its slot while other
+	// work is queued for the conversation's model.
+	state := f.waitYielding(ctx, flowWaitChunk, a.flowYieldIfBusy(ctx, handle, convID))
 	f.mu.Lock()
 	url := f.card.URL
 	f.mu.Unlock()
@@ -574,6 +610,36 @@ func (a *Agent) execRequestUserBrowser(ctx context.Context, handle string, args 
 		return fmt.Sprintf("the browser flow for %s was interrupted by a server restart. The browser is available again.", where), nil
 	default: // the turn's context ended while pending — the flow continues
 		return "the turn was interrupted while the browser flow was pending — the flow continues (the user can still complete it); when work resumes, read the page to see where it stands.", nil
+	}
+}
+
+// flowYieldIfBusy builds the flow wait's yielder: it yields the turn's
+// slot (tier 2: re-queued at the pool's FIFO tail) ONLY while other work
+// is waiting in the pool — with an empty queue a yield would just hand the
+// slot straight back (the same empty-queue rule as the batch-boundary
+// yield). Nil = a plain wait: the context is not a scheduler job (direct
+// calls, tests) or the conversation's model cannot be resolved (the wait
+// blocking is then the safe default — nothing can be queued behind a
+// model the scheduler has no pool for).
+func (a *Agent) flowYieldIfBusy(ctx context.Context, handle, convID string) func() error {
+	yield := YieldFromContext(ctx)
+	if yield == nil || a.sched == nil {
+		return nil
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil || conv.ActiveModelID == "" {
+		return nil
+	}
+	modelID := conv.ActiveModelID // the pool this turn's job runs in
+	return func() error {
+		if a.sched.QueueLen(modelID) > 0 {
+			return yield()
+		}
+		return nil
 	}
 }
 
