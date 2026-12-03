@@ -14,7 +14,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -37,7 +39,7 @@ func New(baseURL string) *Client {
 
 // Point is one vector + its payload.
 type Point struct {
-	ID      int64     // the SQLite message id
+	ID      int64     // the point id: a SQLite message id, or a file chunk's deterministic hash (filePointID — always non-negative; Qdrant ids are unsigned)
 	Vector  []float32 // the embedding (collection dim)
 	Payload map[string]any
 }
@@ -61,12 +63,12 @@ func (c *Client) EnsureCollection(ctx context.Context, name string, dim int) err
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("qdrant: GET /collections/%s: %s", name, errorBody(resp))
+	}
 	ioClose(resp.Body)
 	if resp.StatusCode == http.StatusOK {
 		return nil
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		return fmt.Errorf("qdrant: GET /collections/%s: %s", name, resp.Status)
 	}
 
 	body, _ := json.Marshal(map[string]any{
@@ -82,10 +84,10 @@ func (c *Client) EnsureCollection(ctx context.Context, name string, dim int) err
 	if err != nil {
 		return err
 	}
-	ioClose(resp.Body)
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("qdrant: create collection %s: %s", name, resp.Status)
+		return fmt.Errorf("qdrant: create collection %s: %s", name, errorBody(resp))
 	}
+	ioClose(resp.Body)
 	return nil
 }
 
@@ -110,10 +112,10 @@ func (c *Client) Upsert(ctx context.Context, name string, pts []Point) error {
 	if err != nil {
 		return err
 	}
-	ioClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("qdrant: upsert %s: %s", name, resp.Status)
+		return fmt.Errorf("qdrant: upsert %s: %s", name, errorBody(resp))
 	}
+	ioClose(resp.Body)
 	return nil
 }
 
@@ -139,13 +141,14 @@ func (c *Client) DeletePoints(ctx context.Context, name string, ids []int64) err
 	if err != nil {
 		return err
 	}
-	ioClose(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
+		ioClose(resp.Body)
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("qdrant: delete points %s: %s", name, resp.Status)
+		return fmt.Errorf("qdrant: delete points %s: %s", name, errorBody(resp))
 	}
+	ioClose(resp.Body)
 	return nil
 }
 
@@ -201,7 +204,7 @@ func (c *Client) SearchFilterEx(ctx context.Context, name string, vector []float
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("qdrant: search %s: %s", name, resp.Status)
+		return nil, fmt.Errorf("qdrant: search %s: %s", name, errorBody(resp))
 	}
 	var sr struct {
 		Result []Hit `json:"result"`
@@ -233,13 +236,14 @@ func (c *Client) DeleteByFilter(ctx context.Context, name string, must map[strin
 	if err != nil {
 		return err
 	}
-	ioClose(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
+		ioClose(resp.Body)
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("qdrant: delete by filter %s: %s", name, resp.Status)
+		return fmt.Errorf("qdrant: delete by filter %s: %s", name, errorBody(resp))
 	}
+	ioClose(resp.Body)
 	return nil
 }
 
@@ -257,3 +261,18 @@ func matchEntries(kv map[string]string) []map[string]any {
 }
 
 func ioClose(b interface{ Close() error }) { _ = b.Close() }
+
+// errorBody renders a non-OK response for error reporting: the status
+// line plus a short excerpt of the body. Qdrant carries the real reason
+// for a rejection in the body (a 400 says WHICH validation failed —
+// the status line alone is unhelpful), so it belongs in the log line.
+// The excerpt is capped; the body is closed (a second close by a
+// deferred Close is a harmless no-op).
+func errorBody(resp *http.Response) string {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	ioClose(resp.Body)
+	if len(b) == 0 {
+		return resp.Status
+	}
+	return fmt.Sprintf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+}

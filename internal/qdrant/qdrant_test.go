@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -201,6 +202,71 @@ func TestDeletePoints(t *testing.T) {
 	// Missing collection: no error.
 	if err := c.DeletePoints(ctx, "nope", []int64{1}); err != nil {
 		t.Fatalf("delete on missing collection = %v, want nil", err)
+	}
+}
+
+// TestUpsertErrorCarriesBody — a non-200 upsert reports the RESPONSE
+// BODY, not just the status line. Qdrant's 400s carry the actual
+// rejection reason in the body (which point id / which field failed
+// validation) — the status line alone leaves the log line useless
+// ("400 Bad Request" with no reason was a real debugging dead end).
+func TestUpsertErrorCarriesBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/collections/c1/points" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"status":{"error":"Point id -5 is not a valid point ID, valid values are either an unsigned integer or a UUID","operation_id":0},"time":0.0001}`))
+			return
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	err := c.Upsert(context.Background(), "c1", []Point{{ID: 1, Vector: []float32{0.1}, Payload: map[string]any{"kind": "file"}}})
+	if err == nil {
+		t.Fatal("upsert = nil error, want the 400")
+	}
+	for _, want := range []string{"400", "not a valid point ID"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q missing %q (the response body must ride the error)", err.Error(), want)
+		}
+	}
+}
+
+// TestUpsertFileSizedID — a file chunk's point id (a large positive
+// int64 from filePointID) rides the wire as an EXACT unsigned decimal.
+// Qdrant's NumId is a u64 (a negative number is a 400), and ids above
+// 2^53 would be silently rounded if the value ever transited a float64
+// — so the body is checked via json.Number, not float64.
+func TestUpsertFileSizedID(t *testing.T) {
+	var rawBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/collections/c1/points" {
+			rawBody, _ = io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{"result":{"status":"acknowledged"}}`))
+			return
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	id := int64(5000000000000000001) // > 2^53: a float64 would round
+	c := New(srv.URL)
+	if err := c.Upsert(context.Background(), "c1", []Point{{ID: id, Vector: []float32{0.1}, Payload: map[string]any{"kind": "file"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Points []struct {
+			ID json.Number `json:"id"`
+		} `json:"points"`
+	}
+	if err := json.Unmarshal(rawBody, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if got := decoded.Points[0].ID.String(); got != "5000000000000000001" {
+		t.Fatalf("wire id = %s, want 5000000000000000001 (exact unsigned decimal)", got)
 	}
 }
 

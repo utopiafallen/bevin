@@ -221,15 +221,17 @@ func (v *vectorIndex) SearchFilterEx(ctx context.Context, handle, query string, 
 }
 
 // filePointID is a file chunk's deterministic point id: the FNV-1a 64 of
-// "<rowID>:<chunk>" (a Qdrant point id must be integer; the row id +
+// "<rowID>:<chunk>" with the top bit cleared. A Qdrant point id is an
+// UNSIGNED 64-bit integer (or a UUID) — a negative id (the raw FNV-1a
+// cast to int64, top bit set) is a 400 on upsert, so the id space is
+// [0, 2^63): still ~2^62 away from the message rowid space (SQLite
+// autoincrement from 1), so a collision with a message point is
+// astronomically unlikely within one user's collection. The row id +
 // chunk index identify the chunk, so re-ingesting the same file
-// overwrites the same points). Message ids are small positive integers
-// (the SQLite autoincrement) — an FNV-64 hash sits at ~2^63, so a
-// collision with a message point is astronomically unlikely within one
-// user's collection.
+// overwrites the same points.
 func filePointID(rowID int64, chunk int) int64 {
 	h := fnv64a(fmt.Sprintf("wf:%d:%d", rowID, chunk))
-	return int64(h)
+	return int64(h & 0x7FFFFFFFFFFFFFFF)
 }
 
 // IndexFile chunks the file content, embeds every chunk, and upserts the

@@ -159,10 +159,10 @@ func TestFileChunkerHardCut(t *testing.T) {
 }
 
 // filePointID is stable (FNV-1a, no seed — identical across processes)
-// and distinct per (row, chunk). A uint64 FNV hash is cast to int64, so
-// the value can be negative (top bit set); the only property that matters
-// is that it is deterministic, distinct per (row, chunk), and NOT a small
-// positive message-id-like value (message ids are SQLite rowids from 1).
+// and distinct per (row, chunk). The top bit is cleared so the id is
+// always non-negative: a Qdrant point id is an UNSIGNED 64-bit integer,
+// and a negative id is a 400 on upsert. The value must also not be a
+// small message-id-like value (message ids are SQLite rowids from 1).
 func TestFilePointIDStable(t *testing.T) {
 	a := filePointID(7, 0)
 	b := filePointID(7, 0)
@@ -174,11 +174,20 @@ func TestFilePointIDStable(t *testing.T) {
 	if c == a || d == a {
 		t.Fatalf("filePointID collides: same=%d other=%d", a, c)
 	}
+	// Qdrant's point id is unsigned — a negative id is a 400 on upsert.
+	// Sweep a spread of (row, chunk) pairs: the raw FNV-1a 64 has the
+	// top bit set ~50% of the time, so a regression here fails fast.
+	for row := int64(1); row <= 32; row++ {
+		for chunk := 0; chunk < 4; chunk++ {
+			if id := filePointID(row, chunk); id < 0 {
+				t.Fatalf("filePointID(%d, %d) = %d is negative (Qdrant ids are unsigned)", row, chunk, id)
+			}
+		}
+	}
 	// Not a small message-id-like value: the hash should be far from the
 	// 1..1e9 rowid space (a collision there is astronomically unlikely,
 	// but a small deterministic value would be a real bug).
-	abs := uint64(a)
-	if abs < 1e12 {
+	if a < 1e12 {
 		t.Fatalf("filePointID %d suspiciously small (collides with the rowid space)", a)
 	}
 }
