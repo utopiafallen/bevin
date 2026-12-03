@@ -1468,6 +1468,34 @@ func (a *Agent) kvBackendFor(modelID string) string {
 	return ""
 }
 
+// kvCacheExcluded reports whether a conversation's model calls must carry
+// NO conversation id — so no provider saves or loads a KV cache under the
+// conversation's key (the KV-CACHE HYGIENE rule, 2026-12-02): the
+// conversation is owned by a SYSTEM task (the v1 substrate — a curation
+// run, a job's task action, an interactive_exec background fold; the wire
+// filter's curation check and the task runner share the owner-task shape).
+// Such a conversation is one-shot background work: a fresh transcript per
+// run whose on-disk KV cache is never loaded again, so saving it is pure
+// disk + slot waste on the llama host. v1 substrate tasks are all
+// system-owned, so in practice every task-owned conversation is excluded —
+// the task OWNER is the rule (a future user-owned task would keep normal
+// KV management) and the task kind is not consulted. A conversation with
+// no owning task is never excluded, and an orphaned owner stamp (its task
+// row gone) is not — the conservative default is normal cache behavior.
+// One store lookup per turn, and only for task-owned conversations (the
+// wire filter's curation check does its own — both are primary-key
+// point lookups on a local DB).
+func (a *Agent) kvCacheExcluded(us *store.UserStore, conv *store.Conversation) bool {
+	if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
+		return false
+	}
+	t, err := us.GetTask(*conv.OwnerTaskID)
+	if err != nil {
+		return false
+	}
+	return t.Owner == "system"
+}
+
 // backendInConfig reports whether any model in the live config points at the
 // base URL (the tracked KV-cache holder's server is still configured —
 // possibly temporarily unavailable, in which case the tracking is kept).
@@ -1953,9 +1981,15 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 // caller; the effort is validated against the (possibly new) model's profile
 // levels by the caller too. The changes apply to the NEXT turn: an in-flight
 // turn keeps the model + effort it started on (the scheduler already queued
-// it in that model's pool). Returns the updated summary. store.ErrNotFound
-// when the conversation is not in the user's store.
-func (a *Agent) UpdateConversation(handle, convID string, modelID, title, reasoningEffort, workspaceID *string, archived *bool) (*ConversationSummary, error) {
+// it in that model's pool). Archiving (archived=true) ALSO releases the
+// conversation's KV cache (the KV-CACHE HYGIENE rule): every llama provider
+// deletes its slot cache entry for the conversation (the delete path's
+// cleanup — best-effort, a no-op when never pinned on that server this run)
+// and the holder tracking is cleared (the file it points at is gone; a
+// restore + next llama completion re-records a live holder). Returns the
+// updated summary. store.ErrNotFound when the conversation is not in the
+// user's store.
+func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, modelID, title, reasoningEffort, workspaceID *string, archived *bool) (*ConversationSummary, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return nil, err
@@ -2025,10 +2059,26 @@ func (a *Agent) UpdateConversation(handle, convID string, modelID, title, reason
 		}
 	}
 	// The archive stamp (the CHAT ARCHIVE section): visibility only —
-	// the conversation keeps everything and stays usable.
+	// the conversation keeps its messages and stays usable.
 	if archived != nil {
 		if err := us.SetConversationArchived(convID, *archived); err != nil {
 			return nil, err
+		}
+		// Closing the conversation releases its KV cache (the KV-CACHE
+		// HYGIENE rule): every llama provider deletes the conversation's
+		// slot cache entry (the delete path's helper — the slot's
+		// in-memory KV + the on-disk cache_conv_<id>.bin, best-effort, a
+		// no-op when never pinned on that server this run) and the holder
+		// tracking is cleared (the file it points at is gone — otherwise
+		// model resolution would keep preferring a backend with no cache
+		// left). A restore changes nothing here: the conversation stays
+		// usable, and the next llama completion re-saves the cache +
+		// re-records the holder.
+		if *archived {
+			a.deleteLlamaConversationCache(ctx, convID)
+			if cerr := us.SetConversationKVBackend(convID, ""); cerr != nil {
+				log.Printf("bevin: clearing kv-cache backend tracking for archived conversation %s: %v", convID, cerr)
+			}
 		}
 	}
 	c, err := us.GetConversation(convID)
@@ -2364,6 +2414,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if !ok {
 		return conv.ID, "", fmt.Errorf("no enabled provider for active model %q", conv.ActiveModelID)
 	}
+	// KV-cache exclusion (the KV-CACHE HYGIENE rule): a conversation owned
+	// by a SYSTEM task carries no conversation id on its model calls, so
+	// no provider saves/loads KV under its key (see kvCacheExcluded).
+	// Computed once per turn — the owning task's owner does not change
+	// mid-turn.
+	kvExcluded := a.kvCacheExcluded(us, conv)
 	// Persist the user message first, so history is always durable/consistent.
 	// An image-only message (no text) persists a marker: the transcript
 	// carries the fact of the attachment. The image BYTES themselves are
@@ -2505,6 +2561,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// Call the model (non-streaming or streaming). The wire request carries
 		// the provider-side model name, not the internal ID (they differ
 		// whenever the upstream name slugs to something else).
+		if kvExcluded {
+			req.ConversationID = "" // system-owned: no KV cache under this key
+		}
 		if emit == nil {
 			res, err = p.Chat(ctx, apiName, req)
 		} else {
@@ -2556,11 +2615,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// file belongs to that backend (the always-save rule just
 		// wrote/updated it there). Record the holder durably so model
 		// resolution can route the conversation back to it (cache locality
-		// beats least-loaded). Best-effort: a tracking write failure never
-		// affects the turn.
-		if kb := a.kvBackendFor(conv.ActiveModelID); kb != "" {
-			if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
-				log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
+		// beats least-loaded). Excluded conversations (kvCacheExcluded)
+		// record no holder: no file was written. Best-effort: a tracking
+		// write failure never affects the turn.
+		if !kvExcluded {
+			if kb := a.kvBackendFor(conv.ActiveModelID); kb != "" {
+				if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
+					log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
+				}
 			}
 		}
 		if len(res.ToolCalls) == 0 {

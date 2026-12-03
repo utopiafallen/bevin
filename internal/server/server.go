@@ -931,7 +931,7 @@ func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	summary, err := a.ag.UpdateConversation(u.Handle, r.PathValue("id"), req.ModelID, req.Title, req.ReasoningEffort, req.WorkspaceID, req.Archived)
+	summary, err := a.ag.UpdateConversation(r.Context(), u.Handle, r.PathValue("id"), req.ModelID, req.Title, req.ReasoningEffort, req.WorkspaceID, req.Archived)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
 		return

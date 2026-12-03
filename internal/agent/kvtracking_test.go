@@ -82,7 +82,7 @@ func TestUpdateConversationKVBackendPreference(t *testing.T) {
 	if err := us.SetConversationKVBackend(convID, "http://b:1/v1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.UpdateConversation("u1", convID, &qwen, nil, nil, nil, nil); err != nil {
+	if _, err := a.UpdateConversation(ctx, "u1", convID, &qwen, nil, nil, nil, nil); err != nil {
 		t.Fatalf("UpdateConversation: %v", err)
 	}
 	conv, err := us.GetConversation(convID)
@@ -98,7 +98,7 @@ func TestUpdateConversationKVBackendPreference(t *testing.T) {
 	if err := us.SetConversationKVBackend(convID, "http://gone:9/v1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.UpdateConversation("u1", convID, &qwen, nil, nil, nil, nil); err != nil {
+	if _, err := a.UpdateConversation(ctx, "u1", convID, &qwen, nil, nil, nil, nil); err != nil {
 		t.Fatalf("UpdateConversation: %v", err)
 	}
 	if conv, _ = us.GetConversation(convID); conv.ActiveModelID != "m1" {
@@ -146,7 +146,7 @@ func TestTurnRecordsKVBackend(t *testing.T) {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
 	m2 := "m2"
-	if _, err := a.UpdateConversation("u1", convID2, &m2, nil, nil, nil, nil); err != nil {
+	if _, err := a.UpdateConversation(ctx, "u1", convID2, &m2, nil, nil, nil, nil); err != nil {
 		t.Fatalf("UpdateConversation: %v", err)
 	}
 	if _, _, err := a.Turn(ctx, "u1", convID2, "hi", nil, nil); err != nil {
