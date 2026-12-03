@@ -1198,10 +1198,9 @@ func (a *Agent) newUserConversation(us *store.UserStore, handle, title, modelID,
 	if err != nil {
 		return nil, err
 	}
-	// Freeze the system prompt at conversation start: the base core + the
-	// user's CURRENT profile section (design log 2026-11-25 "Profile in the
-	// system prompt"). The profile is re-baked at every compaction event;
-	// the core bytes never change for the life of the conversation.
+	// Freeze the system prompt at conversation start — the compaction path
+	// re-bakes it (summarize.go), so a deployed base-prompt change reaches
+	// old conversations at their next compaction.
 	ptxt, err := us.ProfileText()
 	if err != nil {
 		return nil, err
@@ -1364,9 +1363,8 @@ func (a *Agent) Onboard(ctx context.Context, handle, modelID, welcome string) (s
 	if err != nil {
 		return "", err
 	}
-	// Same freeze as every conversation: base core + the user's current
-	// profile section (re-baked at each compaction — see the prompt
-	// package's SystemPrompt).
+	// Same freeze as every conversation — the compaction path re-bakes it
+	// (summarize.go).
 	ptxt, err := us.ProfileText()
 	if err != nil {
 		return "", err
@@ -2143,16 +2141,17 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 }
 
 // contextUsageStats returns the numbers behind the context bar AND the
-// context_usage tool: the estimated prompt size of the NEXT model call
-// (frozen system prompt + latest summary + the raw turns since it,
-// estimated exactly the way the request builder and the compaction budget
-// do), the active model's total context window (0 = unknown), and the
-// budget at which the automatic compaction fires (summarizeBudget — the
-// same number the pre-compact trigger compares against, so the model sees
-// how much headroom an upcoming large read would consume). The UI's
-// context-window usage visualization reads it when a conversation opens,
-// then refines the numerator from each turn's API-reported usage (the done
-// event's usage.prompt_tokens).
+// context_usage tool: the prompt size of the NEXT model call — the fresh
+// estimate and the conversation's last API-reported usage, whichever is
+// LARGER (the same max rule the in-turn compaction trigger uses: the
+// estimate undercounts dense content, a real measurement is worth more;
+// 0 = the backend never reported usage, the estimate decides alone), the
+// active model's total context window (0 = unknown), and the budget at
+// which the automatic compaction fires (summarizeBudget — the same number
+// the pre-compact trigger compares against, so the model sees how much
+// headroom an upcoming large read would consume). The UI's context-window
+// usage visualization reads it when a conversation opens, then tracks each
+// turn's API-reported usage live (the usage SSE events).
 func (a *Agent) contextUsageStats(handle, convID string) (int, int, int, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -2181,12 +2180,18 @@ func (a *Agent) contextUsageStats(handle, convID string) (int, int, int, error) 
 		return 0, 0, 0, err
 	}
 	_, tokens := buildRequest(c, hist, prof, tcMap, skillBlock)
+	// The same max rule as the in-turn compaction trigger (see the func
+	// doc): the estimate undercounts dense content, so the last real
+	// API-reported usage decides when it is larger.
+	if c.LastUsageTokens > tokens {
+		tokens = c.LastUsageTokens
+	}
 	maxContext := a.modelMaxContext(c.ActiveModelID)
 	return tokens, maxContext, summarizeBudget(maxContext, prof), nil
 }
 
-// ContextUsage returns the conversation's estimated prompt size + the
-// model's max context (the web context bar's numbers).
+// ContextUsage returns the conversation's prompt size + the model's max
+// context (the web context bar's numbers).
 func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
 	tokens, maxContext, _, err := a.contextUsageStats(handle, convID)
 	if err != nil {
@@ -2533,14 +2538,19 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// note (see wireTools).
 	wireTools := a.wireTools(us, conv, handle)
 	var res *provider.Result
-	// lastUsage: the API-reported TotalTokens of the most recent model call
-	// in this turn (0 until the backend reports usage). It is a lower bound
-	// on the next call's prompt (the conversation history only grows within
-	// a turn) and — unlike the char/4 estimate — a true measurement of the
-	// context the model actually consumed. It feeds the in-loop compaction
-	// trigger (below) so a long tool loop compacts on REAL prompt size, in
-	// time, instead of on an estimate that undercounts dense content.
+	// lastUsage: the API-reported TotalTokens of the most recent model
+	// call (0 until the backend reports usage) — SEEDED with the
+	// conversation's persisted measurement from the PRIOR turn, so the
+	// pre-turn trigger gets the same real-measurement floor as the in-loop
+	// one. It is a lower bound on the next call's prompt (history only
+	// grows) and — unlike the char/4 estimate — a true measurement of the
+	// context the model actually consumed. It feeds the compaction trigger
+	// so a long context compacts on REAL prompt size, in time, instead of
+	// on an estimate that undercounts dense content.
 	lastUsage := 0
+	if conv.LastUsageTokens > 0 {
+		lastUsage = conv.LastUsageTokens
+	}
 	// compactRetried: the overflow backstop (below) force-compacts + retries
 	// a context-overflow call AT MOST ONCE per turn — no retry loops.
 	compactRetried := false
@@ -2653,9 +2663,17 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// Record the real usage for the next iteration's trigger (see
 		// lastUsage above). Backends that omit usage leave it at its current
 		// (stale-but-lower-bound) value — still safe, since the estimate is
-		// always maxed in as well.
+		// always maxed in as well. The same measurement is persisted on the
+		// conversation row for the cross-turn surfaces (the context_usage
+		// tool, the web bar's seed — both read it the same way as the
+		// trigger); best-effort, a write failure never affects the turn.
 		if res.Usage != nil {
 			lastUsage = res.Usage.TotalTokens
+			if res.Usage.TotalTokens > 0 {
+				if cerr := us.SetConversationLastUsage(convID, res.Usage.TotalTokens); cerr != nil {
+					log.Printf("bevin: last-usage record %s: %v", convID, cerr)
+				}
+			}
 		}
 		// Bevin-side KV-cache backend tracking (2026-11-27): a completed
 		// model call on a llama backend means the conversation's KV cache

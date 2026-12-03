@@ -51,6 +51,15 @@ type Conversation struct {
 	// messages and stays openable/sendable (a restore clears the stamp);
 	// only a DELETE destroys the history.
 	ArchivedAt *string `json:"archived_at,omitempty"`
+
+	// LastUsageTokens: the API-reported total tokens of the conversation's
+	// last model call on its current context (0 = none yet — backends that
+	// omit usage, or a fresh post-compaction context). A lower bound on
+	// every future call's prompt (history only grows); the context-usage
+	// surfaces max it in against the char/4 estimate exactly the way the
+	// in-turn compaction trigger does (agent.go), so they never understate
+	// dense content.
+	LastUsageTokens int `json:"-"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -68,10 +77,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, archived_at`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, archived_at, last_usage_tokens`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.ArchivedAt)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.ArchivedAt, &c.LastUsageTokens)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -255,6 +264,21 @@ func (s *UserStore) GetConversationKVBackend(id string) (string, error) {
 // least-loaded). store.ErrNotFound when the conversation is missing.
 func (s *UserStore) SetConversationKVBackend(id, backend string) error {
 	res, err := s.db.Exec(`UPDATE conversations SET kv_cache_backend = ? WHERE id = ?`, backend, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetConversationLastUsage records the API-reported total tokens of the
+// conversation's most recent model call (0 clears it — the compaction
+// resets it, since the stored value is a lower bound on the prompt of the
+// CURRENT context and a compaction shrinks that context).
+func (s *UserStore) SetConversationLastUsage(id string, tokens int) error {
+	res, err := s.db.Exec(`UPDATE conversations SET last_usage_tokens = ? WHERE id = ?`, tokens, id)
 	if err != nil {
 		return err
 	}

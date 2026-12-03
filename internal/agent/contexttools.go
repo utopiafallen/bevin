@@ -38,7 +38,7 @@ func emitFromContext(ctx context.Context) func(provider.Chunk) error {
 func registerContextTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name:        "context_usage",
-		Description: "This conversation's current context usage: the estimated prompt size of the next model call (tokens), the model's max context, and the point at which the automatic compaction fires.",
+		Description: "This conversation's context usage: the next model call's prompt size in tokens (the fresh estimate and the provider's last reported usage, whichever is larger), the model's max context, and the point at which the automatic compaction fires.",
 		Parameters:  map[string]any{"type": "object"},
 		Execute:     a.execContextUsage,
 	}); err != nil {
@@ -63,12 +63,13 @@ func registerContextTools(r *ToolRegistry, a *Agent) error {
 }
 
 // execContextUsage reports the conversation's context-budget state (the
-// context bar's numbers, for the model): the estimated prompt size of the
-// NEXT model call (built exactly the way the live turn does — the tool
-// transcript included), the model's max context, and the budget at which
-// the automatic compaction fires (summarizeBudget — the same number the
-// pre-compact trigger compares against, so the model can see how much
-// headroom a large upcoming read would consume).
+// context bar's numbers, for the model): the prompt size of the NEXT model
+// call (the fresh estimate and the last API-reported usage, maxed the way
+// the compaction trigger does — the tool transcript included), the model's
+// max context, and the budget at which the automatic compaction fires
+// (summarizeBudget — the same number the pre-compact trigger compares
+// against, so the model can see how much headroom a large upcoming read
+// would consume).
 func (a *Agent) execContextUsage(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	convID := conversationFromContext(ctx)
 	if convID == "" {

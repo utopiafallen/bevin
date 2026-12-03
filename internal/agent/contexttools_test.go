@@ -109,6 +109,69 @@ func TestContextUsageTool(t *testing.T) {
 	}
 }
 
+// TestContextUsageToolMaxesReportedUsage verifies the max rule: the tool
+// reports the LARGER of the fresh estimate and the conversation's last
+// API-reported usage (the same number the compaction trigger compares
+// against — the estimate undercounts dense content), and falls back to
+// the estimate alone when no usage was ever reported (0).
+func TestContextUsageToolMaxesReportedUsage(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	// A larger reported usage decides over the estimate.
+	if err := us.SetConversationLastUsage(convID, 5000); err != nil {
+		t.Fatal(err)
+	}
+	tokens, maxContext, _, err := a.contextUsageStats("u1", convID)
+	if err != nil {
+		t.Fatalf("contextUsageStats: %v", err)
+	}
+	if tokens != 5000 {
+		t.Fatalf("tokens = %d, want 5000 (the reported usage over the estimate)", tokens)
+	}
+	if maxContext != 1000 {
+		t.Fatalf("maxContext = %d, want 1000", maxContext)
+	}
+	// A smaller reported usage loses to the estimate (the next call is
+	// bigger than the last one was).
+	if err := us.SetConversationLastUsage(convID, 1); err != nil {
+		t.Fatal(err)
+	}
+	tokens, _, _, err = a.contextUsageStats("u1", convID)
+	if err != nil {
+		t.Fatalf("contextUsageStats: %v", err)
+	}
+	if tokens <= 1 || tokens == 5000 {
+		t.Fatalf("tokens = %d, want the fresh estimate (> 1, not the stale 5000)", tokens)
+	}
+	// The tool text carries the same maxed number (what the model reads).
+	if err := us.SetConversationLastUsage(convID, 5000); err != nil {
+		t.Fatal(err)
+	}
+	tool, ok := a.tools.Get("context_usage")
+	if !ok {
+		t.Fatal("context_usage is not registered")
+	}
+	ctx := context.WithValue(context.Background(), ctxConversationKey, convID)
+	out, err := tool.Execute(ctx, "u1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !strings.Contains(out, "5000 / 1000 tokens") {
+		t.Fatalf("result = %q, want the 5000 / 1000 prompt/max pair", out)
+	}
+}
+
 // TestContextUsageToolNoConversation pins the defensive path: a call with
 // no running conversation in the ctx gets a result (never an error).
 func TestContextUsageToolNoConversation(t *testing.T) {
@@ -161,6 +224,14 @@ func TestCompactContextToolMidTurn(t *testing.T) {
 	// to fold. The seeded content is tiny (the estimate stays under the
 	// 800 budget — only the tool's forced compaction fires in this turn).
 	seedTurns(t, us, convID, conv.ActiveModelID, 6)
+	// A reported usage from a PRIOR turn — under the budget (so the
+	// pre-turn check stays quiet: this test is about the TOOL's forced
+	// compaction), but set so the mid-turn compaction's clear is
+	// observable (the stored value is a lower bound on the CURRENT
+	// context's prompt, and the compaction shrinks that context).
+	if err := us.SetConversationLastUsage(convID, 900); err != nil {
+		t.Fatal(err)
+	}
 
 	fp := &fakeProvider{
 		toolCalls:      []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},
@@ -188,6 +259,15 @@ func TestCompactContextToolMidTurn(t *testing.T) {
 	}
 	if summaries != 1 {
 		t.Fatalf("summaries = %d, want exactly 1 (the tool's forced compaction)", summaries)
+	}
+	// The compaction cleared the prior turn's stored usage (the context
+	// shrank; the fake provider reports no usage to re-record it).
+	convAfter, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if convAfter.LastUsageTokens != 0 {
+		t.Fatalf("LastUsageTokens after the compaction = %d, want 0 (cleared — the context shrank)", convAfter.LastUsageTokens)
 	}
 	// The MID-turn discriminator: the final chat call (the one that
 	// produced "final") already carried the summary as a second system

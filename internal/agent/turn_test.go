@@ -599,6 +599,71 @@ func TestTurnCompactsOnReportedUsage(t *testing.T) {
 	}
 }
 
+// TestTurnPreCompactOnPersistedUsage verifies the PRE-turn seed: a
+// conversation whose last model call (a prior turn, or before a bevin
+// restart) reported over-budget usage compacts BEFORE this turn's first
+// model call — the stored measurement is the pre-turn trigger's floor
+// (the fresh context's estimate is far under budget, so only the
+// persisted usage can trip the check).
+func TestTurnPreCompactOnPersistedUsage(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	// Calibration: the fresh-conversation estimate (frozen system prompt +
+	// tool schemas, ≈850) must stay under the budget (1200), so ONLY the
+	// persisted usage (1234) trips the pre-turn check. If the base prompt
+	// or the tool set grows past the margin, raise MaxContext.
+	cfg.Models[0].MaxContext = 1500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
+		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	}
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	// Foldable history (> KeepLastMessages rows, tiny content — the
+	// estimate stays under the 1200 budget).
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	seedTurns(t, us, convID, conv.ActiveModelID, 3)
+	// A prior turn's reported usage, over budget.
+	if err := us.SetConversationLastUsage(convID, 1234); err != nil {
+		t.Fatal(err)
+	}
+	fp := &fakeProvider{
+		summarizeReply: "the folded summary",
+		replies:        []string{"final"},
+	}
+	a.providers["m1"] = fp
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if reply != "final" {
+		t.Fatalf("reply = %q, want %q", reply, "final")
+	}
+	// The compaction fired BEFORE the first chat call: the very first
+	// provider call of the turn is the summarization meta-call.
+	calls := fp.allCalls()
+	if len(calls) < 2 || !isSummarizeRequest(calls[0]) {
+		t.Fatalf("first %d provider call(s) is not the summarizer — the pre-turn compaction did not fire on the persisted usage", len(calls))
+	}
+	// The stored measurement is cleared by the compaction (the context
+	// shrank; the fake reports no usage to re-record it).
+	convAfter, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if convAfter.LastUsageTokens != 0 {
+		t.Fatalf("LastUsageTokens = %d, want 0 (cleared by the compaction)", convAfter.LastUsageTokens)
+	}
+}
+
 // TestTurnNoUsageFallsBackToEstimate verifies the estimator is used when the
 // backend omits usage (the pre-existing estimate-driven path still works). This
 // is covered end-to-end by TestTurnSummarizesOnBudget (no usage set on the fake

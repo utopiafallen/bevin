@@ -332,6 +332,19 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE workspace_files ADD COLUMN last_curated_at TEXT;
 			`,
 	},
+	{
+		// v19 (2026-12-03): conversations.last_usage_tokens — the
+		// API-reported total tokens of the conversation's last model call
+		// on its current context (0 = none yet). The context-usage
+		// surfaces (the context_usage tool, the web bar's seed) read it
+		// and max it in against the char/4 estimate the same way the
+		// in-turn compaction trigger does: the estimate undercounts dense
+		// content, a real measurement is worth more.
+		version: 19,
+		up: `
+			ALTER TABLE conversations ADD COLUMN last_usage_tokens INTEGER NOT NULL DEFAULT 0;
+			`,
+	},
 }
 
 // currentSchemaVersion is the schema this build produces: the base (v1) plus

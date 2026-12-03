@@ -79,14 +79,14 @@ func (a *Agent) summarize(ctx context.Context, p provider.Provider, modelID, pre
 // there is no older message to fold (only the last KeepLastMessages
 // remain).
 //
-// Every compaction event ALSO re-bakes the profile section of the
-// conversation's frozen system prompt with the user's current profile KVs
-// (design log 2026-11-25 "Profile in the system prompt"): the compaction
-// already breaks the prompt prefix, so the refresh is cache-neutral against
-// a content-matched KV proxy, and it lands at the moment the prompt is at
-// its smallest. The core base text is never rewritten — only the trailing
-// section — and the in-memory conv row is synced so the rebuilt request of
-// the same turn carries the fresh prompt.
+// Every compaction event ALSO re-bakes the conversation's frozen system
+// prompt (prompt.SystemPrompt: the base core from the RUNNING BINARY +
+// the user's current profile KVs): the compaction already breaks the
+// prompt prefix, so the refresh is cache-neutral against a
+// content-matched KV proxy, it lands at the moment the prompt is at its
+// smallest, and a deployed base-prompt change reaches old conversations
+// here. The in-memory conv row is synced so the rebuilt request of the
+// same turn carries the fresh prompt.
 //
 // prof is the conversation's active model's model profile — the budget
 // fraction, the verbatim tail, and the reasoning replay in the summarization
@@ -170,8 +170,12 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	if err != nil {
 		return 0, 0, false, err
 	}
-	// Re-bake the profile section of the frozen system prompt (see the
-	// func doc): current profile KVs, core bytes untouched. The store is
+	// The stored usage measurement is a lower bound on the CURRENT
+	// context's prompt — a compaction shrinks that context, so clear it
+	// (the next model call re-records it). Best-effort: the re-bake and
+	// the marker must not fail on it.
+	_ = us.SetConversationLastUsage(conv.ID, 0)
+	// Re-bake the frozen system prompt (see the func doc). The store is
 	// written first, then the in-memory row mirrors it — the turn's rebuilt
 	// request (and the marker's "to" estimate below) must carry the fresh
 	// prompt, not the stale one this conv was created with.
