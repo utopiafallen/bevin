@@ -183,10 +183,10 @@ func TestNudgeSkillsLeg(t *testing.T) {
 	}
 	mk("deploy-sycl", "how to deploy the sycl build to the b70 box", "rsync the tree, rebuild, restart the server.")
 	mk("baking", "how to bake bread", "mix, proof, bake at 230c.")
-	// The leg embeds name+description+content, trimmed (the same string the
-	// leg builds — the map embedder keys on exact input).
-	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box\nrsync the tree, rebuild, restart the server.")] = unitVec(0.45) // cos ≈ 0.9
-	emb.vecs[strings.TrimSpace("baking\nhow to bake bread\nmix, proof, bake at 230c.")] = unitVec(1.2)                                                    // cos ≈ 0.36
+	// The leg scores name+description (the trigger surface — the same
+	// string the leg builds; the map embedder keys on exact input).
+	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box")] = unitVec(0.45) // cos ≈ 0.9
+	emb.vecs[strings.TrimSpace("baking\nhow to bake bread")] = unitVec(1.2)                                 // cos ≈ 0.36
 	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build")
 	if len(hits) != 1 {
 		t.Fatalf("skills leg hits = %v, want exactly the deploy skill", hits)
@@ -203,6 +203,53 @@ func TestNudgeSkillsLeg(t *testing.T) {
 	}
 	if !strings.Contains(h.text, "rsync the tree") {
 		t.Fatalf("text = %q, want the skill's content (the snippet source)", h.text)
+	}
+}
+
+// THE WORKSPACE SKILLS leg: the nudge may only point at skills THIS
+// conversation can load (skill_load resolves ws:<id>:<name> only when the
+// conversation points at that workspace) — a skill in the conversation's
+// loaded workspace is a hit (key skill:ws:<id>:<name>, identity carries
+// the workspace title); a skill in a NOT-loaded workspace must NOT
+// appear (a nudge pointing at an unloadable skill would be a lie).
+func TestNudgeWorkspaceSkillsLeg(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	emb.vecs["deploy my sycl build"] = unitVec(0) // the query vector
+	ws, err := us.CreateWorkspace("B70 Rig", "the gpu box", "")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	other, err := us.CreateWorkspace("Baking Station", "the kitchen", "")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if err := us.SetConversationWorkspace(convID, ws.ID); err != nil {
+		t.Fatalf("SetConversationWorkspace: %v", err)
+	}
+	mkWsSkill := func(wsid, name, desc, body string) {
+		if err := writeWsSkill(a.wsSkillsDir("u1", wsid), wsSkillFile{Name: name, Description: desc, Content: body}); err != nil {
+			t.Fatalf("writeWsSkill: %v", err)
+		}
+	}
+	mkWsSkill(ws.ID, "gpu-deploy", "how to deploy builds to the b70 rig", "ssh in, rebuild, restart the server.")
+	mkWsSkill(other.ID, "bread", "how to bake bread", "mix, proof, bake.")
+	// name+description scoring text.
+	emb.vecs[strings.TrimSpace("gpu-deploy\nhow to deploy builds to the b70 rig")] = unitVec(0.45) // cos ≈ 0.9
+	emb.vecs[strings.TrimSpace("bread\nhow to bake bread")] = unitVec(1.2)                         // cos ≈ 0.36
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build")
+	if len(hits) != 1 {
+		t.Fatalf("workspace skills leg hits = %v, want exactly the loaded workspace's gpu skill", hits)
+	}
+	h := hits[0]
+	wantKey := "skill:ws:" + ws.ID + ":gpu-deploy"
+	if h.key != wantKey {
+		t.Fatalf("key = %q, want %q", h.key, wantKey)
+	}
+	if h.identity != `skill "gpu-deploy" (workspace "B70 Rig")` {
+		t.Fatalf("identity = %q, want the workspace-titled identity", h.identity)
+	}
+	if h.action != "skill_load it" {
+		t.Fatalf("action = %q, want 'skill_load it'", h.action)
 	}
 }
 

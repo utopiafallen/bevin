@@ -74,20 +74,36 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	if query == "" {
 		return nil
 	}
+	// The SKILLS the nudge may point at — the ones THIS conversation can
+	// actually load: the user's GLOBAL skills + the skills of the
+	// workspace loaded into this conversation (skill_load resolves a
+	// ws:<id>:<name> key only when the conversation points at that
+	// workspace — a nudge pointing at a skill the conversation cannot
+	// load would be a lie). Harness skills are out: the harness set is
+	// present for every user, so counting it in the gate would make the
+	// gate vacuous and pay a per-turn embed for a static corpus the
+	// system prompt already points at.
+	var globalSkills []store.Skill
+	if l, err := us.ListSkills(); err == nil {
+		globalSkills = l
+	}
+	var wsSkills []wsSkillFile
+	var wsID, wsTitle string
+	if conv, err := us.GetConversation(convID); err == nil && conv.WorkspaceID != "" {
+		wsID = conv.WorkspaceID
+		wsSkills = listWsSkills(a.wsSkillsDir(handle, conv.WorkspaceID))
+		if ws, err := us.GetWorkspace(conv.WorkspaceID); err == nil {
+			wsTitle = ws.Title
+		}
+	}
+	hasSkills := len(globalSkills) > 0 || len(wsSkills) > 0
 	// The data-presence gate (don't pay a per-turn embed + search for an
 	// empty store): skip when there are no memories AND no user skills
-	// AND no ingested file chunks AND fewer than nudgeMsgGate indexed
-	// messages. (User skills count — not harness skills: the harness set
-	// is present for every user, so counting it would make the gate
-	// vacuous and pay a per-turn embed for a static corpus the system
-	// prompt already points at.)
+	// (global or in the loaded workspace) AND no ingested file chunks
+	// AND fewer than nudgeMsgGate indexed messages.
 	var hasMem bool
 	if mems, err := us.ListActiveMemories(); err == nil {
 		hasMem = len(mems) > 0
-	}
-	var hasSkills bool
-	if sks, err := us.ListSkills(); err == nil {
-		hasSkills = len(sks) > 0
 	}
 	ingestedDocs, _ := us.IngestedDocCount()
 	if !hasMem && !hasSkills && ingestedDocs == 0 {
@@ -190,46 +206,43 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			}
 		}
 	}
-	// THE SKILLS leg: the user's GLOBAL skills, scored in Go (the memories
+	// THE SKILLS leg: the user's global skills + the loaded workspace's
+	// skills (the collection above), scored in Go (the memories
 	// precedent — no Qdrant for this leg; a handful of rows, on-the-fly
-	// embeds like the workspaces leg). Harness skills are OUT of the
-	// nudge (they are finite, named, and stable, and the system prompt
-	// points at them directly — the gate's comment says why); workspace
-	// skills are out in v1 (their visibility is scoped to the loaded
-	// workspace — a nudge pointing at an unloadable skill would be a lie).
+	// embeds). The SCORE rides name+description only: the per-turn embed
+	// stays cheap as workspaces accumulate, and a short query matches a
+	// one-line trigger better than the average of a whole document; the
+	// SNIPPET the hint shows still carries the content head. Harness
+	// skills are out (the collection's comment says why).
 	if hasSkills && qvec != nil {
-		if sks, err := us.ListSkills(); err == nil {
-			type scoredSkill struct {
-				s store.Skill
-				c float64
+		scoreSkill := func(name, desc, body, key, identity string) {
+			text := strings.TrimSpace(name + "\n" + desc)
+			if text == "" {
+				return
 			}
-			var kept []scoredSkill
-			for _, s := range sks {
-				text := strings.TrimSpace(s.Name + "\n" + s.Description + "\n" + s.Content)
-				if text == "" {
-					continue
-				}
-				if svec, err := vi.embedInputs(ctx, []string{text}); err == nil {
-					if c := cosine(qvec, svec); c >= nudgeThreshold {
-						kept = append(kept, scoredSkill{s, c})
-					}
+			if svec, err := vi.embedInputs(ctx, []string{text}); err == nil {
+				if c := cosine(qvec, svec); c >= nudgeThreshold {
+					out = append(out, nudgeHit{
+						key:      key,
+						identity: identity,
+						text:     desc + "\n" + body,
+						score:    c,
+						action:   "skill_load it",
+					})
 				}
 			}
-			sort.Slice(kept, func(i, j int) bool {
-				if kept[i].c != kept[j].c {
-					return kept[i].c > kept[j].c
-				}
-				return kept[i].s.Name < kept[j].s.Name
-			})
-			for _, s := range kept {
-				out = append(out, nudgeHit{
-					key:      "skill:" + s.s.Name,
-					identity: fmt.Sprintf("skill %q", s.s.Name),
-					text:     s.s.Description + "\n" + s.s.Content,
-					score:    s.c,
-					action:   "skill_load it",
-				})
+		}
+		for _, s := range globalSkills {
+			scoreSkill(s.Name, s.Description, s.Content,
+				"skill:"+s.Name, fmt.Sprintf("skill %q", s.Name))
+		}
+		for _, f := range wsSkills {
+			identity := fmt.Sprintf("skill %q", f.Name)
+			if wsTitle != "" {
+				identity = fmt.Sprintf("skill %q (workspace %q)", f.Name, wsTitle)
 			}
+			scoreSkill(f.Name, f.Description, f.Content,
+				"skill:ws:"+wsID+":"+f.Name, identity)
 		}
 	}
 	if len(out) == 0 {
