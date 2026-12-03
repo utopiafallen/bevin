@@ -53,6 +53,17 @@ func waitForSkillCuration(t *testing.T, a *Agent, handle string) store.Task {
 	return store.Task{}
 }
 
+// backdateSkill moves a skill's updated_at into the past (outside the
+// 24h settle window when ago > skillCurationUpdateGrace) — the
+// change-trigger tests' fixtures, so the pass isn't blocked by the
+// settle window (a just-created skill is in active iteration).
+func backdateSkill(t *testing.T, us *store.UserStore, name string, ago time.Duration) {
+	t.Helper()
+	if err := us.SetSkillUpdatedAt(name, time.Now().UTC().Add(-ago).Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("backdateSkill(%s): %v", name, err)
+	}
+}
+
 // TestSkillCurationCronJobDef pins built-in #2's row: the system-owned
 // 1-minute schedule, the hook, the task action with the context
 // bindings, and — a fresh store synced by the first open — BOTH built-
@@ -181,6 +192,35 @@ func TestSkillCurationHookTriggers(t *testing.T) {
 	}
 	env.maxSkillUpdated = 100
 
+	// The settle window: a change INSIDE the 24h grace is not a trigger
+	// (the skill is in active iteration), exactly at the boundary it
+	// fires (>=), one second short it does not.
+	env.maxSkillUpdated = env.nowVal - 3600 // 1h ago
+	res, err = eval()
+	if err != nil {
+		t.Fatalf("evalHook: %v", err)
+	}
+	if res.Fire {
+		t.Fatalf("change inside the settle window fired: %+v", res)
+	}
+	env.maxSkillUpdated = env.nowVal - int64(skillCurationUpdateGrace.Seconds()) // exactly 24h
+	res, err = eval()
+	if err != nil {
+		t.Fatalf("evalHook: %v", err)
+	}
+	if !res.Fire || !strings.Contains(res.Reason, "skills changed") {
+		t.Fatalf("change at the settle boundary did not fire: %+v", res)
+	}
+	env.maxSkillUpdated = env.nowVal - int64(skillCurationUpdateGrace.Seconds()) + 1 // 1s short
+	res, err = eval()
+	if err != nil {
+		t.Fatalf("evalHook: %v", err)
+	}
+	if res.Fire {
+		t.Fatalf("change 1s short of the settle window fired: %+v", res)
+	}
+	env.maxSkillUpdated = 100
+
 	// Trigger (b): a pending tool-surface diff.
 	env.skillCurationState = state(
 		map[string]any{"removed": []string{"old-tool"}, "added": []string{"new-tool"}, "at": "x"},
@@ -248,7 +288,8 @@ func TestSkillCurationSpawnsOnSkillChange(t *testing.T) {
 	if _, err := us.CreateSkill("deploy-cli", "deploys the app", "run the deploy script", nil); err != nil {
 		t.Fatal(err)
 	}
-	forceCronTick(t, a, "u1") // one evaluation: change since watermark 0 -> fire
+	backdateSkill(t, us, "deploy-cli", 48*time.Hour) // outside the 24h settle window
+	forceCronTick(t, a, "u1")                        // one evaluation: change since watermark 0 -> fire
 	task := waitForSkillCuration(t, a, "u1")
 	if task.MemoryStart == nil || *task.MemoryStart != 0 {
 		t.Fatalf("mem_start = %v, want 0 (there is no per-skill id range)", task.MemoryStart)
@@ -272,11 +313,13 @@ func TestSkillCurationSpawnsOnSkillChange(t *testing.T) {
 	}
 
 	// A later edit moves the max updated_at: the next tick re-fires with
-	// a NEWER end (the stamps are second-precision — cross a second).
+	// a NEWER end (backdated just outside the settle window — still
+	// newer than the first pass's 48h-old end).
 	time.Sleep(1100 * time.Millisecond)
 	if err := us.UpdateSkill("deploy-cli", "deploys the app (v2)", "run the deploy script v2"); err != nil {
 		t.Fatal(err)
 	}
+	backdateSkill(t, us, "deploy-cli", 25*time.Hour)
 	forceCronTick(t, a, "u1")
 	second := waitForSkillCuration(t, a, "u1")
 	if second.MemoryStart == nil || *second.MemoryStart != 0 || second.MemoryEnd == nil || *second.MemoryEnd <= firstEnd {
@@ -446,6 +489,7 @@ func TestSkillCurationSpamGuard(t *testing.T) {
 	if _, err := us.CreateSkill("deploy-cli", "deploys the app", "body", nil); err != nil {
 		t.Fatal(err)
 	}
+	backdateSkill(t, us, "deploy-cli", 48*time.Hour) // outside the 24h settle window
 	forceCronTick(t, a, "u1")
 	waitForSkillCuration(t, a, "u1")
 

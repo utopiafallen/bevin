@@ -234,6 +234,22 @@ func (s *UserStore) UpdateSkill(name, description, content string) error {
 	return nil
 }
 
+// SetSkillUpdatedAt stamps a skill's updated_at directly (the column's
+// RFC3339 format). Test seam for the skill-curation settle window: a
+// fresh skill sits inside the 24h grace and cannot trigger the change
+// pass, so the change-trigger tests backdate their fixtures (a real
+// 24h wait is not an option).
+func (s *UserStore) SetSkillUpdatedAt(name, ts string) error {
+	res, err := s.db.Exec(`UPDATE skills SET updated_at = ? WHERE name = ?`, ts, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteSkill removes a global skill by name (its memory refs cascade via
 // the FK). ErrNotFound when no skill has the name. The user's delete is a
 // hard delete in v1 (the design log's SKILL SYSTEM section — the

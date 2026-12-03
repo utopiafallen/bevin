@@ -41,9 +41,9 @@ const (
 
 	coreVault = `Credentials never leave the vault: if the user pastes one (a password, token, API key) into chat, do not use, repeat, or write it anywhere — save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes the pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
 
-	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Tool results are working data, not user facts: use them in the answer, then let them go.`
+	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Durable domain knowledge (how a project, system, or domain works) is not a memory: save it as plain markdown in the relevant workspace (user_data_search finds workspaces; create one if none matches). Tool results are working data, not user facts: use them in the answer, then let them go.`
 
-	coreSkills = `Skills are repeatable procedures (workflows, tool-like capabilities, conventions) you create and maintain — durable facts belong in remember, not a skill. The user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global. Proactively create a skill when you have just worked out a non-trivial, repeatable procedure worth redoing the same way. The harness ships method skills for whole kinds of work — load the matching one (skill_search, then skill_load) before starting non-trivial work of that kind: code (coding work on a project) and research (research questions).`
+	coreSkills = `Skills are repeatable procedures (workflows, tool-like capabilities, conventions) you create and maintain — durable facts belong in memory (about the user) or a workspace doc (domain knowledge), not a skill. The user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global. Proactively create a skill when you have just worked out a non-trivial, repeatable procedure worth redoing the same way. The harness ships method skills for whole kinds of work — load the matching one (skill_search, then skill_load) before starting non-trivial work of that kind: code (coding work on a project) and research (research questions).`
 )
 
 // Base is the frozen core of the system prompt for conversations.
@@ -61,11 +61,14 @@ const (
 // model simply sees its own earlier thinking in the channel it produced it in.
 //
 // The memory policy lives here, not in the remember/forget tool
-// descriptions (user directive: descriptions stay functional, policy is the
-// prompt's job): it is the capture standard for mid-turn remembering —
-// selective, user-understanding or short-term-durable world state, never a
-// transcript. The recurring memory-curation task (design log) enforces the
-// same standard on what has accumulated.
+// descriptions (user directive: descriptions stay functional, policy is
+// the prompt's job): it is the capture standard for mid-turn remembering
+// — selective, user-understanding or short-term-durable world state,
+// never a transcript. KNOWLEDGE CLASSES added the third class: durable
+// domain knowledge is captured as plain markdown in a workspace (the
+// one sentence in coreMemory), retrieved by search, never injected. The
+// recurring memory-curation task (design log) enforces the same
+// standard on what has accumulated.
 //
 // The work standard (coreWork) lives here for the same reason (policy in
 // the prompt, never in tool descriptions): it is base behavior for every
@@ -82,11 +85,11 @@ const (
 // removal from history). The vault tools' descriptions carry the
 // mechanics; this is the policy.
 //
-// coreSkills carries the skill/memory taxonomy (skills = repeatable
-// procedure; durable facts → remember) + the proactive-creation
-// one-liner (design log: SKILL SYSTEM) — the prompt's half of the split;
-// the skill-authoring harness skill and the curation pass state the same
-// test.
+// coreSkills carries the knowledge-class taxonomy (skills = repeatable
+// procedure; user facts → memory; domain knowledge → workspace docs —
+// KNOWLEDGE CLASSES) + the proactive-creation one-liner (design log:
+// SKILL SYSTEM) — the prompt's half of the split; the skill-authoring
+// harness skill and the curation pass state the same test.
 const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreMemory + "\n\n" + coreSkills
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core

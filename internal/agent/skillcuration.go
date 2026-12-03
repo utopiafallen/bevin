@@ -14,7 +14,11 @@
 // Trigger (a) rides the same watermark machinery as memory curation —
 // the task row's memory_end column, but carrying the fire-time UNIX
 // timestamp of the max skill updated_at (there is no per-skill id
-// range; mem_start is always 0). A DONE pass advances
+// range; mem_start is always 0) — plus a 24h SETTLE WINDOW: the newest
+// change must be at least skillCurationUpdateGrace old before it
+// triggers (a just-edited skill is in active iteration — the user's
+// 2026-12-03 directive; the doc curation's 2-week grace is the same
+// shape). A DONE pass advances
 // CurationWatermark("skill curation"); blocked/canceled does not (the
 // next tick re-fires = the retry covers the range). Trigger (b) is the
 // pending tool-surface diff (toolsurface.go — consumed when this pass
@@ -42,6 +46,13 @@ const (
 	// skillCurationPeriod: the periodic pass cadence (catches the
 	// created-months-ago, unused, unchanged skill).
 	skillCurationPeriod = 30 * 24 * time.Hour
+	// skillCurationUpdateGrace: the settle window on the change trigger
+	// — a skill's newest change must be this old before it fires the
+	// pass (the user's 2026-12-03 directive: skills are curated only
+	// once >24h has elapsed since the last update; a just-edited skill
+	// is in active iteration — the doc curation's 2-week grace is the
+	// same shape).
+	skillCurationUpdateGrace = 24 * time.Hour
 	// skillContentMaxBytes: the write-time size cap (create + edit).
 	skillContentMaxBytes = 20_000
 	// skillNearDupJaccard: the create-time near-dup advisory threshold
@@ -75,8 +86,9 @@ const skillCurationCronJobID = "skill-curation"
 
 // skillCurationHook: the trigger re-check + the pre-action context
 // (the mem_start/mem_end binding + the tool-surface lists + the unused
-// key list). The periodic cadence is the Go constant, spliced in (one
-// source of truth for the tunable — hence a var, not a const).
+// key list). The periodic cadence and the settle window are Go
+// constants, spliced in (one source of truth for the tunable — hence a
+// var, not a const).
 var skillCurationHook = `def main(state):
     if bevin.curation_active("skill curation"):
         return {"fire": False, "reason": "skill curation already queued or running"}
@@ -84,8 +96,8 @@ var skillCurationHook = `def main(state):
     wm = bevin.curation_watermark("skill curation")
     end = bevin.max_skill_updated()
     reasons = []
-    if end > wm:
-        reasons.append("skills changed since the last pass")
+    if end > wm and bevin.now() - end >= ` + fmt.Sprintf("%d", int64(skillCurationUpdateGrace.Seconds())) + `:
+        reasons.append("skills changed since the last pass (settled 24h)")
     if st["diff"] != None:
         reasons.append("harness tool surface changed")
     lfa = state["last_fired_at"]
@@ -109,13 +121,17 @@ var skillCurationHook = `def main(state):
 // keys ride the cron hook's context ({{context.x}} — the engine's
 // context binding, design log: CRON). The curator fetches the skills
 // itself via the normal skill tools (default user tools — no wire
-// grant needed).
+// grant needed). The taxonomy clause enforces the KNOWLEDGE CLASSES
+// design in the skill's direction (2026-12-02, reconciled 2026-12-03):
+// a bundle of facts is the wrong class — user facts go to memory,
+// domain knowledge to a workspace doc — never both to memory as the
+// pre-reconciliation text said.
 const skillCurationDescriptionTemplate = "You are curating the user's skill store — reviewing the skills bevin has written, not capturing anything new.\n\n" +
 	"Scope: the user's skills (global + workspace) updated up to {{context.mem_end}} (unix seconds) — everything changed since the last pass. Harness skills (they ship with the build) are OUT OF SCOPE: never load, edit, delete, or report on them — the build owns them.\n\n" +
-	"Taxonomy: a skill is a REPEATABLE PROCEDURE (steps, commands, workflows, conventions). Durable FACTS about the user or the world belong in memory, not a skill: for a skill that is really a bundle of facts, remember the facts, then edit or delete the skill. Two skills that are really one: consolidate (skill_edit the survivor, skill_delete the duplicate). Content over 20,000 bytes is over the write cap: trim it to the procedure (durable detail → memory).\n\n" +
+	"Taxonomy: a skill is a REPEATABLE PROCEDURE (steps, commands, workflows, conventions) — and only that. A skill that is really a bundle of facts is the wrong knowledge class: durable facts about the user → remember; domain knowledge (how something works, project or domain state) → a plain-markdown doc in the relevant workspace (workspace_list finds workspaces; workspace_create registers one when none matches; workspaces live under the container's data dir at workspaces/<workspace_id>/). Move the knowledge to its class, then trim the skill to its remaining procedure — or delete it if none remains. Two skills that are really one: consolidate (skill_edit the survivor, skill_delete the duplicate). Content over 20,000 bytes is over the write cap: trim it to the procedure (durable detail → memory or a workspace doc, by class).\n\n" +
 	"Tool surface: the current harness tools are {{context.tools}}. Since the last pass, removed: {{context.removed_tools}}; added: {{context.added_tools}} (an empty list = none). Repair every skill that references a removed or renamed tool — rewrite the stale reference against the current list, or drop the step that no longer works.\n\n" +
 	"Unused skills flagged by the harness: {{context.unused}} (an empty list = none). For each, say in your summary why it is kept or deleted — a skill is deleted only with a stated reason.\n\n" +
-	"As your FINAL step, call advance_task to report done (or blocked, with a note), and make your final reply a concise summary: what you moved to memory, consolidated, trimmed, repaired, and what you flagged or deleted."
+	"As your FINAL step, call advance_task to report done (or blocked, with a note), and make your final reply a concise summary: what you moved to memory or a workspace doc, consolidated, trimmed, repaired, and what you flagged or deleted."
 
 // skillCurationCronJobDef builds the built-in's row definition (the
 // clock fields are zero on first insert — the job is due on the first
