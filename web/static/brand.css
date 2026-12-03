@@ -349,6 +349,55 @@ input:focus, textarea:focus, select:focus {
 .flow-status.completed { color: var(--ok); }
 .flow-status.cancelled, .flow-status.timeout, .flow-status.closed { color: var(--text-muted); }
 
+/* The credential-vault card (the design log's CREDENTIAL VAULT): the
+   vault_set tool's blocking card — the input form the user fills (the
+   prefill + the value). Like the flow card it settles IN PLACE (same
+   seq) when the card resolves. What the user types goes form →
+   complete endpoint → ciphertext store — never through the agent. */
+.msg-vault { align-items: flex-start; align-self: flex-start; max-width: 82%; }
+.vault-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 0.6rem; min-width: 19rem; max-width: 100%;
+}
+.msg-vault.vault-pending .vault-card { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
+.vault-meta { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.vault-title { font-weight: 700; font-size: 0.85rem; }
+.vault-note { font-size: 0.8rem; color: var(--text-muted); }
+.vault-binding { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.7rem; color: var(--text-muted); }
+.vault-form { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.45rem; }
+.vault-form .vf-row { display: flex; gap: 0.4rem; }
+.vault-form .vf-row > * { flex: 1; min-width: 0; }
+.vault-form input, .vault-form select {
+  width: 100%; box-sizing: border-box; padding: 0.35rem 0.5rem;
+  font-size: 0.8rem; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text);
+}
+.vault-form .vf-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; }
+.vault-form .vf-actions { display: flex; gap: 0.4rem; margin-top: 0.1rem; }
+.vault-form .btn { padding: 0.3rem 0.8rem; font-size: 0.78rem; }
+.vault-status { font-size: 0.78rem; font-weight: 700; margin-top: 0.35rem; }
+.vault-status.completed { color: var(--ok); }
+.vault-status.cancelled, .vault-status.timeout, .vault-status.closed { color: var(--text-muted); }
+.vault-form-error { font-size: 0.75rem; color: var(--err, #c0392b); min-height: 0.9em; }
+
+/* The vault section (the side-nav page): the entry rows + the add form
+   (the card's form, reused) + the audit trail. */
+.vault-entries { display: flex; flex-direction: column; gap: 0.4rem; margin-bottom: 0.6rem; }
+.vault-entry {
+  display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 0.5rem 0.65rem;
+}
+.vault-entry-name { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 700; font-size: 0.82rem; }
+.vault-entry-label { font-size: 0.78rem; color: var(--text-muted); flex: 1; min-width: 6rem; }
+.vault-entry-binding { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.7rem; color: var(--text-muted); }
+.vault-entry-value { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.78rem; user-select: all; }
+.vault-entry-actions { display: flex; gap: 0.3rem; }
+.vault-entry-actions .btn, .vault-entry-actions .icon-btn { padding: 0.2rem 0.55rem; font-size: 0.72rem; }
+.vault-access-list { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.78rem; }
+.vault-access-row { display: flex; gap: 0.6rem; color: var(--text-muted); }
+.vault-access-row code { color: var(--text); }
+
 /* The streaming popup: the live view of the tab the agent handed over. */
 #flowPopup {
   position: fixed; inset: 0; z-index: 80;

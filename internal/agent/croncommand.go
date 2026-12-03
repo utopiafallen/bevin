@@ -49,6 +49,7 @@ import (
 
 	"github.com/utopiafallen/bevin/internal/sandbox"
 	"github.com/utopiafallen/bevin/internal/store"
+	"github.com/utopiafallen/bevin/internal/vault"
 )
 
 const (
@@ -309,7 +310,25 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 		cs.closeCommandRun(us, handle, j.ID, "error", commandFailReason(ctx, err, cfg.TimeoutSec), "", "", oneShot)
 		return
 	}
-	resExec, err := bk.ExecIn(ctx, handle, cfg.Command, cfg.Cwd, time.Duration(cfg.TimeoutSec)*time.Second)
+	// The vault's substitution seam (the exec tool's path — the design
+	// log's CREDENTIAL VAULT): cron commands are the UNATTENDED
+	// credential consumers (the 3am deploy that needs the token).
+	// "cron:<jobID>" is the audit's conversation (a cron run has no chat
+	// conversation). A refusal fails the run (the command is not run
+	// with an unresolved ref).
+	command := cfg.Command
+	var env map[string]string
+	if cs.a.vaultSvc != nil && strings.Contains(command, vault.RefToken) {
+		sub, resolvedEnv, _, err := cs.a.vaultSvc.Resolve(handle, "cron:"+j.ID, command)
+		if err != nil {
+			cs.closeCommandRun(us, handle, j.ID, "error",
+				"vault substitution refused — the command was not run: "+err.Error(), "", "", oneShot)
+			return
+		}
+		command = sub
+		env = resolvedEnv
+	}
+	resExec, err := bk.ExecIn(ctx, handle, command, cfg.Cwd, env, time.Duration(cfg.TimeoutSec)*time.Second)
 	if err != nil {
 		// A hard failure (no partial output to report — the backend
 		// returns an empty result on a timeout/cancel).

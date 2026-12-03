@@ -79,6 +79,9 @@
         <button class="rail-btn" id="skillsBtn" type="button" title="Skills" aria-label="Skills">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
         </button>
+        <button class="rail-btn" id="vaultBtn" type="button" title="Vault" aria-label="Vault">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path><circle cx="12" cy="16" r="1.4"></circle></svg>
+        </button>
         <button class="rail-btn" id="taskboardBtn" type="button" title="Jobs" aria-label="Jobs">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 4h4v16H4z M10 4h4v10h-4z M16 4h4v7h-4z"></path></svg>
         </button>
@@ -390,6 +393,81 @@
             </div>
           </section>
 
+          <!-- The vault page (the design log's CREDENTIAL VAULT): the
+               user's programmatic secrets (git tokens, API keys, deploy
+               tokens). The value's only egress is the reveal (mask→show,
+               for copy usage) — bevin never sees a value; it references
+               entries as @vault:NAME in commands (the harness
+               substitutes at run time, enforcing each entry's binding).
+               The add form is the SAME form the vault_set card shows. -->
+          <section class="page-card" id="vaultPage" style="display:none;">
+            <div class="eyebrow">Vault</div>
+            <h3 style="margin:.3rem 0 .2rem;">Credential vault</h3>
+            <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
+              Your tokens and API keys, encrypted on this server. Bevin
+              references them in commands as <code>@vault:NAME</code> —
+              the harness substitutes the value at run time (only where
+              the entry's binding allows) and never shows you or bevin
+              the value. Add and delete entries here; bevin can also ask
+              you to add one in chat (a card with this same form — you
+              type the value, bevin never sees it).
+            </p>
+            <div class="profile-section">
+              <h4>Entries</h4>
+              <div id="vaultEntries" class="vault-entries"></div>
+              <button class="btn btn-primary" id="vaultAddBtn" type="button">New entry</button>
+            </div>
+            <div class="profile-section" id="vaultFormSection" hidden>
+              <h4 id="vaultFormTitle">New entry</h4>
+              <form id="vaultForm" class="vault-form" novalidate>
+                <div>
+                  <span class="vf-label">Name (the @vault:NAME reference — also the env var name)</span>
+                  <input type="text" id="vaultName" name="name" placeholder="GH_PAT" required autocomplete="off" spellcheck="false">
+                </div>
+                <div>
+                  <span class="vf-label">Label (what it is, in human terms)</span>
+                  <input type="text" id="vaultLabel" name="label" placeholder="GitHub PAT — fine-grained, repo read" autocomplete="off">
+                </div>
+                <div class="vf-row">
+                  <div>
+                    <span class="vf-label">Bound to (its allowlist)</span>
+                    <select id="vaultKind" name="kind">
+                      <option value="binary">a binary (the command's program)</option>
+                      <option value="domain">a domain (the host the command reaches)</option>
+                      <option value="service">a service (reached through its surfaces)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span class="vf-label" id="vaultTargetLabel">Program name</span>
+                    <input type="text" id="vaultTarget" name="target" placeholder="gh" required autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+                <div id="vaultTargetsRow" hidden>
+                  <span class="vf-label">Surfaces (the hosts/binaries the service is reached through, comma-separated)</span>
+                  <input type="text" id="vaultTargets" name="targets" placeholder="api.exa.ai, exa-cli" autocomplete="off" spellcheck="false">
+                </div>
+                <div>
+                  <span class="vf-label">Value (the secret)</span>
+                  <input type="password" id="vaultValue" name="value" placeholder="the token / key" required autocomplete="new-password">
+                </div>
+                <div class="vault-form-error" id="vaultFormError"></div>
+                <div class="vf-actions">
+                  <button class="btn btn-primary" type="submit">Save</button>
+                  <button class="btn btn-ghost" type="button" id="vaultFormCancelBtn">Cancel</button>
+                </div>
+              </form>
+            </div>
+            <div class="profile-section">
+              <h4>Recent use</h4>
+              <p class="muted" style="font-size:.82rem; margin:0 0 .4rem;">
+                Every time the harness substituted an entry (command
+                digests — never values, never command lines).
+              </p>
+              <div id="vaultAccess" class="vault-access-list"></div>
+            </div>
+            <span id="vaultMsg" class="muted" style="font-size:.85rem;"></span>
+          </section>
+
           <!-- The jobs page (design log: JOBS): the user-facing surface
                of the scheduled-work system. Monitor + kill only — there
                is no create or edit form: creation and edits go through
@@ -639,16 +717,19 @@
       $("searchPage").style.display = name === "search" ? "" : "none";
       $("workspacePage").style.display = name === "workspace" ? "" : "none";
       $("skillsPage").style.display = name === "skills" ? "" : "none";
+      $("vaultPage").style.display = name === "vault" ? "" : "none";
       $("profilePage").style.display = name === "profile" ? "" : "none";
       $("jobsPage").style.display = name === "jobs" ? "" : "none";
       $("searchBtn").classList.toggle("active", name === "search");
       $("workspaceBtn").classList.toggle("active", name === "workspace");
       $("skillsBtn").classList.toggle("active", name === "skills");
+      $("vaultBtn").classList.toggle("active", name === "vault");
       $("profileBtn").classList.toggle("active", name === "profile");
       $("taskboardBtn").classList.toggle("active", name === "jobs");
       if (name === "search") { loadScopes(); loadConvScopes(); setTimeout(function () { $("searchInput").focus(); }, 120); }
       if (name === "workspace") loadWorkspaceCards();
       if (name === "skills") loadSkillsPage();
+      if (name === "vault") loadVaultPage();
       if (name === "profile") loadProfilePage();
       if (name === "jobs") loadJobs();
       if (name === "chat" && syncPending) doSync(); // a nudge arrived while off the page
@@ -661,6 +742,11 @@
     $("skillsBtn").addEventListener("click", function () {
       if (!me) return;
       showPage("skills");
+      if (isMobileNav()) closeNav();
+    });
+    $("vaultBtn").addEventListener("click", function () {
+      if (!me) return;
+      showPage("vault");
       if (isMobileNav()) closeNav();
     });
     $("profileBtn").addEventListener("click", function () {
@@ -1175,6 +1261,357 @@
         closeFlowPopup();
       }).catch(function (e) { addErrorMsg("⚠ " + e.message); });
     }
+
+    // ---- The credential vault (the design log's CREDENTIAL VAULT). The
+    // vault_set card: the model prefills name/label/binding, the user
+    // types the VALUE into the card's form — it goes form → complete
+    // endpoint → ciphertext store, never through the agent (no tool
+    // result, no context, no chat text). The card settles IN PLACE on
+    // resolve (the seq is unchanged — the sync pull updates the same
+    // row, no duplicate). The same form is the vault section's add
+    // form (the user's own add path).
+    var VAULT_STATUS_LABEL = {
+      pending: "Waiting for you at the vault",
+      completed: "Saved",
+      cancelled: "Declined",
+      timeout: "Timed out — no response",
+      closed: "Interrupted"
+    };
+
+    // Builds the vault card row (history and live paths share it): the
+    // prefill (name/label/binding/note) + the input form while pending
+    // (the value field — what the user types never leaves the form
+    // except to the complete endpoint), the outcome label once settled.
+    // card is the payload (content JSON from history — the persisted
+    // card row — or the live vault_flow event, which carries phase).
+    function buildVaultCard(card, iso, status) {
+      status = status || card.status || card.phase || "pending";
+      var row = document.createElement("div");
+      row.className = "msg msg-vault";
+      row.setAttribute("data-vault-id", card.id || "");
+      row.innerHTML =
+        '<div class="msg-head"><span class="who">bevin</span><span class="when"></span></div>' +
+        '<div class="vault-card">' +
+          '<div class="vault-meta">' +
+            '<div class="vault-title"></div>' +
+            '<div class="vault-binding"></div>' +
+            '<div class="vault-note"></div>' +
+            '<div class="vault-form-host"></div>' +
+            '<div class="vault-status" hidden></div>' +
+          '</div>' +
+        '</div>';
+      if (iso) {
+        var d = new Date(iso);
+        if (!isNaN(d)) {
+          var when = row.querySelector(".when");
+          when.textContent = fmtWhen(d);
+          when.title = d.toUTCString();
+        }
+      }
+      row.querySelector(".vault-title").textContent = (card.name || "vault entry") + (card.label ? " — " + card.label : "");
+      row.querySelector(".vault-binding").textContent = vaultBindingText(card);
+      row.querySelector(".vault-note").textContent = card.note || "";
+      row._vaultCard = card; // the payload, for the in-place settle
+      applyVaultStatus(row, card, status);
+      return row;
+    }
+
+    // The card payload from a rendered row (the live settle path: the
+    // event carries phase, the row carries the prefill).
+    function vaultCardFromRow(row) {
+      if (row._vaultCard) return row._vaultCard;
+      var t = row.querySelector(".vault-title");
+      return { name: t ? t.textContent.split(" — ")[0] : "" };
+    }
+
+    // The entry's binding, in words (the card + the vault section).
+    function vaultBindingText(card) {
+      if (!card.kind) return "";
+      if (card.kind === "binary") return "bound to the program: " + card.target;
+      if (card.kind === "domain") return "bound to the host: " + card.target;
+      if (card.kind === "service") return "bound to the service: " + card.target + (card.targets && card.targets.length ? " — surfaces: " + card.targets.join(", ") : "");
+      return "";
+    }
+
+    // The vault form (the card's form + the section's add form are the
+    // same fields — the section's lives in the page markup, the card's
+    // is built here): prefilled from the card, the value field empty.
+    // onSubmit posts the form (the harness saves it; the value never
+    // touches bevin).
+    function buildVaultForm(card, onSubmit, onCancel) {
+      var form = document.createElement("div");
+      form.className = "vault-form";
+      form.innerHTML =
+        '<div><span class="vf-label">Name (the @vault:NAME reference)</span>' +
+          '<input type="text" data-f="name" autocomplete="off" spellcheck="false"></div>' +
+        '<div><span class="vf-label">Label</span>' +
+          '<input type="text" data-f="label" autocomplete="off"></div>' +
+        '<div class="vf-row">' +
+          '<div><span class="vf-label">Bound to</span>' +
+            '<select data-f="kind">' +
+              '<option value="binary">a binary (the command\'s program)</option>' +
+              '<option value="domain">a domain (the host reached)</option>' +
+              '<option value="service">a service (through its surfaces)</option>' +
+            '</select></div>' +
+          '<div><span class="vf-label" data-tl>Program name</span>' +
+            '<input type="text" data-f="target" autocomplete="off" spellcheck="false"></div>' +
+        '</div>' +
+        '<div data-tr hidden><span class="vf-label">Surfaces (comma-separated)</span>' +
+          '<input type="text" data-f="targets" autocomplete="off" spellcheck="false"></div>' +
+        '<div><span class="vf-label">Value (the secret — stored by the server, never shown to bevin)</span>' +
+          '<input type="password" data-f="value" autocomplete="new-password"></div>' +
+        '<div class="vault-form-error" data-err></div>' +
+        '<div class="vf-actions">' +
+          '<button class="btn btn-primary" type="button" data-ok>Save</button>' +
+          '<button class="btn btn-ghost" type="button" data-cancel>Cancel</button>' +
+        '</div>';
+      function set(id, v) { var el = form.querySelector('[data-f="' + id + '"]'); if (el && v) el.value = v; }
+      set("name", card && card.name); set("label", card && card.label); set("target", card && card.target);
+      if (card && card.targets && card.targets.length) set("targets", card.targets.join(", "));
+      if (card && card.kind) form.querySelector('[data-f="kind"]').value = card.kind;
+      var targetLabel = form.querySelector("[data-tl]");
+      var targetsRow = form.querySelector("[data-tr]");
+      var kindSel = form.querySelector('[data-f="kind"]');
+      function syncKind() {
+        var k = kindSel.value;
+        targetLabel.textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
+        targetsRow.hidden = k !== "service";
+      }
+      kindSel.addEventListener("change", syncKind);
+      syncKind();
+      function readForm() {
+        function v(id) { var el = form.querySelector('[data-f="' + id + '"]'); return el ? el.value.trim() : ""; }
+        var targets = v("targets");
+        return {
+          name: v("name").toUpperCase(),
+          label: v("label"),
+          kind: v("kind"),
+          target: v("target"),
+          targets: targets ? targets.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : null,
+          value: (form.querySelector('[data-f="value"]') || {}).value || ""
+        };
+      }
+      form.querySelector("[data-ok]").addEventListener("click", function () {
+        var f = readForm();
+        var errEl = form.querySelector("[data-err]");
+        errEl.textContent = "";
+        if (!f.name) { errEl.textContent = "the name is required"; return; }
+        if (!f.target) { errEl.textContent = "the target is required"; return; }
+        if (!f.value) { errEl.textContent = "the value is required"; return; }
+        onSubmit(f);
+      });
+      form.querySelector("[data-cancel]").addEventListener("click", function () { onCancel(); });
+      form.querySelector('[data-f="value"]').addEventListener("keydown", function (e) {
+        if (e.key === "Enter") { e.preventDefault(); form.querySelector("[data-ok]").click(); }
+      });
+      return form;
+    }
+
+    // (Re)renders the card's form / outcome for its status: the form
+    // while pending, the outcome label once settled (in place — the
+    // same row, the same seq).
+    function applyVaultStatus(row, card, status) {
+      var host = row.querySelector(".vault-form-host");
+      var statusEl = row.querySelector(".vault-status");
+      host.innerHTML = "";
+      if (status === "pending") {
+        row.classList.add("vault-pending");
+        statusEl.hidden = true;
+        var cid = row.getAttribute("data-conv");
+        var fid = row.getAttribute("data-vault-id");
+        host.appendChild(buildVaultForm(card, function (f) {
+          // Complete: the harness saves the value and resolves the
+          // card. A failed save (a validation error) keeps the card
+          // pending — the error shows on the form, the user retries.
+          fetch("/api/conversations/" + cid + "/vault-flows/" + fid + "/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(f)
+          }).then(function (r) {
+            if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+            applyVaultStatus(row, card, "completed");
+          }).catch(function (e) {
+            var errEl = host.querySelector("[data-err]");
+            if (errEl) errEl.textContent = e.message;
+          });
+        }), function () {
+          if (cid && fid) finishVaultCard(cid, fid, row);
+        });
+      } else {
+        row.classList.remove("vault-pending");
+        statusEl.className = "vault-status " + status;
+        statusEl.textContent = (card && card.name ? card.name + ": " : "") + (VAULT_STATUS_LABEL[status] || status);
+        statusEl.hidden = false;
+      }
+    }
+
+    // The card's Cancel (the user declined — the tool gets the
+    // graceful-failure result).
+    function finishVaultCard(cid, fid, row) {
+      fetch("/api/conversations/" + cid + "/vault-flows/" + fid + "/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      }).then(function (r) {
+        if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+        var card = { name: (row.querySelector(".vault-title") || {}).textContent || "" };
+        applyVaultStatus(row, card, "cancelled");
+      }).catch(function (e) { addErrorMsg("⚠ " + e.message); });
+    }
+
+    // ---- The vault section (the side-nav page): the entry list
+    // (metadata only — the value's mask is over the reveal), the add
+    // form (the card's form, reused), delete, and the audit trail.
+    function loadVaultPage() {
+      var msg = $("vaultMsg");
+      msg.textContent = "";
+      Promise.all([
+        fetch("/api/vault").then(function (r) { if (!r.ok) throw new Error("the vault is unavailable on this server"); return r.json(); }),
+        fetch("/api/vault/access").then(function (r) { return r.ok ? r.json() : { access: null }; }).catch(function () { return { access: null }; })
+      ]).then(function (res) {
+        renderVaultEntries(res[0].entries || []);
+        renderVaultAccess(res[1].access);
+      }).catch(function (e) { msg.textContent = e.message; });
+    }
+
+    function renderVaultEntries(entries) {
+      var host = $("vaultEntries");
+      host.innerHTML = "";
+      if (!entries.length) {
+        var empty = document.createElement("p");
+        empty.className = "muted";
+        empty.style.fontSize = ".85rem";
+        empty.textContent = "No entries yet — add one below, or ask bevin in chat (it shows you a card; you type the value, it never sees it).";
+        host.appendChild(empty);
+        return;
+      }
+      entries.forEach(function (e) {
+        var row = document.createElement("div");
+        row.className = "vault-entry";
+        row.innerHTML =
+          '<span class="vault-entry-name"></span>' +
+          '<span class="vault-entry-label"></span>' +
+          '<span class="vault-entry-binding"></span>' +
+          '<span class="vault-entry-value" hidden></span>' +
+          '<span class="vault-entry-actions">' +
+            '<button type="button" class="btn btn-ghost" data-reveal>Show</button>' +
+            '<button type="button" class="btn btn-ghost" data-del>Delete</button>' +
+          '</span>';
+        row.querySelector(".vault-entry-name").textContent = e.name;
+        row.querySelector(".vault-entry-label").textContent = e.label || "";
+        row.querySelector(".vault-entry-binding").textContent =
+          vaultBindingText(e) + (e.used_count ? "  ·  used " + e.used_count + "×" : "");
+        var valueEl = row.querySelector(".vault-entry-value");
+        var revealBtn = row.querySelector("[data-reveal]");
+        // Mask → show (the value's only egress — the owner's screen,
+        // for copy usage): the reveal fetch returns the plaintext to
+        // THIS row only.
+        revealBtn.addEventListener("click", function () {
+          if (!valueEl.hidden) {
+            valueEl.hidden = true;
+            valueEl.textContent = "";
+            revealBtn.textContent = "Show";
+            return;
+          }
+          fetch("/api/vault/" + encodeURIComponent(e.name) + "/reveal").then(function (r) {
+            if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+            return r.json();
+          }).then(function (j) {
+            valueEl.textContent = j.value; // shown as-is (copy usage)
+            valueEl.hidden = false;
+            revealBtn.textContent = "Hide";
+          }).catch(function (err) { $("vaultMsg").textContent = err.message; });
+        });
+        row.querySelector("[data-del]").addEventListener("click", function () {
+          if (!confirm('Remove ' + e.name + ' from the vault? The value is destroyed with it.')) return;
+          fetch("/api/vault/" + encodeURIComponent(e.name), { method: "DELETE" }).then(function (r) {
+            if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+            loadVaultPage();
+          }).catch(function (err) { $("vaultMsg").textContent = err.message; });
+        });
+        host.appendChild(row);
+      });
+    }
+
+    function renderVaultAccess(access) {
+      var host = $("vaultAccess");
+      host.innerHTML = "";
+      if (!access || !access.length) {
+        var empty = document.createElement("p");
+        empty.className = "muted";
+        empty.style.fontSize = ".85rem";
+        empty.textContent = "No substitutions yet.";
+        host.appendChild(empty);
+        return;
+      }
+      access.forEach(function (a) {
+        var row = document.createElement("div");
+        row.className = "vault-access-row";
+        row.innerHTML = '<span class="va-ts"></span><code></code><span class="va-detail"></span>';
+        row.querySelector(".va-ts").textContent = a.ts ? a.ts.replace("T", " ").slice(0, 19) + " UTC" : "";
+        row.querySelector("code").textContent = a.name || "";
+        row.querySelector(".va-detail").textContent = [a.conversation, a.detail].filter(Boolean).join(" · ");
+        host.appendChild(row);
+      });
+    }
+
+    // The section's add form (the card's form, reused): open with an
+    // optional prefill, submit to POST /api/vault (the value goes
+    // form → endpoint → ciphertext store; no agent involved).
+    var vaultFormCard = null; // the prefill for the open form (null = blank)
+    function openVaultForm(preview) {
+      vaultFormCard = preview || null;
+      $("vaultFormSection").hidden = false;
+      $("vaultFormTitle").textContent = preview ? "New entry (prefilled)" : "New entry";
+      $("vaultFormError").textContent = "";
+      $("vaultName").value = (preview && preview.name) || "";
+      $("vaultLabel").value = (preview && preview.label) || "";
+      $("vaultTarget").value = (preview && preview.target) || "";
+      $("vaultTargets").value = (preview && preview.targets) ? preview.targets.join(", ") : "";
+      $("vaultValue").value = "";
+      var k = (preview && preview.kind) || "binary";
+      $("vaultKind").value = k;
+      $("vaultTargetLabel").textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
+      $("vaultTargetsRow").hidden = k !== "service";
+      $("vaultFormSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      $("vaultName").focus();
+    }
+    $("vaultKind").addEventListener("change", function () {
+      var k = $("vaultKind").value;
+      $("vaultTargetLabel").textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
+      $("vaultTargetsRow").hidden = k !== "service";
+    });
+    $("vaultAddBtn").addEventListener("click", function () { openVaultForm(null); });
+    $("vaultFormCancelBtn").addEventListener("click", function () { $("vaultFormSection").hidden = true; });
+    $("vaultForm").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      $("vaultFormError").textContent = "";
+      var targets = $("vaultTargets").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      var payload = {
+        name: $("vaultName").value.trim().toUpperCase(),
+        label: $("vaultLabel").value.trim(),
+        kind: $("vaultKind").value,
+        target: $("vaultTarget").value.trim(),
+        targets: targets.length ? targets : null,
+        value: $("vaultValue").value
+      };
+      if (!payload.name || !payload.target || !payload.value) {
+        $("vaultFormError").textContent = "name, target, and value are required";
+        return;
+      }
+      fetch("/api/vault", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }).then(function (r) {
+        if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+        $("vaultFormSection").hidden = true;
+        $("vaultValue").value = "";
+        $("vaultMsg").textContent = "saved " + payload.name;
+        setTimeout(function () { $("vaultMsg").textContent = ""; }, 3000);
+        loadVaultPage();
+      }).catch(function (e) { $("vaultFormError").textContent = e.message; });
+    });
 
     // ---- The streaming popup: the live view of the flow's tab. Frames
     // ride an SSE stream (the server starts the screencast on first
@@ -2326,6 +2763,24 @@
                 $("chatLog").appendChild(flowRow);
                 scrollChat();
               }
+            } else if (evt === "vault_flow") {
+              // The credential-vault card (vault_set — the design log's
+              // CREDENTIAL VAULT): the streaming tab sees the card the
+              // moment the tool is issued (phase "pending" — the input
+              // form) and settles it IN PLACE on the same row (the seq
+              // is unchanged) when the card resolves. What the user
+              // types never reaches the agent: form → complete endpoint
+              // → ciphertext store.
+              var vaultEl = $("chatLog").querySelector('[data-seq="' + p.seq + '"]');
+              if (vaultEl && vaultEl.classList.contains("msg-vault")) {
+                applyVaultStatus(vaultEl, vaultCardFromRow(vaultEl), p.phase);
+              } else {
+                var vaultRow = buildVaultCard(p, null, p.phase);
+                vaultRow.setAttribute("data-seq", String(p.seq));
+                vaultRow.setAttribute("data-conv", convID || "");
+                $("chatLog").appendChild(vaultRow);
+                scrollChat();
+              }
             } else if (evt === "done") {
               gotDone = true;
               settleAllToolRows(); // nothing may still be pulsing at stream end
@@ -2661,6 +3116,18 @@
           flowRow.setAttribute("data-conv", convID || "");
           log.appendChild(flowRow);
         }
+      } else if (m.role === "vault_flow") {
+        // A vault card (vault_set — the design log's CREDENTIAL
+        // VAULT): the row persists the card's payload JSON (the
+        // prefill — the value is never in it). Pending cards keep
+        // their form; settled ones render the outcome.
+        var vc = null;
+        try { vc = JSON.parse(m.content); } catch (e) { vc = null; }
+        if (vc && vc.id) {
+          var vaultRow = buildVaultCard(vc, m.created_at);
+          vaultRow.setAttribute("data-conv", convID || "");
+          log.appendChild(vaultRow);
+        }
       }
       // Tag every element this row added (a message may add several — the
       // bubble + tool rows) with the persisted seq.
@@ -2869,16 +3336,21 @@
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
         msgs.forEach(function (m) {
-          if (m.role === "browser_flow") {
-            // The flow card settles IN PLACE (the seq is unchanged on
-            // resolve — an append would duplicate the row): update the
-            // on-screen card's state, render it when it isn't on screen
-            // yet (a card persisted while this tab was away).
+          if (m.role === "browser_flow" || m.role === "vault_flow") {
+            // The flow / vault card settles IN PLACE (the seq is
+            // unchanged on resolve — an append would duplicate the
+            // row): update the on-screen card's state, render it when
+            // it isn't on screen yet (a card persisted while this tab
+            // was away).
             var fex = log.querySelector('[data-seq="' + m.seq + '"]');
-            if (fex && fex.classList.contains("msg-flow")) {
+            var isFlow = m.role === "browser_flow";
+            if (fex && (isFlow ? fex.classList.contains("msg-flow") : fex.classList.contains("msg-vault"))) {
               var fcard = null;
               try { fcard = JSON.parse(m.content); } catch (e) {}
-              if (fcard && fcard.id) applyFlowStatus(fex, fcard.status || "pending");
+              if (fcard && fcard.id) {
+                if (isFlow) applyFlowStatus(fex, fcard.status || "pending");
+                else applyVaultStatus(fex, fcard, fcard.status || "pending");
+              }
               return;
             }
             renderHistoryMessage(m);
@@ -2959,7 +3431,7 @@
         // persisted display rows (its live copy already carries its
         // data-seq from the browser_flow event — the mapping re-confirms
         // it).
-        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow") cands.push(c);
+        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault") cands.push(c);
       }
       if (cands.length !== seqs.length) return; // can't map — the sync pull reconciles
       cands.forEach(function (el, k) { el.setAttribute("data-seq", String(seqs[k])); });

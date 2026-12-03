@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -38,6 +39,21 @@ import (
 // ErrDisabled is returned by New on platforms with no container backend
 // (darwin, ...) — the sandbox API then answers 503.
 var ErrDisabled = errors.New("sandbox: not supported on this platform")
+
+// sortedKeys returns a map's keys in sorted order (deterministic env
+// arg order — the unit's args are inspectable, so a shuffled env must
+// not reorder them run to run).
+func sortedKeys(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
 
 // ErrNotRunning is returned by Exec when the user's container is not up.
 var ErrNotRunning = errors.New("sandbox: the user's container is not running")
@@ -143,9 +159,11 @@ type Backend interface {
 
 	// ExecIn is Exec with an explicit working directory INSIDE the
 	// container (e.g. a workspace folder under the mapped data dir —
-	// see ContainerDataDir). An empty cwd = the data dir.
-	ExecIn(ctx context.Context, handle, command, cwd string, timeout time.Duration) (Result, error)
-
+	// see ContainerDataDir) and an optional process environment (nil
+	// or empty = the container's default environment, unchanged; the
+	// vault's substitution path is the env's consumer — the design
+	// log's CREDENTIAL VAULT). An empty cwd = the data dir.
+	ExecIn(ctx context.Context, handle, command, cwd string, env map[string]string, timeout time.Duration) (Result, error)
 	// ReadFile reads a file from INSIDE the user's container. path is a
 	// container-absolute path (the platform-native form: /etc/hosts on
 	// linux, C:\Windows\... on windows). The container must be running

@@ -185,6 +185,26 @@ type Chunk struct {
 	FlowTitle    string
 	FlowNote     string
 	FlowSnapshot string
+
+	// Harness-level credential-vault card indicator (the CREDENTIAL
+	// VAULT section — the vault_set tool's blocking card). The card
+	// shows the input form the user fills (name/label/kind/target/
+	// targets prefilled by the model via the tool args + the value,
+	// which the model NEVER knows): VaultPhase "pending" = the card is
+	// up (VaultNote the model's one-line reason); "completed" = the
+	// user saved it (the harness stored the value — the model sees
+	// only the name in the tool result); "cancelled" | "timeout" = the
+	// card ended without a save. VaultSeq is the persisted card row's
+	// seq. VaultID "" = the chunk is not a vault card.
+	VaultID      string
+	VaultPhase   string
+	VaultSeq     int
+	VaultName    string
+	VaultLabel   string
+	VaultKind    string
+	VaultTarget  string
+	VaultTargets []string
+	VaultNote    string
 }
 
 // ModelInfo describes one model a backend serves, incl. its modalities.

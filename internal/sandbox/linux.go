@@ -560,7 +560,7 @@ func (b *linuxBackend) ContainerDataDir() string { return "/data" }
 // Exec runs a command string in the user's container, with the working
 // directory at the mapped user data dir.
 func (b *linuxBackend) Exec(ctx context.Context, handle, command string, timeout time.Duration) (Result, error) {
-	return b.ExecIn(ctx, handle, command, "", timeout)
+	return b.ExecIn(ctx, handle, command, "", nil, timeout)
 }
 
 // ExecIn runs a command string in the user's container with an explicit
@@ -573,7 +573,7 @@ func (b *linuxBackend) Exec(ctx context.Context, handle, command string, timeout
 // exec path) and propagates the exit status. The wrapper subshell
 // captures the output into /run/ files, which are fetched with
 // `machinectl copy-from`.
-func (b *linuxBackend) ExecIn(ctx context.Context, handle, command, cwd string, timeout time.Duration) (Result, error) {
+func (b *linuxBackend) ExecIn(ctx context.Context, handle, command, cwd string, env map[string]string, timeout time.Duration) (Result, error) {
 	if strings.TrimSpace(command) == "" {
 		return Result{}, errors.New("empty command")
 	}
@@ -612,6 +612,13 @@ func (b *linuxBackend) ExecIn(ctx context.Context, handle, command, cwd string, 
 	args := []string{"-M", m, "--wait", "--unit", unit}
 	if cwd != "" {
 		args = append(args, "--working-directory", cwd)
+	}
+	// The process environment (the vault's substitution path — the
+	// design log's CREDENTIAL VAULT): systemd-run's --environment
+	// ADDS to the unit's default environment, so the base PATH/HOME
+	// survive. Sorted for determinism (a unit's args are inspectable).
+	for _, k := range sortedKeys(env) {
+		args = append(args, "--environment="+k+"="+env[k])
 	}
 	args = append(args, "/bin/sh", "-c", wrapper)
 	_, errb, code, err := b.run(execCtx, "", "systemd-run", args...)

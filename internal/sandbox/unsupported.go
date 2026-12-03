@@ -25,7 +25,7 @@ func (b *unsupportedBackend) Exec(context.Context, string, string, time.Duration
 	return Result{}, ErrDisabled
 }
 
-func (b *unsupportedBackend) ExecIn(context.Context, string, string, string, time.Duration) (Result, error) {
+func (b *unsupportedBackend) ExecIn(context.Context, string, string, string, map[string]string, time.Duration) (Result, error) {
 	return Result{}, ErrDisabled
 }
 

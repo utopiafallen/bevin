@@ -166,6 +166,21 @@ ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DE
 		version: 5,
 		up:      nodeSchema,
 	},
+	{
+		// v6 (2026-12-02): the CREDENTIAL VAULT (the design log's
+		// CREDENTIAL VAULT section — the BROWSER FLOW open item):
+		// user-supplied API/token-class secrets, one row per
+		// (user, name). The value column is CIPHERTEXT (AES-256-GCM
+		// under the server's vault key — the vault package); the
+		// binding columns (kind/target/targets) are the allowlist
+		// the harness enforces at substitution time. server.db, not
+		// the per-user DB: server.db is not in the bind-mounted user
+		// data dir, so no container can read it. The DDL (vaultSchema)
+		// lives in serverstore_vault.go with the VaultRow type +
+		// methods.
+		version: 6,
+		up:      vaultSchema,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.

@@ -43,7 +43,7 @@ func (f *fakeSandbox) Ensure(context.Context, string) (sandbox.Info, error) {
 func (f *fakeSandbox) Exec(context.Context, string, string, time.Duration) (sandbox.Result, error) {
 	return sandbox.Result{}, nil
 }
-func (f *fakeSandbox) ExecIn(context.Context, string, string, string, time.Duration) (sandbox.Result, error) {
+func (f *fakeSandbox) ExecIn(context.Context, string, string, string, map[string]string, time.Duration) (sandbox.Result, error) {
 	return sandbox.Result{}, nil
 }
 func (f *fakeSandbox) ReadFile(context.Context, string, string) ([]byte, error) {

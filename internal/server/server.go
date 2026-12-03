@@ -78,6 +78,14 @@ type App struct {
 	// disabled in the config, or unsupported on this platform). Guarded
 	// by cfgMu (rebuilt on a config save when the [sandbox] area changes).
 	sandboxBk sandbox.Backend
+	// vaultSvc is the credential vault's service (the design log's
+	// CREDENTIAL VAULT): the user's programmatic secrets, server.db v6
+	// under a 0o600 key in the data dir. nil = the vault is unavailable
+	// (no key — the endpoints 503, the agent's tools answer
+	// "unavailable", the exec substitution seam leaves refs
+	// unresolved). Built once in NewNormal (the key is not
+	// config-reloadable — a key rotation is a manual operation).
+	vaultSvc *vaultService
 	// oauthMu guards oauthStates: the single-use OAuth flow states.
 	oauthMu     sync.Mutex
 	oauthStates map[string]time.Time
@@ -142,7 +150,22 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 		}
 		return u.Role
 	}
-	ag, err := agent.New(cfg, dataDir, agent.WithRoleLookup(roleLookup))
+	// The credential vault (the design log's CREDENTIAL VAULT): the key
+	// lives in the data dir (0o600), the rows in server.db v6. A
+	// missing/corrupt key = the vault is UNAVAILABLE (v1's rule: a
+	// clear state, never a plaintext fallback, never a silent re-key)
+	// — the rest of bevin runs, the vault's surface answers
+	// "unavailable", and the log says why.
+	vaultService, vaultErr := newVaultService(dataDir, srv)
+	if vaultErr != nil {
+		log.Printf("bevin: vault unavailable: %v", vaultErr)
+		vaultService = nil
+	}
+	agentOpts := []agent.Option{agent.WithRoleLookup(roleLookup)}
+	if vaultService != nil {
+		agentOpts = append(agentOpts, agent.WithVault(vaultService))
+	}
+	ag, err := agent.New(cfg, dataDir, agentOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +174,7 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	// no-op in that case). A config save (adminConfigSave) swaps cfg + mail +
 	// hot-reloads the agent via applyConfig.
 	mail := email.New(cfg.Email)
-	a := &App{cfg: cfg, prov: prov, ag: ag, ttl: time.Duration(cfg.Auth.SessionTTLSeconds) * time.Second, dataDir: dataDir, edit: edit, srv: srv, mail: mail}
+	a := &App{cfg: cfg, prov: prov, ag: ag, ttl: time.Duration(cfg.Auth.SessionTTLSeconds) * time.Second, dataDir: dataDir, edit: edit, srv: srv, mail: mail, vaultSvc: vaultService}
 	a.buildSandbox(cfg)
 	a.routes()
 	// Multi-device sync: every conversation row the agent persists nudges
@@ -368,6 +391,20 @@ func (a *App) routes() {
 	mux.HandleFunc("GET /api/conversations/{id}/browser-flows/{flow}/stream", a.chatGate(a.streamBrowserFlow))
 	mux.HandleFunc("POST /api/conversations/{id}/browser-flows/{flow}/input", a.chatGate(a.postBrowserFlowInput))
 	mux.HandleFunc("POST /api/conversations/{id}/browser-flows/{flow}/finish", a.chatGate(a.postBrowserFlowFinish))
+	// The credential vault (the design log's CREDENTIAL VAULT): the
+	// user's own surface (the vault section in the side nav) — the
+	// entry list (metadata only), the add form (the card's form,
+	// reused), mask→show reveal, delete, the audit trail — and the
+	// vault_set card's buttons (complete/cancel; the complete endpoint
+	// is the harness's save: form → encrypt → store → resolve, the
+	// value never touches the agent).
+	mux.HandleFunc("GET /api/vault", a.requireAuth(a.listVault))
+	mux.HandleFunc("POST /api/vault", a.requireAuth(a.postVault))
+	mux.HandleFunc("DELETE /api/vault/{name}", a.requireAuth(a.deleteVault))
+	mux.HandleFunc("GET /api/vault/{name}/reveal", a.requireAuth(a.revealVault))
+	mux.HandleFunc("GET /api/vault/access", a.requireAuth(a.listVaultAccess))
+	mux.HandleFunc("POST /api/conversations/{id}/vault-flows/{flow}/complete", a.chatGate(a.postVaultFlowComplete))
+	mux.HandleFunc("POST /api/conversations/{id}/vault-flows/{flow}/cancel", a.chatGate(a.postVaultFlowCancel))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.chatGate(a.diskGate(a.sendMessage)))
 	mux.HandleFunc("POST /api/conversations/{id}/messages/stream", a.chatGate(a.diskGate(a.sendMessageStream)))
 	mux.HandleFunc("GET /api/email", a.requireAuth(a.emailAddress))
@@ -1502,6 +1539,28 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 				"note":         c.FlowNote,
 				"snapshot":     c.FlowSnapshot,
 				"snapshot_url": fmt.Sprintf("/api/conversations/%s/browser-flows/%s/snapshot", id, c.FlowSnapshot),
+			})
+			return nil
+		}
+		// The credential-vault card (the design log's CREDENTIAL
+		// VAULT): the streaming tab renders the card (the input form —
+		// the prefill + the value field) the moment vault_set is
+		// issued (phase "pending") and settles it IN PLACE when the
+		// card resolves (completed/cancelled/timeout/closed — the seq
+		// is unchanged). Text only: what the user types never reaches
+		// the agent (it goes form → complete endpoint → ciphertext
+		// store).
+		if c.VaultID != "" {
+			_ = writeEvent("vault_flow", map[string]any{
+				"id":      c.VaultID,
+				"seq":     c.VaultSeq,
+				"phase":   c.VaultPhase,
+				"name":    c.VaultName,
+				"label":   c.VaultLabel,
+				"kind":    c.VaultKind,
+				"target":  c.VaultTarget,
+				"targets": c.VaultTargets,
+				"note":    c.VaultNote,
 			})
 			return nil
 		}

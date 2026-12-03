@@ -1040,14 +1040,65 @@ func (b *windowsBackend) ContainerDataDir() string { return dataMount }
 // Exec runs a command string in the user's container, with the working
 // directory at the mapped user data dir.
 func (b *windowsBackend) Exec(ctx context.Context, handle, command string, timeout time.Duration) (Result, error) {
-	return b.ExecIn(ctx, handle, command, "", timeout)
+	return b.ExecIn(ctx, handle, command, "", nil, timeout)
+}
+
+// windowsProcessEnv builds the COMPLETE process environment for the
+// injected-env path (the vault's substitution — the design log's
+// CREDENTIAL VAULT). HCS replaces the image's default environment when
+// ProcessConfig.Environment is set (and this hcsshim version's
+// Container has no Spec() to read the image env back), so a
+// conservative MCR base is seeded first: the standard Windows Server
+// Core system paths plus the MCR default user's (ContainerUser) profile
+// vars. A PATH miss for an unusual tool location fails loudly ("not
+// recognized"), never silently.
+func windowsProcessEnv(injected map[string]string) map[string]string {
+	env := map[string]string{
+		"ALLUSERSPROFILE":         `C:\ProgramData`,
+		"APPDATA":                 `C:\Users\ContainerUser\AppData\Roaming`,
+		"COMMONPROGRAMFILES":      `C:\Program Files\Common Files`,
+		"COMMONPROGRAMFILES(X86)": `C:\Program Files (x86)\Common Files`,
+		"COMMONPROGRAMW6432":      `C:\Program Files\Common Files`,
+		"COMSPEC":                 `C:\WINDOWS\system32\cmd.exe`,
+		"HOME":                    `/`,
+		"HOMEDRIVE":               `C:`,
+		"HOMEPATH":                `\Users\ContainerUser`,
+		"LOCALAPPDATA":            `C:\Users\ContainerUser\AppData\Local`,
+		"OS":                      `Windows_NT`,
+		"PATH": `C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;` +
+			`C:\Windows\System32\WindowsPowerShell\v1.0;` +
+			`C:\Program Files\Common Files\System\certprop;` +
+			`C:\Program Files\Git\cmd;C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;` +
+			`C:\Program Files\PowerShell\7`,
+		"PATHEXT":           `.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC`,
+		"PROGRAMDATA":       `C:\ProgramData`,
+		"PROGRAMFILES":      `C:\Program Files`,
+		"PROGRAMFILES(X86)": `C:\Program Files (x86)`,
+		"PROGRAMW6432":      `C:\Program Files`,
+		"PSModulePath":      `C:\Program Files\WindowsPowerShell\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules`,
+		"PUBLIC":            `C:\ProgramData`,
+		"SYSTEMDRIVE":       `C:`,
+		"SYSTEMROOT":        `C:\WINDOWS`,
+		"TEMP":              `C:\Windows\Temp`,
+		"TMP":               `C:\Windows\Temp`,
+		"USERNAME":          `ContainerUser`,
+		"USERPROFILE":       `C:\Users\ContainerUser`,
+		"windir":            `C:\WINDOWS`,
+	}
+	for k, v := range injected {
+		env[k] = v
+	}
+	return env
 }
 
 // ExecIn runs a command string in the user's container with an explicit
-// working directory (an empty cwd = the data dir). The command is
+// working directory (an empty cwd = the data dir) and an optional
+// process environment (empty = the container's default environment,
+// unchanged — the vault's substitution path is the env's consumer, the
+// design log's CREDENTIAL VAULT). The command is
 // interpreted by cmd.exe (arbitrary code is the point — bevin does not
 // sanitize it).
-func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string, timeout time.Duration) (Result, error) {
+func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string, env map[string]string, timeout time.Duration) (Result, error) {
 	if strings.TrimSpace(command) == "" {
 		return Result{}, errors.New("empty command")
 	}
@@ -1088,6 +1139,22 @@ func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string
 		WorkingDirectory: cwd,
 		CreateStdOutPipe: true,
 		CreateStdErrPipe: true,
+	}
+	// The process environment (the vault's substitution path — the
+	// design log's CREDENTIAL VAULT). Empty = unset → HCS uses the
+	// container's (image's) default environment, unchanged — the
+	// common path, zero behavior change.
+	//
+	// NON-empty: HCS treats the specified Environment as the process's
+	// COMPLETE environment (it replaces the image default — and this
+	// hcsshim version's Container has no Spec() to read the image env
+	// back). So we seed a conservative MCR base (the standard system
+	// paths + the MCR default user's profile vars) plus the injected
+	// vars. The base is deliberately the common denominator: a PATH
+	// miss (an unusual tool location) fails loudly ("not recognized"),
+	// never silently.
+	if len(env) > 0 {
+		pc.Environment = windowsProcessEnv(env)
 	}
 	p, err := c.CreateProcess(pc)
 	if err != nil {

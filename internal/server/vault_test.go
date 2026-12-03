@@ -1,0 +1,303 @@
+package server
+
+// The credential vault's HTTP surface (the design log's CREDENTIAL
+// VAULT): the user's own endpoints (list = metadata only, add = the
+// form's value goes endpoint → ciphertext store, reveal = the owner's
+// mask→show, delete) and the vault_set card's endpoints (complete =
+// the harness's save — the value never touches the agent; cancel = the
+// graceful failure). The scoping: the vault is the user's (admin sees
+// nothing — not even the names), a card is only reachable from the
+// conversation + user it belongs to.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/agent"
+	"github.com/utopiafallen/bevin/internal/config"
+)
+
+// vaultTestApp wires the vault test's app: a user (dana) + a session +
+// the vault service (the key in the test data dir) + the agent (the
+// card coordinator, the service wired through WithVault).
+func vaultTestApp(t *testing.T) (*App, string, *agent.Agent) {
+	t.Helper()
+	a, srv := testApp(t, config.Email{})
+	if _, err := srv.CreateUser("dana", "Dana", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.CreateSession("tok-dana", "dana", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := newVaultService(a.dataDir, a.srv)
+	if err != nil {
+		t.Fatalf("vault service: %v", err)
+	}
+	a.vaultSvc = svc
+	cfg := &config.ServerConfig{
+		Version: config.ConfigVersion,
+		Auth:    config.Auth{Mode: "internal", SessionSecret: "test-secret"},
+		DataDir: a.dataDir,
+		Models: []config.Model{
+			{ID: "m1", Provider: "openai", BaseURL: "http://127.0.0.1:1/v1", ModelID: "m1", DisplayName: "X", MaxContext: 1000, Slots: 1, Enabled: true},
+		},
+	}
+	ag, err := agent.New(cfg, a.dataDir, agent.WithVault(svc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ag.Close() })
+	a.ag = ag
+	return a, "tok-dana", ag
+}
+
+// TestVaultEndpoints pins the user's surface: add → list (metadata
+// only — no value) → reveal (the owner's mask→show) → delete. A value
+// the server stored is CIPHERTEXT at rest (the rows never carry the
+// plaintext).
+func TestVaultEndpoints(t *testing.T) {
+	a, tok, _ := vaultTestApp(t)
+
+	// Add (the form's payload — the value's path is form → endpoint →
+	// ciphertext store).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/vault", tok, map[string]any{
+		"name": "gh_pat", "label": "GitHub PAT", "kind": "binary", "target": "gh",
+		"value": "ghp_supersecret123",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("add code = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// List (metadata only — the value is nowhere in the response).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list code = %d body=%s", w.Code, w.Body.String())
+	}
+	var listRes struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(listRes.Entries) != 1 || listRes.Entries[0]["name"] != "GH_PAT" {
+		t.Fatalf("list = %v, want the one entry (uppercased name)", listRes.Entries)
+	}
+	if strings.Contains(w.Body.String(), "ghp_supersecret123") {
+		t.Fatal("the list response carries the VALUE — the invariant is broken")
+	}
+
+	// The row is CIPHERTEXT at rest (the store's value column is not
+	// the plaintext — the AES-GCM blob never contains it).
+	row, err := a.srv.GetVault("dana", "GH_PAT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(row.Value), "ghp_supersecret123") {
+		t.Fatal("the store row carries the PLAINTEXT — the encryption is missing")
+	}
+
+	// Reveal (the owner's mask→show — the value's only egress).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault/GH_PAT/reveal", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("reveal code = %d body=%s", w.Code, w.Body.String())
+	}
+	var revealRes map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &revealRes)
+	if revealRes["value"] != "ghp_supersecret123" {
+		t.Fatalf("reveal = %v, want the plaintext for the owner", revealRes)
+	}
+
+	// A second user sees nothing (the vault is per-user: no list, no
+	// reveal, not even the names).
+	if _, err := a.srv.CreateUser("eve", "Eve", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.srv.CreateSession("tok-eve", "eve", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault", "tok-eve", nil))
+	var eveRes struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &eveRes)
+	if len(eveRes.Entries) != 0 {
+		t.Fatalf("eve's list = %v, want empty (the vault is per-user)", eveRes.Entries)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault/GH_PAT/reveal", "tok-eve", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("eve's reveal code = %d, want 404 (no such entry for her)", w.Code)
+	}
+
+	// Delete (the user's button).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/vault/GH_PAT", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete code = %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/vault/GH_PAT", tok, nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("double delete code = %d, want 404", w.Code)
+	}
+
+	// The audit trail (the substitution seam's rows — the test logs one
+	// through the service, the endpoint renders it).
+	if err := a.vaultSvc.srv.LogVaultAccess("dana", "GH_PAT", "cron:job9", "cmd=deadbeef"); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault/access", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("access code = %d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "GH_PAT") || !strings.Contains(w.Body.String(), "cron:job9") {
+		t.Fatalf("access = %s, want the audit row", w.Body.String())
+	}
+}
+
+// TestVaultCardEndpoints pins the vault_set card's endpoints: complete
+// = the harness's save (form → encrypt → store → resolve — the value
+// reaches the store, the card settles, the agent's map clears) and
+// cancel = the graceful failure. The scoping: a card is only reachable
+// from the conversation + user it belongs to (a foreign conversation is
+// a 404).
+func TestVaultCardEndpoints(t *testing.T) {
+	a, tok, ag := vaultTestApp(t)
+	convID := flowTestConversation(t, a, tok)
+
+	// The card (the coordinator — the agent's path; the model's
+	// vault_set tool would block here, the test drives it directly).
+	f, err := ag.StartVaultFlow(flowCtx(t, convID), "dana", convID, agent.VaultFlowPrefill{
+		Name: "exa_key", Label: "Exa key", Kind: "domain", Target: "api.exa.ai",
+	})
+	if err != nil {
+		t.Fatalf("StartVaultFlow: %v", err)
+	}
+	fid := f.ID()
+
+	// Scoping: a card of another conversation is a 404 (the browser
+	// flow's rule).
+	otherConv := flowTestConversation(t, a, tok)
+	_ = otherConv
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+otherConv+"/vault-flows/"+fid+"/cancel", tok, nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("foreign conversation's cancel code = %d, want 404", w.Code)
+	}
+	// A different user is a 404 too (the chatGate's owner check + the
+	// endpoint's re-check).
+	if _, err := a.srv.CreateUser("mallory", "Mallory", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.srv.CreateSession("tok-mallory", "mallory", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/"+fid+"/cancel", "tok-mallory", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("foreign user's cancel code = %d, want 404", w.Code)
+	}
+
+	// A bad form (an empty value) keeps the card PENDING (the error
+	// shows on the form, the user retries — no partial save).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/"+fid+"/complete", tok, map[string]any{
+		"name": "exa_key", "kind": "domain", "target": "api.exa.ai", "value": "",
+	}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad complete code = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if f.State() != "pending" {
+		t.Fatalf("the card resolved on a FAILED save (state = %s) — a bad save must keep it pending", f.State())
+	}
+	if _, err := a.srv.GetVault("dana", "EXA_KEY"); err == nil {
+		t.Fatal("a FAILED save stored an entry")
+	}
+
+	// Cancel (the user declined — the graceful failure).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/"+fid+"/cancel", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("cancel code = %d body=%s", w.Code, w.Body.String())
+	}
+	if f.State() != "cancelled" {
+		t.Fatalf("state = %s, want cancelled", f.State())
+	}
+	// The card row settled in place (status cancelled in the store).
+	us, err := ag.UserStoreFor("dana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := us.ListMessages(convID)
+	var cardContent string
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "vault_flow" {
+			cardContent = m.Content
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d vault_flow rows, want 1", n)
+	}
+	if !strings.Contains(cardContent, `"status":"cancelled"`) {
+		t.Fatalf("the settled card row = %s, want status cancelled", cardContent)
+	}
+
+	// A fresh card, COMPLETED: the harness saves (the value →
+	// ciphertext store) and the card settles — the agent's map clears.
+	f2, err := ag.StartVaultFlow(flowCtx(t, convID), "dana", convID, agent.VaultFlowPrefill{
+		Name: "exa_key", Kind: "domain", Target: "api.exa.ai",
+	})
+	if err != nil {
+		t.Fatalf("second StartVaultFlow: %v (the first card's cancel must clear the per-user index)", err)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/"+f2.ID()+"/complete", tok, map[string]any{
+		"name": "exa_key", "label": "Exa key", "kind": "domain", "target": "api.exa.ai",
+		"value": "exa_live_supersecret",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("complete code = %d body=%s", w.Code, w.Body.String())
+	}
+	row, err := a.srv.GetVault("dana", "EXA_KEY")
+	if err != nil {
+		t.Fatalf("the complete did not store the entry: %v", err)
+	}
+	if strings.Contains(string(row.Value), "exa_live_supersecret") {
+		t.Fatal("the store row carries the PLAINTEXT")
+	}
+	// The owner can reveal it (the round trip).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault/EXA_KEY/reveal", tok, nil))
+	var j map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &j)
+	if j["value"] != "exa_live_supersecret" {
+		t.Fatalf("reveal = %v, want the stored value", j)
+	}
+	if f2.State() != "completed" {
+		t.Fatalf("state = %s, want completed", f2.State())
+	}
+	if ag2, ok := a.ag.VaultFlowByID(f2.ID()); ok || ag2 != nil {
+		t.Fatal("the resolved card is still in the coordinator's map")
+	}
+}
+
+// flowCtx is the card's turn context: a plain background — the
+// conversation id is a plain StartVaultFlow argument (the emit from the
+// context is nil in the test = no live viewer; the card's persistence +
+// settle don't need a stream).
+func flowCtx(t *testing.T, convID string) context.Context {
+	t.Helper()
+	return context.Background()
+}

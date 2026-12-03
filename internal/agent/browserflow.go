@@ -291,6 +291,12 @@ func (a *Agent) FlowByID(id string) (Flow, bool) {
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
 	f, ok := a.flows[id]
+	if !ok {
+		// A typed nil wrapped in the interface is NOT a nil interface
+		// (the classic Go trap) — callers doing `if v != nil` would see
+		// a phantom flow. An absent flow is a proper nil.
+		return nil, false
+	}
 	return f, ok
 }
 

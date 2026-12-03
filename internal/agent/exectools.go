@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/sandbox"
+	"github.com/utopiafallen/bevin/internal/vault"
 )
 
 // exec (the design log's AGENT SANDBOX TOOL section): the blocking one-shot
@@ -103,7 +104,26 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		return "the user's environment could not be started: " + err.Error() + " — tell the user their environment needs attention.", nil
 	}
-	res, err := bk.ExecIn(ctx, handle, ea.Command, cwd, time.Duration(timeout)*time.Second)
+	// Harness-driven vault substitution (the CREDENTIAL VAULT design):
+	// the @vault:NAME references in the command text are resolved HERE,
+	// by the server's vault service — not by the model (the model
+	// writes the reference; the harness resolves it, enforces the
+	// entry's binding allowlist against THIS command, and hands the
+	// value over as an injected env var the command expands). A
+	// REFUSAL = the command is NOT run: a secret whose binding the
+	// command doesn't satisfy is a secret the command doesn't get.
+	var env map[string]string
+	audit := ""
+	if a.vaultSvc != nil && strings.Contains(ea.Command, vault.RefToken) {
+		sub, resolvedEnv, used, err := a.vaultSvc.Resolve(handle, conversationFromContext(ctx), ea.Command)
+		if err != nil {
+			return "vault substitution refused — the command was NOT run: " + err.Error() + ". Check vault_list for the entry's binding: a bound binary must be the command's program, a bound domain must be reached by the command, a bound service through one of its surfaces.", nil
+		}
+		ea.Command = sub
+		env = resolvedEnv
+		audit = vaultAuditLine(used)
+	}
+	res, err := bk.ExecIn(ctx, handle, ea.Command, cwd, env, time.Duration(timeout)*time.Second)
 	if err != nil {
 		switch {
 		case sandbox.IsExecTimeout(err):
@@ -114,7 +134,21 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 			return "the command could not run in the user's environment: " + err.Error(), nil
 		}
 	}
-	return formatExecResult(res), nil
+	return audit + formatExecResult(res), nil
+}
+
+// vaultAuditLine renders the result's audit prefix (NAMES ONLY — the
+// invariant): the model learns WHICH entries were substituted and as
+// WHAT env var, never the values.
+func vaultAuditLine(used []string) string {
+	if len(used) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(used))
+	for _, n := range used {
+		names = append(names, "@vault:"+n)
+	}
+	return "vault: substituted " + strings.Join(names, ", ") + " (injected as environment variables — the values were never shown to you)\n"
 }
 
 // formatExecResult renders the model-facing exec result: the exit code +

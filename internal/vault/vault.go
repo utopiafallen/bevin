@@ -1,0 +1,507 @@
+// Package vault is bevin's credential vault for the API/token class (the
+// design log's CREDENTIAL VAULT section — the BROWSER FLOW open item):
+// user-supplied programmatic secrets (a git PAT, an API key, a deploy
+// key), stored encrypted at rest and usable by the agent ONLY through
+// harness-driven substitution at exec time. The model names the secret;
+// it never sees the value.
+//
+// The two invariants the whole package is shaped around:
+//
+//  1. THE VALUE NEVER BECOMES AGENT TEXT. No list, result, error, or log
+//     line in this package may carry a secret value: errors name the
+//     ENTRY (name + binding), never the value; the substitution rewrites
+//     the command before it runs and the resolved value rides the
+//     process environment, not any returned string.
+//  2. BINDING IS AN ALLOWLIST. Every entry is bound to a domain, a
+//     service, or a binary. A substitution is refused unless the command
+//     that carries the reference actually INVOLVES the bound target — and
+//     for a binary binding the binary must be the EXECUTION TARGET of
+//     that command (its first token, not an argument somewhere). A
+//     manipulated model can therefore not take the user's GitHub PAT and
+//     curl it to another host: the harness refuses the substitution.
+//
+// Crypto: AES-256-GCM under a server key file (32 random bytes, 0o600,
+// created at first use). No OS keychain (the design log's rationale:
+// bevin's run modes — WSL, an elevated .bat, a service — do not survive
+// an OS keychain uniformly, and the sandbox is cgo-free).
+package vault
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// ErrNoKey is the vault's unavailable state: the key file is missing or
+// unreadable. The vault must fail with THIS error — never fall back to
+// plaintext, never re-key (a silent re-key orphans every stored value
+// into undecryptable blobs).
+var ErrNoKey = errors.New("the vault key is unavailable (missing or unreadable) — no secret was read or written")
+
+// MaxValueBytes caps one secret's size (a token, not a data channel).
+const MaxValueBytes = 16 * 1024
+
+// Key is the server's vault key (the file's bytes, held in memory).
+type Key struct {
+	bits [32]byte
+}
+
+// LoadOrCreateKey loads the vault key from path, creating it (32 random
+// bytes, 0o600) when absent. A present-but-wrong-sized file is an error
+// (corruption — refuse, never guess).
+func LoadOrCreateKey(path string) (*Key, error) {
+	k := &Key{}
+	if data, err := os.ReadFile(path); err == nil {
+		if len(data) != 32 {
+			return nil, fmt.Errorf("the vault key file is %d bytes, want 32 — refusing to use it (never re-key over a wrong-sized file)", len(data))
+		}
+		copy(k.bits[:], data)
+		return k, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNoKey
+	}
+	if _, err := rand.Read(k.bits[:]); err != nil {
+		return nil, err // crypto/rand read failures are not recoverable
+	}
+	if err := os.WriteFile(path, k.bits[:], 0o600); err != nil {
+		// The key exists in memory; a failed persist means the vault
+		// works for this process but is lost on restart — that is
+		// worse than refusing, so fail as UNAVAILABLE (the details
+		// ride the message, errors.Is still matches ErrNoKey).
+		return nil, fmt.Errorf("%w: %v", ErrNoKey, err)
+	}
+	return k, nil
+}
+
+// Encrypt returns nonce(96 bits) || ciphertext || tag for plaintext.
+func (k *Key) Encrypt(plaintext string) ([]byte, error) {
+	if len(plaintext) > MaxValueBytes {
+		return nil, fmt.Errorf("secret values are capped at %d bytes (a token, not a data channel)", MaxValueBytes)
+	}
+	block, err := aes.NewCipher(k.bits[:])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return gcm.Seal(nonce, nonce, []byte(plaintext), nil), nil
+}
+
+// Decrypt inverts Encrypt.
+func (k *Key) Decrypt(blob []byte) (string, error) {
+	block, err := aes.NewCipher(k.bits[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(blob) < gcm.NonceSize() {
+		return "", errors.New("stored secret is malformed (shorter than a nonce)")
+	}
+	plain, err := gcm.Open(nil, blob[:gcm.NonceSize()], blob[gcm.NonceSize():], nil)
+	if err != nil {
+		return "", errors.New("the stored secret could not be decrypted (key mismatch or corruption)")
+	}
+	return string(plain), nil
+}
+
+// ---- bindings (the allowlist) ----
+
+// The binding kinds. A binary binding's target must be the EXECUTION
+// TARGET of the referencing command; a domain binding's target must be
+// the network host the referencing command talks to; a service binding
+// names a logical service and carries its SURFACE (targets — the hosts
+// and binaries the service is reached through) — any one of them
+// passing satisfies it.
+const (
+	KindBinary  = "binary"
+	KindDomain  = "domain"
+	KindService = "service"
+)
+
+// Binding is one entry's allowlist.
+type Binding struct {
+	Kind    string   `json:"kind"`
+	Target  string   `json:"target"`
+	Targets []string `json:"targets,omitempty"` // service kind only: the surface
+}
+
+func (b Binding) Validate() error {
+	switch b.Kind {
+	case KindBinary:
+		if b.Target == "" {
+			return errors.New("a binary binding needs its target (the program name)")
+		}
+		if !binaryRe.MatchString(b.Target) {
+			return fmt.Errorf("binary binding target %q is not a program name", b.Target)
+		}
+	case KindDomain:
+		if !domainRe.MatchString(b.Target) {
+			return fmt.Errorf("domain binding target %q is not a host name", b.Target)
+		}
+	case KindService:
+		if b.Target == "" {
+			return errors.New("a service binding needs its target (the service name)")
+		}
+		if len(b.Targets) == 0 {
+			return errors.New("a service binding needs its surface (the hosts and binaries the service is reached through)")
+		}
+	default:
+		return fmt.Errorf("binding kind %q is not one of binary|domain|service", b.Kind)
+	}
+	return nil
+}
+
+var (
+	// Name: env-var-safe — the entry name doubles as the process
+	// environment variable the substitution expands to.
+	nameRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+	// Binary: a program name or path (POSIX or windows) — the check
+	// compares BASENAMES.
+	binaryRe = regexp.MustCompile(`^[\w./\\:-]+$`)
+	// Domain: a dotted host name.
+	domainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+)
+
+// ValidName reports whether name is a vault entry name.
+func ValidName(name string) bool { return nameRe.MatchString(name) }
+
+// Entry is a vault row WITHOUT its value (the model-facing shape —
+// vault_list returns these; the value lives only in the store's
+// ciphertext + the resolution path).
+type Entry struct {
+	Name       string   `json:"name"`
+	Label      string   `json:"label,omitempty"`
+	Kind       string   `json:"kind"`
+	Target     string   `json:"target"`
+	Targets    []string `json:"targets,omitempty"`
+	CreatedAt  string   `json:"created_at,omitempty"`
+	UpdatedAt  string   `json:"updated_at,omitempty"`
+	UsedCount  int      `json:"used_count,omitempty"`
+	LastUsedAt string   `json:"last_used_at,omitempty"`
+}
+
+// Masked returns the identification prefix shown in the UI (first 4
+// chars — enough to recognize a "ghp_…" token, never enough to be
+// useful).
+func Masked(value string) string {
+	if len(value) <= 4 {
+		return strings.Repeat("•", len(value))
+	}
+	return value[:4] + "…" + strings.Repeat("•", 8)
+}
+
+// ---- command analysis (the binding check's tokenizer) ----
+//
+// The check is STRING-based and DELIBERATELY PESSIMISTIC: it is an
+// allowlist gate, not a shell parser. What it cannot prove (a variable
+// indirection, a command substitution, an alias) is REFUSED, not
+// guessed through. Operators inside QUOTES are not operators (a URL's
+// "?a=1&&b=2" does not split the command) — the split is quote-aware
+// for the quotes both container shells share (' and ").
+
+type segment struct {
+	start int // offset in the original command
+	end   int
+	text  string
+}
+
+// splitSegments splits a command line at the UNQUOTED operators both
+// container shells separate commands with: ; & | ( || and && are the
+// same separator for this purpose) and newlines. Subshell parens also
+// split — the inside is checked as its own simple-command text.
+func splitSegments(line string) []segment {
+	var out []segment
+	start := 0
+	var inSingle, inDouble bool
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			if c == '"' {
+				inDouble = false
+			}
+		default:
+			switch c {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case ';', '&', '|', '\n', '(', ')':
+				// A `&` after a `>` or `<` is a REDIRECTION
+				// (2>&1), not a separator.
+				if c == '&' && i > 0 && (line[i-1] == '>' || line[i-1] == '<') {
+					break
+				}
+				if strings.TrimSpace(line[start:i]) != "" {
+					out = append(out, segment{start: start, end: i, text: line[start:i]})
+				}
+				start = i + 1
+			}
+		}
+	}
+	if strings.TrimSpace(line[start:]) != "" {
+		out = append(out, segment{start: start, end: len(line), text: line[start:]})
+	}
+	return out
+}
+
+// The wrappers a model legitimately fronts the target with — the
+// execution target is skipped past them (the wrapper's next
+// non-assignment token is the target).
+var execWrappers = map[string]bool{
+	"sudo":  true,
+	"env":   true,
+	"nohup": true,
+	"time":  true,
+}
+
+// tokens returns the segment's whitespace-split tokens (the raw text —
+// quotes preserved; the target check only needs the first positions).
+func (s segment) tokens() []string { return strings.Fields(s.text) }
+
+// isEnvAssign: K=V with an env-var-safe K (a leading assignment).
+func isEnvAssign(tok string) bool {
+	if tok == "" || strings.HasPrefix(tok, "-") {
+		return false
+	}
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	return nameRe.MatchString(tok[:eq])
+}
+
+func basename(p string) string {
+	if i := strings.LastIndexAny(p, "/\\"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// executionTarget returns the segment's target program: the first token
+// that is not an environment assignment (K=V) and not a wrapper (past a
+// wrapper, the next non-assignment token is the target). Basename only
+// (/usr/bin/gh → gh; C:\git\cmd\git.exe → git.exe).
+func (s segment) executionTarget() string {
+	toks := s.tokens()
+	for i, tok := range toks {
+		if isEnvAssign(tok) {
+			continue
+		}
+		if execWrappers[strings.ToLower(basename(tok))] {
+			for _, nxt := range toks[i+1:] {
+				if isEnvAssign(nxt) {
+					continue
+				}
+				return basename(nxt)
+			}
+			return ""
+		}
+		return basename(tok)
+	}
+	return ""
+}
+
+func isHostChar(c byte) bool {
+	return c == '.' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+}
+
+// hostIn reports whether domain (or a subdomain of it) occurs as a host
+// in text — after "://", or bare and bounded (a --host flag, an scp-
+// style host arg) so "evil.github.com.attacker" does NOT match a
+// binding of "github.com", and "github.com.attacker" does not either.
+func hostIn(text, domain string) bool {
+	domain = strings.ToLower(domain)
+	text = strings.ToLower(text)
+	for off := 0; ; {
+		i := strings.Index(text[off:], "://")
+		if i < 0 {
+			break
+		}
+		abs := off + i
+		rest := text[abs+3:]
+		j := 0
+		for j < len(rest) && rest[j] != '/' && rest[j] != ' ' && rest[j] != '"' && rest[j] != '\'' && rest[j] != '?' && rest[j] != '#' {
+			j++
+		}
+		host := rest[:j]
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+		off = abs + 3
+	}
+	// Bare occurrences (a --host flag, an scp-style host arg): bounded
+	// by non-host chars, or a dot before (a subdomain of the bound
+	// host) — and NOT in a path position (a "/" before = a URL path
+	// segment, where the bound name is data, not a host).
+	for off := 0; ; {
+		i := strings.Index(text[off:], domain)
+		if i < 0 {
+			return false
+		}
+		abs := off + i
+		before := byte(' ')
+		if abs > 0 {
+			before = text[abs-1]
+		}
+		after := byte(' ')
+		if abs+len(domain) < len(text) {
+			after = text[abs+len(domain)]
+		}
+		if before == '/' {
+			off = abs + 1
+			continue
+		}
+		if !isHostChar(after) && (before == '.' || !isHostChar(before)) {
+			return true
+		}
+		off = abs + 1
+	}
+}
+
+// CheckFor verifies that the segment sc (the one carrying the
+// @vault:NAME reference) satisfies the binding. entryName names the
+// entry in refusals (the binding alone doesn't carry it).
+func (b Binding) CheckFor(entryName string, sc segment) error {
+	switch b.Kind {
+	case KindBinary:
+		want := strings.ToLower(strings.TrimSuffix(b.Target, ".exe"))
+		got := strings.ToLower(strings.TrimSuffix(sc.executionTarget(), ".exe"))
+		if got != want {
+			return fmt.Errorf("entry %q is bound to the binary %q, but the command carrying the reference runs %s — a bound secret may only be used by its bound binary as the EXECUTION TARGET (not as an argument, and not behind another program)",
+				entryName, b.Target, segmentTargetLabel(sc))
+		}
+		return nil
+	case KindDomain:
+		if !hostIn(sc.text, b.Target) {
+			return fmt.Errorf("entry %q is bound to the host %q, but the command carrying the reference does not reach that host — a domain-bound secret may only be used by a command that talks to its bound host", entryName, b.Target)
+		}
+		return nil
+	case KindService:
+		for _, t := range b.Targets {
+			tb := Binding{Kind: KindBinary, Target: t}
+			if strings.Contains(t, ".") {
+				tb = Binding{Kind: KindDomain, Target: t}
+			}
+			if err := tb.CheckFor(entryName, sc); err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("entry %q is bound to the service %q (surface: %s), but the command carrying the reference reaches none of it",
+			entryName, b.Target, strings.Join(b.Targets, ", "))
+	}
+	return fmt.Errorf("entry %q has an unknown binding kind %q", entryName, b.Kind)
+}
+
+func segmentTargetLabel(sc segment) string {
+	if t := sc.executionTarget(); t != "" {
+		return t
+	}
+	return "(no program — a bare expression)"
+}
+
+// ---- substitution (the harness's read path) ----
+
+// refRe matches @vault:NAME — NAME is a full env-var-safe name, so the
+// match is unambiguous (a ref ends where the name does). RefToken is the
+// single source of the reference syntax (the harness's substitution
+// seam and the tool descriptions use it too).
+var refRe = regexp.MustCompile(RefToken + `([A-Z_][A-Z0-9_]*)`)
+
+// RefToken is the reference prefix in command text (@vault:NAME — the
+// harness-driven substitution's input, the CREDENTIAL VAULT design).
+const RefToken = "@vault:"
+
+// Resolved names one substitution: the entry, the environment variable
+// it expanded under, and the value (which NEVER renders into any
+// model-facing string).
+type Resolved struct {
+	Name   string
+	Entry  Entry
+	Value  string
+	Target string // the shell expansion text ($NAME / %NAME%)
+}
+
+// Substitute scans command for @vault:NAME references and rewrites each
+// RESOLVED one to expand(name) (the backend's expansion syntax —
+// "$NAME" on POSIX, "%NAME%" on cmd.exe), enforcing each entry's
+// binding against the SEGMENT that carries the reference. resolve
+// returns the entry + value for a name (ok=false leaves the text as-is:
+// an unknown name is the model's own literal, not a reference the
+// harness claims). It returns the rewritten command + the resolved
+// references (the caller feeds them to the process environment and the
+// audit log). Any binding refusal is an error naming the entry and the
+// rule — never the value.
+func Substitute(command string, resolve func(name string) (Entry, string, bool), expand func(name string) string) (string, []Resolved, error) {
+	refs := refRe.FindAllStringSubmatchIndex(command, -1)
+	if len(refs) == 0 {
+		return command, nil, nil
+	}
+	segments := splitSegments(command)
+	// segmentFor: the segment containing offset i. PESSIMISM: a
+	// reference outside every segment (an unbalanced-quote edge) is
+	// refused, not guessed.
+	segmentFor := func(i int) (segment, bool) {
+		for _, s := range segments {
+			if i >= s.start && i < s.end {
+				return s, true
+			}
+		}
+		return segment{}, false
+	}
+
+	type edit struct {
+		start, end int
+		to         string
+	}
+	var edits []edit
+	var resolved []Resolved
+	for _, ref := range refs {
+		name := command[ref[2]:ref[3]]
+		entry, value, ok := resolve(name)
+		if !ok {
+			continue // not a vault reference as far as the harness knows
+		}
+		sc, found := segmentFor(ref[0])
+		if !found {
+			return command, nil, fmt.Errorf("could not locate the command carrying the %q reference — refusing a substitution the harness cannot verify against its binding", name)
+		}
+		binding := Binding{Kind: entry.Kind, Target: entry.Target, Targets: entry.Targets}
+		if err := binding.CheckFor(name, sc); err != nil {
+			return command, nil, fmt.Errorf("vault substitution refused: %v", err)
+		}
+		edits = append(edits, edit{start: ref[0], end: ref[1], to: expand(name)})
+		resolved = append(resolved, Resolved{Name: name, Entry: entry, Value: value, Target: expand(name)})
+	}
+	if len(edits) == 0 {
+		return command, nil, nil
+	}
+	// Apply left-to-right (the edits are disjoint, in offset order).
+	var b strings.Builder
+	pos := 0
+	for _, e := range edits {
+		b.WriteString(command[pos:e.start])
+		b.WriteString(e.to)
+		pos = e.end
+	}
+	b.WriteString(command[pos:])
+	return b.String(), resolved, nil
+}

@@ -1,0 +1,585 @@
+// The credential vault (design log CREDENTIAL VAULT — the BROWSER FLOW's
+// open item, strengthened into the v2 design): the user's programmatic
+// credentials (git PATs, API keys, deploy tokens) live in a SERVER-SIDE
+// vault (server.db v6, AES-256-GCM under a 0o600 key — the store and key
+// plumbing are the server package's; this file is the AGENT's surface).
+//
+// The model's surface is WRITE-ONLY and value-free:
+//
+//   - vault_list — the entries' NAMES/LABELS/BOUNDINGS (never values);
+//   - vault_set  — the BLOCKING card (the pattern below): the model
+//     prefills name/label/kind/target/targets and the user types the
+//     value into the card's form. The harness saves it on Complete —
+//     the value NEVER enters chat, never becomes a tool result, never
+//     reaches the model. Cancel / 10-minute timeout = graceful failure
+//     results;
+//   - vault_delete — removes an entry (the user's delete button too).
+//
+// There is no vault_get: the model has no read path to a value at all.
+// A value reaches a command only by the model writing an `@vault:NAME`
+// reference in the command text and the harness substituting it at exec
+// time (the substitution seam — exectools/croncommand — calling the
+// injected VaultService, which enforces the entry's BINDING: a binary
+// must be the command's execution target, a domain must be reached, a
+// service through its surface. The allowlist is what the vault design
+// is: a secret can only flow where it was bound.)
+//
+// The write path (vault_set) is the browser flow's PATTERN, not its
+// mechanism: a blocking tool that renders a chat card (a persisted
+// vault_flow message row), the card carries an INPUT FORM (the
+// prefill + the value field), and Complete / Cancel / the 10-minute
+// timeout resolve it: the tool returns a text result that names the
+// entry — never the value.
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/provider"
+	"github.com/utopiafallen/bevin/internal/vault"
+)
+
+// roleVaultFlow is the persisted card row's message role (a NEW
+// displayable role — the store's display queries count it; the web UI
+// renders it as the vault card).
+const roleVaultFlow = "vault_flow"
+
+// vaultFlowTimeout is the no-response ceiling: the card resolves on its
+// own and the tool tells the model the user did not respond (it can
+// re-invoke later, or the user can add the entry from the vault section).
+const vaultFlowTimeout = 10 * time.Minute
+
+// VaultMeta is one vault entry's PUBLIC shape (the vault_list result +
+// the card's prefill metadata): the name, the label, the binding, the
+// usage counters. NEVER a value (the invariant). It is the vault
+// package's Entry (one canonical model-facing shape).
+type VaultMeta = vault.Entry
+
+// VaultService is the server-side vault surface the agent's tools + the
+// exec substitution seam use (injected via WithVault; nil = the vault
+// is unavailable — the tools answer "the vault is unavailable on this
+// server" and the exec path runs the command UNCHANGED, no refs
+// resolved: a secret the harness cannot resolve is a secret the harness
+// refuses to guess about — an unresolved ref is left as the literal
+// @vault:NAME and the command sees it as-is, loudly).
+type VaultService interface {
+	// ListMeta returns the user's entries' public shapes (names/labels/
+	// bindings — never values).
+	ListMeta(handle string) ([]VaultMeta, error)
+	// Resolve substitutes the command's @vault:NAME references (the
+	// harness-driven substitution — the CREDENTIAL VAULT design): it
+	// returns the substituted command, the env vars to inject (the
+	// resolved values, named by the entries' env-safe names), and the
+	// resolved names (for the result's audit line). A REFUSAL (the
+	// binding's allowlist is not satisfied by the command) is an error
+	// — the caller must not run the command.
+	Resolve(handle, conversation, command string) (substituted string, env map[string]string, used []string, err error)
+	// Save stores/rotates the user's entry (the card's Complete button
+	// + the vault section's add form — both are USER actions, never
+	// agent actions).
+	Save(handle, name, label, kind, target string, targets []string, value string) error
+	// Delete removes the user's entry (the agent's vault_delete + the
+	// user's delete button).
+	Delete(handle, name string) error
+	// Reveal returns one entry's plaintext value for the OWNER (the
+	// vault section's mask→show — the server endpoint is auth-gated;
+	// the agent never calls this).
+	Reveal(handle, name string) (string, error)
+}
+
+// vaultCard is the JSON a card row persists as its content (and the
+// live event's payload). TEXT ONLY by construction: the prefill fields
+// are the model's own tool args (already in chat), and the value — what
+// the user types — is never in this struct (the invariant: it goes the
+// user's form → the server endpoint → the vault store, and nowhere else).
+type vaultCard struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Label      string   `json:"label,omitempty"`
+	Kind       string   `json:"kind"`
+	Target     string   `json:"target"`
+	Targets    []string `json:"targets,omitempty"`
+	Note       string   `json:"note,omitempty"`
+	Status     string   `json:"status"`
+	CreatedAt  string   `json:"created_at"`
+	ResolvedAt string   `json:"resolved_at,omitempty"`
+}
+
+// Vault is the server-facing surface of a pending vault card (the
+// server's card endpoints — complete/cancel — drive it through this).
+// The concrete type stays in the agent package.
+type Vault interface {
+	ID() string
+	Handle() string
+	ConvID() string
+	State() string
+	Done() <-chan struct{}
+	// Complete resolves the card as "the user saved the entry". The
+	// SAVE ITSELF is the endpoint's job (it holds the value + the
+	// vault store); it calls Complete only after the save succeeded.
+	Complete()
+	// Cancel resolves the card as "the user declined" (the tool returns
+	// the graceful-failure result).
+	Cancel()
+}
+
+// vaultFlow is one pending "the user saves a vault entry" card: the
+// persisted row, the live event, the one clock (card == tool call), and
+// the resolution.
+type vaultFlow struct {
+	id     string
+	handle string
+	convID string
+	MsgID  int64 // the persisted card row
+	Seq    int
+	emit   func(provider.Chunk) error // the turn's SSE writer (nil = no live viewer)
+	a      *Agent
+
+	mu       sync.Mutex
+	card     vaultCard
+	state    string // pending → one terminal state
+	doneOnce sync.Once
+	done     chan struct{}
+}
+
+// VaultFlowPrefill is the card's prefill (the model's vault_set args —
+// everything EXCEPT the value, which is precisely the point).
+type VaultFlowPrefill struct {
+	Name    string
+	Label   string
+	Kind    string
+	Target  string
+	Targets []string
+	Note    string
+}
+
+// StartVaultFlow begins a vault card on the conversation: persists the
+// card row (pending), emits the live event, arms the 10-minute
+// timeout, and returns the pending card (the caller blocks on Wait).
+// One card per user at a time (a second is a structured error — the
+// same rule as the browser flow).
+func (a *Agent) StartVaultFlow(ctx context.Context, handle, convID string, p VaultFlowPrefill) (*vaultFlow, error) {
+	if a.vaultSvc == nil {
+		return nil, errors.New("the vault is unavailable on this server (no vault key — the server cannot store secrets)")
+	}
+	a.flowMu.Lock()
+	if id, ok := a.vaultByUser[handle]; ok {
+		if f := a.vaultFlows[id]; f != nil {
+			a.flowMu.Unlock()
+			return nil, fmt.Errorf("a vault card is already pending for this user (conversation %s) — wait for it to be completed or cancelled first", f.convID)
+		}
+	}
+	a.flowMu.Unlock()
+
+	// The prefill is the model's own text (already in chat) — but the
+	// BINDING is validated here, so a card can never be issued for a
+	// binding the harness would refuse to enforce (an invalid name/kind
+	// is a tool error, not a card the user fills in vain). The name is
+	// uppercased HERE (the reference syntax is uppercase — the single
+	// canonical spot; the tool's own uppercase is redundant by design).
+	p.Name = strings.ToUpper(strings.TrimSpace(p.Name))
+	b := vault.Binding{Kind: p.Kind, Target: p.Target, Targets: p.Targets}
+	if !vault.ValidName(p.Name) {
+		return nil, fmt.Errorf("entry name %q is not a valid vault name (uppercase letters, digits, underscore; starts with a letter)", p.Name)
+	}
+	if err := b.Validate(); err != nil {
+		return nil, fmt.Errorf("the binding is invalid: %w", err)
+	}
+
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, err
+	}
+	card := vaultCard{
+		ID:        newFlowID(),
+		Name:      p.Name,
+		Label:     p.Label,
+		Kind:      p.Kind,
+		Target:    p.Target,
+		Targets:   p.Targets,
+		Note:      p.Note,
+		Status:    flowStatusPending,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	content, err := json.Marshal(card)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := us.AppendMessage(convID, roleVaultFlow, string(content), "", "", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	f := &vaultFlow{
+		id:     card.ID,
+		handle: handle,
+		convID: convID,
+		MsgID:  msg.ID,
+		Seq:    msg.Seq,
+		emit:   emitFromContext(ctx),
+		a:      a,
+		card:   card,
+		state:  flowStatusPending,
+		done:   make(chan struct{}),
+	}
+	a.flowMu.Lock()
+	a.vaultFlows[f.id] = f
+	a.vaultByUser[handle] = f.id
+	a.flowMu.Unlock()
+
+	// The timeout — the one clock's no-response arm: it resolves the
+	// card, which unblocks the waiting tool with the timeout result.
+	timeout := a.VaultFlowTimeout
+	if timeout <= 0 {
+		timeout = vaultFlowTimeout
+	}
+	go func() {
+		select {
+		case <-time.After(timeout):
+			f.Finish(flowStatusTimeout)
+		case <-f.done:
+		}
+	}()
+
+	// The live card (the streaming tab renders it the moment the tool
+	// is issued; the other tabs get it the AppendMessage nudge + a
+	// sync pull — the row is already persisted).
+	f.emitVaultChunk()
+	return f, nil
+}
+
+// VaultFlowByID resolves a vault card (the server's card endpoints use
+// it).
+func (a *Agent) VaultFlowByID(id string) (Vault, bool) {
+	a.flowMu.Lock()
+	defer a.flowMu.Unlock()
+	f, ok := a.vaultFlows[id]
+	if !ok {
+		// A typed nil wrapped in the interface is NOT a nil interface
+		// (the classic Go trap) — callers doing `if v != nil` would see
+		// a phantom card. An absent card is a proper nil.
+		return nil, false
+	}
+	return f, ok
+}
+
+// Wait blocks until the card resolves (or the turn's context ends — the
+// card CONTINUES: the user can still complete it while the agent works
+// elsewhere or the turn was interrupted). Returns the state.
+func (f *vaultFlow) Wait(ctx context.Context) string {
+	return f.waitYielding(ctx, flowWaitChunk, nil)
+}
+
+func (f *vaultFlow) waitYielding(ctx context.Context, chunk time.Duration, yieldIfBusy func() error) string {
+	for {
+		select {
+		case <-f.done:
+			return f.State()
+		case <-ctx.Done():
+			return f.State() // the card continues (the user can still resolve it)
+		case <-time.After(chunk):
+		}
+		if yieldIfBusy != nil {
+			// A yield error means the turn's context was canceled while
+			// parked — the same semantics as ctx.Done above (the card
+			// continues).
+			if yerr := yieldIfBusy(); yerr != nil {
+				return f.State()
+			}
+		}
+	}
+}
+
+// State is the card's current state.
+func (f *vaultFlow) State() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state
+}
+
+// Done is the card's resolution channel.
+func (f *vaultFlow) Done() <-chan struct{} { return f.done }
+
+func (f *vaultFlow) ID() string     { return f.id }
+func (f *vaultFlow) Handle() string { return f.handle }
+func (f *vaultFlow) ConvID() string { return f.convID }
+
+// Complete resolves the card as "the user saved the entry" (the server
+// endpoint calls it AFTER the save succeeded — see Vault.Complete).
+func (f *vaultFlow) Complete() { f.Finish(flowStatusCompleted) }
+
+// Cancel resolves the card as "the user declined" (the tool returns the
+// graceful-failure result).
+func (f *vaultFlow) Cancel() { f.Finish(flowStatusCancelled) }
+
+// Finish resolves the card — idempotent, first writer wins: the card
+// row is stamped in place (same seq — the nudge-then-pull sync updates
+// every device's card in place) and the blocked tool unblocks.
+func (f *vaultFlow) Finish(state string) {
+	f.doneOnce.Do(func() {
+		f.mu.Lock()
+		if f.state != flowStatusPending {
+			f.mu.Unlock()
+			return
+		}
+		f.state = state
+		f.card.Status = state
+		f.card.ResolvedAt = time.Now().UTC().Format(time.RFC3339)
+		content, _ := json.Marshal(f.card)
+		f.mu.Unlock()
+
+		// The card settles in place.
+		if us, err := f.a.userStore(f.handle); err == nil {
+			_ = us.UpdateMessageContent(f.MsgID, string(content))
+		}
+		// The multi-device nudge for the IN-PLACE update (an append
+		// would duplicate the row — the seq is unchanged).
+		if f.a.NotifyMessage != nil {
+			f.a.NotifyMessage(f.handle, f.convID, f.Seq)
+		}
+		// The live event for the streaming tab (same seq → in place).
+		f.emitVaultChunk()
+
+		// The card leaves the coordinator's maps (the per-user index is
+		// PENDING cards only — a resolved card must not block the
+		// user's next vault_set; the maps stay small across a session).
+		f.a.flowMu.Lock()
+		if f.a.vaultFlows[f.id] == f {
+			delete(f.a.vaultFlows, f.id)
+		}
+		if f.a.vaultByUser[f.handle] == f.id {
+			delete(f.a.vaultByUser, f.handle)
+		}
+		f.a.flowMu.Unlock()
+
+		close(f.done)
+	})
+}
+
+// emitVaultChunk emits the card event on the turn's SSE stream
+// (nil-safe: a turn with no live viewer simply skips it — the persisted
+// row + nudge cover the rest).
+func (f *vaultFlow) emitVaultChunk() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.emit == nil {
+		return
+	}
+	_ = f.emit(provider.Chunk{
+		VaultID:      f.id,
+		VaultPhase:   f.state,
+		VaultSeq:     f.Seq,
+		VaultName:    f.card.Name,
+		VaultLabel:   f.card.Label,
+		VaultKind:    f.card.Kind,
+		VaultTarget:  f.card.Target,
+		VaultTargets: f.card.Targets,
+		VaultNote:    f.card.Note,
+	})
+}
+
+// closeVaultFlows resolves every pending card (server shutdown — the
+// blocked tools return the "interrupted" result and release).
+func (a *Agent) closeVaultFlows(state string) {
+	a.flowMu.Lock()
+	flows := make([]*vaultFlow, 0, len(a.vaultFlows))
+	for _, f := range a.vaultFlows {
+		flows = append(flows, f)
+	}
+	a.flowMu.Unlock()
+	for _, f := range flows {
+		f.Finish(state)
+	}
+}
+
+// registerVaultTools registers the model's vault surface (the file
+// header): vault_list (names/labels/bindings — never values), vault_set
+// (the blocking card), vault_delete. There is deliberately NO vault_get.
+func registerVaultTools(r *ToolRegistry, a *Agent) error {
+	if err := r.Register(Tool{
+		Name: "vault_list",
+		Description: "List this user's credential-vault entries: names, labels, and bindings (what each secret is allowed to reach: a binary, a domain, or a service). " +
+			"Values are NEVER shown — the vault is write-only for you. " +
+			"To use a secret in a command, write the reference @vault:NAME in the command text (the harness substitutes it at run time and injects it as the environment variable NAME); " +
+			"the command must also involve the entry's binding (a bound binary must be the command's program, a bound domain must be reached, a bound service through its surface) or the run is refused. " +
+			"To add a new secret, call vault_set. To remove one, call vault_delete.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+		Execute: a.execVaultList,
+	}); err != nil {
+		return fmt.Errorf("vault_list: %w", err)
+	}
+	if err := r.Register(Tool{
+		Name: "vault_set",
+		Description: "Ask the USER to save a credential into the vault — a BLOCKING card with an input form, prefilled from your args (name, label, binding); the user types the secret's value into the card and the harness stores it. " +
+			"YOU never see the value: it goes from the user's form straight to the vault — it never enters the chat, never becomes a tool result. " +
+			"The tool blocks until the user completes the card (the result names the saved entry), cancels it (a graceful failure — proceed without the secret or another way), or stops responding (10-minute timeout — the user can still add the entry later from the vault section). " +
+			"Use it when a command needs a credential the user must supply: a git token, an API key, a deploy token. " +
+			"The binding is the secret's ALLOWLIST (the harness enforces it on every use): kind \"binary\" = the secret may only be injected into runs whose PROGRAM is that binary (target the program name, e.g. \"gh\" or \"git\"); " +
+			"kind \"domain\" = the command must reach that host (target the host, e.g. \"api.exa.ai\"); kind \"service\" = the command must reach the service through one of its surfaces (target the service name, targets the hosts/binaries it is reached through, e.g. target \"exa\", targets [\"api.exa.ai\", \"exa-cli\"]). " +
+			"Prefill every field you can determine (the name in VAULT_NAME form, the label a human phrase, the binding from how the secret will be used); the user can adjust anything on the card before saving. " +
+			"Re-saving an existing name ROTATES it (the old value is replaced).",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":    map[string]any{"type": "string", "description": "the entry's name — also the env var name the secret is injected as: uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT, EXA_API_KEY)"},
+				"label":   map[string]any{"type": "string", "description": "a short human label for the vault UI (e.g. \"GitHub PAT — fine-grained, repo read\")"},
+				"kind":    map[string]any{"type": "string", "enum": []string{"binary", "domain", "service"}, "description": "what the secret is bound to (its allowlist)"},
+				"target":  map[string]any{"type": "string", "description": "the binding's target: the program name (kind binary), the host (kind domain), the service name (kind service)"},
+				"targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "kind service only: the service's surfaces — the hosts and binaries it is reached through"},
+				"note":    map[string]any{"type": "string", "description": "one line shown on the card: what the secret is for and how it will be used (e.g. \"the Exa API key for web search — bound to api.exa.ai\")"},
+			},
+			"required": []string{"name", "kind", "target"},
+		},
+		Execute: a.execVaultSet,
+	}); err != nil {
+		return fmt.Errorf("vault_set: %w", err)
+	}
+	if err := r.Register(Tool{
+		Name:        "vault_delete",
+		Description: "Remove an entry from this user's credential vault (the user's delete button does the same). The entry's value is destroyed with it — any @vault:NAME reference to it will stop resolving. Use it when a credential is retired or the user asks to drop it.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string", "description": "the entry's name (see vault_list)"},
+			},
+			"required": []string{"name"},
+		},
+		Execute: a.execVaultDelete,
+	}); err != nil {
+		return fmt.Errorf("vault_delete: %w", err)
+	}
+	return nil
+}
+
+// execVaultList is the vault_list executor: the entries' public shapes
+// (names/labels/bindings/counters) as a text result. Never a value.
+func (a *Agent) execVaultList(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	if a.vaultSvc == nil {
+		return "the vault is unavailable on this server (no vault key — the server cannot store secrets). Tell the user their server has no vault configured.", nil
+	}
+	metas, err := a.vaultSvc.ListMeta(handle)
+	if err != nil {
+		return "the vault could not be read: " + err.Error(), nil
+	}
+	if len(metas) == 0 {
+		return "the vault is empty — no credentials stored yet. To add one, call vault_set (the user types the value into the card; you never see it).", nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d vault entr%s:\n", len(metas), pluralY(len(metas)))
+	for _, m := range metas {
+		fmt.Fprintf(&b, "- %s", m.Name)
+		if m.Label != "" {
+			fmt.Fprintf(&b, " — %s", m.Label)
+		}
+		switch m.Kind {
+		case vault.KindBinary:
+			fmt.Fprintf(&b, " [bound to the binary %s]", m.Target)
+		case vault.KindDomain:
+			fmt.Fprintf(&b, " [bound to the host %s]", m.Target)
+		case vault.KindService:
+			fmt.Fprintf(&b, " [bound to the service %s, surfaces: %s]", m.Target, strings.Join(m.Targets, ", "))
+		}
+		if m.UsedCount > 0 {
+			fmt.Fprintf(&b, " (used %d time%s)", m.UsedCount, pluralS(m.UsedCount))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Values are never shown. To use one in a command, write @vault:NAME in the command text — the harness substitutes it at run time (the command must satisfy the binding, or the run is refused).")
+	return b.String(), nil
+}
+
+// execVaultSet is the vault_set executor: validate the prefill (the
+// card's StartVaultFlow re-validates), start the card, BLOCK (the model
+// is done — nothing accrues while the user works), and return the state
+// as a text result that names the entry and never the value.
+func (a *Agent) execVaultSet(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	convID := conversationFromContext(ctx)
+	if convID == "" {
+		return "vault_set needs a running conversation (this call has no conversation context).", nil
+	}
+	var p struct {
+		Name    string
+		Label   string
+		Kind    string
+		Target  string
+		Targets []string
+		Note    string
+	}
+	if err := json.Unmarshal(args, &p); err != nil {
+		return "could not parse the vault_set arguments: " + err.Error(), nil
+	}
+	f, err := a.StartVaultFlow(ctx, handle, convID, VaultFlowPrefill{
+		Name: strings.ToUpper(strings.TrimSpace(p.Name)), Label: strings.TrimSpace(p.Label),
+		Kind: strings.TrimSpace(p.Kind), Target: strings.TrimSpace(p.Target),
+		Targets: p.Targets, Note: trimNote(p.Note),
+	})
+	if err != nil {
+		return fmt.Sprintf("could not show the vault card: %v", err), nil
+	}
+	// The wait must not pin the pool (the tier-2 yield only fires at a
+	// batch boundary, AFTER this blocking call returns — the browser
+	// flow's rule, see waitYielding): at the wait's chunk boundaries,
+	// the turn yields its slot while other work is queued.
+	state := f.waitYielding(ctx, flowWaitChunk, a.flowYieldIfBusy(ctx, handle, convID))
+	name := f.card.Name
+	switch state {
+	case flowStatusCompleted:
+		return fmt.Sprintf("the user saved the vault entry %s (bound: %s %s). It is available now — reference it as @vault:%s in a command that satisfies its binding. The value was never shown to you and will never be.", name, f.card.Kind, f.card.Target, name), nil
+	case flowStatusCancelled:
+		return fmt.Sprintf("the user declined to save the vault entry %s — they chose not to proceed. No entry was stored. Proceed without the secret (or find another way); the user can still add it later from the vault section.", name), nil
+	case flowStatusTimeout:
+		return fmt.Sprintf("the vault card for %s timed out — the user did not respond within 10 minutes. No entry was stored; the user can add it later from the vault section. Proceed without the secret for now.", name), nil
+	case flowStatusClosed:
+		return fmt.Sprintf("the vault card for %s was interrupted by a server restart. No entry was stored.", name), nil
+	default: // the turn's context ended while pending — the card continues
+		return "the turn was interrupted while the vault card was pending — the card continues (the user can still complete it). When work resumes, check vault_list to see whether the entry was saved.", nil
+	}
+}
+
+// execVaultDelete is the vault_delete executor: remove the entry; the
+// result confirms by NAME only.
+func (a *Agent) execVaultDelete(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	if a.vaultSvc == nil {
+		return "the vault is unavailable on this server (no vault key — the server cannot store secrets).", nil
+	}
+	var p struct {
+		Name string
+	}
+	if err := json.Unmarshal(args, &p); err != nil {
+		return "could not parse the vault_delete arguments: " + err.Error(), nil
+	}
+	name := strings.ToUpper(strings.TrimSpace(p.Name))
+	if !vault.ValidName(name) {
+		return fmt.Sprintf("not a valid vault entry name: %s (see vault_list for the existing names)", name), nil
+	}
+	if err := a.vaultSvc.Delete(handle, name); err != nil {
+		return fmt.Sprintf("could not remove %s from the vault: %v", name, err), nil
+	}
+	return fmt.Sprintf("removed %s from the vault — the entry and its value are gone; @vault:%s no longer resolves.", name, name), nil
+}
+
+// pluralY is "y/ies" for the list header (1 entrY → "entry", 2 → "entries").
+func pluralY(n int) string {
+	if n == 1 {
+		return "y"
+	}
+	return "ies"
+}
+
+// pluralS is "s" for counts (1 time, 2 times).
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}

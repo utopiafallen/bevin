@@ -71,6 +71,22 @@ type Agent struct {
 	flowByUser         map[string]string
 	BrowserFlowTimeout time.Duration
 
+	// The user's pending vault cards (vault_set — the design log's
+	// CREDENTIAL VAULT): cards by card id + the per-user active card
+	// (one card per user, the browser flow's rule). Guarded by flowMu
+	// (the same flow-lock domain: a user has one pending card AND one
+	// pending browser flow at a time, and both are the same "the user
+	// is at the keyboard" class of wait). VaultFlowTimeout is the
+	// no-response ceiling (tests shorten it; <= 0 = the default).
+	// vaultSvc is the server-side vault surface (WithVault; nil = the
+	// vault is unavailable — the tools answer "unavailable", the exec
+	// substitution seam leaves refs unresolved and runs the command
+	// as-is, loudly).
+	vaultFlows       map[string]*vaultFlow
+	vaultByUser      map[string]string
+	VaultFlowTimeout time.Duration
+	vaultSvc         VaultService
+
 	// containerBk resolves the LIVE container backend (nil = a platform
 	// with no container backend, where the file tools answer
 	// "unavailable"). Set once at startup by the server; it resolves on
@@ -257,6 +273,8 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	a.browserMgr = browser.NewManager(dataDir)
 	a.flows = map[string]*browserFlow{}
 	a.flowByUser = map[string]string{}
+	a.vaultFlows = map[string]*vaultFlow{}
+	a.vaultByUser = map[string]string{}
 	a.tools = NewToolRegistry()
 	if err := registerWebBrowser(a.tools, a.browserMgr, a); err != nil {
 		return nil, fmt.Errorf("register web_browser: %w", err)
@@ -269,6 +287,16 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// result at use time.
 	if err := registerBrowserFlow(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register request_user_browser: %w", err)
+	}
+	// The vault tools (the design log's CREDENTIAL VAULT): vault_list
+	// (names/bindings — never values), vault_set (the blocking card —
+	// the user types the value, the harness saves it, the model never
+	// sees it), vault_delete. No vault_get: the model has no read
+	// path to a value. Registered unconditionally, like web_browser: a
+	// server without a vault key gets the "unavailable" result at use
+	// time.
+	if err := registerVaultTools(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register vault tools: %w", err)
 	}
 	// web_search is registered unconditionally, like web_browser: a turn
 	// offers it only while the live config has it enabled + configured
@@ -788,6 +816,15 @@ func WithRoleLookup(f func(handle string) string) Option {
 	return func(a *Agent) { a.userRole = f }
 }
 
+// WithVault wires the server-side vault surface (the design log's
+// CREDENTIAL VAULT): the vault tools' service + the exec substitution
+// seam's resolver. Nil (the default — a server without a vault key) =
+// the tools answer "unavailable" and exec runs commands as-is (an
+// unresolved @vault:NAME stays the literal text, loudly).
+func WithVault(svc VaultService) Option {
+	return func(a *Agent) { a.vaultSvc = svc }
+}
+
 // SetUserRoleLookup wires the handle→role resolver (the server's user
 // table) into the environment gate — see the userRole field.
 func (a *Agent) SetUserRoleLookup(f func(handle string) string) {
@@ -1048,6 +1085,7 @@ func (a *Agent) Close() {
 		a.closeBrowserFlows(flowStatusClosed) // resolve pending flows (their blocked tools return)
 		a.browserMgr.Close()
 	}
+	a.closeVaultFlows(flowStatusClosed) // resolve pending vault cards (same rule)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, us := range a.users {
