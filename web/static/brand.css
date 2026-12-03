@@ -29,7 +29,8 @@
   /* The message column width: 4:3 against the viewport height (so the
      reading surface is ~3/4 of a full-screen tall on desktop), capped at
      the available width. Single source of truth — .column (non-chat
-     pages), the chat message column, and the composer row all use it. */
+     pages), the dedicated pages (.page-card), the chat message column,
+     and the composer row all use it. */
   --col-43: min(100%, calc((100vh - 2rem) * 4 / 3));
   --col-43: min(100%, calc((100dvh - 2rem) * 4 / 3));
 

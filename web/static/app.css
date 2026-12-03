@@ -576,7 +576,9 @@ body.page-chat .column { max-width: none; }
   opacity: 0.9;
 }
 
-/* The dedicated pages (search, profile): centered, readable width.
+/* The dedicated pages (search, workspace, skills, vault, jobs, profile):
+   the SAME 4:3 column as the chat (the --col-43 token — the single source
+   of truth shared with .column, #chatLog and the composer), centered.
    max-height:100% caps the card at the .column's height (the column is
    stretched to the stage's height, a definite value), and overflow-y:auto
    makes the card the page's SCROLL WINDOW. Without the cap, a page taller
@@ -585,7 +587,7 @@ body.page-chat .column { max-width: none; }
    content vertically centered, as before. */
 .page-card {
   margin: auto;
-  width: 100%; max-width: 46rem; max-height: 100%;
+  width: 100%; max-width: var(--col-43); max-height: 100%;
   overflow-y: auto;
   padding: 0.4rem 0.2rem;
 }
