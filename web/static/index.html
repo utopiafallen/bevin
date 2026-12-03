@@ -814,6 +814,13 @@
     // server turn keeps running, the live view stops).
     var streamingConvs = {};
     var streamAborts = {};
+    // The in-flight turn's CURRENT bubble as this tab renders it (the
+    // active assistant row handle + the accumulated reasoning since its
+    // last tool call). Shared by the send path and the re-attach path
+    // (attachInflightTurn): both render the same stream of events into
+    // it (handleStreamEvent). Reset per stream (send start / attach).
+    var streamAsst = null;
+    var streamReasoning = "";
     // Aborts the in-flight stream for a conversation (the user navigated
     // away). The turn continues server-side and is persisted; loadHistory
     // renders it when the user returns. A no-op when there is no stream.
@@ -2496,6 +2503,315 @@
       return n === 1 ? "(1 image attached)" : "(" + n + " images attached)";
     }
 
+    // ---- The turn stream: one event renderer for every viewer. The
+    // send path (POST /messages/stream — the turn itself, carrying the
+    // user message) and the re-attach path (GET /stream — a viewer that
+    // left mid-turn, or a second device) render the SAME event stream
+    // through this function into the module-level bubble state
+    // (streamAsst / streamReasoning), so a re-attached view is
+    // pixel-identical to the originating one. Returns true on "done"
+    // (the caller owns its flag); "error" throws into the caller's
+    // catch (both paths share the same contract).
+    function handleStreamEvent(evt, p) {
+      // Getter/setter alias onto the module bubble state, so this
+      // renderer keeps the original local-variable shape (the tool
+      // branch REASSIGNS the bubble and resets the reasoning).
+      var ss = {
+        get asst() { return streamAsst; },
+        set asst(v) { streamAsst = v; },
+        get reasoning() { return streamReasoning; },
+        set reasoning(v) { streamReasoning = v; }
+      };
+      // A re-attach with an empty snapshot (the bubble is fresh — the
+      // turn's last event was a tool call) has no bubble yet: the first
+      // event that needs a home creates it (the send path always has
+      // its placeholder from before the fetch).
+      if (!streamAsst) streamAsst = startAssistantMsg();
+      if (evt === "message") {
+        if (p.reasoning) {
+          // Measure the follow state BEFORE the mutations (opening
+          // the block + the growing text both extend the log and
+          // would trip the pin threshold by themselves); scroll only
+          // while the user is still following — sticky: a user who
+          // scrolled up keeps their position, and returning to the
+          // bottom resumes the follow (atBottom is re-measured per
+          // delta).
+          var atBottom = pinScroll($("chatScroll"));
+          ss.reasoning += p.reasoning;
+          if (ss.asst.details.style.display === "none") {
+            ss.asst.details.style.display = "";
+            // Expanded while we wait for the response: the user sees
+            // the full trace growing (and the log follows it). It
+            // collapses on the first content delta, so the final
+            // reply lands in a calm view.
+            ss.asst.details.open = true;
+          }
+          // The summary previews the current line of the streaming
+          // ss.reasoning, so the collapsed block (once the response
+          // starts) still shows what the model was doing.
+          var lines = ss.reasoning.split("\n");
+          var ln = "";
+          for (var li = lines.length - 1; li >= 0; li--) {
+            if (lines[li].trim()) { ln = lines[li].trim(); break; }
+          }
+          if (ln.length > 90) ln = ln.slice(0, 90) + "…";
+          if (ln) ss.asst.details.querySelector("summary").textContent = "thinking — " + ln;
+          ss.asst.pre.textContent = ss.reasoning;
+          if (!ss.asst.r0) ss.asst.r0 = performance.now(); // live thinking stats start here
+          thinkingStats(ss.asst, ss.reasoning);
+          if (atBottom) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
+        }
+        if (p.delta) {
+          if (ss.asst.details.open) ss.asst.details.open = false; // the response started — collapse the thinking
+          if (!ss.asst.t0) ss.asst.t0 = performance.now(); // live stats start on the first content
+          ss.asst.buf += p.delta;
+          schedulePaint(ss.asst);
+        }
+      } else if (evt === "tool") {
+        // The model issued a tool call: one indicator row per call
+        // (parallel calls stack). The model's next reply —
+        // processing the results — renders BELOW the rows, so the
+        // row lands before a fresh bubble. The bubble that carried
+        // the call: if it THOUGHT, the thinking block is shown
+        // ABOVE the rows (collapsed — the thinking is done) and the
+        // empty content bubble is dropped when nothing was
+        // narrated; a bare placeholder (no narration, no thinking)
+        // is dropped outright. Measure the follow state BEFORE the
+        // mutations (row + bubble both extend the log — the same
+        // pre-measure rule as the ss.reasoning branch).
+        var tBelow = pinScroll($("chatScroll"));
+        if (ss.asst) {
+          if (ss.asst.details.style.display !== "none") {
+            ss.asst.details.open = false; // the thinking is done
+            if (ss.asst.r0 && !ss.asst.t0 && !ss.asst.stats.hidden) {
+              ss.asst.stats.textContent = ss.asst.stats.textContent.replace("thinking…", "thinking");
+            }
+            if (!ss.asst.buf) ss.asst.bubble.remove(); // thinking-only: no empty bubble
+          } else if (!ss.asst.buf) {
+            ss.asst.m.remove();
+          }
+        }
+        addToolRow(p.name, false, false);
+        ss.asst = startAssistantMsg();
+        ss.reasoning = ""; // the new bubble owns a fresh thinking block
+        if (tBelow) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
+      } else if (evt === "tool_done") {
+        settleToolRow(p.name, p.success);
+      } else if (evt === "usage") {
+        // Live context usage (one per model call in the tool loop):
+        // the bar tracks the context filling in real time, not just at
+        // turn end. total_tokens is the context the call just used (a
+        // lower bound on the next call's prompt) and the same value the
+        // compaction trigger consumes, so ~80% predicts the compaction.
+        if (p.total_tokens) updateCtx(p.total_tokens, ctxMax);
+      } else if (evt === "compaction") {
+        // Context-compaction indicator: an animated "Compacting
+        // context…" row while the summarizer runs (its reasoning
+        // streams into the row's thinking block), then a persistent
+        // "Context compacted from X to Y tokens" marker with the
+        // compacted context in a collapsed block. (The marker is also
+        // rendered from history on reload.)
+        if (p.phase === "start") {
+          addCompactionRow();
+        } else if (p.phase === "reasoning") {
+          if (p.reasoning) appendCompactionReasoning(p.reasoning);
+        } else if (p.phase === "done") {
+          settleCompactionRow(p.from, p.to, p.summary);
+        }
+      } else if (evt === "browser_flow") {
+        // The browser-flow card (request_user_browser — the design
+        // log's BROWSER FLOW): the streaming tab sees the card the
+        // moment the flow is issued (phase "pending") and settles
+        // it IN PLACE on the same row (the seq is unchanged) when
+        // the flow resolves. The snapshot's served URL rides in the
+        // event (the API layer's job — the agent/store stay
+        // URL-free).
+        var flowEl = $("chatLog").querySelector('[data-seq="' + p.seq + '"]');
+        if (flowEl && flowEl.classList.contains("msg-flow")) {
+          applyFlowStatus(flowEl, p.phase);
+        } else {
+          var flowRow = buildFlowCard(p, null, p.phase);
+          flowRow.setAttribute("data-seq", String(p.seq));
+          flowRow.setAttribute("data-conv", convID || "");
+          $("chatLog").appendChild(flowRow);
+          scrollChat();
+        }
+      } else if (evt === "vault_flow") {
+        // The credential-vault card (vault_set — the design log's
+        // CREDENTIAL VAULT): the streaming tab sees the card the
+        // moment the tool is issued (phase "pending" — the input
+        // form) and settles it IN PLACE on the same row (the seq
+        // is unchanged) when the card resolves. What the user
+        // types never reaches the agent: form → complete endpoint
+        // → ciphertext store.
+        var vaultEl = $("chatLog").querySelector('[data-seq="' + p.seq + '"]');
+        if (vaultEl && vaultEl.classList.contains("msg-vault")) {
+          applyVaultStatus(vaultEl, vaultCardFromRow(vaultEl), p.phase);
+        } else {
+          var vaultRow = buildVaultCard(p, null, p.phase);
+          vaultRow.setAttribute("data-seq", String(p.seq));
+          vaultRow.setAttribute("data-conv", convID || "");
+          $("chatLog").appendChild(vaultRow);
+          scrollChat();
+        }
+      } else if (evt === "done") {
+        settleAllToolRows(); // nothing may still be pulsing at stream end
+        // Multi-device sync: tag this turn's optimistically rendered
+        // rows with their persisted seqs (a later sync pull
+        // recognizes them — no duplicate render), and advance the
+        // rendered-seq watermark past the turn's rows.
+        if (p.seqs) syncTagOwnTurn(p.seqs);
+        // The "done" reply is the authoritative final text — the
+        // server sanitizes it (an echoed transcript timestamp marker
+        // is stripped). If it differs from what streamed, re-render
+        // the bubble from scratch so the view matches what was
+        // persisted.
+        if (p.reply && p.reply !== ss.asst.buf) {
+          ss.asst.buf = p.reply;
+          ss.asst.cut = 0;
+          // Remove the settled blocks but KEEP the tail element: the
+          // re-render below writes into ss.asst.tail, and clearing the
+          // whole innerHTML would detach it (the reply would render
+          // into a node no longer in the DOM — the bubble went empty
+          // exactly when the sanitizer shortened the reply).
+          while (ss.asst.bubble.firstChild && ss.asst.bubble.firstChild !== ss.asst.tail) {
+            ss.asst.bubble.removeChild(ss.asst.bubble.firstChild);
+          }
+          if (ss.asst.raf) ss.asst.raf = 0;
+          paint(ss.asst);
+        } else {
+          if (!ss.asst.buf) ss.asst.buf = p.reply || "(empty reply)";
+          if (ss.asst.raf) ss.asst.raf = 0;
+          if (ss.asst.cut < ss.asst.buf.length) paint(ss.asst);
+        }
+        finalStats(ss.asst, p);
+        // Settle the context usage from the API's own report (the total
+        // the final call used — the same value the live "usage" events
+        // track, so the bar is continuous across the whole turn).
+        if (p.usage && p.usage.total_tokens) updateCtx(p.usage.total_tokens, ctxMax);
+        return true;
+      } else if (evt === "error") {
+        throw new Error(p.error || "stream error");
+      }
+
+    }
+
+    // The re-attach snapshot (turnstream.go): the in-flight bubble the
+    // history pull does NOT have yet — the reasoning + text streamed since
+    // the turn's last tool call. An empty snapshot renders nothing (the
+    // next live event creates the bubble); otherwise the bubble gets the
+    // same state the live deltas would have left behind (thinking block
+    // expanded with its line preview, the tail painted) — minus the live
+    // stats (the snapshot is the past; the tok/s estimates resume with the
+    // next live delta).
+    function applyTurnSnapshot(p) {
+      if (!p.reasoning && !p.text) return;
+      streamAsst = startAssistantMsg();
+      streamReasoning = p.reasoning || "";
+      var asst = streamAsst;
+      if (p.reasoning) {
+        asst.details.style.display = "";
+        asst.details.open = true;
+        var lines = p.reasoning.split("\n");
+        var ln = "";
+        for (var li = lines.length - 1; li >= 0; li--) {
+          if (lines[li].trim()) { ln = lines[li].trim(); break; }
+        }
+        if (ln.length > 90) ln = ln.slice(0, 90) + "\u2026";
+        if (ln) asst.details.querySelector("summary").textContent = "thinking — " + ln;
+        asst.pre.textContent = p.reasoning;
+        asst.r0 = performance.now();
+      }
+      if (p.text) {
+        if (asst.details.open) asst.details.open = false; // the response started — the live rule collapses the thinking
+        asst.buf = p.text;
+        asst.t0 = performance.now();
+        schedulePaint(asst);
+      }
+      scrollChat();
+    }
+
+    // Re-attaches the live view of an IN-FLIGHT turn — the fix for the
+    // dropped stream when the user switches away from a chat during a tool
+    // loop and back: navigating away aborts the POST stream (the turn keeps
+    // running server-side), and this GET re-opens the live view: the server
+    // sends the snapshot first (the in-flight bubble — the reasoning + text
+    // the store does not have yet), then the live events. 409 = no
+    // in-flight turn (the common case — the persisted history is the whole
+    // story). Skipped when a LOCAL stream already owns this conversation's
+    // tail (a send in flight in this tab). Must run AFTER loadHistory
+    // resolved: the in-flight bubble appends below the persisted tail.
+    async function attachInflightTurn(id) {
+      if (!id || streamingConvs[id]) return; // a local stream owns this tail
+      var ac = new AbortController();
+      var resp;
+      try {
+        resp = await fetch("/api/conversations/" + encodeURIComponent(id) + "/stream", { signal: ac.signal });
+      } catch (err) {
+        return; // a blip / the view moved while the request ran — the nudge channel reconciles
+      }
+      // The view may have moved while the request was in flight — an
+      // attach would render into the WRONG conversation's log.
+      if (convID !== id) { try { ac.abort(); } catch (e) {} return; }
+      if (!resp.ok) return; // 409: no in-flight turn
+      streamAborts[id] = ac;
+      streamingConvs[id] = true;
+      if (convID === id) $("sendBtn").disabled = true; // a turn owns this conversation (no interleaved send)
+      streamAsst = null;
+      streamReasoning = "";
+      var reader = resp.body.getReader();
+      var dec = new TextDecoder();
+      var buf = "";
+      var gotDone = false;
+      try {
+        while (true) {
+          var ch = await reader.read();
+          if (ch.done) break;
+          buf += dec.decode(ch.value, { stream: true });
+          var idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            var rawEvt = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            var evt = "message", data = "";
+            rawEvt.split("\n").forEach(function (line) {
+              if (line.indexOf("event: ") === 0) evt = line.slice(7).trim();
+              else if (line.indexOf("data: ") === 0) data += line.slice(6);
+            });
+            if (!data) continue;
+            var p; try { p = JSON.parse(data); } catch (e) { continue; }
+            if (evt === "snapshot") { applyTurnSnapshot(p); continue; }
+            if (handleStreamEvent(evt, p)) gotDone = true;
+          }
+        }
+      } catch (err) {
+        // The send path's contract: an abort (the user left) is silent —
+        // the turn continues server-side; anything else shows.
+        var wasAborted = !!(err && (err.name === "AbortError" || /abort/i.test(String(err.message || ""))));
+        if (!wasAborted) {
+          settleAllToolRows();
+          if (streamAsst) {
+            if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
+            else if (streamAsst.t0) { streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted \u00b7 \u2248 " + streamAsst.lastEst + " tokens"; }
+          }
+          if (err && err.status === 401) { me = null; showLogin(); return; }
+          try { addErrorMsg("\u26a0 " + err.message); } catch (e) {}
+        }
+      } finally {
+        // Per-conversation cleanup (the send path's, scoped to THIS
+        // attach — the user may have navigated since). Ownership
+        // check: a fast A→B→A can abort this attach AFTER a fresh
+        // attach for the same conversation already owns the flags —
+        // clean up only when this stream is still the recorded one.
+        if (streamAborts[id] === ac) {
+          delete streamingConvs[id];
+          delete streamAborts[id];
+          $("sendBtn").disabled = !!(convID && streamingConvs[convID]);
+        }
+        // The tail is free again — the final re-pull (the send path's).
+        scheduleSync();
+      }
+    }
+
     async function sendChat() {
       // Double-send guard: block only if THIS conversation already has an
       // in-flight turn (a different conversation streaming doesn't block a
@@ -2548,14 +2864,16 @@
       // prep is INSIDE the try: a failure here must take the catch/finally
       // path (error note + state reset), never an unhandled rejection that
       // leaves the Send button disabled and the in-flight state stuck.
-      var asst = null;
-      var reasoning = "";
       var streamConvID = null; // set once the conversation exists (a new chat creates it mid-send)
+      // (The in-flight bubble state is module-level — streamAsst /
+      // streamReasoning, shared with the re-attach path: this stream
+      // owns it from the placeholder below until its cleanup.)
       try {
         var wasAtBottom = pinScroll($("chatScroll"));
-        asst = startAssistantMsg();
+        streamAsst = startAssistantMsg();
+        streamReasoning = ""; // a prior stream's thinking must not leak in
         if (wasAtBottom) scrollChat();
-        asst.t0 = 0;
+        streamAsst.t0 = 0;
         if (!convID) {
           // The title comes from the FIRST line (a multi-line message
           // would otherwise embed newlines in the conversation list); a
@@ -2654,176 +2972,16 @@
             });
             if (!data) continue;
             var p; try { p = JSON.parse(data); } catch (e) { continue; }
-            if (evt === "message") {
-              if (p.reasoning) {
-                // Measure the follow state BEFORE the mutations (opening
-                // the block + the growing text both extend the log and
-                // would trip the pin threshold by themselves); scroll only
-                // while the user is still following — sticky: a user who
-                // scrolled up keeps their position, and returning to the
-                // bottom resumes the follow (atBottom is re-measured per
-                // delta).
-                var atBottom = pinScroll($("chatScroll"));
-                reasoning += p.reasoning;
-                if (asst.details.style.display === "none") {
-                  asst.details.style.display = "";
-                  // Expanded while we wait for the response: the user sees
-                  // the full trace growing (and the log follows it). It
-                  // collapses on the first content delta, so the final
-                  // reply lands in a calm view.
-                  asst.details.open = true;
-                }
-                // The summary previews the current line of the streaming
-                // reasoning, so the collapsed block (once the response
-                // starts) still shows what the model was doing.
-                var lines = reasoning.split("\n");
-                var ln = "";
-                for (var li = lines.length - 1; li >= 0; li--) {
-                  if (lines[li].trim()) { ln = lines[li].trim(); break; }
-                }
-                if (ln.length > 90) ln = ln.slice(0, 90) + "…";
-                if (ln) asst.details.querySelector("summary").textContent = "thinking — " + ln;
-                asst.pre.textContent = reasoning;
-                if (!asst.r0) asst.r0 = performance.now(); // live thinking stats start here
-                thinkingStats(asst, reasoning);
-                if (atBottom) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
-              }
-              if (p.delta) {
-                if (asst.details.open) asst.details.open = false; // the response started — collapse the thinking
-                if (!asst.t0) asst.t0 = performance.now(); // live stats start on the first content
-                asst.buf += p.delta;
-                schedulePaint(asst);
-              }
-            } else if (evt === "tool") {
-              // The model issued a tool call: one indicator row per call
-              // (parallel calls stack). The model's next reply —
-              // processing the results — renders BELOW the rows, so the
-              // row lands before a fresh bubble. The bubble that carried
-              // the call: if it THOUGHT, the thinking block is shown
-              // ABOVE the rows (collapsed — the thinking is done) and the
-              // empty content bubble is dropped when nothing was
-              // narrated; a bare placeholder (no narration, no thinking)
-              // is dropped outright. Measure the follow state BEFORE the
-              // mutations (row + bubble both extend the log — the same
-              // pre-measure rule as the reasoning branch).
-              var tBelow = pinScroll($("chatScroll"));
-              if (asst) {
-                if (asst.details.style.display !== "none") {
-                  asst.details.open = false; // the thinking is done
-                  if (asst.r0 && !asst.t0 && !asst.stats.hidden) {
-                    asst.stats.textContent = asst.stats.textContent.replace("thinking…", "thinking");
-                  }
-                  if (!asst.buf) asst.bubble.remove(); // thinking-only: no empty bubble
-                } else if (!asst.buf) {
-                  asst.m.remove();
-                }
-              }
-              addToolRow(p.name, false, false);
-              asst = startAssistantMsg();
-              reasoning = ""; // the new bubble owns a fresh thinking block
-              if (tBelow) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
-            } else if (evt === "tool_done") {
-              settleToolRow(p.name, p.success);
-            } else if (evt === "usage") {
-              // Live context usage (one per model call in the tool loop):
-              // the bar tracks the context filling in real time, not just at
-              // turn end. total_tokens is the context the call just used (a
-              // lower bound on the next call's prompt) and the same value the
-              // compaction trigger consumes, so ~80% predicts the compaction.
-              if (p.total_tokens) updateCtx(p.total_tokens, ctxMax);
-            } else if (evt === "compaction") {
-              // Context-compaction indicator: an animated "Compacting
-              // context…" row while the summarizer runs (its reasoning
-              // streams into the row's thinking block), then a persistent
-              // "Context compacted from X to Y tokens" marker with the
-              // compacted context in a collapsed block. (The marker is also
-              // rendered from history on reload.)
-              if (p.phase === "start") {
-                addCompactionRow();
-              } else if (p.phase === "reasoning") {
-                if (p.reasoning) appendCompactionReasoning(p.reasoning);
-              } else if (p.phase === "done") {
-                settleCompactionRow(p.from, p.to, p.summary);
-              }
-            } else if (evt === "browser_flow") {
-              // The browser-flow card (request_user_browser — the design
-              // log's BROWSER FLOW): the streaming tab sees the card the
-              // moment the flow is issued (phase "pending") and settles
-              // it IN PLACE on the same row (the seq is unchanged) when
-              // the flow resolves. The snapshot's served URL rides in the
-              // event (the API layer's job — the agent/store stay
-              // URL-free).
-              var flowEl = $("chatLog").querySelector('[data-seq="' + p.seq + '"]');
-              if (flowEl && flowEl.classList.contains("msg-flow")) {
-                applyFlowStatus(flowEl, p.phase);
-              } else {
-                var flowRow = buildFlowCard(p, null, p.phase);
-                flowRow.setAttribute("data-seq", String(p.seq));
-                flowRow.setAttribute("data-conv", convID || "");
-                $("chatLog").appendChild(flowRow);
-                scrollChat();
-              }
-            } else if (evt === "vault_flow") {
-              // The credential-vault card (vault_set — the design log's
-              // CREDENTIAL VAULT): the streaming tab sees the card the
-              // moment the tool is issued (phase "pending" — the input
-              // form) and settles it IN PLACE on the same row (the seq
-              // is unchanged) when the card resolves. What the user
-              // types never reaches the agent: form → complete endpoint
-              // → ciphertext store.
-              var vaultEl = $("chatLog").querySelector('[data-seq="' + p.seq + '"]');
-              if (vaultEl && vaultEl.classList.contains("msg-vault")) {
-                applyVaultStatus(vaultEl, vaultCardFromRow(vaultEl), p.phase);
-              } else {
-                var vaultRow = buildVaultCard(p, null, p.phase);
-                vaultRow.setAttribute("data-seq", String(p.seq));
-                vaultRow.setAttribute("data-conv", convID || "");
-                $("chatLog").appendChild(vaultRow);
-                scrollChat();
-              }
-            } else if (evt === "done") {
-              gotDone = true;
-              settleAllToolRows(); // nothing may still be pulsing at stream end
-              // Multi-device sync: tag this turn's optimistically rendered
-              // rows with their persisted seqs (a later sync pull
-              // recognizes them — no duplicate render), and advance the
-              // rendered-seq watermark past the turn's rows.
-              if (p.seqs) syncTagOwnTurn(p.seqs);
-              // The "done" reply is the authoritative final text — the
-              // server sanitizes it (an echoed transcript timestamp marker
-              // is stripped). If it differs from what streamed, re-render
-              // the bubble from scratch so the view matches what was
-              // persisted.
-              if (p.reply && p.reply !== asst.buf) {
-                asst.buf = p.reply;
-                asst.cut = 0;
-                // Remove the settled blocks but KEEP the tail element: the
-                // re-render below writes into asst.tail, and clearing the
-                // whole innerHTML would detach it (the reply would render
-                // into a node no longer in the DOM — the bubble went empty
-                // exactly when the sanitizer shortened the reply).
-                while (asst.bubble.firstChild && asst.bubble.firstChild !== asst.tail) {
-                  asst.bubble.removeChild(asst.bubble.firstChild);
-                }
-                if (asst.raf) asst.raf = 0;
-                paint(asst);
-              } else {
-                if (!asst.buf) asst.buf = p.reply || "(empty reply)";
-                if (asst.raf) asst.raf = 0;
-                if (asst.cut < asst.buf.length) paint(asst);
-              }
-              finalStats(asst, p);
-              // Settle the context usage from the API's own report (the total
-              // the final call used — the same value the live "usage" events
-              // track, so the bar is continuous across the whole turn).
-              if (p.usage && p.usage.total_tokens) updateCtx(p.usage.total_tokens, ctxMax);
-            } else if (evt === "error") {
-              throw new Error(p.error || "stream error");
-            }
+            // One handler for every event of the turn stream — the send
+            // path and the re-attach path share it (the bubble state is
+            // module-level: streamAsst / streamReasoning). True on
+            // "done" (this loop's flag); "error" throws into the catch
+            // below.
+            if (handleStreamEvent(evt, p)) gotDone = true;
           }
         }
-        if (!gotDone && !asst.buf && !reasoning) {
-          asst.m.remove();
+        if (!gotDone && !streamAsst.buf && !streamReasoning) {
+          streamAsst.m.remove();
           settleAllToolRows();
           addErrorMsg("⚠ The stream ended before the reply completed.");
         }
@@ -2836,9 +2994,9 @@
         var wasAborted = !!(err && (err.name === "AbortError" || /abort/i.test(String(err.message || ""))));
         if (!wasAborted) {
           settleAllToolRows(); // the stream died — no row may keep pulsing
-          if (asst) {
-            if (!asst.buf && !reasoning) asst.m.remove(); // drop the bare placeholder
-            else if (asst.t0) { asst.stats.hidden = false; asst.stats.textContent = "interrupted · ≈ " + asst.lastEst + " tokens"; }
+          if (streamAsst) {
+            if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
+            else if (streamAsst.t0) { streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted · ≈ " + streamAsst.lastEst + " tokens"; }
           }
           // 401 = the session died mid-session (server restarted, cookie
           // lost): re-auth instead of stranding the user on a dead page.
@@ -4354,7 +4512,13 @@
       historyHasMore = false;
       historyLoading = false;
       if (!transcriptMode) showPage("chat");
-      loadHistory();
+      // The history render resolves BEFORE the in-flight re-attach:
+      // the live bubble must land BELOW the persisted tail, not above
+      // it (a fast re-navigate invalidates the attach — the convID
+      // check inside).
+      loadHistory().then(function () {
+        attachInflightTurn(id);
+      }).catch(function () {});
       loadModels().then(function () { loadConvMeta(id); });
       if (!transcriptMode) refreshHistory(); // re-highlight the open row in the panel
       scrollChat();
