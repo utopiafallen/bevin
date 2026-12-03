@@ -428,23 +428,10 @@
                   <span class="vf-label">Label (what it is, in human terms)</span>
                   <input type="text" id="vaultLabel" name="label" placeholder="GitHub PAT — fine-grained, repo read" autocomplete="off">
                 </div>
-                <div class="vf-row">
-                  <div>
-                    <span class="vf-label">Bound to (its allowlist)</span>
-                    <select id="vaultKind" name="kind">
-                      <option value="binary">a binary (the command's program)</option>
-                      <option value="domain">a domain (the host the command reaches)</option>
-                      <option value="service">a service (reached through its surfaces)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <span class="vf-label" id="vaultTargetLabel">Program name</span>
-                    <input type="text" id="vaultTarget" name="target" placeholder="gh" required autocomplete="off" spellcheck="false">
-                  </div>
-                </div>
-                <div id="vaultTargetsRow" hidden>
-                  <span class="vf-label">Surfaces (the hosts/binaries the service is reached through, comma-separated)</span>
-                  <input type="text" id="vaultTargets" name="targets" placeholder="api.exa.ai, exa-cli" autocomplete="off" spellcheck="false">
+                <div>
+                  <span class="vf-label">Allowlist (where this secret may be used — the harness checks the command against each entry; one match is enough)</span>
+                  <div id="vaultBindings" class="vault-bindings"></div>
+                  <button class="btn btn-ghost" id="vaultBindingAddBtn" type="button" style="margin-top:.35rem; font-size:.8rem;">+ another allowlist entry</button>
                 </div>
                 <div>
                   <span class="vf-label">Value (the secret)</span>
@@ -1324,13 +1311,95 @@
       return { name: t ? t.textContent.split(" — ")[0] : "" };
     }
 
-    // The entry's binding, in words (the card + the vault section).
+    // An entry's allowlist, as data (the new shape: a bindings array —
+    // any one of the entries satisfied lets the secret be used; old
+    // persisted card rows carry the single kind/target shape, which
+    // folds in as a one-entry list).
+    function vaultBindingsOf(o) {
+      if (!o) return [];
+      if (o.bindings && o.bindings.length) return o.bindings;
+      if (o.kind) return [{ kind: o.kind, target: o.target, targets: o.targets }];
+      return [];
+    }
+
+    // The entry's allowlist, in words (the card + the vault section).
     function vaultBindingText(card) {
-      if (!card.kind) return "";
-      if (card.kind === "binary") return "bound to the program: " + card.target;
-      if (card.kind === "domain") return "bound to the host: " + card.target;
-      if (card.kind === "service") return "bound to the service: " + card.target + (card.targets && card.targets.length ? " — surfaces: " + card.targets.join(", ") : "");
-      return "";
+      var bs = vaultBindingsOf(card);
+      if (!bs.length) return "";
+      return bs.map(function (b) {
+        if (b.kind === "binary") return "bound to the program: " + b.target;
+        if (b.kind === "domain") return "bound to the host: " + b.target;
+        if (b.kind === "service") return "bound to the service: " + b.target + (b.targets && b.targets.length ? " — surfaces: " + b.targets.join(", ") : "");
+        return b.target || "";
+      }).join("  ·  ");
+    }
+
+    // One allowlist row (the section's form and the card's form share
+    // it): the kind select, the target input, the service's surfaces
+    // row, and the remove button (hidden when it is the only row).
+    function addVaultBindingRow(container, prefilled, removable) {
+      prefilled = prefilled || {};
+      var row = document.createElement("div");
+      row.className = "vb-row";
+      row.innerHTML =
+        '<div class="vf-row">' +
+          '<div><select data-k>' +
+            '<option value="binary">a binary (the command\'s program)</option>' +
+            '<option value="domain">a domain (the host reached)</option>' +
+            '<option value="service">a service (through its surfaces)</option>' +
+          '</select></div>' +
+          '<div><span class="vf-label" data-tl>Program name</span>' +
+            '<input type="text" data-t autocomplete="off" spellcheck="false"></div>' +
+        '</div>' +
+        '<div data-tr hidden><span class="vf-label">Surfaces (comma-separated)</span>' +
+          '<input type="text" data-s autocomplete="off" spellcheck="false"></div>' +
+        '<div class="vb-row-foot">' +
+          (removable ? '<button class="btn btn-ghost" type="button" data-rm style="font-size:.78rem;">remove</button>' : "") +
+        '</div>';
+      var kindSel = row.querySelector("[data-k]");
+      var targetEl = row.querySelector("[data-t]");
+      var surfEl = row.querySelector("[data-s]");
+      var targetLabel = row.querySelector("[data-tl]");
+      var targetsRow = row.querySelector("[data-tr]");
+      function syncKind() {
+        var k = kindSel.value;
+        targetLabel.textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
+        targetsRow.hidden = k !== "service";
+      }
+      kindSel.value = prefilled.kind || "binary";
+      targetEl.value = prefilled.target || "";
+      surfEl.value = prefilled.targets && prefilled.targets.length ? prefilled.targets.join(", ") : "";
+      kindSel.addEventListener("change", syncKind);
+      syncKind();
+      var rm = row.querySelector("[data-rm]");
+      if (rm) rm.addEventListener("click", function () {
+        row.remove();
+        // The last surviving row stops being removable.
+        var rows = container.querySelectorAll(".vb-row");
+        if (rows.length === 1) {
+          var keep = rows[0].querySelector(".vb-row-foot");
+          if (keep) keep.innerHTML = "";
+        }
+      });
+      container.appendChild(row);
+      return row;
+    }
+
+    // Reads a bindings container into the payload shape (skips rows
+    // with no target — the caller validates the rest).
+    function readVaultBindings(container) {
+      var out = [];
+      container.querySelectorAll(".vb-row").forEach(function (row) {
+        var target = row.querySelector("[data-t]").value.trim();
+        if (!target) return;
+        var b = { kind: row.querySelector("[data-k]").value, target: target };
+        if (b.kind === "service") {
+          var s = row.querySelector("[data-s]").value.split(",").map(function (x) { return x.trim(); }).filter(Boolean);
+          if (s.length) b.targets = s;
+        }
+        out.push(b);
+      });
+      return out;
     }
 
     // The vault form (the card's form + the section's add form are the
@@ -1346,18 +1415,9 @@
           '<input type="text" data-f="name" autocomplete="off" spellcheck="false"></div>' +
         '<div><span class="vf-label">Label</span>' +
           '<input type="text" data-f="label" autocomplete="off"></div>' +
-        '<div class="vf-row">' +
-          '<div><span class="vf-label">Bound to</span>' +
-            '<select data-f="kind">' +
-              '<option value="binary">a binary (the command\'s program)</option>' +
-              '<option value="domain">a domain (the host reached)</option>' +
-              '<option value="service">a service (through its surfaces)</option>' +
-            '</select></div>' +
-          '<div><span class="vf-label" data-tl>Program name</span>' +
-            '<input type="text" data-f="target" autocomplete="off" spellcheck="false"></div>' +
-        '</div>' +
-        '<div data-tr hidden><span class="vf-label">Surfaces (comma-separated)</span>' +
-          '<input type="text" data-f="targets" autocomplete="off" spellcheck="false"></div>' +
+        '<div><span class="vf-label">Allowlist (one or more — one match is enough)</span>' +
+          '<div data-bc class="vault-bindings"></div>' +
+          '<button class="btn btn-ghost" type="button" data-ba style="margin-top:.35rem; font-size:.8rem;">+ another allowlist entry</button></div>' +
         '<div><span class="vf-label">Value (the secret — stored by the server, never shown to bevin)</span>' +
           '<input type="password" data-f="value" autocomplete="new-password"></div>' +
         '<div class="vault-form-error" data-err></div>' +
@@ -1366,28 +1426,22 @@
           '<button class="btn btn-ghost" type="button" data-cancel>Cancel</button>' +
         '</div>';
       function set(id, v) { var el = form.querySelector('[data-f="' + id + '"]'); if (el && v) el.value = v; }
-      set("name", card && card.name); set("label", card && card.label); set("target", card && card.target);
-      if (card && card.targets && card.targets.length) set("targets", card.targets.join(", "));
-      if (card && card.kind) form.querySelector('[data-f="kind"]').value = card.kind;
-      var targetLabel = form.querySelector("[data-tl]");
-      var targetsRow = form.querySelector("[data-tr]");
-      var kindSel = form.querySelector('[data-f="kind"]');
-      function syncKind() {
-        var k = kindSel.value;
-        targetLabel.textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
-        targetsRow.hidden = k !== "service";
-      }
-      kindSel.addEventListener("change", syncKind);
-      syncKind();
+      set("name", card && card.name); set("label", card && card.label);
+      var bc = form.querySelector("[data-bc]");
+      var pre = vaultBindingsOf(card);
+      if (!pre.length) pre = [{}];
+      pre.forEach(function (b, i) { addVaultBindingRow(bc, b, true); });
+      // With exactly one prefilled row, keep it non-removable (the
+      // entry needs at least one allowlist line) until the user adds
+      // a second.
+      if (pre.length === 1) bc.querySelector(".vb-row .vb-row-foot").innerHTML = "";
+      form.querySelector("[data-ba]").addEventListener("click", function () { addVaultBindingRow(bc, {}, true); });
       function readForm() {
         function v(id) { var el = form.querySelector('[data-f="' + id + '"]'); return el ? el.value.trim() : ""; }
-        var targets = v("targets");
         return {
           name: v("name").toUpperCase(),
           label: v("label"),
-          kind: v("kind"),
-          target: v("target"),
-          targets: targets ? targets.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : null,
+          bindings: readVaultBindings(bc),
           value: (form.querySelector('[data-f="value"]') || {}).value || ""
         };
       }
@@ -1396,7 +1450,7 @@
         var errEl = form.querySelector("[data-err]");
         errEl.textContent = "";
         if (!f.name) { errEl.textContent = "the name is required"; return; }
-        if (!f.target) { errEl.textContent = "the target is required"; return; }
+        if (!f.bindings.length) { errEl.textContent = "at least one allowlist entry (with a target) is required"; return; }
         if (!f.value) { errEl.textContent = "the value is required"; return; }
         onSubmit(f);
       });
@@ -1566,37 +1620,37 @@
       $("vaultFormError").textContent = "";
       $("vaultName").value = (preview && preview.name) || "";
       $("vaultLabel").value = (preview && preview.label) || "";
-      $("vaultTarget").value = (preview && preview.target) || "";
-      $("vaultTargets").value = (preview && preview.targets) ? preview.targets.join(", ") : "";
       $("vaultValue").value = "";
-      var k = (preview && preview.kind) || "binary";
-      $("vaultKind").value = k;
-      $("vaultTargetLabel").textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
-      $("vaultTargetsRow").hidden = k !== "service";
+      var bc = $("vaultBindings");
+      bc.innerHTML = "";
+      var pre = vaultBindingsOf(preview);
+      if (!pre.length) pre = [{}];
+      pre.forEach(function (b) { addVaultBindingRow(bc, b, true); });
+      if (pre.length === 1) bc.querySelector(".vb-row .vb-row-foot").innerHTML = "";
       $("vaultFormSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
       $("vaultName").focus();
     }
-    $("vaultKind").addEventListener("change", function () {
-      var k = $("vaultKind").value;
-      $("vaultTargetLabel").textContent = k === "binary" ? "Program name" : (k === "domain" ? "Host" : "Service name");
-      $("vaultTargetsRow").hidden = k !== "service";
+    $("vaultBindingAddBtn").addEventListener("click", function () {
+      addVaultBindingRow($("vaultBindings"), {}, true);
     });
     $("vaultAddBtn").addEventListener("click", function () { openVaultForm(null); });
     $("vaultFormCancelBtn").addEventListener("click", function () { $("vaultFormSection").hidden = true; });
     $("vaultForm").addEventListener("submit", function (ev) {
       ev.preventDefault();
       $("vaultFormError").textContent = "";
-      var targets = $("vaultTargets").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      var bindings = readVaultBindings($("vaultBindings"));
       var payload = {
         name: $("vaultName").value.trim().toUpperCase(),
         label: $("vaultLabel").value.trim(),
-        kind: $("vaultKind").value,
-        target: $("vaultTarget").value.trim(),
-        targets: targets.length ? targets : null,
+        bindings: bindings,
         value: $("vaultValue").value
       };
-      if (!payload.name || !payload.target || !payload.value) {
-        $("vaultFormError").textContent = "name, target, and value are required";
+      if (!payload.name || !payload.value) {
+        $("vaultFormError").textContent = "name and value are required";
+        return;
+      }
+      if (!bindings.length) {
+        $("vaultFormError").textContent = "at least one allowlist entry (with a target) is required";
         return;
       }
       fetch("/api/vault", {

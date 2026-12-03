@@ -1552,15 +1552,13 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// store).
 		if c.VaultID != "" {
 			_ = writeEvent("vault_flow", map[string]any{
-				"id":      c.VaultID,
-				"seq":     c.VaultSeq,
-				"phase":   c.VaultPhase,
-				"name":    c.VaultName,
-				"label":   c.VaultLabel,
-				"kind":    c.VaultKind,
-				"target":  c.VaultTarget,
-				"targets": c.VaultTargets,
-				"note":    c.VaultNote,
+				"id":       c.VaultID,
+				"seq":      c.VaultSeq,
+				"phase":    c.VaultPhase,
+				"name":     c.VaultName,
+				"label":    c.VaultLabel,
+				"bindings": c.VaultBindings,
+				"note":     c.VaultNote,
 			})
 			return nil
 		}

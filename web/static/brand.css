@@ -376,6 +376,14 @@ input:focus, textarea:focus, select:focus {
 .vault-form .vf-label { font-size: 0.68rem; color: var(--text-muted); font-weight: 700; }
 .vault-form .vf-actions { display: flex; gap: 0.4rem; margin-top: 0.1rem; }
 .vault-form .btn { padding: 0.3rem 0.8rem; font-size: 0.78rem; }
+/* The multi-entry allowlist (v3.1): the rows the form adds/removes. */
+.vault-bindings { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.15rem; }
+.vault-bindings .vb-row {
+  display: flex; flex-direction: column; gap: 0.2rem;
+  padding: 0.45rem 0.5rem; border: 1px dashed var(--border); border-radius: 8px;
+}
+.vault-bindings .vb-row-foot { display: flex; justify-content: flex-end; min-height: 0; }
+.vault-bindings .vb-row-foot:empty { display: none; }
 .vault-status { font-size: 0.78rem; font-weight: 700; margin-top: 0.35rem; }
 .vault-status.completed { color: var(--ok); }
 .vault-status.cancelled, .vault-status.timeout, .vault-status.closed { color: var(--text-muted); }

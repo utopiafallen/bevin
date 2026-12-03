@@ -71,7 +71,7 @@ type VaultMeta = vault.Entry
 // @vault:NAME and the command sees it as-is, loudly).
 type VaultService interface {
 	// ListMeta returns the user's entries' public shapes (names/labels/
-	// bindings — never values).
+	// allowlists — never values).
 	ListMeta(handle string) ([]VaultMeta, error)
 	// Resolve substitutes the command's @vault:NAME references with the
 	// entries' LITERAL VALUES, in place (the harness-driven
@@ -79,10 +79,18 @@ type VaultService interface {
 	// if the value had been typed there, and the secret reaches an
 	// environment variable only if the command itself assigns one. It
 	// returns the substituted command + the resolved names (for the
-	// result's audit line). A REFUSAL (the binding's allowlist is not
-	// satisfied by the command) is an error — the caller must not run
-	// the command.
+	// result's audit line). A REFUSAL (the entry's allowlist — ANY ONE
+	// of its bindings — is not satisfied by the command) is an error —
+	// the caller must not run the command.
 	Resolve(handle, conversation, command string) (substituted string, used []string, err error)
+	// ResolveData is the PTY SEAM's input path (the CREDENTIAL VAULT —
+	// PTY SEAM design): the substitution for a pty's INPUT (the bytes
+	// that go to the session's stdin — a prompt answer, not a command
+	// line: the value is inserted RAW, no shell quoting). It enforces
+	// each entry's allowlist against checkText — the session's LAUNCH
+	// COMMAND, the program that owns the terminal. A refusal is an
+	// error — the caller must send the input NOTHING.
+	ResolveData(handle, conversation, text, checkText string) (substituted string, used []string, err error)
 	// Redact removes the user's vault values from text before it
 	// reaches the model (the harness's result guard — the CREDENTIAL
 	// VAULT design): every occurrence of a known value is replaced by
@@ -93,8 +101,9 @@ type VaultService interface {
 	Redact(handle, text string) (string, bool)
 	// Save stores/rotates the user's entry (the card's Complete button
 	// + the vault section's add form — both are USER actions, never
-	// agent actions).
-	Save(handle, name, label, kind, target string, targets []string, value string) error
+	// agent actions). bindings is the entry's allowlist (one or more;
+	// use requires any one to be satisfied).
+	Save(handle, name, label string, bindings []vault.Binding, value string) error
 	// Delete removes the user's entry (the agent's vault_delete + the
 	// user's delete button).
 	Delete(handle, name string) error
@@ -110,16 +119,14 @@ type VaultService interface {
 // the user types — is never in this struct (the invariant: it goes the
 // user's form → the server endpoint → the vault store, and nowhere else).
 type vaultCard struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	Label      string   `json:"label,omitempty"`
-	Kind       string   `json:"kind"`
-	Target     string   `json:"target"`
-	Targets    []string `json:"targets,omitempty"`
-	Note       string   `json:"note,omitempty"`
-	Status     string   `json:"status"`
-	CreatedAt  string   `json:"created_at"`
-	ResolvedAt string   `json:"resolved_at,omitempty"`
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Label      string          `json:"label,omitempty"`
+	Bindings   []vault.Binding `json:"bindings"`
+	Note       string          `json:"note,omitempty"`
+	Status     string          `json:"status"`
+	CreatedAt  string          `json:"created_at"`
+	ResolvedAt string          `json:"resolved_at,omitempty"`
 }
 
 // Vault is the server-facing surface of a pending vault card (the
@@ -170,12 +177,10 @@ type vaultFlow struct {
 // VaultFlowPrefill is the card's prefill (the model's vault_set args —
 // everything EXCEPT the value, which is precisely the point).
 type VaultFlowPrefill struct {
-	Name    string
-	Label   string
-	Kind    string
-	Target  string
-	Targets []string
-	Note    string
+	Name     string
+	Label    string
+	Bindings []vault.Binding
+	Note     string
 }
 
 // StartVaultFlow begins a vault card on the conversation: persists the
@@ -197,18 +202,23 @@ func (a *Agent) StartVaultFlow(ctx context.Context, handle, convID string, p Vau
 	a.flowMu.Unlock()
 
 	// The prefill is the model's own text (already in chat) — but the
-	// BINDING is validated here, so a card can never be issued for a
-	// binding the harness would refuse to enforce (an invalid name/kind
-	// is a tool error, not a card the user fills in vain). The name is
-	// uppercased HERE (the reference syntax is uppercase — the single
-	// canonical spot; the tool's own uppercase is redundant by design).
+	// ALLOWLIST is validated here, so a card can never be issued for a
+	// binding the harness would refuse to enforce (an invalid name or a
+	// missing/invalid binding is a tool error, not a card the user
+	// fills in vain). The name is uppercased HERE (the reference
+	// syntax is uppercase — the single canonical spot; the tool's own
+	// uppercase is redundant by design).
 	p.Name = strings.ToUpper(strings.TrimSpace(p.Name))
-	b := vault.Binding{Kind: p.Kind, Target: p.Target, Targets: p.Targets}
 	if !vault.ValidName(p.Name) {
 		return nil, fmt.Errorf("entry name %q is not a valid vault name (uppercase letters, digits, underscore; starts with a letter)", p.Name)
 	}
-	if err := b.Validate(); err != nil {
-		return nil, fmt.Errorf("the binding is invalid: %w", err)
+	if len(p.Bindings) == 0 {
+		return nil, fmt.Errorf("the entry needs at least one allowlist binding (where the secret may reach)")
+	}
+	for i, b := range p.Bindings {
+		if err := b.Validate(); err != nil {
+			return nil, fmt.Errorf("binding %d is invalid: %w", i+1, err)
+		}
 	}
 
 	us, err := a.userStore(handle)
@@ -219,9 +229,7 @@ func (a *Agent) StartVaultFlow(ctx context.Context, handle, convID string, p Vau
 		ID:        newFlowID(),
 		Name:      p.Name,
 		Label:     p.Label,
-		Kind:      p.Kind,
-		Target:    p.Target,
-		Targets:   p.Targets,
+		Bindings:  p.Bindings,
 		Note:      p.Note,
 		Status:    flowStatusPending,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
@@ -400,16 +408,18 @@ func (f *vaultFlow) emitVaultChunk() {
 	if f.emit == nil {
 		return
 	}
+	pb := make([]provider.VaultBinding, 0, len(f.card.Bindings))
+	for _, b := range f.card.Bindings {
+		pb = append(pb, provider.VaultBinding{Kind: b.Kind, Target: b.Target, Targets: b.Targets})
+	}
 	_ = f.emit(provider.Chunk{
-		VaultID:      f.id,
-		VaultPhase:   f.state,
-		VaultSeq:     f.Seq,
-		VaultName:    f.card.Name,
-		VaultLabel:   f.card.Label,
-		VaultKind:    f.card.Kind,
-		VaultTarget:  f.card.Target,
-		VaultTargets: f.card.Targets,
-		VaultNote:    f.card.Note,
+		VaultID:       f.id,
+		VaultPhase:    f.state,
+		VaultSeq:      f.Seq,
+		VaultName:     f.card.Name,
+		VaultLabel:    f.card.Label,
+		VaultBindings: pb,
+		VaultNote:     f.card.Note,
 	})
 }
 
@@ -433,8 +443,8 @@ func (a *Agent) closeVaultFlows(state string) {
 func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name: "vault_list",
-		Description: "List this user's vault entries: names, labels, bindings (the allowlist each secret may reach). Values are never shown. " +
-			"To use a secret, write @vault:NAME in the command text — the harness substitutes the secret in place at run time (it becomes an env var only if the command itself assigns one, e.g. FOO=@vault:NAME cmd); the command must satisfy the binding, or the run is refused. " +
+		Description: "List this user's vault entries: names, labels, allowlists (the targets each secret may reach — one or more per entry). Values are never shown. " +
+			"To use a secret, write @vault:NAME in the command text — the harness substitutes the secret in place at run time (it becomes an env var only if the command itself assigns one, e.g. FOO=@vault:NAME cmd); the command must satisfy at least one of the entry's allowlist targets (any one suffices), or the run is refused. " +
 			"If the user pastes a credential into chat, do not use or repeat it — save it via vault_set; on completion the harness removes the plaintext from the conversation.",
 		Parameters: map[string]any{
 			"type":       "object",
@@ -446,22 +456,33 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name: "vault_set",
-		Description: "Blocking card: the USER saves a credential to the vault. The form prefills from your args (name, label, binding); the user types the value, which goes form → vault and never enters chat or any tool result. " +
-			"Use it when a command needs a user-supplied secret, or when the user pasted one into chat — then do not use or repeat the pasted value; on completion the harness replaces it in the conversation with @vault:NAME. " +
+		Description: "Blocking card: the USER saves a credential to the vault. The form prefills from your args (name, label, allowlist); the user types the value, which goes form → vault and never enters chat or any tool result. " +
+			"Use it when a command needs a user-supplied secret, or when the user pasted one into chat — then do not use or repeat the pasted value; on completion the harness replaces it in the conversation with the @vault:NAME reference. " +
 			"Blocks until the card completes (the result names the entry), is cancelled (a graceful failure), or times out at 10 minutes (the user can add it later from the vault section). " +
-			"The binding is the secret's allowlist, enforced on every use: \"binary\" = the command's program is the target (e.g. \"gh\"); \"domain\" = the command reaches the host (e.g. \"api.exa.ai\"); \"service\" = the command reaches the target through one of its surfaces (targets). " +
+			"bindings = the secret's allowlist, one or more entries; the harness enforces them on every use — ANY ONE satisfied lets the secret through: {kind binary, target: the command's program must be the target (e.g. gh)}; {kind domain, target: the command must reach the host (e.g. api.exa.ai)}; {kind service, target + targets: the command reaches the service through one of its surfaces}. " +
 			"Prefill everything you can determine; the user can adjust on the card. Re-saving a name rotates the value.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"name":    map[string]any{"type": "string", "description": "the entry's name — also how the secret is referenced in commands (@vault:NAME): uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT, EXA_API_KEY)"},
-				"label":   map[string]any{"type": "string", "description": "a short human label for the vault UI (e.g. \"GitHub PAT — fine-grained, repo read\")"},
-				"kind":    map[string]any{"type": "string", "enum": []string{"binary", "domain", "service"}, "description": "what the secret is bound to (its allowlist)"},
-				"target":  map[string]any{"type": "string", "description": "the binding's target: the program name (kind binary), the host (kind domain), the service name (kind service)"},
-				"targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "kind service only: the service's surfaces — the hosts and binaries it is reached through"},
-				"note":    map[string]any{"type": "string", "description": "one line shown on the card: what the secret is for and how it will be used (e.g. \"the Exa API key for web search — bound to api.exa.ai\")"},
+				"name":  map[string]any{"type": "string", "description": "the entry's name — also how the secret is referenced in commands (@vault:NAME): uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT, EXA_API_KEY)"},
+				"label": map[string]any{"type": "string", "description": "a short human label for the vault UI (e.g. \"GitHub PAT — fine-grained, repo read\")"},
+				"bindings": map[string]any{
+					"type":        "array",
+					"description": "the secret's allowlist — where it may reach. One or more; use requires ANY ONE to be satisfied (e.g. bind to the gh binary AND the api.github.com host to cover both the CLI and the API)",
+					"minItems":    1,
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"kind":    map[string]any{"type": "string", "enum": []string{"binary", "domain", "service"}, "description": "what this entry binds to: the command's program (binary), the host reached (domain), or a service (service)"},
+							"target":  map[string]any{"type": "string", "description": "the binding's target: the program name (binary), the host (domain), the service name (service)"},
+							"targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "service only: the service's surfaces — the hosts and binaries it is reached through"},
+						},
+						"required": []string{"kind", "target"},
+					},
+				},
+				"note": map[string]any{"type": "string", "description": "one line shown on the card: what the secret is for and how it will be used (e.g. \"the Exa API key for web search — bound to api.exa.ai\")"},
 			},
-			"required": []string{"name", "kind", "target"},
+			"required": []string{"name", "bindings"},
 		},
 		Execute: a.execVaultSet,
 	}); err != nil {
@@ -504,20 +525,26 @@ func (a *Agent) execVaultList(ctx context.Context, handle string, args json.RawM
 		if m.Label != "" {
 			fmt.Fprintf(&b, " — %s", m.Label)
 		}
-		switch m.Kind {
-		case vault.KindBinary:
-			fmt.Fprintf(&b, " [bound to the binary %s]", m.Target)
-		case vault.KindDomain:
-			fmt.Fprintf(&b, " [bound to the host %s]", m.Target)
-		case vault.KindService:
-			fmt.Fprintf(&b, " [bound to the service %s, surfaces: %s]", m.Target, strings.Join(m.Targets, ", "))
+		if bl := m.BindingList(); len(bl) > 0 {
+			descs := make([]string, 0, len(bl))
+			for _, bb := range bl {
+				switch bb.Kind {
+				case vault.KindBinary:
+					descs = append(descs, "binary "+bb.Target)
+				case vault.KindDomain:
+					descs = append(descs, "host "+bb.Target)
+				case vault.KindService:
+					descs = append(descs, "service "+bb.Target+" ("+strings.Join(bb.Targets, ", ")+")")
+				}
+			}
+			fmt.Fprintf(&b, " [allowlist: %s]", strings.Join(descs, " · "))
 		}
 		if m.UsedCount > 0 {
 			fmt.Fprintf(&b, " (used %d time%s)", m.UsedCount, pluralS(m.UsedCount))
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("Values are never shown. To use one in a command, write @vault:NAME in the command text — the harness substitutes it at run time (the command must satisfy the binding, or the run is refused).")
+	b.WriteString("Values are never shown. To use one in a command, write @vault:NAME in the command text — the harness substitutes it at run time (the command must satisfy at least one allowlist entry, or the run is refused).")
 	return b.String(), nil
 }
 
@@ -531,20 +558,17 @@ func (a *Agent) execVaultSet(ctx context.Context, handle string, args json.RawMe
 		return "vault_set needs a running conversation (this call has no conversation context).", nil
 	}
 	var p struct {
-		Name    string
-		Label   string
-		Kind    string
-		Target  string
-		Targets []string
-		Note    string
+		Name     string
+		Label    string
+		Bindings []vault.Binding
+		Note     string
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "could not parse the vault_set arguments: " + err.Error(), nil
 	}
 	f, err := a.StartVaultFlow(ctx, handle, convID, VaultFlowPrefill{
 		Name: strings.ToUpper(strings.TrimSpace(p.Name)), Label: strings.TrimSpace(p.Label),
-		Kind: strings.TrimSpace(p.Kind), Target: strings.TrimSpace(p.Target),
-		Targets: p.Targets, Note: trimNote(p.Note),
+		Bindings: p.Bindings, Note: trimNote(p.Note),
 	})
 	if err != nil {
 		return fmt.Sprintf("could not show the vault card: %v", err), nil
@@ -557,7 +581,11 @@ func (a *Agent) execVaultSet(ctx context.Context, handle string, args json.RawMe
 	name := f.card.Name
 	switch state {
 	case flowStatusCompleted:
-		res := fmt.Sprintf("the user saved the vault entry %s (bound: %s %s). It is available now — reference it as @vault:%s in a command that satisfies its binding. The value was never shown to you and will never be.", name, f.card.Kind, f.card.Target, name)
+		descs := make([]string, 0, len(f.card.Bindings))
+		for _, bb := range f.card.Bindings {
+			descs = append(descs, bb.Kind+" "+bb.Target)
+		}
+		res := fmt.Sprintf("the user saved the vault entry %s (allowlist: %s — any one of them suffices). It is available now — reference it as @vault:%s in a command that satisfies at least one of its allowlist entries. The value was never shown to you and will never be.", name, strings.Join(descs, " · "), name)
 		if f.completeNote != "" {
 			res += " " + f.completeNote
 		}

@@ -1,5 +1,5 @@
 // The credential vault store (the design log's CREDENTIAL VAULT section,
-// server store migration v6). The vault holds the user-supplied
+// server store migrations v6–v7). The vault holds the user-supplied
 // API/token-class secrets: one row per (user, name). The VALUE column is
 // ciphertext (AES-256-GCM under the server's vault key — see the
 // vault package); nothing in this file decrypts or renders a value
@@ -11,10 +11,12 @@
 // a credential + registry datum" — and, unlike the per-user DB, server.db
 // is NOT in the bind-mounted user data dir, so no container can ls it.
 //
-// The binding columns are the ALLOWLIST (the vault package enforces
-// them at substitution time): kind (binary|domain|service), target
-// (the program name / host / service name), and targets (the service
-// surface — the hosts and binaries the service is reached through).
+// The ALLOWLIST (the vault package enforces it at substitution time):
+// the v7 `bindings` column — a JSON array of {kind, target, targets}
+// (the multi-entry design, v3.1: a key may list several targets, and
+// use requires ANY ONE of them to be satisfied). The legacy
+// kind/target/targets triple is frozen since v7 (kept, written from the
+// first binding, never read by the code).
 package store
 
 import (
@@ -22,23 +24,29 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/utopiafallen/bevin/internal/vault"
 )
 
 // VaultRow is a vault_entries row. Value is CIPHERTEXT (never rendered
 // by the store; the vault package decrypts on the resolution path).
 type VaultRow struct {
-	Handle      string
-	Name        string
-	Label       string
-	Kind        string
-	Target      string
-	Targets     []string
-	TargetsJSON string // scan plumbing (the targets column, unmarshaled into Targets)
-	Value       []byte
-	CreatedAt   string
-	UpdatedAt   string
-	UsedCount   int
-	LastUsedAt  string
+	Handle string
+	Name   string
+	Label  string
+	// Bindings is the entry's allowlist (the multi-entry design, v3.1):
+	// one or more targets; use requires ANY ONE to be satisfied.
+	Bindings     []vault.Binding
+	Kind         string // legacy (frozen since v7, never read by the code)
+	Target       string // legacy
+	Targets      []string
+	TargetsJSON  string // scan plumbing (the legacy targets column)
+	BindingsJSON string // scan plumbing (the v7 bindings column)
+	Value        []byte
+	CreatedAt    string
+	UpdatedAt    string
+	UsedCount    int
+	LastUsedAt   string
 }
 
 // vaultSchema is the v6 DDL.
@@ -69,40 +77,61 @@ CREATE TABLE IF NOT EXISTS vault_access (
 CREATE INDEX IF NOT EXISTS idx_vault_access_handle ON vault_access(handle, ts);
 `
 
-const vaultRowCols = `handle, name, label, kind, target, targets, value, created_at, updated_at, used_count, last_used_at`
+const vaultRowCols = `handle, name, label, kind, target, targets, bindings, value, created_at, updated_at, used_count, last_used_at`
 
 func scanVaultRow(rs *sql.Rows) (*VaultRow, error) {
 	r := &VaultRow{}
-	if err := rs.Scan(&r.Handle, &r.Name, &r.Label, &r.Kind, &r.Target, &r.TargetsJSON, &r.Value, &r.CreatedAt, &r.UpdatedAt, &r.UsedCount, &r.LastUsedAt); err != nil {
+	if err := rs.Scan(&r.Handle, &r.Name, &r.Label, &r.Kind, &r.Target, &r.TargetsJSON, &r.BindingsJSON, &r.Value, &r.CreatedAt, &r.UpdatedAt, &r.UsedCount, &r.LastUsedAt); err != nil {
 		return nil, err
+	}
+	if r.BindingsJSON != "" && r.BindingsJSON != "null" {
+		_ = json.Unmarshal([]byte(r.BindingsJSON), &r.Bindings)
 	}
 	if r.TargetsJSON != "" && r.TargetsJSON != "null" {
 		_ = json.Unmarshal([]byte(r.TargetsJSON), &r.Targets)
+	}
+	// Defensive leniency: a row with an empty bindings column (only
+	// possible pre-v7; the v7 backfill wraps every row) still carries
+	// its single legacy binding.
+	if len(r.Bindings) == 0 && r.Kind != "" {
+		r.Bindings = []vault.Binding{{Kind: r.Kind, Target: r.Target, Targets: r.Targets}}
 	}
 	return r, nil
 }
 
 // PutVault upserts the user's entry (a re-save is a ROTATION: the value
-// is replaced, created_at kept, updated_at moved).
-func (s *ServerStore) PutVault(handle, name, label, kind, target string, targets []string, value []byte) error {
-	targetsJSON := "[]"
-	if len(targets) > 0 {
-		if b, err := json.Marshal(targets); err == nil {
-			targetsJSON = string(b)
+// is replaced, created_at kept, updated_at moved). bindings is the
+// allowlist (v3.1: one or more; the caller validates). The legacy
+// kind/target/targets columns are written from the FIRST binding
+// (frozen inspection columns — the code reads Bindings only).
+func (s *ServerStore) PutVault(handle, name, label string, bindings []vault.Binding, value []byte) error {
+	bindingsJSON, err := json.Marshal(bindings)
+	if err != nil {
+		return err
+	}
+	legacyKind, legacyTarget, legacyTargets := "", "", "[]"
+	if len(bindings) > 0 {
+		legacyKind = bindings[0].Kind
+		legacyTarget = bindings[0].Target
+		if len(bindings[0].Targets) > 0 {
+			if b, err := json.Marshal(bindings[0].Targets); err == nil {
+				legacyTargets = string(b)
+			}
 		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.Exec(`
-INSERT INTO vault_entries (handle, name, label, kind, target, targets, value, created_at, updated_at)
-VALUES (?,?,?,?,?,?,?,?,?)
+	_, err = s.db.Exec(`
+INSERT INTO vault_entries (handle, name, label, kind, target, targets, bindings, value, created_at, updated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT (handle, name) DO UPDATE SET
 	label = excluded.label,
 	kind = excluded.kind,
 	target = excluded.target,
 	targets = excluded.targets,
+	bindings = excluded.bindings,
 	value = excluded.value,
 	updated_at = excluded.updated_at`,
-		handle, name, label, kind, target, targetsJSON, value, now, now)
+		handle, name, label, legacyKind, legacyTarget, legacyTargets, string(bindingsJSON), value, now, now)
 	return err
 }
 

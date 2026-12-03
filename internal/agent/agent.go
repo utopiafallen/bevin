@@ -150,6 +150,14 @@ type Agent struct {
 	ptySessMu   sync.Mutex
 	ptySessions map[string]map[string]bool
 
+	// ptySessCmd is the PTY SEAM's session record (the CREDENTIAL VAULT
+	// — PTY SEAM design): session id → the session's LAUNCH COMMAND as
+	// the model wrote it (references still in place — the substituted
+	// values are never stored). The input-time binding check runs
+	// against it: the program that owns the terminal must be what the
+	// entry's allowlist covers. Same mutex as ptySessions.
+	ptySessCmd map[string]string
+
 	// NotifyMessage, if set, is called after EVERY row persisted into a
 	// user's conversation (any role — user, assistant, checkin, summary).
 	// The server wires it to the per-user event hub: the nudge that tells
@@ -244,6 +252,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 		providers:   map[string]provider.Provider{},
 		users:       map[string]*store.UserStore{},
 		ptySessions: map[string]map[string]bool{},
+		ptySessCmd:  map[string]string{},
 	}
 	for _, o := range opts {
 		o(a)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/sandbox"
+	"github.com/utopiafallen/bevin/internal/vault"
 )
 
 // The pty split (the design log's WS2 + WS3 reshape):
@@ -304,8 +305,11 @@ type ptyCloseArgs struct {
 }
 
 // trackPtySession records the session under the task conversation (the
-// task-bound lifetime: the runner's settle path closes them).
-func (a *Agent) trackPtySession(convID, sessionID string) {
+// task-bound lifetime: the runner's settle path closes them) AND the
+// session's launch command for the PTY SEAM (the input-time binding
+// check's context — the program that owns the terminal; the command
+// as the model wrote it, references still in place).
+func (a *Agent) trackPtySession(convID, sessionID, launchCmd string) {
 	a.ptySessMu.Lock()
 	defer a.ptySessMu.Unlock()
 	set := a.ptySessions[convID]
@@ -314,6 +318,9 @@ func (a *Agent) trackPtySession(convID, sessionID string) {
 		a.ptySessions[convID] = set
 	}
 	set[sessionID] = true
+	if a.ptySessCmd != nil && launchCmd != "" {
+		a.ptySessCmd[sessionID] = launchCmd
+	}
 }
 
 // untrackPtySession drops one session from the tracker (idempotent).
@@ -326,6 +333,38 @@ func (a *Agent) untrackPtySession(convID, sessionID string) {
 			delete(a.ptySessions, convID)
 		}
 	}
+	delete(a.ptySessCmd, sessionID)
+}
+
+// ptySessionLaunch returns the session's recorded launch command (the
+// PTY SEAM's input-time binding context) + whether it is on record.
+func (a *Agent) ptySessionLaunch(sessionID string) (string, bool) {
+	a.ptySessMu.Lock()
+	defer a.ptySessMu.Unlock()
+	cmd, ok := a.ptySessCmd[sessionID]
+	return cmd, ok
+}
+
+// ptyShellNames: the session programs that ARE interactive shells — for
+// them the input the model sends is COMMAND TEXT (the typed line is a
+// command line), so the input seam runs the full command semantics (the
+// binding check against the line itself + quoting). Every other
+// session's input is DATA for its program (a prompt answer) — the raw
+// substitution checked against the session's launch command (the PTY
+// SEAM design). A `sh -c "app"` wrapper classifies as a shell (its
+// input is checked as command text) — a conservative edge: a refused
+// prompt is a refusal the model can see, not a leak.
+var ptyShellNames = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true,
+	"pwsh": true, "pwsh.exe": true,
+	"powershell": true, "powershell.exe": true,
+	"cmd": true, "cmd.exe": true,
+}
+
+// ptySessionIsShell classifies the session's program (its launch
+// command's execution target — the PTY SEAM's mode decision).
+func ptySessionIsShell(launchCmd string) bool {
+	return ptyShellNames[strings.ToLower(vault.ExecutionTarget(launchCmd))]
 }
 
 // closeTaskPtySessions ends every session the task conversation started
@@ -341,6 +380,9 @@ func (a *Agent) closeTaskPtySessions(handle, convID string) {
 		ids[id] = true
 	}
 	delete(a.ptySessions, convID)
+	for id := range ids {
+		delete(a.ptySessCmd, id) // the PTY SEAM's launch records die with the sessions
+	}
 	a.ptySessMu.Unlock()
 	if len(ids) == 0 {
 		return
@@ -389,21 +431,38 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		return "the user's environment could not be started: " + err.Error() + " — report the task blocked (advance_task) saying the environment needs attention.", nil
 	}
-	id, err := bk.PtyStart(ctx, handle, pa.Command, cwd, 0, 0)
+	// The PTY SEAM's launch half (the CREDENTIAL VAULT — PTY SEAM
+	// design, identical to the exec seam): the launch command's
+	// @vault:NAME references are substituted by the harness — the
+	// binding is checked against the launch command itself. The
+	// session record keeps the ORIGINAL command (references in place —
+	// the substituted values are never stored) as the input-time
+	// binding context.
+	cmd := pa.Command
+	var audit string
+	if a.vaultSvc != nil && strings.Contains(cmd, vault.RefToken) {
+		sub, used, err := a.vaultSvc.Resolve(handle, convID, cmd)
+		if err != nil {
+			return "vault substitution refused — the session was NOT started: " + err.Error() + ". Check vault_list for the entry's allowlist: a bound binary must be the session's program, a bound domain must be reached, a bound service through one of its surfaces.", nil
+		}
+		cmd = sub
+		audit = vaultAuditLine(used)
+	}
+	id, err := bk.PtyStart(ctx, handle, cmd, cwd, 0, 0)
 	if err != nil {
 		if errors.Is(err, sandbox.ErrNotRunning) {
 			return "the user's environment is not running and could not be started: " + err.Error(), nil
 		}
 		return "the pty session could not start: " + err.Error(), nil
 	}
-	a.trackPtySession(convID, id)
+	a.trackPtySession(convID, id, pa.Command)
 	// The first read: the prompt often appears immediately (the model sees
 	// it without an extra wait call).
 	var first string
 	if res, werr := bk.PtyWait(ctx, handle, id, 2*time.Second); werr == nil {
 		first = renderPtyWait(res)
 	}
-	return fmt.Sprintf("started pty session %s (command: %s). Read its output with env_pty_wait; send input with env_pty_input; end it with env_pty_close.\n%s",
+	return audit + fmt.Sprintf("started pty session %s (command: %s). Read its output with env_pty_wait; send input with env_pty_input; end it with env_pty_close.\n%s",
 		id, pa.Command, first), nil
 }
 
@@ -454,20 +513,65 @@ func (a *Agent) execPtyInput(ctx context.Context, handle string, args json.RawMe
 	if ia.Text == "" {
 		return "env_pty_input needs non-empty \"text\" (an empty send is a no-op — send a newline if that is what the prompt expects).", nil
 	}
-	if _, why, ok := a.ptyConvGuard(ctx, handle); !ok {
+	convID, why, ok := a.ptyConvGuard(ctx, handle)
+	if !ok {
 		return why, nil
 	}
 	bk := a.containerBackend()
 	if bk == nil {
 		return ptyUnavailable(), nil
 	}
-	if err := bk.PtyInput(ctx, handle, ia.Session, ia.Text); err != nil {
+	// The PTY SEAM's input half (the CREDENTIAL VAULT — PTY SEAM
+	// design): the model can only put vault references in the input —
+	// the harness substitutes the secrets into the input bytes before
+	// they reach the terminal, in one of two modes (the session's
+	// program decides):
+	//
+	//   - an interactive SHELL session: the input IS command text (the
+	//     typed line is a command line) — the full command semantics:
+	//     the binding is checked against the line itself, quoting
+	//     applied (Resolve);
+	//   - an APPLICATION session: the input is DATA (a prompt answer) —
+	//     the value is inserted RAW (no quoting: the program reads
+	//     data, not command text) and the allowlist is checked
+	//     against the session's LAUNCH COMMAND — the program that owns
+	//     the terminal must be what it covers (ResolveData). A bare
+	//     shell session therefore satisfies no application binding:
+	//     the exfil path (type a bound token into a generic shell) is
+	//     refused.
+	//
+	// A refusal sends NOTHING (the reference stays literal in the
+	// result — the model sees the refusal and can fix it).
+	text := ia.Text
+	var audit string
+	if a.vaultSvc != nil && strings.Contains(text, vault.RefToken) {
+		launch, known := a.ptySessionLaunch(ia.Session)
+		if !known {
+			return "vault substitution refused — the input was NOT sent: the session's launch command is not on record, so its allowlist cannot be checked against the session's program. Restart the session with env_pty_start.", nil
+		}
+		var (
+			sub  string
+			used []string
+			err  error
+		)
+		if ptySessionIsShell(launch) {
+			sub, used, err = a.vaultSvc.Resolve(handle, convID, text)
+		} else {
+			sub, used, err = a.vaultSvc.ResolveData(handle, convID, text, launch)
+		}
+		if err != nil {
+			return "vault substitution refused — the input was NOT sent: " + err.Error() + ". Check vault_list for the entry's allowlist.", nil
+		}
+		text = sub
+		audit = vaultAuditLine(used)
+	}
+	if err := bk.PtyInput(ctx, handle, ia.Session, text); err != nil {
 		if ptyUnknownSession(err) {
 			return ptySessionGoneText(ia.Session), nil
 		}
 		return "the input could not be sent: " + err.Error(), nil
 	}
-	return fmt.Sprintf("sent %d bytes to session %s — read the response with env_pty_wait.", len(ia.Text), ia.Session), nil
+	return audit + fmt.Sprintf("sent %d bytes to session %s — read the response with env_pty_wait.", len(text), ia.Session), nil
 }
 
 // execPtyClose — env_pty_close.

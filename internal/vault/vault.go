@@ -184,15 +184,37 @@ func ValidName(name string) bool { return nameRe.MatchString(name) }
 // vault_list returns these; the value lives only in the store's
 // ciphertext + the resolution path).
 type Entry struct {
-	Name       string   `json:"name"`
-	Label      string   `json:"label,omitempty"`
-	Kind       string   `json:"kind"`
-	Target     string   `json:"target"`
+	Name  string `json:"name"`
+	Label string `json:"label,omitempty"`
+	// Bindings is the entry's ALLOWLIST (the multi-entry design, v3.1):
+	// one or more targets the secret may reach. Use requires ANY ONE of
+	// them to be satisfied by the command (OR semantics — a key bound to
+	// the gh binary AND the api.github.com host is usable from a command
+	// that satisfies either).
+	Bindings []Binding `json:"bindings"`
+	// Legacy (frozen since server store v7 — pre-v3.1 rows' single
+	// binding, kept for the card/history JSON's lenient readers; new
+	// entries carry Bindings only).
+	Kind       string   `json:"kind,omitempty"`
+	Target     string   `json:"target,omitempty"`
 	Targets    []string `json:"targets,omitempty"`
 	CreatedAt  string   `json:"created_at,omitempty"`
 	UpdatedAt  string   `json:"updated_at,omitempty"`
 	UsedCount  int      `json:"used_count,omitempty"`
 	LastUsedAt string   `json:"last_used_at,omitempty"`
+}
+
+// BindingList returns the entry's allowlist — Bindings when set, the
+// legacy single binding when not (the lenient read: pre-v3.1 card
+// payloads and card rows carry the old flat shape).
+func (e Entry) BindingList() []Binding {
+	if len(e.Bindings) > 0 {
+		return e.Bindings
+	}
+	if e.Kind != "" {
+		return []Binding{{Kind: e.Kind, Target: e.Target, Targets: e.Targets}}
+	}
+	return nil
 }
 
 // Masked returns the identification prefix shown in the UI (first 4
@@ -419,6 +441,83 @@ func segmentTargetLabel(sc segment) string {
 	return "(no program — a bare expression)"
 }
 
+// ExecutionTarget returns the first segment's target program (the
+// program that is neither an env assignment nor a wrapper, basename —
+// /usr/bin/gh → gh): the public form of the binding check's internal
+// per-segment analysis (the PTY SEAM uses it to classify a session —
+// the program that owns the terminal: a shell or an application).
+func ExecutionTarget(command string) string {
+	segments := splitSegments(command)
+	if len(segments) == 0 {
+		return ""
+	}
+	return segments[0].executionTarget()
+}
+
+// requirement is a binding's COMPACT description of what it requires
+// (the multi-binding refusal names every binding's requirement without
+// repeating the full rule text per binding).
+func (b Binding) requirement() string {
+	switch b.Kind {
+	case KindBinary:
+		return "binary " + b.Target + " (must be the execution target)"
+	case KindDomain:
+		return "host " + b.Target + " (must be reached)"
+	case KindService:
+		return "service " + b.Target + " (surface: " + strings.Join(b.Targets, ", ") + ")"
+	}
+	return b.Kind + " " + b.Target
+}
+
+// AnyFor enforces the entry's allowlist against the one segment sc
+// (the segment carrying the reference): SATISFIED when ANY ONE of the
+// entry's bindings passes (the multi-entry allowlist — OR semantics,
+// the v3.1 design: a key may list several targets, and use requires
+// only one of them). All bindings failing → an error naming the entry
+// and each binding's requirement (never a value).
+func AnyFor(name string, bindings []Binding, sc segment) error {
+	if len(bindings) == 0 {
+		return fmt.Errorf("vault entry %q has no allowlist binding — refusing a substitution the harness cannot verify against its binding", name)
+	}
+	if len(bindings) == 1 {
+		return bindings[0].CheckFor(name, sc) // the common path: the full rule text
+	}
+	var reqs []string
+	for _, b := range bindings {
+		if b.CheckFor(name, sc) == nil {
+			return nil
+		}
+		reqs = append(reqs, b.requirement())
+	}
+	return fmt.Errorf("none of vault entry %q's %d allowlist bindings are satisfied (%s) — a bound secret may only be used where at least one of them is",
+		name, len(bindings), strings.Join(reqs, " · "))
+}
+
+// AnyForCommand is the allowlist check against a WHOLE command, for the
+// case where the reference is NOT in the text (the PTY SEAM's input
+// path — the CREDENTIAL VAULT — PTY SEAM design): the binding must be
+// satisfied by the context that owns the data (the session's launch
+// command), any binding satisfied by ANY segment passing.
+func AnyForCommand(name string, bindings []Binding, command string) error {
+	segments := splitSegments(command)
+	for _, b := range bindings {
+		for _, sc := range segments {
+			if b.CheckFor(name, sc) == nil {
+				return nil
+			}
+		}
+	}
+	if len(bindings) == 0 {
+		return fmt.Errorf("vault entry %q has no allowlist binding — refusing a substitution the harness cannot verify against its binding", name)
+	}
+	var reqs []string
+	for _, b := range bindings {
+		reqs = append(reqs, b.requirement())
+	}
+	return fmt.Errorf("the session (launched with a command that satisfies none of vault entry %q's %d allowlist bindings: %s) may not receive that secret on its input — a bound secret may only reach the program it is bound to",
+		name, len(bindings), strings.Join(reqs, " · "))
+}
+
 // ---- substitution (the harness's read path) ----
 
 // refRe matches @vault:NAME — NAME is a full env-var-safe name, so the
@@ -566,8 +665,8 @@ func Substitute(command string, resolve func(name string) (Entry, string, bool),
 		if !found {
 			return command, nil, fmt.Errorf("could not locate the command carrying the %q reference — refusing a substitution the harness cannot verify against its binding", name)
 		}
-		binding := Binding{Kind: entry.Kind, Target: entry.Target, Targets: entry.Targets}
-		if err := binding.CheckFor(name, sc); err != nil {
+		binding := entry.BindingList()
+		if err := AnyFor(name, binding, sc); err != nil {
 			return command, nil, fmt.Errorf("vault substitution refused: %v", err)
 		}
 		to := value
@@ -595,4 +694,47 @@ func Substitute(command string, resolve func(name string) (Entry, string, bool),
 	}
 	b.WriteString(command[pos:])
 	return b.String(), used, nil
+}
+
+// SubstituteData is the PTY SEAM's input path (the CREDENTIAL VAULT —
+// PTY SEAM design): it substitutes the references in text — the pty's
+// INPUT, the bytes that go to the session's stdin (a prompt answer, not
+// a command line) — and enforces each entry's allowlist against
+// checkText, the session's LAUNCH COMMAND: the program that owns the
+// terminal is what the binding must cover (the check runs where the
+// reference is NOT, unlike Substitute, which checks the segment the
+// reference sits in).
+//
+// Unlike Substitute there is NO quoting logic: the text is data the
+// program reads, not command text the shell parses — the value is
+// inserted RAW (a secret containing a space is a space to the program;
+// quoting it would type literal quote characters into the prompt).
+// Refusal = an error — the caller sends the input NOTHING (the
+// reference stays literal in the result). No refs = text unchanged
+// (the common path — plain keystrokes never touch the vault).
+func SubstituteData(text, checkText string, resolve func(name string) (Entry, string, bool)) (string, []string, error) {
+	if !strings.Contains(text, RefToken) {
+		return text, nil, nil
+	}
+	var used []string
+	var refusal error
+	out := refRe.ReplaceAllStringFunc(text, func(ref string) string {
+		name := ref[len(RefToken):]
+		entry, value, ok := resolve(name)
+		if !ok {
+			return ref // unresolved: literal passthrough (the exec rule)
+		}
+		if err := AnyForCommand(name, entry.BindingList(), checkText); err != nil {
+			if refusal == nil {
+				refusal = err
+			}
+			return ref
+		}
+		used = append(used, name)
+		return value
+	})
+	if refusal != nil {
+		return text, nil, fmt.Errorf("vault substitution refused: %v", refusal)
+	}
+	return out, used, nil
 }

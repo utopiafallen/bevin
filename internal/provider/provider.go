@@ -196,15 +196,23 @@ type Chunk struct {
 	// only the name in the tool result); "cancelled" | "timeout" = the
 	// card ended without a save. VaultSeq is the persisted card row's
 	// seq. VaultID "" = the chunk is not a vault card.
-	VaultID      string
-	VaultPhase   string
-	VaultSeq     int
-	VaultName    string
-	VaultLabel   string
-	VaultKind    string
-	VaultTarget  string
-	VaultTargets []string
-	VaultNote    string
+	VaultID       string
+	VaultPhase    string
+	VaultSeq      int
+	VaultName     string
+	VaultLabel    string
+	VaultBindings []VaultBinding
+	VaultNote     string
+}
+
+// VaultBinding is a vault card's allowlist entry (the CREDENTIAL
+// VAULT's public shape — the model prefills the bindings via
+// vault_set; the harness enforces them at substitution time: use
+// requires ANY ONE to be satisfied).
+type VaultBinding struct {
+	Kind    string   `json:"kind"`
+	Target  string   `json:"target"`
+	Targets []string `json:"targets,omitempty"`
 }
 
 // ModelInfo describes one model a backend serves, incl. its modalities.

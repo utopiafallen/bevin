@@ -70,7 +70,7 @@ func newVaultService(dataDir string, srv *store.ServerStore) (*vaultService, err
 }
 
 // ListMeta returns the user's entries' public shapes (the vault_list
-// result — names/labels/bindings/counters; never values).
+// result — names/labels/allowlists/counters; never values).
 func (s *vaultService) ListMeta(handle string) ([]agent.VaultMeta, error) {
 	rows, err := s.srv.ListVault(handle)
 	if err != nil {
@@ -79,48 +79,81 @@ func (s *vaultService) ListMeta(handle string) ([]agent.VaultMeta, error) {
 	metas := make([]agent.VaultMeta, 0, len(rows))
 	for _, r := range rows {
 		metas = append(metas, agent.VaultMeta{
-			Name: r.Name, Label: r.Label, Kind: r.Kind, Target: r.Target, Targets: r.Targets,
+			Name: r.Name, Label: r.Label, Bindings: r.Bindings,
 			CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, UsedCount: r.UsedCount, LastUsedAt: r.LastUsedAt,
 		})
 	}
 	return metas, nil
 }
 
-// Resolve is the harness-driven substitution (the CREDENTIAL VAULT
-// design): it scans the command for @vault:NAME references, enforces
-// each entry's binding against the command (the allowlist — a binary
-// must be the execution target, a domain must be reached, a service
-// through its surface), and rewrites each satisfied reference to the
-// LITERAL secret text (the value rides in the command text; the shell
-// binds it to an env var only if the command itself assigns one). A
-// refusal is an error — the caller must not run the command.
-func (s *vaultService) Resolve(handle, conversation, command string) (string, []string, error) {
+// resolveRows is the shared row load + entry closure for the two
+// substitution paths (Resolve / ResolveData): the entries WITHOUT
+// values would suffice for the check, but the closure hands the
+// decrypt+entry pair — a decrypt failure is a REFUSAL (the row is
+// corrupt or the key rotated): never a guess, never an empty
+// substitution.
+func (s *vaultService) resolveRows(handle string) (map[string]*store.VaultRow, error) {
 	rows, err := s.srv.ListVault(handle)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	byName := make(map[string]*store.VaultRow, len(rows))
 	for _, r := range rows {
 		byName[r.Name] = r
 	}
-	resolve := func(name string) (vault.Entry, string, bool) {
+	return byName, nil
+}
+
+func (s *vaultService) resolveClosure(byName map[string]*store.VaultRow) func(name string) (vault.Entry, string, bool) {
+	return func(name string) (vault.Entry, string, bool) {
 		r, ok := byName[name]
 		if !ok {
 			return vault.Entry{}, "", false
 		}
 		value, err := s.key.Decrypt(r.Value)
 		if err != nil {
-			// A decrypt failure is a REFUSAL (the row is corrupt or the
-			// key rotated) — never a guess, never an empty substitution.
 			return vault.Entry{}, "", false
 		}
 		entry := vault.Entry{
-			Name: r.Name, Label: r.Label, Kind: r.Kind, Target: r.Target, Targets: r.Targets,
+			Name: r.Name, Label: r.Label, Bindings: r.Bindings,
 			CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, UsedCount: r.UsedCount, LastUsedAt: r.LastUsedAt,
 		}
 		return entry, value, true
 	}
-	sub, used, err := vault.Substitute(command, resolve, true)
+}
+
+// auditVaultUse writes the substitution's audit + counters (one row per
+// name: WHEN, WHICH entry, WHERE, a command DIGEST — never the value,
+// never the command text).
+func (s *vaultService) auditVaultUse(handle, conversation, text string, byName map[string]*store.VaultRow, used []string, source string) {
+	digest := sha256.Sum256([]byte(text))
+	for _, name := range used {
+		via := ""
+		if r := byName[name]; r != nil && len(r.Bindings) > 0 {
+			via = r.Bindings[0].Kind + ":" + r.Bindings[0].Target
+			if len(r.Bindings) > 1 {
+				via += fmt.Sprintf(" +%d more", len(r.Bindings)-1)
+			}
+		}
+		_ = s.srv.LogVaultAccess(handle, name, conversation, source+"="+hex.EncodeToString(digest[:8])+" via="+via)
+		_ = s.srv.TouchVaultUse(handle, name)
+	}
+}
+
+// Resolve is the harness-driven substitution (the CREDENTIAL VAULT
+// design): it scans the command for @vault:NAME references, enforces
+// each entry's allowlist against the command (the multi-entry rule —
+// ANY ONE of the entry's bindings satisfied suffices), and rewrites
+// each satisfied reference to the LITERAL secret text (the value
+// rides in the command text; the shell binds it to an env var only if
+// the command itself assigns one). A refusal is an error — the caller
+// must not run the command.
+func (s *vaultService) Resolve(handle, conversation, command string) (string, []string, error) {
+	byName, err := s.resolveRows(handle)
+	if err != nil {
+		return "", nil, err
+	}
+	sub, used, err := vault.Substitute(command, s.resolveClosure(byName), true)
 	if err != nil {
 		// The error names the entry (never the value — the vault
 		// package's contract). The command is not run.
@@ -132,16 +165,35 @@ func (s *vaultService) Resolve(handle, conversation, command string) (string, []
 	if len(used) == 0 {
 		return sub, nil, nil
 	}
-	digest := sha256.Sum256([]byte(command))
-	for _, name := range used {
-		// The audit row: WHEN, WHICH entry, WHERE (the conversation),
-		// and a command DIGEST (16 hex chars — the command's identity,
-		// never its text: the text may contain OTHER user data). The
-		// value is never in the row.
-		_ = s.srv.LogVaultAccess(handle, name, conversation,
-			"cmd="+hex.EncodeToString(digest[:8])+" via="+byName[name].Target)
-		_ = s.srv.TouchVaultUse(handle, name)
+	s.auditVaultUse(handle, conversation, command, byName, used, "cmd")
+	return sub, used, nil
+}
+
+// ResolveData is the PTY SEAM's input path (the CREDENTIAL VAULT — PTY
+// SEAM design): it substitutes the references in text — the pty's
+// INPUT, the bytes that go to the session's stdin (a prompt answer —
+// the value is inserted RAW, no shell quoting: the text is data the
+// program reads, not a command line) — and enforces each entry's
+// allowlist against checkText, the session's LAUNCH COMMAND (the
+// program that owns the terminal must be what at least one of the
+// entry's bindings covers). A refusal is an error — the caller must
+// send the input NOTHING.
+func (s *vaultService) ResolveData(handle, conversation, text, checkText string) (string, []string, error) {
+	byName, err := s.resolveRows(handle)
+	if err != nil {
+		return "", nil, err
 	}
+	sub, used, err := vault.SubstituteData(text, checkText, s.resolveClosure(byName))
+	if err != nil {
+		return "", nil, err
+	}
+	if len(used) > vaultMaxInjections {
+		return "", nil, fmt.Errorf("the input references %d vault entries — the cap is %d", len(used), vaultMaxInjections)
+	}
+	if len(used) == 0 {
+		return sub, nil, nil
+	}
+	s.auditVaultUse(handle, conversation, checkText, byName, used, "pty-launch")
 	return sub, used, nil
 }
 
@@ -169,9 +221,9 @@ func (s *vaultService) Redact(handle, text string) (string, bool) {
 
 // Save stores/rotates the user's entry (the card's Complete + the vault
 // section's add form — USER actions only). Validation is the vault
-// package's (the name, the binding) + the limits (value size, entry
-// count).
-func (s *vaultService) Save(handle, name, label, kind, target string, targets []string, value string) error {
+// package's (the name, each binding of the allowlist — at least one)
+// + the limits (value size, entry count).
+func (s *vaultService) Save(handle, name, label string, bindings []vault.Binding, value string) error {
 	if !vault.ValidName(name) {
 		return errors.New("the name must be an env-safe name (uppercase letters, digits, underscore; starts with a letter)")
 	}
@@ -181,9 +233,13 @@ func (s *vaultService) Save(handle, name, label, kind, target string, targets []
 	if len(value) > vaultMaxValueBytes {
 		return fmt.Errorf("the value is %d bytes — the cap is %d", len(value), vaultMaxValueBytes)
 	}
-	b := vault.Binding{Kind: kind, Target: target, Targets: targets}
-	if err := b.Validate(); err != nil {
-		return err
+	if len(bindings) == 0 {
+		return errors.New("the entry needs at least one allowlist binding (where the secret may reach)")
+	}
+	for i, b := range bindings {
+		if err := b.Validate(); err != nil {
+			return fmt.Errorf("binding %d: %w", i+1, err)
+		}
 	}
 	rows, err := s.srv.ListVault(handle)
 	if err != nil {
@@ -205,7 +261,7 @@ func (s *vaultService) Save(handle, name, label, kind, target string, targets []
 	if err != nil {
 		return err
 	}
-	return s.srv.PutVault(handle, name, label, kind, target, targets, ct)
+	return s.srv.PutVault(handle, name, label, bindings, ct)
 }
 
 // Delete removes the user's entry (the agent's vault_delete + the
@@ -273,7 +329,7 @@ func (a *App) postVault(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.ToUpper(strings.TrimSpace(req.Name))
-	if err := svc.Save(u.Handle, name, strings.TrimSpace(req.Label), strings.TrimSpace(req.Kind), strings.TrimSpace(req.Target), req.Targets, req.Value); err != nil {
+	if err := svc.Save(u.Handle, name, strings.TrimSpace(req.Label), req.BindingsList(), req.Value); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -340,13 +396,41 @@ func (a *App) listVaultAccess(w http.ResponseWriter, r *http.Request) {
 
 // vaultForm is the add form's payload (the card's complete payload +
 // the vault section's form — the SAME form, the design's reuse).
+// Bindings is the allowlist (v3.1: one or more). The legacy
+// kind/target/targets fields are a lenient read (a pre-v3.1 card form
+// payload): they fold into a one-entry bindings list when set.
 type vaultForm struct {
-	Name    string   `json:"name"`
-	Label   string   `json:"label"`
-	Kind    string   `json:"kind"`
-	Target  string   `json:"target"`
-	Targets []string `json:"targets"`
-	Value   string   `json:"value"`
+	Name     string          `json:"name"`
+	Label    string          `json:"label"`
+	Bindings []vault.Binding `json:"bindings"`
+	Value    string          `json:"value"`
+	Kind     string          `json:"kind,omitempty"`
+	Target   string          `json:"target,omitempty"`
+	Targets  []string        `json:"targets,omitempty"`
+}
+
+// BindingsList is the form's allowlist (lenient: the legacy flat
+// fields fold in when the array is absent; every field is trimmed —
+// the form text is user-typed).
+func (f vaultForm) BindingsList() []vault.Binding {
+	list := f.Bindings
+	if len(list) == 0 && f.Kind != "" {
+		list = []vault.Binding{{Kind: f.Kind, Target: f.Target, Targets: f.Targets}}
+	}
+	out := make([]vault.Binding, 0, len(list))
+	for _, b := range list {
+		b.Kind = strings.TrimSpace(b.Kind)
+		b.Target = strings.TrimSpace(b.Target)
+		targets := make([]string, 0, len(b.Targets))
+		for _, t := range b.Targets {
+			if t = strings.TrimSpace(t); t != "" {
+				targets = append(targets, t)
+			}
+		}
+		b.Targets = targets
+		out = append(out, b)
+	}
+	return out
 }
 
 // vaultEndpoint resolves a vault-card route's target: the card must
@@ -392,7 +476,7 @@ func (a *App) postVaultFlowComplete(w http.ResponseWriter, r *http.Request) {
 	}
 	u := auth.UserFromContext(r.Context())
 	name := strings.ToUpper(strings.TrimSpace(req.Name))
-	if err := svc.Save(u.Handle, name, strings.TrimSpace(req.Label), strings.TrimSpace(req.Kind), strings.TrimSpace(req.Target), req.Targets, req.Value); err != nil {
+	if err := svc.Save(u.Handle, name, strings.TrimSpace(req.Label), req.BindingsList(), req.Value); err != nil {
 		// The card stays pending — the user fixes the form and retries.
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

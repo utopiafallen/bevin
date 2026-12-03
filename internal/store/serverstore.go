@@ -181,6 +181,25 @@ ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DE
 		version: 6,
 		up:      vaultSchema,
 	},
+	{
+		// v7 (2026-12-03): the CREDENTIAL VAULT's multi-entry ALLOWLIST
+		// (the v3.1 design): one `bindings` JSON-array column (an array
+		// of {kind, target, targets}) replaces the single
+		// kind/target/targets triple — a key may now list SEVERAL
+		// targets, and use requires ANY ONE of them to be satisfied.
+		// The legacy triple is frozen (kept for inspection, written
+		// from the first binding onward). The backfill wraps each row's
+		// legacy triple in a one-entry array: targets is already a JSON
+		// array (rides as-is); the target is JSON-escaped — its
+		// write-time charset is [\w./\:-]+, so the backslash is the
+		// only escape character; kind is the three-value enum.
+		version: 7,
+		up: `
+ALTER TABLE vault_entries ADD COLUMN bindings TEXT NOT NULL DEFAULT '[]';
+UPDATE vault_entries SET bindings =
+  '[{"kind":"' || kind || '","target":"' || replace(target, '\', '\\') || '","targets":'
+  || CASE WHEN targets IS NULL OR targets = '' THEN '[]' ELSE targets END || '}]';`,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.

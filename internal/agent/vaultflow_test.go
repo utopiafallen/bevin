@@ -91,19 +91,47 @@ func (f *fakeVaultSvc) Redact(handle, text string) (string, bool) {
 	return vault.RedactText(text, pairs)
 }
 
-func (f *fakeVaultSvc) Save(handle, name, label, kind, target string, targets []string, value string) error {
+func (f *fakeVaultSvc) Save(handle, name, label string, bindings []vault.Binding, value string) error {
 	if !vault.ValidName(name) {
 		return errors.New("bad name")
 	}
-	b := vault.Binding{Kind: kind, Target: target, Targets: targets}
-	if err := b.Validate(); err != nil {
-		return err
+	if len(bindings) == 0 {
+		return errors.New("needs at least one binding")
+	}
+	for _, b := range bindings {
+		if err := b.Validate(); err != nil {
+			return err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.entries[name] = vault.Entry{Name: name, Label: label, Kind: kind, Target: target, Targets: targets}
+	f.entries[name] = vault.Entry{Name: name, Label: label, Bindings: bindings}
 	f.values[name] = value
 	return nil
+}
+
+// ResolveData is the real PTY SEAM input path (the vault package's
+// SubstituteData — the raw substitution + the allowlist check against
+// the session's launch command).
+func (f *fakeVaultSvc) ResolveData(handle, conversation, text, checkText string) (string, []string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	resolve := func(name string) (vault.Entry, string, bool) {
+		e, ok := f.entries[name]
+		if !ok {
+			return vault.Entry{}, "", false
+		}
+		return e, f.values[name], true
+	}
+	sub, used, err := vault.SubstituteData(text, checkText, resolve)
+	if err != nil {
+		f.refusals = append(f.refusals, conversation+"/"+text+" → "+err.Error())
+		return "", nil, err
+	}
+	for _, n := range used {
+		f.audit = append(f.audit, n+":"+conversation)
+	}
+	return sub, used, nil
 }
 
 func (f *fakeVaultSvc) Delete(handle, name string) error {
@@ -181,9 +209,13 @@ func TestVaultFlowLifecycle(t *testing.T) {
 	ctxConv := context.WithValue(ctx, ctxConversationKey, conv.ID)
 	go func() {
 		args, _ := json.Marshal(map[string]any{
-			"name": "gh_pat", "label": "GitHub PAT",
-			"kind": "binary", "target": "gh",
-			"note": "the git token for the gh CLI",
+			"name":  "gh_pat",
+			"label": "GitHub PAT",
+			"bindings": []map[string]any{
+				{"kind": "binary", "target": "gh"},
+				{"kind": "domain", "target": "api.github.com"},
+			},
+			"note": "the git token for the gh CLI + the GitHub API",
 		})
 		text, err := a.execVaultSet(ctxConv, "alice", args)
 		resC <- toolRes{text: text, err: err}
@@ -227,8 +259,12 @@ func TestVaultFlowLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(card.Content), &payload); err != nil {
 		t.Fatalf("card payload is not JSON: %v", err)
 	}
-	if payload["name"] != "GH_PAT" || payload["status"] != "pending" || payload["kind"] != "binary" || payload["target"] != "gh" {
+	if payload["name"] != "GH_PAT" || payload["status"] != "pending" {
 		t.Fatalf("card payload = %v, want the prefilled fields (uppercased name)", payload)
+	}
+	bindings, _ := payload["bindings"].([]any)
+	if len(bindings) != 2 {
+		t.Fatalf("card payload bindings = %v, want the two prefilled entries", payload["bindings"])
 	}
 	for k := range payload {
 		if strings.EqualFold(k, "value") || strings.EqualFold(k, "secret") {
@@ -237,7 +273,7 @@ func TestVaultFlowLifecycle(t *testing.T) {
 	}
 
 	// The per-user index is PENDING only: a second card fails fast.
-	_, err = a.StartVaultFlow(ctxConv, "alice", conv.ID, VaultFlowPrefill{Name: "OTHER", Kind: "binary", Target: "git"})
+	_, err = a.StartVaultFlow(ctxConv, "alice", conv.ID, VaultFlowPrefill{Name: "OTHER", Bindings: []vault.Binding{{Kind: "binary", Target: "git"}}})
 	if err == nil {
 		t.Fatal("a second vault card for the same user was accepted (one card per user)")
 	}
@@ -245,7 +281,7 @@ func TestVaultFlowLifecycle(t *testing.T) {
 	// Complete (the "user" clicks the card's button — the server
 	// endpoint's save step is the fake's Save; here the test resolves
 	// the card directly, the endpoint path is the server test's).
-	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, "the-secret-value")
+	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", []vault.Binding{{Kind: "binary", Target: "gh"}, {Kind: "domain", Target: "api.github.com"}}, "the-secret-value")
 	f.Complete()
 
 	select {
@@ -314,7 +350,10 @@ func TestVaultFlowTimeout(t *testing.T) {
 	}
 	resC := make(chan toolRes, 1)
 	go func() {
-		args, _ := json.Marshal(map[string]any{"name": "tok_x", "kind": "domain", "target": "api.example.com"})
+		args, _ := json.Marshal(map[string]any{
+			"name":     "tok_x",
+			"bindings": []map[string]any{{"kind": "domain", "target": "api.example.com"}},
+		})
 		text, err := a.execVaultSet(ctxConv, "bob", args)
 		resC <- toolRes{text: text, err: err}
 	}()
@@ -347,10 +386,12 @@ func TestVaultFlowInvalidPrefill(t *testing.T) {
 	ctxConv := context.WithValue(ctx, ctxConversationKey, conv.ID)
 
 	bad := []map[string]any{
-		{"name": "lower case", "kind": "binary", "target": "gh"}, // bad name
-		{"name": "OK_NAME", "kind": "binary", "target": ""},      // missing target
-		{"name": "OK_NAME", "kind": "service", "target": "exa"},  // service without surfaces
-		{"name": "OK_NAME", "kind": "bogus", "target": "x"},      // unknown kind
+		{"name": "lower case", "bindings": []map[string]any{{"kind": "binary", "target": "gh"}}}, // bad name
+		{"name": "OK_NAME"}, // no bindings
+		{"name": "OK_NAME", "bindings": []map[string]any{{"kind": "binary", "target": ""}}},     // missing target
+		{"name": "OK_NAME", "bindings": []map[string]any{{"kind": "service", "target": "exa"}}}, // service without surfaces
+		{"name": "OK_NAME", "bindings": []map[string]any{{"kind": "bogus", "target": "x"}}},     // unknown kind
+		{"name": "OK_NAME", "kind": "binary", "target": "gh"},                                   // legacy flat fields (use bindings)
 	}
 	for i, p := range bad {
 		args, _ := json.Marshal(p)
@@ -374,8 +415,8 @@ func TestVaultToolsSurface(t *testing.T) {
 	a := vaultTestAgent(t, svc)
 	ctx := context.Background()
 
-	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, "ghp_secretvalue")
-	_ = svc.Save("alice", "EXA", "Exa key", "domain", "api.exa.ai", nil, "exa_secretvalue")
+	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", []vault.Binding{{Kind: "binary", Target: "gh"}}, "ghp_secretvalue")
+	_ = svc.Save("alice", "EXA", "Exa key", []vault.Binding{{Kind: "domain", Target: "api.exa.ai"}}, "exa_secretvalue")
 
 	listText, err := a.execVaultList(ctx, "alice", nil)
 	if err != nil {
@@ -434,7 +475,7 @@ func TestVaultExecSeam(t *testing.T) {
 	bk := newFakeContainerBackend()
 	a.containerBk = func() sandbox.Backend { return bk }
 	secret := "ghp_supersecret123"
-	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, secret)
+	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", []vault.Binding{{Kind: "binary", Target: "gh"}}, secret)
 
 	// Satisfied: gh is the execution target.
 	out, err := a.execExec(context.Background(), "alice", mustJSON(map[string]any{
@@ -499,7 +540,7 @@ func TestVaultRedactsToolResults(t *testing.T) {
 	svc := newFakeVaultSvc()
 	a := vaultTestAgent(t, svc)
 	secret := "ghp_supersecret123"
-	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", "binary", "gh", nil, secret)
+	_ = svc.Save("alice", "GH_PAT", "GitHub PAT", []vault.Binding{{Kind: "binary", Target: "gh"}}, secret)
 
 	register := func(name, out string, err error) {
 		t.Helper()
