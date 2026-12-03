@@ -16,7 +16,6 @@ import (
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 
-	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -637,10 +636,12 @@ func (e *cronHookEnv) SkillCurationState() (map[string]any, error) {
 }
 
 // unusedSkillKeys applies the unused heuristic (the tunable starting
-// values in skillcuration.go) across all three tiers, keyed like the
-// conversation active set: "global:<name>", "ws:<wsID>:<name>",
-// "harness:<name>" (a harness skill with no load record is included —
-// never loaded = unused; the pass can only report it, the user hides).
+// values in skillcuration.go) across the user's tiers, keyed like the
+// conversation active set: "global:<name>", "ws:<wsID>:<name>". Harness
+// skills are structurally EXCLUDED: they ship with the build, so the
+// pass's scope is policy in the data, not an instruction the model has to
+// follow (and an unused harness skill is a release-time question for the
+// harness owner, not a per-user curation one).
 func (e *cronHookEnv) unusedSkillKeys(us *store.UserStore) []string {
 	now := time.Now()
 	var out []string
@@ -658,13 +659,6 @@ func (e *cronHookEnv) unusedSkillKeys(us *store.UserStore) []string {
 					out = append(out, "ws:"+w.ID+":"+f.Name)
 				}
 			}
-		}
-	}
-	loads := harnessSkillLoads(us)
-	for _, name := range skills.Names() {
-		e := loads[name]
-		if skillUnused(int64(e.Count), e.Last, now) {
-			out = append(out, "harness:"+name)
 		}
 	}
 	sort.Strings(out)

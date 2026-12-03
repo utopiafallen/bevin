@@ -298,3 +298,25 @@ def main(state):
 		t.Errorf("state: %v", res.Context)
 	}
 }
+
+// TestUnusedSkillKeysExcludeHarness: harness skills are STRUCTURALLY out of
+// the curation pass's data (scoping is policy in the data, not an
+// instruction the model has to follow) — even with zero load records (the
+// "never loaded = unused" case that used to feed the model a harness key),
+// no "harness:<name>" key may appear.
+func TestUnusedSkillKeysExcludeHarness(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	t.Cleanup(a.Close)
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	env := a.newHookEnv("u1")
+	// A fresh store: no user skills, no workspaces — the old code returned
+	// one harness:<name> key per built-in skill (all never-loaded); the
+	// new code returns nothing at all.
+	keys := env.unusedSkillKeys(us)
+	if len(keys) != 0 {
+		t.Fatalf("unused keys on an empty store = %v, want none (harness skills are excluded)", keys)
+	}
+}

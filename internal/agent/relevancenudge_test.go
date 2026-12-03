@@ -167,6 +167,64 @@ func TestNudgeMemoryLegThreshold(t *testing.T) {
 	}
 }
 
+// THE SKILLS leg: a user's global skill at high cosine is a hit (key
+// skill:<name>, identity skill "<name>", action skill_load it); a
+// low-cosine skill is not. A store with ONLY skills still opens the
+// data-presence gate (no memories, no docs, no indexed messages) — this
+// test has none of those, so a hit here proves the gate counts skills.
+// Harness skills can never appear (they are not in the user store at all).
+func TestNudgeSkillsLeg(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	emb.vecs["deploy my sycl build"] = unitVec(0) // the query vector
+	mk := func(name, desc, body string) {
+		if _, err := us.CreateSkill(name, desc, body, nil); err != nil {
+			t.Fatalf("CreateSkill: %v", err)
+		}
+	}
+	mk("deploy-sycl", "how to deploy the sycl build to the b70 box", "rsync the tree, rebuild, restart the server.")
+	mk("baking", "how to bake bread", "mix, proof, bake at 230c.")
+	// The leg embeds name+description+content, trimmed (the same string the
+	// leg builds — the map embedder keys on exact input).
+	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box\nrsync the tree, rebuild, restart the server.")] = unitVec(0.45) // cos ≈ 0.9
+	emb.vecs[strings.TrimSpace("baking\nhow to bake bread\nmix, proof, bake at 230c.")] = unitVec(1.2)                                                    // cos ≈ 0.36
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build")
+	if len(hits) != 1 {
+		t.Fatalf("skills leg hits = %v, want exactly the deploy skill", hits)
+	}
+	h := hits[0]
+	if h.key != "skill:deploy-sycl" {
+		t.Fatalf("key = %q, want skill:deploy-sycl", h.key)
+	}
+	if h.identity != `skill "deploy-sycl"` {
+		t.Fatalf("identity = %q, want skill \"deploy-sycl\"", h.identity)
+	}
+	if h.action != "skill_load it" {
+		t.Fatalf("action = %q, want 'skill_load it'", h.action)
+	}
+	if !strings.Contains(h.text, "rsync the tree") {
+		t.Fatalf("text = %q, want the skill's content (the snippet source)", h.text)
+	}
+}
+
+// renderNudge: a hit with an action renders it after the score (a skill
+// hit's next step is skill_load, not the header's re-search).
+func TestRenderNudgeAction(t *testing.T) {
+	hits := []nudgeHit{{
+		key:      "skill:deploy-sycl",
+		identity: `skill "deploy-sycl"`,
+		text:     "how to deploy...",
+		score:    0.9,
+		action:   "skill_load it",
+	}}
+	out := renderNudge("deploy my sycl build", hits)
+	if !strings.Contains(out, `skill "deploy-sycl"`) {
+		t.Fatalf("render missing the skill identity: %q", out)
+	}
+	if !strings.Contains(out, "skill_load it") {
+		t.Fatalf("render missing the per-hit action: %q", out)
+	}
+}
+
 // The CONVERSATION leg: the running conversation's own points are
 // excluded (mustNot) — a sibling conversation's high-scoring turn
 // qualifies.

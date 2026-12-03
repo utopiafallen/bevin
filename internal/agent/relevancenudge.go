@@ -52,10 +52,11 @@ const (
 // key is the delta snapshot's identity — stable for the same hit across
 // turns).
 type nudgeHit struct {
-	key      string // e.g. "file:<wsid>:<path>:<chunk>", "msg:<conv>:<seq>", "mem:<id>"
+	key      string // e.g. "file:<wsid>:<path>:<chunk>", "msg:<conv>:<seq>", "mem:<id>", "skill:<name>"
 	identity string // the source's recognition line (no score)
 	text     string // the snippet source (full content; rendered truncated)
 	score    float64
+	action   string // optional per-hit next step (e.g. a skill hit: "skill_load it") — empty for the search-tool legs
 }
 
 // relevanceNudge runs the global pre-search over the user's raw latest
@@ -74,14 +75,22 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		return nil
 	}
 	// The data-presence gate (don't pay a per-turn embed + search for an
-	// empty store): skip when there are no memories AND no ingested file
-	// chunks AND fewer than nudgeMsgGate indexed messages.
+	// empty store): skip when there are no memories AND no user skills
+	// AND no ingested file chunks AND fewer than nudgeMsgGate indexed
+	// messages. (User skills count — not harness skills: the harness set
+	// is present for every user, so counting it would make the gate
+	// vacuous and pay a per-turn embed for a static corpus the system
+	// prompt already points at.)
 	var hasMem bool
 	if mems, err := us.ListActiveMemories(); err == nil {
 		hasMem = len(mems) > 0
 	}
+	var hasSkills bool
+	if sks, err := us.ListSkills(); err == nil {
+		hasSkills = len(sks) > 0
+	}
 	ingestedDocs, _ := us.IngestedDocCount()
-	if !hasMem && ingestedDocs == 0 {
+	if !hasMem && !hasSkills && ingestedDocs == 0 {
 		if n, err := us.IndexedMessageCount(); err == nil && n < nudgeMsgGate {
 			return nil
 		}
@@ -139,38 +148,87 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			}
 		}
 	}
+	// THE QUERY VECTOR, shared by the Go-side legs (memory + skills) —
+	// embedded once when either has rows (the Qdrant legs embed
+	// internally; an embed blip skips the Go legs only — best-effort, as
+	// always).
+	var qvec []float32
+	if hasMem || hasSkills {
+		if v, err := vi.embedInputs(ctx, []string{query}); err == nil {
+			qvec = v
+		}
+	}
 	// THE MEMORY leg: the recall cosine over the active set (the query is
 	// embedded RAW — memories are stored raw, no search prefix; the same
 	// apples-to-apples rule as the search tool's memory leg).
-	if hasMem {
-		if qvec, err := vi.embedInputs(ctx, []string{query}); err == nil {
-			mems, err := us.ListActiveMemories()
-			if err == nil {
-				type scoredMem struct {
-					m store.Memory
-					c float64
+	if hasMem && qvec != nil {
+		if mems, err := us.ListActiveMemories(); err == nil {
+			type scoredMem struct {
+				m store.Memory
+				c float64
+			}
+			var kept []scoredMem
+			for _, m := range mems {
+				c := cosine(qvec, m.Embedding)
+				if c >= nudgeThreshold {
+					kept = append(kept, scoredMem{m, c})
 				}
-				var kept []scoredMem
-				for _, m := range mems {
-					c := cosine(qvec, m.Embedding)
-					if c >= nudgeThreshold {
-						kept = append(kept, scoredMem{m, c})
-					}
+			}
+			sort.Slice(kept, func(i, j int) bool {
+				if kept[i].c != kept[j].c {
+					return kept[i].c > kept[j].c
 				}
-				sort.Slice(kept, func(i, j int) bool {
-					if kept[i].c != kept[j].c {
-						return kept[i].c > kept[j].c
-					}
-					return kept[i].m.ID < kept[j].m.ID
+				return kept[i].m.ID < kept[j].m.ID
+			})
+			for _, s := range kept {
+				out = append(out, nudgeHit{
+					key:      fmt.Sprintf("mem:%d", s.m.ID),
+					identity: fmt.Sprintf("memory #%d (%s)", s.m.ID, s.m.Facet),
+					text:     s.m.Statement,
+					score:    s.c,
 				})
-				for _, s := range kept {
-					out = append(out, nudgeHit{
-						key:      fmt.Sprintf("mem:%d", s.m.ID),
-						identity: fmt.Sprintf("memory #%d (%s)", s.m.ID, s.m.Facet),
-						text:     s.m.Statement,
-						score:    s.c,
-					})
+			}
+		}
+	}
+	// THE SKILLS leg: the user's GLOBAL skills, scored in Go (the memories
+	// precedent — no Qdrant for this leg; a handful of rows, on-the-fly
+	// embeds like the workspaces leg). Harness skills are OUT of the
+	// nudge (they are finite, named, and stable, and the system prompt
+	// points at them directly — the gate's comment says why); workspace
+	// skills are out in v1 (their visibility is scoped to the loaded
+	// workspace — a nudge pointing at an unloadable skill would be a lie).
+	if hasSkills && qvec != nil {
+		if sks, err := us.ListSkills(); err == nil {
+			type scoredSkill struct {
+				s store.Skill
+				c float64
+			}
+			var kept []scoredSkill
+			for _, s := range sks {
+				text := strings.TrimSpace(s.Name + "\n" + s.Description + "\n" + s.Content)
+				if text == "" {
+					continue
 				}
+				if svec, err := vi.embedInputs(ctx, []string{text}); err == nil {
+					if c := cosine(qvec, svec); c >= nudgeThreshold {
+						kept = append(kept, scoredSkill{s, c})
+					}
+				}
+			}
+			sort.Slice(kept, func(i, j int) bool {
+				if kept[i].c != kept[j].c {
+					return kept[i].c > kept[j].c
+				}
+				return kept[i].s.Name < kept[j].s.Name
+			})
+			for _, s := range kept {
+				out = append(out, nudgeHit{
+					key:      "skill:" + s.s.Name,
+					identity: fmt.Sprintf("skill %q", s.s.Name),
+					text:     s.s.Description + "\n" + s.s.Content,
+					score:    s.c,
+					action:   "skill_load it",
+				})
 			}
 		}
 	}
@@ -197,7 +255,11 @@ func renderNudge(query string, hits []nudgeHit) string {
 	b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data with the query ")
 	b.WriteString(`"` + snippet(query, nudgeQueryMax) + `"` + fmt.Sprintf(" and found these matches above the %.0f%% relevance floor. If this turn touches them, run a targeted user_data_search (the query above, or a better one) first — these are hints, not answers.\n", nudgeThreshold*100))
 	for _, h := range hits {
-		fmt.Fprintf(&b, "- [%s] %s (%.0f%%)\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100)
+		if h.action != "" {
+			fmt.Fprintf(&b, "- [%s] %s (%.0f%%) — %s\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100, h.action)
+		} else {
+			fmt.Fprintf(&b, "- [%s] %s (%.0f%%)\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100)
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

@@ -283,7 +283,7 @@ func TestSyncToolSurface(t *testing.T) {
 }
 
 // TestSkillCurationDescriptionTemplate pins the pass's framing: the
-// closed scope, the read-only harness tier, the taxonomy, the
+// closed scope, the out-of-scope harness tier, the taxonomy, the
 // tool-surface repair, the unused handling, and the advance_task final
 // step — with every bound value as a {{context.x}} placeholder (the
 // engine's context binding substitutes at spawn).
@@ -298,7 +298,7 @@ func TestSkillCurationDescriptionTemplate(t *testing.T) {
 		}
 	}
 	for _, must := range []string{
-		"READ-ONLY", "REPEATABLE PROCEDURE", "advance_task",
+		"OUT OF SCOPE", "REPEATABLE PROCEDURE", "advance_task",
 	} {
 		if !strings.Contains(skillCurationDescriptionTemplate, must) {
 			t.Errorf("description template missing %q", must)
