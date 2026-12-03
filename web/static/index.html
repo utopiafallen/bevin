@@ -237,6 +237,11 @@
                 <div class="ctx-bar"><div class="ctx-fill" id="ctxFill"></div></div>
                 <span class="ctx-label" id="ctxLabel"></span>
               </div>
+              <!-- The AGENTS.md staleness hint (the design log's SKILL BLOCK
+                   SNAPSHOT section): shown only while the workspace file
+                   changed outside the agent since the last render — a
+                   compaction refreshes the loaded copy. -->
+              <span class="agents-md-hint" id="agentsMDHint" hidden title="The workspace AGENTS.md changed outside the agent since the last compaction — the loaded copy in the skill block is stale; ask the agent to run compact_context (or let the context compact) to refresh it">AGENTS.md changed outside the agent — the loaded copy is stale; a compaction refreshes it</span>
             </div>
             <!-- The model card (open picker): a sibling between the ctx
                  row and the composer — its own flow line, so it always
@@ -2163,7 +2168,13 @@
         // title in the top bar, as in the list) — the title is the
         // pre-purpose fallback.
         setRoomLabel(c.purpose || c.title);
-        if (j.context) updateCtx(j.context.tokens || 0, j.context.max_tokens || 0);
+        if (j.context) {
+          updateCtx(j.context.tokens || 0, j.context.max_tokens || 0);
+          // The AGENTS.md staleness hint — visible only for "stale"
+          // (the workspace file changed outside the agent since the
+          // last render; "none" / "ok" hide it).
+          $("agentsMDHint").hidden = j.context.agents_md !== "stale";
+        }
       } catch (e) { /* best-effort — the chat itself still works */ }
     }
 

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -272,13 +274,15 @@ func (a *Agent) skillContentByKey(us *store.UserStore, handle, loadedWS, key str
 	}
 }
 
-// activeSkillBlock renders the conversation's ACTIVE SKILL SET as the
-// block every request carries (the SKILL SYSTEM section's re-injection):
-// one section per loaded skill. The set is the conversation row's
-// skill_set column (v11) — identifiers only; the content is re-read from
-// the store (global) or the .SKILLS file (workspace-local) here, so the
-// block always carries the skill's CURRENT content and the loaded context
-// survives a bevin restart (the row outlives the process).
+// activeSkillBlock returns the conversation's ACTIVE SKILL BLOCK — a
+// STORED SNAPSHOT (the design log's SKILL BLOCK SNAPSHOT section), not a
+// live re-read: the re-render happens only at compaction
+// (reRenderSkillBlock), and load/unload never re-render (a load's content
+// rides its tool result; an unload's invalidation rides its tool result —
+// the next compaction refreshes both). Serving the same stored bytes for
+// the whole compaction interval keeps the block stable while the skill
+// sources churn: a skill edit session spanning K turns no longer forces K
+// prefix re-encodes.
 //
 // The block FLOATS at the head of the message list as a single ephemeral
 // user message, injected right after the compaction message
@@ -286,24 +290,63 @@ func (a *Agent) skillContentByKey(us *store.UserStore, handle, loadedWS, key str
 // prefix-cached part of every request. Anchored to the top of the window,
 // history grows below it and every request is an exact extension of the
 // previous one, so the KV prefix cache survives all turns; only a
-// load/unload or a compaction re-encodes.
+// compaction re-encodes.
 //
-// Unresolvable keys are PRUNED: skipped in the block and dropped from the
-// stored set (self-heal, best-effort) — a stale identifier never lingers.
+// Pre-upgrade conversations carry the v19 migration's __MIGRATE__
+// sentinel (their block was live-rendered under the old build and may
+// already be the only copy of a skill's content after a prior
+// compaction): they are backfilled ONCE, lazily, here — then they serve
+// the snapshot like everything else.
 func (a *Agent) activeSkillBlock(us *store.UserStore, handle, convID string) string {
 	conv, err := us.GetConversation(convID)
 	if err != nil {
 		return ""
 	}
+	if conv.SkillBlock == nil {
+		return "" // this build, not yet rendered — nothing until the first compaction
+	}
+	if *conv.SkillBlock != skillBlockMigrateSentinel {
+		return *conv.SkillBlock
+	}
+	// One-time backfill: render from the live sources once, store it.
+	// Best-effort — a failure serves "" (the loaded content is still in
+	// the tool results) and the next render point retries.
+	if err := a.reRenderSkillBlock(us, handle, convID); err != nil {
+		return ""
+	}
+	if fresh, err := us.GetConversation(convID); err == nil && fresh.SkillBlock != nil && *fresh.SkillBlock != skillBlockMigrateSentinel {
+		return *fresh.SkillBlock
+	}
+	return ""
+}
+
+// skillBlockMigrateSentinel marks conversations the v19 migration found
+// with a non-empty skill_set: their block must be rendered once (lazily,
+// at the first request under the new build) instead of served empty.
+const skillBlockMigrateSentinel = "__MIGRATE__"
+
+// renderSkillBlockFromSources LIVE-renders the conversation's skill block
+// from the current sources (the render pass; the only reader of the skill
+// files in the request path): one section per resolvable key in the
+// stored set (sorted), plus — while the harness CODE skill is in the
+// active set and the loaded workspace has the file — the workspace
+// root's AGENTS.md appended at the tail of that skill's section, with
+// the post-edit compaction guidance (the design log's SKILL BLOCK
+// SNAPSHOT section). Returns the rendered text ("" = nothing resolvable)
+// + the AGENTS.md content hash at this render ("" = no append) + the
+// resolvable keys (the pruned set — unresolvable keys drop here, the
+// old serve-path self-heal moved to the render point).
+func (a *Agent) renderSkillBlockFromSources(us *store.UserStore, handle string, conv *store.Conversation) (string, string, []string) {
 	keys := store.ParseSkillSet(conv.SkillSet)
 	if len(keys) == 0 {
-		return ""
+		return "", "", nil
 	}
 	sort.Strings(keys)
 	kept := make([]string, 0, len(keys))
 	var b strings.Builder
 	b.WriteString("Loaded skills (this conversation):\n")
 	wroteAny := false
+	agentsHash := ""
 	for _, key := range keys {
 		f, scope, ok := a.skillContentByKey(us, handle, conv.WorkspaceID, key)
 		if !ok {
@@ -311,15 +354,85 @@ func (a *Agent) activeSkillBlock(us *store.UserStore, handle, convID string) str
 		}
 		kept = append(kept, key)
 		b.WriteString(fmt.Sprintf("\n### Skill: %s (%s)\n%s\n\n%s\n", f.Name, scope, f.Description, f.Content))
+		if key == codeSkillKey {
+			if content, hash := a.workspaceAgentsMD(handle, conv.WorkspaceID); content != "" {
+				b.WriteString("\n### Project conventions (AGENTS.md)\n" + content + "\n" + agentsMDGuidance + "\n")
+				agentsHash = hash
+			}
+		}
 		wroteAny = true
 	}
-	if len(kept) != len(keys) {
-		_ = us.SetConversationSkillSet(convID, kept) // self-heal; best-effort
-	}
 	if !wroteAny {
-		return ""
+		return "", "", kept
 	}
-	return b.String()
+	return b.String(), agentsHash, kept
+}
+
+// reRenderSkillBlock is the RE-RENDER POINT — called from the
+// compaction (summarize.compactIfNeeded) and once lazily for pre-upgrade
+// conversations (activeSkillBlock's __MIGRATE__ backfill): it
+// live-renders the active set (AGENTS.md append included), stores the
+// text + the AGENTS.md hash as the conversation's snapshot, prunes
+// unresolvable keys from the stored set, and mirrors the row in memory.
+// The block's byte change then rides the compaction's own re-encode —
+// free.
+func (a *Agent) reRenderSkillBlock(us *store.UserStore, handle, convID string) error {
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		return err
+	}
+	block, agentsHash, kept := a.renderSkillBlockFromSources(us, handle, conv)
+	if err := us.SetSkillBlockSnapshot(convID, block, agentsHash); err != nil {
+		return err
+	}
+	conv.SkillBlock = &block
+	conv.SkillBlockAgentsHash = &agentsHash
+	if len(kept) != len(store.ParseSkillSet(conv.SkillSet)) {
+		if err := us.SetConversationSkillSet(convID, kept); err != nil {
+			return err
+		}
+		conv.SkillSet = ""
+		if len(kept) > 0 {
+			if enc, e := json.Marshal(kept); e == nil {
+				conv.SkillSet = string(enc)
+			}
+		}
+	}
+	return nil
+}
+
+// agentsMDName is the workspace-root project-conventions file the
+// snapshot appends (the ecosystem convention — Claude Code, Codex, and
+// the broader agent tooling all read AGENTS.md).
+const agentsMDName = "AGENTS.md"
+
+// codeSkillKey is the harness METHOD skill for coding work — the
+// AGENTS.md section rides the tail of its block section (conventions
+// ride with coding work, not every conversation).
+const codeSkillKey = "harness:code"
+
+// agentsMDGuidance is the model-facing line following the appended file:
+// the post-edit trigger. compact_context re-renders the snapshot, so the
+// new conventions ride the next request and the summary re-bakes under
+// them — the harness can't tell edit N from the last edit, the model can.
+const agentsMDGuidance = "When you finish editing this file, call compact_context so the context re-baselines under the new conventions."
+
+// workspaceAgentsMD reads the loaded workspace's root AGENTS.md: the
+// file's bytes ("" = absent, blank, or unreadable — best-effort, a
+// permission hiccup never kills a render) + the sha256 hex of the bytes
+// (the snapshot's hash, compared live by the server's staleness hint —
+// content, not mtime: git checkouts and 9p-mounted drives lie about
+// mtime).
+func (a *Agent) workspaceAgentsMD(handle, workspaceID string) (string, string) {
+	if workspaceID == "" {
+		return "", ""
+	}
+	data, err := os.ReadFile(filepath.Join(a.workspaceFolderRoot(handle), workspaceID, agentsMDName))
+	if err != nil || strings.TrimSpace(string(data)) == "" {
+		return "", ""
+	}
+	sum := sha256.Sum256(data)
+	return string(data), hex.EncodeToString(sum[:])
 }
 
 // ---- tier resolution ----
@@ -705,7 +818,7 @@ func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawM
 		return "could not record the load in this conversation: " + err.Error(), nil
 	}
 	a.recordSkillLoad(us, handle, ref)
-	note := "it is now part of your context on every turn until skill_unload"
+	note := "it is loaded for this conversation until skill_unload — the skill block carries it from the next compaction on"
 	if !fresh {
 		note = "it was already loaded"
 	}
@@ -814,7 +927,7 @@ func (a *Agent) execSkillUnload(ctx context.Context, handle string, args json.Ra
 			return "could not update this conversation's loaded skills: " + err.Error(), nil
 		}
 		if removed {
-			return fmt.Sprintf("unloaded skill %q (%s) from this conversation — its content is no longer injected", name, keyTierLabel(key)), nil
+			return fmt.Sprintf("unloaded skill %q (%s) from this conversation. The skill block keeps showing its section until the next compaction — stop referencing that skill's content from the block now.", name, keyTierLabel(key)), nil
 		}
 	}
 	return fmt.Sprintf("skill %q is not loaded in this conversation (nothing to unload)", name), nil
@@ -951,7 +1064,7 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 	}
 	// The SIZE CAP (the design log's SKILL SYSTEM write gate).
 	if len(content) > skillContentMaxBytes {
-		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory)", len(content), skillContentMaxBytes), nil
+		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory (user facts) or a workspace doc (domain knowledge)", len(content), skillContentMaxBytes), nil
 	}
 	// The design's name-reservation: a harness skill's name can't be taken
 	// (the floor is read-only; the agent builds on it with a differently
@@ -1047,7 +1160,7 @@ func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawM
 	}
 	// The SIZE CAP (the design log's SKILL SYSTEM write gate).
 	if ca.Content != "" && len(ca.Content) > skillContentMaxBytes {
-		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory)", len(ca.Content), skillContentMaxBytes), nil
+		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory (user facts) or a workspace doc (domain knowledge)", len(ca.Content), skillContentMaxBytes), nil
 	}
 	if a.diskIsFrozen(handle) {
 		return "the user is over their disk cap — editing skills is paused. Ask them to free up disk space first.", nil

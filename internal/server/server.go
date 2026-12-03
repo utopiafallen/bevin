@@ -895,6 +895,11 @@ func (a *App) getConversation(w http.ResponseWriter, r *http.Request) {
 	if ctxErr != nil {
 		ctxUsage = map[string]any{"tokens": 0, "max_tokens": 0}
 	}
+	// The AGENTS.md staleness hint (the design log's SKILL BLOCK SNAPSHOT
+	// section): "none" | "ok" | "stale" — the UI shows a hint only for
+	// "stale" (the workspace file changed outside the agent since the
+	// last render; a compaction refreshes the loaded copy).
+	ctxUsage["agents_md"] = a.ag.AgentsMDStatus(u.Handle, r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]any{"conversation": summary, "context": ctxUsage})
 }
 

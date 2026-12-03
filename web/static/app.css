@@ -549,6 +549,13 @@ body.page-chat .column { max-width: none; }
 /* The display:flex above wins over the hidden attribute's UA style — keep
    the JS-controlled hide working (unknown window size / no conversation). */
 .ctx-viz[hidden] { display: none; }
+/* The AGENTS.md staleness hint: a sibling of the ctx bar, warning-toned,
+   hidden by default (the JS unhides it only for "stale"). */
+.agents-md-hint {
+  font-size: 0.68rem; color: var(--warn);
+  white-space: nowrap;
+}
+.agents-md-hint[hidden] { display: none; }
 .ctx-bar {
   flex: 1; min-width: 6rem; height: 0.45rem;
   background: var(--surface-2); border: 1px solid var(--border);

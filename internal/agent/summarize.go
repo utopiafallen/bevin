@@ -189,6 +189,14 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 		}
 		conv.FrozenSystemPrompt = fresh
 	}
+	// Re-render the skill block SNAPSHOT (design log: SKILL BLOCK
+	// SNAPSHOT) — this is the re-render point: the live re-read of the
+	// active set (AGENTS.md append included) is stored, so the "to"
+	// estimate below and every later request carry the fresh snapshot.
+	// The block's byte change rides this compaction's own re-encode —
+	// free. Best-effort: a render failure keeps serving the previous
+	// snapshot (still coherent) and the next compaction retries.
+	_ = a.reRenderSkillBlock(us, handle, conv.ID)
 	// Re-estimate the post-compaction prompt size (frozen system prompt +
 	// the new summary + the verbatim tail) so the marker can show "from X to
 	// Y". Best-effort: a failure falls back to 0 (the marker then shows the

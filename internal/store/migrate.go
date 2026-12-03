@@ -345,10 +345,34 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE conversations ADD COLUMN last_usage_tokens INTEGER NOT NULL DEFAULT 0;
 			`,
 	},
+	{
+		// v20 (2026-12-03): skill-block snapshot (the design log's
+		// SKILL BLOCK SNAPSHOT + WORKSPACE AGENTS.md section). skill_block
+		// is the conversation's RENDERED skill block as a STORED
+		// SNAPSHOT, re-rendered at COMPACTION ONLY (compaction is the
+		// single re-render point in steady state — a live per-turn
+		// re-read would make the block a function of exogenous files: a
+		// skill edit session spanning K turns = K back-to-back prefix
+		// re-encodes). NULL = a conversation created under this build,
+		// not yet rendered (serves "" — its loaded skills' content rides
+		// their load tool results until the first compaction promotes
+		// them into the block); the "__MIGRATE__" sentinel = a
+		// pre-upgrade conversation with loaded skills (its block was
+		// live-rendered and may already be the only copy of a skill's
+		// content after a prior compaction) — lazily backfilled once on
+		// first render. skill_block_agents_hash = the AGENTS.md
+		// content hash AT THE LAST RENDER ('' = no append: the code
+		// skill was not active or the workspace has no file) — the
+		// server's staleness hint compares the live file's hash against
+		// it (NULL = not yet rendered: the hint is not comparable).
+		version: 20,
+		up: `
+			ALTER TABLE conversations ADD COLUMN skill_block TEXT;
+			ALTER TABLE conversations ADD COLUMN skill_block_agents_hash TEXT;
+			UPDATE conversations SET skill_block = '__MIGRATE__' WHERE skill_set != '';
+			`,
+	},
 }
-
-// currentSchemaVersion is the schema this build produces: the base (v1) plus
-// one version per migration step.
 var currentSchemaVersion = 1 + len(userMigrations)
 
 // migrateSchema runs the idempotent base DDL, refuses a file stamped by a

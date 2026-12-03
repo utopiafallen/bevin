@@ -2200,6 +2200,29 @@ func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
 	return map[string]any{"tokens": tokens, "max_tokens": maxContext}, nil
 }
 
+// AgentsMDStatus reports, for the UI's staleness hint (the design log's
+// SKILL BLOCK SNAPSHOT section), whether the conversation's AGENTS.md
+// section is still fresh: "ok" = the live workspace file's content
+// matches the snapshot (the appended copy is current), "stale" = the file
+// changed (or vanished) since the last render — the loaded copy is stale
+// and a compaction refreshes it, "none" = not comparable (no rendered
+// snapshot yet, or no AGENTS.md at render — nothing was appended).
+func (a *Agent) AgentsMDStatus(handle, convID string) string {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return "none"
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil || conv.SkillBlock == nil || conv.SkillBlockAgentsHash == nil || *conv.SkillBlockAgentsHash == "" {
+		return "none"
+	}
+	_, liveHash := a.workspaceAgentsMD(handle, conv.WorkspaceID)
+	if liveHash != "" && liveHash == *conv.SkillBlockAgentsHash {
+		return "ok"
+	}
+	return "stale"
+}
+
 // ToolCallInfo is the display form of one tool call attached to an
 // assistant message (the UI renders one indicator row per call).
 type ToolCallInfo struct {

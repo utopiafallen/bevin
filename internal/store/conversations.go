@@ -40,11 +40,29 @@ type Conversation struct {
 	// SKILL SYSTEM section) — the identifiers of the skills the
 	// conversation has loaded (a JSON array of "global:<name>" /
 	// "ws:<workspace>:<name>" keys, empty = none). IDENTIFIERS ONLY —
-	// the request's skill block is rebuilt from them on every request
-	// (the content re-read from the store / .SKILLS file), so the loaded
-	// context survives a bevin restart: the set is state, not a runtime
-	// handle.
+	// the request's skill block is this set's RENDERED SNAPSHOT
+	// (SkillBlock below), re-rendered at compaction only (the design
+	// log's SKILL BLOCK SNAPSHOT section): a live per-request re-read
+	// would make the block's bytes a function of exogenous files — a
+	// skill edit session spanning K turns = K prefix re-encodes.
 	SkillSet string `json:"skill_set"`
+	// SkillBlock: the conversation's RENDERED skill block as a stored
+	// SNAPSHOT (the design log's SKILL BLOCK SNAPSHOT section). nil =
+	// a conversation created under this build, not yet rendered (serves
+	// "" — its loaded skills' content rides their load tool results
+	// until the first compaction promotes them into the block);
+	// "__MIGRATE__" = a pre-upgrade conversation with loaded skills,
+	// lazily backfilled once on first render (its live-rendered block
+	// may already be the only copy of a skill's content after a prior
+	// compaction); otherwise the rendered text ("" = rendered, nothing
+	// loaded).
+	SkillBlock *string `json:"skill_block,omitempty"`
+	// SkillBlockAgentsHash: the AGENTS.md content hash AT THE LAST
+	// RENDER (the workspace file's sha256 hex; "" = no append: the code
+	// skill was not active or the workspace has no file) — the server's
+	// staleness hint compares the live file's hash against it. nil =
+	// not yet rendered (the hint is not comparable).
+	SkillBlockAgentsHash *string `json:"skill_block_agents_hash,omitempty"`
 	// ArchivedAt: when the conversation was CLOSED into the chat list's
 	// archived section (the design log's CHAT ARCHIVE section) — nil =
 	// active. Visibility only: an archived conversation keeps its
@@ -77,10 +95,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, archived_at, last_usage_tokens`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.ArchivedAt, &c.LastUsageTokens)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -355,6 +373,21 @@ func (s *UserStore) SetConversationSkillSet(id string, keys []string) error {
 		enc = string(b)
 	}
 	res, err := s.db.Exec(`UPDATE conversations SET skill_set = ? WHERE id = ?`, enc, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetSkillBlockSnapshot stores the conversation's rendered skill-block
+// snapshot + the AGENTS.md hash at that render (the design log's SKILL
+// BLOCK SNAPSHOT section — the compaction's re-render point writes both;
+// the lazy pre-upgrade backfill writes both too).
+func (s *UserStore) SetSkillBlockSnapshot(id, block, agentsHash string) error {
+	res, err := s.db.Exec(`UPDATE conversations SET skill_block = ?, skill_block_agents_hash = ? WHERE id = ?`, block, agentsHash, id)
 	if err != nil {
 		return err
 	}

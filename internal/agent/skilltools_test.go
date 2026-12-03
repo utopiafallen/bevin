@@ -93,10 +93,17 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 	if len(keys) != 1 || keys[0] != "ws:"+w1+":build-notes" {
 		t.Fatalf("active keys = %v", keys)
 	}
-	// The loaded skill's block floats at the HEAD of every request's
-	// message list (activeSkillBlock — see TestBuildRequestSkillBlockStable
-	// for the placement + the prefix-cache invariant) — and the frozen row
-	// on disk is never touched.
+	// The loaded skill's block is a stored SNAPSHOT (design log: SKILL
+	// BLOCK SNAPSHOT): it is rendered at the render point (the
+	// compaction), not at load — the load's tool result already carried
+	// the content. Render here, then assert the served block. (The
+	// block floats at the HEAD of every request's message list — see
+	// TestBuildRequestSkillBlockStable for the placement + the
+	// prefix-cache invariant — and the frozen row on disk is never
+	// touched.)
+	if err := a.reRenderSkillBlock(us, "u1", convID); err != nil {
+		t.Fatal(err)
+	}
 	block := a.activeSkillBlock(us, "u1", convID)
 	if !strings.Contains(block, "Loaded skills (this conversation)") || !strings.Contains(block, "the build recipe") {
 		t.Fatalf("the skill block lacks the loaded skill:\n%s", block)
@@ -149,7 +156,7 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 
 	// unload drops a skill from the set.
 	out = skToolRun(t, a, ctx, a.execSkillUnload, "u1", `{"name":"deploy-cli"}`)
-	if !strings.Contains(out, "no longer injected") {
+	if !strings.Contains(out, "stop referencing that skill's content from the block now") {
 		t.Fatalf("skill_unload = %s", out)
 	}
 	if n := len(a.activeSkillKeys("u1", convID)); n != 0 {
@@ -398,10 +405,11 @@ func TestSearchDefaultWorkspaceScope(t *testing.T) {
 
 // TestSkillSetSurvivesRestart — the v11 amendment (the user): the active
 // set is STATE on the conversation row (skill_set), not a runtime handle
-// — a fresh Agent over the same data dir rebuilds the request's skill
-// block from the stored identifiers (the content re-read, so a skill
-// edited while loaded renders its CURRENT content, and the loaded
-// context is intact across the restart).
+// — a fresh Agent over the same data dir restores the set, and the
+// render point (the compaction) rebuilds the block from the stored
+// identifiers (the content re-read, so a skill edited while loaded
+// renders its CURRENT content, and the loaded context is intact across
+// the restart).
 func TestSkillSetSurvivesRestart(t *testing.T) {
 	a, cfg, dir := newTestAgent(t)
 	defer a.Close()
@@ -442,11 +450,22 @@ func TestSkillSetSurvivesRestart(t *testing.T) {
 	if keys := a2.activeSkillKeys("u1", convID); len(keys) != 2 {
 		t.Fatalf("restarted agent's keys = %v (want the two loaded)", keys)
 	}
+	// Snapshot semantics (design log: SKILL BLOCK SNAPSHOT): for a
+	// conversation created under this build the block renders at the
+	// render point (the compaction), not on load — what survived the
+	// restart is the SET, and the render re-reads the sources (a skill
+	// edited while loaded renders its CURRENT content).
+	if block := a2.activeSkillBlock(us2, "u1", convID); block != "" {
+		t.Fatalf("block before the render point = %q (want empty — not yet rendered)", block)
+	}
+	if err := a2.reRenderSkillBlock(us2, "u1", convID); err != nil {
+		t.Fatal(err)
+	}
 	block := a2.activeSkillBlock(us2, "u1", convID)
 	if !strings.Contains(block, "Loaded skills (this conversation)") ||
 		!strings.Contains(block, "make && test") ||
 		!strings.Contains(block, "run the deploy script (v2)") {
-		t.Fatalf("restarted agent's block lacks the loaded skills:\\n%s", block)
+		t.Fatalf("restarted agent's rendered block lacks the loaded skills:\\n%s", block)
 	}
 }
 
@@ -490,9 +509,14 @@ func TestSkillBlockPrunesUnresolvable(t *testing.T) {
 		t.Fatalf("cascade did not scrub the ws key: %v", keys)
 	}
 
-	// Delete the last (global) skill: the render prunes the stale key
-	// from the stored set and the block goes empty.
+	// Delete the last (global) skill: the serve path serves the stored
+	// snapshot (never rendered here — empty), and the render point
+	// prunes the stale key from the stored set (self-heal) and renders
+	// an empty block.
 	if err := us.DeleteSkill("temp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reRenderSkillBlock(us, "u1", convID); err != nil {
 		t.Fatal(err)
 	}
 	if block := a.activeSkillBlock(us, "u1", convID); block != "" {
@@ -534,11 +558,15 @@ func TestHarnessSkills(t *testing.T) {
 	if keys := a.activeSkillKeys("u1", convID); len(keys) != 1 || keys[0] != "harness:research" {
 		t.Fatalf("active keys = %v (want [harness:research])", keys)
 	}
-	// The block re-reads the body from the BUILD (never a store row) —
-	// the design's release-atomic update: what the build ships is what
-	// loads.
+	// The block is a stored SNAPSHOT (design log: SKILL BLOCK SNAPSHOT):
+	// it renders at the render point, re-reading the body from the BUILD
+	// (never a store row) — the design's release-atomic update: what the
+	// build ships is what loads.
+	if err := a.reRenderSkillBlock(us, "u1", convID); err != nil {
+		t.Fatal(err)
+	}
 	if block := a.activeSkillBlock(us, "u1", convID); !strings.Contains(block, "THE LOOP") {
-		t.Fatalf("the skill block lacks the harness skill:\n%s", block)
+		t.Fatalf("the rendered skill block lacks the harness skill:\n%s", block)
 	}
 	// A store row was never created.
 	if _, err := us.GetSkillByName("research"); err == nil {
