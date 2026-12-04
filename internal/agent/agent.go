@@ -1238,6 +1238,97 @@ func (a *Agent) CreateConversation(ctx context.Context, handle, title, modelID, 
 	return c.ID, nil
 }
 
+// threadTitle derives a thread's list label from its origin row's content
+// (the design log's CHAT THREADS section: "title = the first ~40 chars of
+// the origin"): newlines flattened (the label is one line in the history
+// panel), trimmed, and cut at a rune boundary — 40 runes + an ellipsis.
+func threadTitle(originContent string) string {
+	flat := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '	' {
+			return ' '
+		}
+		return r
+	}, originContent)
+	flat = strings.TrimSpace(flat)
+	if flat == "" {
+		return "Thread"
+	}
+	if len(flat) <= 40 {
+		return flat
+	}
+	return strings.TrimSpace(flat[:40]) + "…"
+}
+
+// ForkThread forks a thread off the parent's message row (the design
+// log's CHAT THREADS section): the copied prefix (ALL of the parent's rows
+// up to and including the origin — compaction markers, checkins, tool
+// rows), the copied rows' tool calls + attachments, the inherited model /
+// effort / workspace / skill set, a FRESH frozen system prompt (the profile
+// section may have moved since the parent's last bake — same bake as a new
+// conversation), and a fresh context state (no usage, no nudge tracker,
+// no KV holder). It returns the forked conversation + the origin row's seq
+// (the pane's split point). The fork is ONE transaction — a failure leaves
+// the parent untouched and no partial thread.
+//
+// Refusals (store-layer, mapped by the API): store.ErrNotFound (no parent
+// or no such row in it), store.ErrThreadOrigin (the row is not threadable
+// — a compaction marker / checkin / card row), store.ErrThreadNesting (the
+// parent is itself a thread), store.ErrThreadTaskConversation (the parent
+// is a job run's transcript).
+//
+// The FORK-TIME COMPACTION is a separate step (CompactThread): the server
+// emits the "created" event between the two, so the pane can open and load
+// the thread's history while the compaction's "Compacting…" row animates on
+// top.
+func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64) (*store.Conversation, int, error) {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, 0, err
+	}
+	origin, err := us.GetMessage(originMessageID)
+	if err != nil {
+		return nil, 0, err
+	}
+	ptxt, err := us.ProfileText()
+	if err != nil {
+		return nil, 0, err
+	}
+	return us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt))
+}
+
+// CompactThread runs the FORK-TIME COMPACTION on a freshly forked thread
+// (the design log's CHAT THREADS section): the copied prefix starts the
+// thread with the parent's context up to the origin, and since the thread's
+// first call will pay a KV prefill for exactly that context anyway, the
+// budget gate folds it into a summary first — the thread's first turn
+// starts from fresh (summary + tail) context instead. The gate is the SAME
+// as the pre-turn check (compactIfNeeded, force=false): a short prefix
+// compacts nothing; a long one streams its "Compacting…" row live to the
+// pane through emit (the caller's SSE writer maps the compaction chunks to
+// events, like a turn). A failure NEVER kills the fork: the thread stands
+// with its full copied context, and the pre-turn gate on the thread's first
+// turn catches up (best-effort, the post-turn compaction's rule).
+func (a *Agent) CompactThread(ctx context.Context, handle, threadID string, emit func(provider.Chunk) error) error {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return err
+	}
+	conv, err := us.GetConversation(threadID)
+	if err != nil {
+		return err
+	}
+	p, ok := a.providerFor(conv.ActiveModelID)
+	if !ok {
+		return nil // no provider to summarize with — the thread stands as-is
+	}
+	prof := a.profileFor(conv.ActiveModelID)
+	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, false, emit); cerr != nil && !errors.Is(cerr, context.Canceled) {
+		log.Printf("bevin: fork-time compaction for thread %s: %v", threadID, cerr)
+		return cerr
+	}
+	return nil
+}
+
 // EnsureConversation returns a conversation id, creating it (with the
 // user's default active model) when convID is empty.
 func (a *Agent) EnsureConversation(ctx context.Context, handle, convID, title string) (string, error) {
@@ -1842,25 +1933,40 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	return out, nil
 }
 
-// DeleteConversation removes the user's conversation: its message rows go
-// first (the authoritative step — the FTS index follows via its triggers),
-// then the indexed vectors, best-effort (an unconfigured vector index or a
-// sidecar blip leaves no SQLite residue; a failed point removal is logged,
-// never fatal — an orphaned point just stops being reachable, the
-// conversation itself is gone). store.ErrNotFound when the conversation is
-// not in the user's store.
+// DeleteConversation removes the user's conversation — and, with it, the
+// THREADS forked from it (the design log's CHAT THREADS cascade: deleting a
+// parent deletes its threads, one level — threads can't nest). The message
+// rows of every conversation go first (the authoritative step — the FTS
+// index follows via its triggers), then the indexed vectors, best-effort (an
+// unconfigured vector index or a sidecar blip leaves no SQLite residue; a
+// failed point removal is logged, never fatal — an orphaned point just stops
+// being reachable, the conversation itself is gone). store.ErrNotFound when
+// the conversation is not in the user's store.
 func (a *Agent) DeleteConversation(ctx context.Context, handle, convID string) error {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return err
 	}
-	msgs, err := us.ListMessages(convID)
-	if err != nil {
-		return err
+	// The threads forked from this conversation die with it (the cascade
+	// above): their message vectors + KV caches are swept alongside the
+	// parent's. A thread whose turns ran holds its OWN kv file (its own
+	// id — the fork starts holder-less); a thread that never ran has
+	// none.
+	threadIDs := []string{}
+	if threads, terr := us.ListThreads(convID); terr == nil {
+		for _, th := range threads {
+			threadIDs = append(threadIDs, th.ID)
+		}
 	}
-	ids := make([]int64, 0, len(msgs))
-	for _, m := range msgs {
-		ids = append(ids, m.ID)
+	ids := []int64{}
+	for _, id := range append([]string{convID}, threadIDs...) {
+		msgs, err := us.ListMessages(id)
+		if err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			ids = append(ids, m.ID)
+		}
 	}
 	if err := us.DeleteConversation(convID); err != nil {
 		return err
@@ -1873,15 +1979,21 @@ func (a *Agent) DeleteConversation(ctx context.Context, handle, convID string) e
 	// The conversation's attachment files (the disk half of P20): the
 	// per-conversation directory is removed whole — best-effort, like the
 	// vectors (a failed removal is logged, never fatal; the P20 rows are
-	// already gone via the cascade).
+	// already gone via the cascade). The threads' copied attachment rows
+	// live in this SAME directory (their rel_paths keep the parent's
+	// conv-id prefix — the files are shared), so the one removal covers
+	// them too.
 	if err := os.RemoveAll(a.attachmentDir(handle, convID)); err != nil {
 		log.Printf("bevin: remove attachment files: %v", err)
 	}
-	// Delete the conversation's KV cache across every llama provider: each
-	// distinct llama server releases the conversation's slot cache (in memory
-	// and on disk — the server's delete action owns the filesystem). Best-
-	// effort — a failure never affects the conversation deletion itself.
-	a.deleteLlamaConversationCache(ctx, convID)
+	// Delete the KV cache of the conversation AND its threads across every
+	// llama provider: each distinct llama server releases each
+	// conversation's slot cache (in memory and on disk — the server's
+	// delete action owns the filesystem). Best-effort — a failure never
+	// affects the conversation deletion itself.
+	for _, id := range append([]string{convID}, threadIDs...) {
+		a.deleteLlamaConversationCache(ctx, id)
+	}
 	return nil
 }
 
@@ -1965,6 +2077,23 @@ type ConversationSummary struct {
 	// (expired before delivery) don't count — the recipient never saw
 	// them.
 	AwaitingReplyOut int `json:"awaiting_reply_out,omitempty"`
+	// Thread fields (the design log's CHAT THREADS section):
+	// ParentConversationID: the conversation this row FORKED from ("" =
+	// a plain conversation — the client renders threads as indented
+	// children under their parent in the history panel, and a deep link
+	// to a thread opens the parent + the thread pane).
+	ParentConversationID string `json:"parent_conversation_id,omitempty"`
+	// OriginMessageID: the PARENT's row id the thread forked from (the
+	// thread's pinned-origin header references it; the parent's badge
+	// lives on this row).
+	OriginMessageID int64 `json:"origin_message_id,omitempty"`
+	// OriginSeq: the origin row's seq in the THREAD's own copied space
+	// (the pane's split point — rows below hide, the row pins, rows
+	// above are thread content). -1/0 = not a thread.
+	OriginSeq int `json:"origin_seq,omitempty"`
+	// ThreadCount: how many threads forked from this conversation (the
+	// list row's affordance + the client's indented-child grouping).
+	ThreadCount int `json:"thread_count,omitempty"`
 }
 
 // conversationSummary builds a ConversationSummary from a store conversation,
@@ -1976,7 +2105,15 @@ func (a *Agent) conversationSummary(c store.Conversation) ConversationSummary {
 	if c.ArchivedAt != nil {
 		archivedAt = *c.ArchivedAt
 	}
-	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: c.WorkspaceID, ArchivedAt: archivedAt, MaxDisplaySeq: -1}
+	parentID := ""
+	if c.ParentConversationID != nil {
+		parentID = *c.ParentConversationID
+	}
+	originMsgID := int64(0)
+	if c.OriginMessageID != nil {
+		originMsgID = *c.OriginMessageID
+	}
+	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: c.WorkspaceID, ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
 }
 
 // Conversations lists the user's conversations, most recently active
@@ -2004,6 +2141,13 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	// expiry once (an expired pending is not the pending the list
 	// shows), then the per-row counts.
 	_, _ = us.SweepExpiredAgentMessages()
+	// The rows' thread counts in one pass (the list's indented thread
+	// children + the "N threads" affordance — the design log's CHAT
+	// THREADS section).
+	threadCounts, err := us.ThreadCounts()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]ConversationSummary, 0, len(convos))
 	for _, c := range convos {
 		if c.OwnerTaskID != nil {
@@ -2018,6 +2162,7 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 			s.PendingAgentIn = n
 		}
 		s.AwaitingReplyOut = awaitingReplyOut(us, c.ID)
+		s.ThreadCount = threadCounts[c.ID]
 		out = append(out, s)
 	}
 	return out, nil
@@ -2282,10 +2427,23 @@ type ToolCallInfo struct {
 // images + shared location the UI restores on history reload; the
 // model-facing marker lines ride in Content unchanged).
 type ConversationMessage struct {
+	// ID: the row's store id — the thread fork's target key (the
+	// "reply in thread" affordance POSTs it to /threads) and the badge's
+	// join key (the parent row its thread forked from).
+	ID        int64          `json:"id"`
 	Role      string         `json:"role"`
 	Content   string         `json:"content"`
 	Reasoning string         `json:"reasoning,omitempty"`
 	ToolCalls []ToolCallInfo `json:"tool_calls,omitempty"`
+	// ThreadID / ThreadReplies: on a PARENT conversation's user/assistant
+	// row, the threads forked from it (the design log's CHAT THREADS
+	// badge): ThreadID = the thread the badge OPENS (the most recently
+	// active one — forking the same row again opens it, not a sibling),
+	// ThreadReplies = the total displayable replies across ALL its
+	// threads (the live count, nudge-refreshed). Absent on rows without
+	// threads and in thread conversations themselves (threads can't nest).
+	ThreadID      string `json:"thread_id,omitempty"`
+	ThreadReplies int    `json:"thread_replies,omitempty"`
 	// Attachments: the P20 rows on this message (user rows: the stored
 	// images + the shared location — the persistent preview the UI
 	// restores on history reload; see the displayMessages header).
@@ -2366,19 +2524,19 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 	for _, m := range msgs {
 		switch m.Role {
 		case roleUser, roleAssistant:
-			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, Reasoning: m.Reasoning, ToolCalls: callsByMsg[m.ID], Attachments: attsByMsg[m.ID], CreatedAt: m.CreatedAt, Seq: m.Seq})
+			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, Reasoning: m.Reasoning, ToolCalls: callsByMsg[m.ID], Attachments: attsByMsg[m.ID], CreatedAt: m.CreatedAt, Seq: m.Seq})
 		case roleSummary:
 			// A context-compaction event: the UI renders it as a persistent
 			// "Context compacted from X to Y tokens" marker in the flow,
 			// with the compacted context (the summary) in a default-collapsed
 			// block. The from/to token sizes + the summary text ride along.
-			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, CompactedFrom: m.CompactedFrom, CompactedTo: m.CompactedTo})
+			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, CompactedFrom: m.CompactedFrom, CompactedTo: m.CompactedTo})
 		case roleBrowserFlow:
-			// A browser-flow card (the design log's BROWSER FLOW): the
-			// content is the card's small JSON payload (text only — the
+			// A browser-flow card (the design log's BROWSER FLOW):
+			// the content is the card's small JSON payload (text only — the
 			// relay invariant). The API layer injects the snapshot's served
 			// URL into it (getMessages), the same rule as the attachments.
-			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
+			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
 		case roleAgentMsg:
 			// An inter-agent DELIVERY row (agent messaging v2, spec §7):
 			// the row IS the delivery — the UI renders the .msg-system
@@ -2388,19 +2546,54 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			// text (the bubble's body — a long one collapses).
 			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, FromDisplay: m.FromDisplay, AMKind: m.AMKind, AMFromConversation: m.AMFromConv, AMReplyTo: m.AMReplyTo, AgentMessageID: m.AgentMessageID})
 		case roleVaultFlow:
-			// A vault card (vault_set — the design log's CREDENTIAL VAULT):
-			// the card's small JSON payload (the prefill — the value never
-			// rides it). Displaying it from history is what keeps the card
-			// renderable after navigating away / a page reload: the live
-			// vault_flow stream event only reaches the tab that was
+			// A vault card (vault_set — the design log's CREDENTIAL
+			// VAULT): the card's small JSON payload (the prefill — the value
+			// never rides it). Displaying it from history is what keeps the
+			// card renderable after navigating away / a page reload: the
+			// live vault_flow stream event only reaches the tab that was
 			// streaming, so the history endpoint must carry the row (the
 			// store's displayable filter already counts it — omitting it
 			// here hid the card from every re-render, and a pending card
 			// the user can no longer see can never be completed).
-			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
+			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
 		}
 	}
 	return out
+}
+
+// attachThreadBadges stamps the thread badge data onto a PARENT
+// conversation's message rows (the design log's CHAT THREADS section):
+// a row that a thread forked from carries the thread the badge OPENS
+// (the most recently active one — the store orders each origin's threads
+// by activity) + the total displayable replies across all of its threads
+// (the live count the nudge refreshes). A no-op for thread
+// conversations (they have no children — nesting is refused) and for
+// rows without threads; a store failure degrades to no badges (the
+// history itself is never blocked by the badge data).
+func attachThreadBadges(us *store.UserStore, conv *store.Conversation, msgs []ConversationMessage) {
+	if conv.ParentConversationID != nil {
+		return
+	}
+	byOrigin, err := us.ThreadsByOrigin(conv.ID)
+	if err != nil || len(byOrigin) == 0 {
+		return
+	}
+	for i := range msgs {
+		m := &msgs[i]
+		if m.Role != roleUser && m.Role != roleAssistant {
+			continue
+		}
+		threads := byOrigin[m.ID]
+		if len(threads) == 0 {
+			continue
+		}
+		replies := 0
+		for _, ti := range threads {
+			replies += ti.Replies
+		}
+		m.ThreadReplies = replies
+		m.ThreadID = threads[len(threads)-1].ID
+	}
 }
 
 // ConversationMessages returns the displayable messages of the user's
@@ -2411,14 +2604,17 @@ func (a *Agent) ConversationMessages(handle, convID string) ([]ConversationMessa
 	if err != nil {
 		return nil, err
 	}
-	if _, err := us.GetConversation(convID); err != nil {
+	conv, err := us.GetConversation(convID)
+	if err != nil {
 		return nil, err
 	}
 	msgs, err := us.ListMessages(convID)
 	if err != nil {
 		return nil, err
 	}
-	return displayMessages(us, msgs), nil
+	out := displayMessages(us, msgs)
+	attachThreadBadges(us, conv, out)
+	return out, nil
 }
 
 // ConversationMessagesPaged returns one page of the displayable history (the
@@ -2432,7 +2628,8 @@ func (a *Agent) ConversationMessagesPaged(handle, convID string, limit, beforeSe
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := us.GetConversation(convID); err != nil {
+	conv, err := us.GetConversation(convID)
+	if err != nil {
 		return nil, false, err
 	}
 	msgs, err := us.ListMessagesPaged(convID, limit, beforeSeq)
@@ -2440,6 +2637,7 @@ func (a *Agent) ConversationMessagesPaged(handle, convID string, limit, beforeSe
 		return nil, false, err
 	}
 	out := displayMessages(us, msgs)
+	attachThreadBadges(us, conv, out)
 	// A full page means older messages may still exist; a short page (fewer
 	// than limit displayable rows) means the head of the conversation. (The
 	// store counts only displayable rows, so the page size is in visible

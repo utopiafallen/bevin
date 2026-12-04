@@ -530,6 +530,33 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 				INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 				`,
 	},
+	{
+		// v25 (2026-12-04): conversation threads (the design log's CHAT
+		// THREADS section): a thread is a FORKED conversation — its rows
+		// are a physical copy of the parent's seq 0..origin (all roles,
+		// new row ids), after which it behaves like any conversation.
+		// parent_conversation_id: NULL = an ordinary conversation; the
+		// thread's parent otherwise. Deleting the parent deletes its
+		// threads: DeleteConversation cascades the children explicitly in
+		// its transaction (no table-rebuild for a real FK — and threads
+		// can't nest, so one level is the whole graph).
+		// origin_message_id: the id of the PARENT's row the thread was
+		// forked from (the pane's pinned origin header shows it);
+		// origin_seq: that row's seq IN THE THREAD'S OWN COPY — the pane
+		// hides the copied prefix below it, shows the row itself as the
+		// pinned origin, and renders the rows above it as thread content
+		// (a plain conversation's -1 marks "not a thread" — it has no
+		// origin, and every row is content).
+		// (Numbered v26 — upstream's agent-messaging-v2 transport took v25
+		// first; the version must match the entry's position in the list.)
+		version: 26,
+		up: `
+			ALTER TABLE conversations ADD COLUMN parent_conversation_id TEXT;
+			ALTER TABLE conversations ADD COLUMN origin_message_id INTEGER;
+			ALTER TABLE conversations ADD COLUMN origin_seq INTEGER NOT NULL DEFAULT -1;
+			CREATE INDEX IF NOT EXISTS idx_conv_parent ON conversations(parent_conversation_id);
+			`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

@@ -255,6 +255,17 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 	if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN last_wake_at`); err != nil {
 		t.Fatal(err)
 	}
+	// v26 (threads) sits above v25 — the rollback must strip its
+	// additions too, or the re-open applies v26 on top of a file that
+	// already carries the columns.
+	if _, err := us.db.Exec(`DROP INDEX IF EXISTS idx_conv_parent`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"parent_conversation_id", "origin_message_id", "origin_seq"} {
+		if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN ` + c); err != nil {
+			t.Fatalf("dropping conversations.%s: %v", c, err)
+		}
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {

@@ -163,7 +163,7 @@
     </div>
 
     <main class="main">
-      <div class="stage">
+      <div class="stage" id="stage">
         <div class="column">
           <section class="card center-card" id="loginCard">
             <div class="eyebrow">Welcome</div>
@@ -597,6 +597,24 @@
             </div>
           </section>
         </div>
+
+        <!-- The thread pane (the design log's CHAT THREADS section): the
+             second chat view — makeChatView instance #2, built lazily as a
+             clone of the chat card (the body fills below). Hidden until a
+             thread opens; beside .column on wide screens, a full-screen
+             overlay at the mobile breakpoint. The thread is a forked
+             conversation: this pane holds the copy, the main column holds
+             its parent. -->
+        <aside class="thread-pane" id="threadPane" hidden aria-label="Thread">
+          <div class="thread-pane-head">
+            <span class="thread-pane-eyebrow">🧵 thread</span>
+            <span class="thread-pane-origin" id="threadPaneOrigin"></span>
+            <button type="button" class="thread-pane-close" id="threadPaneClose"
+                    title="Close the thread pane (the thread stays — re-open it from the parent's badge or the list)"
+                    aria-label="Close the thread pane">×</button>
+          </div>
+          <div class="thread-pane-body" id="threadPaneBody"></div>
+        </aside>
       </div>
     </main>
   </div>
@@ -701,7 +719,16 @@
       // abort — openConversation / startNewChat handle the stream. (The
       // job transcript modal keeps its own view while open — the page
       // underneath stays "jobs", so this never fires for it.)
-      if (name !== "chat") mainView.abortStream(mainView.getConvId());
+      if (name !== "chat") {
+        mainView.abortStream(mainView.getConvId());
+        // The thread pane's stream goes too (same rule — the turn keeps
+        // running server-side and persists; the pane's "open" state
+        // survives the page switch: a CSS rule hides the pane on the
+        // non-chat pages, a return re-shows it with the thread open).
+        if (typeof closeThreadPane === "function" && threadPaneEl && threadView && threadView.getConvId()) {
+          threadView.abortStream(threadView.getConvId());
+        }
+      }
       document.body.classList.toggle("page-chat", name === "chat");
       mainView.root.style.display = name === "chat" ? "" : "none";
       $("searchPage").style.display = name === "search" ? "" : "none";
@@ -792,6 +819,12 @@
       try { return d.toLocaleString([], { month: "short", day: "numeric" }); } catch (e) { return ""; }
     }
     var me = null;
+  // The shell's New-chat button is bound by the FIRST factory instance
+  // only (the main view) — see the panelNewChatBtn binding inside the
+  // factory. View #2 (the thread pane) must not double-bind it. Declared
+  // HERE (before the factory) so the first makeChatView call initializes
+  // it; a later re-declaration would reset it after the main view bound.
+  var shellActionsBound = false;
   // makeChatView — the chat engine as a factory (the design log's
   // CHATVIEW EXTRACTION section). View #1 ADOPTS the static #chatCard;
   // later views (the thread pane) are built from a template clone of it.
@@ -824,6 +857,15 @@
     var agentsMDHintEl = root.querySelector(".agents-md-hint");
 
     var convID = null;
+    // The thread-pane split point (the design log's CHAT THREADS section):
+    // when this view is a THREAD (opts.isThread — the pane, view #2), the
+    // copied prefix (rows with seq < threadOriginSeq) hides, the origin row
+    // (seq == threadOriginSeq) pins as the thread's root, and the rows
+    // above it are the thread's own content. View #1 (the main pane) is
+    // never a thread: the mask is a no-op for it.
+    var isThreadView = !!opts.isThread;
+    var threadOriginSeq = typeof opts.threadOriginSeq === "number" ? opts.threadOriginSeq : -1;
+    var historyReady = null; // the open's loadHistory promise (the pane's fork stream waits on it)
     var streamAsst = null;
     var streamReasoning = "";
     function abortStream(conv) {
@@ -1039,7 +1081,7 @@
     // Settle the OLDEST still-pending row for this tool (calls settle in
     // issue order; a tool may be called several times in one turn).
     function settleToolRow(name, success) {
-      var chips = document.querySelectorAll(".msg-tool .tool-chip.pending");
+      var chips = chatLog.querySelectorAll(".msg-tool .tool-chip.pending");
       for (var i = 0; i < chips.length; i++) {
         if (chips[i].getAttribute("data-tool") !== name) continue;
         chips[i].classList.remove("pending");
@@ -1050,7 +1092,7 @@
       }
     }
     function settleAllToolRows() {
-      var chips = document.querySelectorAll(".msg-tool .tool-chip.pending");
+      var chips = chatLog.querySelectorAll(".msg-tool .tool-chip.pending");
       for (var i = 0; i < chips.length; i++) {
         chips[i].classList.remove("pending");
         chips[i].querySelector(".tool-dot").className = "tool-dot";
@@ -1087,7 +1129,7 @@
       return row;
     }
     function appendCompactionReasoning(delta) {
-      var rows = document.querySelectorAll(".msg-compaction.compacting");
+      var rows = chatLog.querySelectorAll(".msg-compaction.compacting");
       if (!rows.length) return; // no live compaction (out of order / after reload)
       var details = rows[rows.length - 1].querySelector("details.reasoning");
       if (!details) return;
@@ -1111,7 +1153,7 @@
       // Settle the most recent live "Compacting…" marker into the persistent
       // marker. If none is pending (e.g. the event arrived out of order or
       // after a reload), append a fresh settled marker.
-      var rows = document.querySelectorAll(".msg-compaction.compacting");
+      var rows = chatLog.querySelectorAll(".msg-compaction.compacting");
       var row = rows.length ? rows[rows.length - 1] : null;
       if (row) {
         row.classList.remove("compacting");
@@ -1124,6 +1166,40 @@
         }
       } else {
         compactionMarkerRow(true, from, to, contextText);
+      }
+    }
+
+    // The thread pane's split (the design log's CHAT THREADS section):
+    // after every render pass, re-assert the mask (the copied prefix hides,
+    // the origin row pins) and refresh the "N replies" separator that
+    // follows the origin. A no-op for view #1 (the mask is only on for a
+    // thread view with a split point). The reply count counts DISTINCT
+    // seqs above the split (an assistant row and its tool rows share one
+    // seq — one reply), so it matches what the pane renders.
+    function applyThreadMask() {
+      if (!isThreadView || threadOriginSeq < 0) return;
+      var rows = chatLog.children;
+      var originLast = null;
+      var replies = 0;
+      var seen = {};
+      for (var i = 0; i < rows.length; i++) {
+        var sq = parseInt(rows[i].getAttribute("data-seq"), 10);
+        if (isNaN(sq)) continue; // a live (untagged) row — always thread content
+        if (sq < threadOriginSeq) { rows[i].classList.add("thread-hidden"); continue; }
+        if (sq === threadOriginSeq) { rows[i].classList.add("thread-origin"); originLast = rows[i]; continue; }
+        if (sq > threadOriginSeq && !seen[sq]) { seen[sq] = 1; replies++; }
+      }
+      var sep = null;
+      for (var s = 0; s < rows.length; s++) { if (rows[s].className === "thread-sep") { sep = rows[s]; break; } }
+      if (originLast) {
+        if (!sep) {
+          sep = document.createElement("div");
+          sep.className = "thread-sep";
+          originLast.insertAdjacentElement("afterend", sep);
+        }
+        sep.textContent = replies + (replies === 1 ? " reply" : " replies");
+      } else if (sep) {
+        sep.remove();
       }
     }
 
@@ -1994,6 +2070,12 @@
         // the final call used — the same value the live "usage" events
         // track, so the bar is continuous across the whole turn).
         if (p.usage && p.usage.total_tokens) updateCtx(p.usage.total_tokens, ctxMax);
+        // The turn's rows are now tagged with their persisted seqs — the
+        // thread pane's "N replies" separator counts them (the done event
+        // is the pane's only seq source for its own turns; a follow-up
+        // sync would see them tagged and skip them, never re-running the
+        // mask).
+        applyThreadMask();
         return true;
       } else if (evt === "error") {
         throw new Error(p.error || "stream error");
@@ -2590,6 +2672,46 @@
           log.children[t].setAttribute("data-seq", String(m.seq));
         }
       }
+      // The thread layer (the design log's CHAT THREADS section): in the
+      // PANE (a thread view) the row takes its mask class (prefix hides,
+      // origin pins); in the MAIN view a row a thread forked from gets
+      // its badge (the live reply count — click opens the thread), and
+      // every user/assistant row gets the hover "reply in thread"
+      // affordance — never in the thread pane (threads can't nest), never
+      // on a thread conversation's rows (the server carries no thread
+      // data for those), and never on card/compaction rows (they render
+      // through their own paths and the affordance is a user/assistant
+      // thing).
+      if (typeof m.seq === "number") {
+        for (var t2 = before; t2 < log.children.length; t2++) {
+          var rowEl = log.children[t2];
+          if (isThreadView) {
+            if (m.seq < threadOriginSeq) rowEl.classList.add("thread-hidden");
+            else if (m.seq === threadOriginSeq) rowEl.classList.add("thread-origin");
+            continue;
+          }
+          if (m.role !== "user" && m.role !== "assistant") continue;
+          var cls = rowEl.className || "";
+          if (cls.indexOf("msg-user") === -1 && cls.indexOf("msg-assistant") === -1) continue;
+          if (typeof buildThreadBadge === "function" && m.thread_id) {
+            rowEl.appendChild(buildThreadBadge(m, convID));
+          }
+          if (m.id && !isThreadConvOf(convID)) {
+            var tb = document.createElement("button");
+            tb.type = "button";
+            tb.className = "msg-thread-btn";
+            tb.textContent = "reply in thread";
+            tb.title = "Fork a thread off this message (Slack-style — the thread starts with this conversation's context up to here)";
+            (function (cid, mid) {
+              tb.addEventListener("click", function (e) {
+                e.stopPropagation();
+                if (typeof startThread === "function") startThread(cid, mid);
+              });
+            })(convID, m.id);
+            rowEl.appendChild(tb);
+          }
+        }
+      }
     }
 
     // Restore the conversation's persisted history — the most recent
@@ -2828,6 +2950,7 @@
           var last = msgs[msgs.length - 1];
           if (last.seq > (historyNewestSeq || 0)) historyNewestSeq = last.seq;
           markConvSeen(); // the new rows are on screen: the watermark advances
+          applyThreadMask(); // the pane's separator count follows the new rows
           scrollChat(); // wasAtBottom — keep pinned (re-measured after the append)
         }
       } catch (e) { /* a sync is a convenience — never break the view */ }
@@ -2900,7 +3023,15 @@
       closeNav();
       messageEl.focus();
     }
-    $("panelNewChatBtn").addEventListener("click", startNewChat);
+    // The shell's New-chat button binds to the FIRST instance (the main
+    // view — the pane, view #2, is built lazily later). startNewChat is
+    // instance-local (its elements, its model select) — the second
+    // instance must not bind the same shell button (a double fire would
+    // start two conversations).
+    if (!shellActionsBound) {
+      shellActionsBound = true;
+      $("panelNewChatBtn").addEventListener("click", startNewChat);
+    }
 
     // Chat-log lazy loading: when the user scrolls up to the top of the log,
     // fetch the next page of older messages (prepended, view preserved). The
@@ -2962,8 +3093,12 @@
       // The history render resolves BEFORE the in-flight re-attach:
       // the live bubble must land BELOW the persisted tail, not above
       // it (a fast re-navigate invalidates the attach — the convID
-      // check inside).
-      loadHistory().then(function () {
+      // check inside). The promise is kept (historyReady): the thread
+      // pane's fork stream waits on it before rendering its live
+      // compaction row (the row must land below the copied prefix the
+      // history load renders).
+      historyReady = loadHistory().then(function () {
+        applyThreadMask();
         attachInflightTurn(id);
       }).catch(function () {});
       loadModels().then(function () { loadConvMeta(id); });
@@ -2975,6 +3110,13 @@
         closeNav();
         messageEl.focus();
       }
+      // The thread restore (the design log's CHAT THREADS): opening a
+      // conversation in the MAIN view re-opens its last-opened thread in
+      // the pane (the per-parent memory lives in localStorage — the
+      // shell's onMainConvOpened). A no-op for the pane's own view and
+      // for transcript mode (the job modal owns the view — no pane behind
+      // it).
+      if (!isThreadView && !transcriptMode && typeof onMainConvOpened === "function") onMainConvOpened(id);
     }
 
     chatForm.addEventListener("submit", function (e) {
@@ -3312,11 +3454,342 @@
         syncPending = false;
         if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
       },
+      // ---- The thread-pane surface (the design log's CHAT THREADS): the
+      // pane is view #2 (opts.isThread). Its fork stream drives the SAME
+      // compaction rows a turn would (start / reasoning / settle —
+      // view-scoped, so the main view's rows are never touched); the mask
+      // functions manage the copied-prefix hide + the pinned origin + the
+      // "N replies" separator.
+      isThreadView: isThreadView,
+      setThreadOrigin: function (s) { threadOriginSeq = typeof s === "number" ? s : -1; },
+      threadOrigin: function () { return threadOriginSeq; },
+      applyThreadMask: applyThreadMask,
+      compactionStart: addCompactionRow,
+      compactionReasoning: appendCompactionReasoning,
+      compactionSettle: settleCompactionRow,
+      // Retire the fork stream's live compaction row (the pane's "done"):
+      // the persisted summary row renders from the follow-up sync pull —
+      // one render path owns the settled marker, and the untagged live row
+      // would otherwise survive as a duplicate (the main view's rows get
+      // tagged by the turn's done-seq mapping; the pane's fork stream has
+      // no such event).
+      dismissLiveCompaction: function () {
+        var rows = chatLog.querySelectorAll(".msg-compaction");
+        for (var i = 0; i < rows.length; i++) {
+          if (!rows[i].getAttribute("data-seq")) rows[i].remove();
+        }
+      },
+      // The open's history-load promise (the pane's fork stream waits on
+      // it before rendering its live compaction row — the row must land
+      // below the copied prefix the load renders).
+      whenHistoryLoaded: function () { return historyReady || Promise.resolve(); },
     };
     if (opts.convId) convID = opts.convId;
     return view;
   }
   var mainView = makeChatView({ root: $("chatCard"), convId: null });
+
+// ================= Thread pane (the design log's CHAT THREADS section) ============
+// A thread is a FORKED conversation (the server copies the parent's rows
+// up to the origin into a new conversation — the pane holds the copy).
+// The pane itself is makeChatView instance #2, built from a clone of the
+// chat card (class hooks only — the ids belong to view #1): the FULL
+// switcher (model / workspace / context chips + bar), its own log and
+// composer, the same bubbles / markdown / thinking / tool / flow+vault
+// cards. The copied prefix hides (the mask — view-scoped); the origin row
+// pins with a "N replies" separator below it.
+var threadPaneEl = $("threadPane");
+var threadView = null;        // view #2 — built lazily on the first thread open
+var threadParentConv = null;  // the conversation the open thread forked from
+var threadCreating = false;   // one fork at a time (the stream is short)
+var threadBootRestoreDone = false; // the session's first list load ran the restore rule
+var threadOriginSnippet = ""; // the pane header's origin excerpt
+
+// The per-parent "last opened thread" memory (the design log's restore
+// rule — re-opening the parent re-opens its thread in the pane).
+function threadMemory() {
+  try { return JSON.parse(localStorage.getItem("bevin-threads") || "{}"); } catch (e) { return {}; }
+}
+function rememberThread(parentId, threadId) {
+  try {
+    var m = threadMemory();
+    m[parentId] = threadId;
+    localStorage.setItem("bevin-threads", JSON.stringify(m));
+  } catch (e) { /* private mode — the memory is best-effort */ }
+}
+function forgetThread(parentId) {
+  try {
+    var m = threadMemory();
+    delete m[parentId];
+    localStorage.setItem("bevin-threads", JSON.stringify(m));
+  } catch (e) { /* same */ }
+}
+
+// True when the conversation in the MAIN view is itself a thread (its
+// summary carries the parent pointer — the list data; the server never
+// carries thread data on a thread conversation's message rows, and
+// threads can't nest, so the affordance is withheld there too).
+function isThreadConvOf(convId) {
+  if (!convId) return false;
+  return (convSummaries || []).some(function (c) { return c.id === convId && c.parent_conversation_id; });
+}
+
+// The parent row's thread badge (the live reply count — the "thread"
+// nudge refreshes it in place). A row a thread forked from carries
+// m.thread_id + m.thread_replies on its message row (the agent's
+// by-origin thread query). 0 replies: the badge reads "thread" (the
+// thread exists, nothing in it yet).
+function buildThreadBadge(m, parentConvId) {
+  var badge = document.createElement("button");
+  badge.type = "button";
+  badge.className = "msg-thread-badge" + (m.thread_replies > 0 ? " has-replies" : "");
+  badge.setAttribute("data-thread-id", m.thread_id);
+  badge.textContent = m.thread_replies > 0
+    ? "💬 " + m.thread_replies + (m.thread_replies === 1 ? " reply" : " replies")
+    : "💬 thread";
+  badge.title = "Open the thread" + (m.thread_replies > 0 ? " (" + m.thread_replies + (m.thread_replies === 1 ? " reply" : " replies") + ")" : " (no replies yet)");
+  (function (tid) {
+    badge.addEventListener("click", function (e) {
+      e.stopPropagation();
+      openThreadById(tid);
+    });
+  })(m.thread_id);
+  return badge;
+}
+
+// Build the pane's view #2 once (a clone of the chat card, ids stripped —
+// the factory binds by class; the transcript modal already proved the
+// clone-the-card pattern, this just keeps the clone resident).
+function ensureThreadView() {
+  if (threadView) return threadView;
+  var body = $("threadPaneBody");
+  var clone = $("chatCard").cloneNode(true);
+  // The clone's ids would collide with view #1 (document.querySelector
+  // lookups, the toast target, …) — the factory never uses them.
+  clone.removeAttribute("id");
+  var dupes = clone.querySelectorAll("[id]");
+  for (var i = 0; i < dupes.length; i++) dupes[i].removeAttribute("id");
+  // The clone inherits the card's inline display:none (the main card is
+  // hidden until signed in / the chat page shows) — the pane's own
+  // visibility is the pane's, the card inside always fills it.
+  clone.style.removeProperty("display");
+  body.appendChild(clone);
+  // The pane's state: it holds a thread (or nothing yet). Its own
+  // model / workspace chips + context bar are a FULL copy of the
+  // switcher — selecting a model in the pane re-scopes the THREAD (the
+  // send path is view-local — the pane's convID, the pane's stream).
+  threadView = makeChatView({ root: clone, convId: null, isThread: true });
+  return threadView;
+}
+
+// Open the pane on an EXISTING thread conversation (badge click, list
+// click, deep-link, restore): parent in the main view, the thread here.
+function openThreadById(threadConvId) {
+  if (!threadConvId || page !== "chat") return;
+  var sum = (convSummaries || []).filter(function (c) { return c.id === threadConvId; })[0];
+  var parentId = sum && sum.parent_conversation_id;
+  var originSeq = sum ? (sum.origin_seq || 0) : 0;
+  if (!parentId) return; // not a thread (or stale data) — nothing to open
+  openThreadPane(threadConvId, parentId, originSeq, sum ? sum.title : "");
+}
+
+// Open the pane: the thread conversation in view #2, its parent in view #1
+// (the deep-link shape — a thread is only meaningful next to its parent).
+function openThreadPane(threadConvId, parentId, originSeq, originTitle) {
+  ensureThreadView();
+  if (threadParentConv === parentId && threadView.getConvId() === threadConvId && threadPaneEl.classList.contains("open")) {
+    threadPaneEl.classList.add("open");
+    return; // already open here — just make sure it's visible
+  }
+  threadParentConv = parentId;
+  threadView.setThreadOrigin(originSeq);
+  // The origin header: the origin row's own content is the first visible
+  // row in the pane (pinned, styled) — the thin pane header carries the
+  // thread's title + a close. (The design log's "origin snippet + close".)
+  $("threadPaneOrigin").textContent = originTitle || "thread";
+  threadPaneEl.classList.add("open");
+  $("stage").classList.add("thread-open");
+  threadView.open(threadConvId);
+  rememberThread(parentId, threadConvId);
+}
+
+// Close the pane (the thread stays — its data is on the server; the pane
+// keeps its conv so a restore is a pure re-show).
+function closeThreadPane() {
+  if (!threadPaneEl.classList.contains("open")) return;
+  threadPaneEl.classList.remove("open");
+  $("stage").classList.remove("thread-open");
+  if (threadView && threadView.getConvId()) threadView.abortStream(threadView.getConvId());
+  threadParentConv = null;
+}
+
+// Opening a conversation in the MAIN view: (a) a THREAD landing in the
+// main view re-shapes itself into the deep-link shape (the parent in the
+// main view, the thread in the pane — a thread is only meaningful beside
+// its parent; a ?conv= deep link or a search hit can land here); (b) a
+// PARENT re-opens its last-opened thread in the pane (the design log's
+// restore rule — the per-parent memory lives in localStorage). A no-op
+// when nothing is remembered, or the remembered thread is gone (deleted /
+// stale list).
+function onMainConvOpened(convId) {
+  if (!threadPaneEl) return;
+  if (!convId) { closeThreadPane(); return; } // new chat: the pane's thread
+  // doesn't belong to what's on screen
+  var sum = (convSummaries || []).filter(function (c) { return c.id === convId; })[0];
+  if (sum && sum.parent_conversation_id) {
+    // The deep-link shape: the parent beside the thread.
+    mainView.open(sum.parent_conversation_id);
+    openThreadById(convId);
+    return;
+  }
+  if (page === "chat" && threadParentConv === convId && threadPaneEl.classList.contains("open")) return;
+  var saved = threadMemory()[convId];
+  if (!saved) { closeThreadPane(); return; } // switching away: drop the pane
+  var savedSum = (convSummaries || []).filter(function (c) { return c.id === saved && c.parent_conversation_id === convId; })[0];
+  if (!savedSum) { forgetThread(convId); closeThreadPane(); return; } // the thread no longer exists
+  openThreadPane(saved, convId, savedSum.origin_seq || 0, savedSum.title);
+}
+
+// The "thread" nudge's pull (a thread was created or a reply landed in it):
+// re-fetch the open parent's newest page and update the rendered rows'
+// badges in place — a badge appears on a row that just got forked, an
+// existing badge's count advances, a badge whose thread was deleted
+// clears. (The rows carry the badge data server-side; this is the
+// refresh half of the design log's "badge shows the live reply count".)
+async function refreshThreadBadges() {
+  var cid = mainView.getConvId();
+  if (!cid) return;
+  try {
+    var r = await fetch("/api/conversations/" + cid + "/messages?limit=50");
+    if (!r.ok) return;
+    var d = await r.json();
+    (d.messages || []).forEach(function (m) {
+      if (!m || (m.role !== "user" && m.role !== "assistant")) return;
+      var rows = mainView.root.querySelectorAll(
+        '.chat-log > .msg-user[data-seq="' + m.seq + '"], .chat-log > .msg-assistant[data-seq="' + m.seq + '"]');
+      for (var i = 0; i < rows.length; i++) {
+        var badge = rows[i].querySelector(":scope > .msg-thread-badge");
+        if (m.thread_id) {
+          if (badge) {
+            badge.setAttribute("data-thread-id", m.thread_id);
+            badge.classList.toggle("has-replies", m.thread_replies > 0);
+            badge.textContent = m.thread_replies > 0
+              ? "💬 " + m.thread_replies + (m.thread_replies === 1 ? " reply" : " replies")
+              : "💬 thread";
+          } else {
+            rows[i].appendChild(buildThreadBadge(m, cid));
+          }
+        } else if (badge) {
+          badge.remove();
+        }
+      }
+    });
+  } catch (e) { /* the nudge is a convenience — the next full load is correct */ }
+}
+
+// Start a thread off a message (the hover affordance): POST the fork,
+// stream its response (created → [compaction… ] → done), open the pane at
+// "created" and animate the fork-time compaction row live. Refusals
+// (non-threadable row, nesting, task conversations) come back as plain
+// JSON before the stream — a friendly alert; an in-stream error closes
+// the half-opened pane (if it opened) and alerts the same.
+function startThread(parentConvId, msgId) {
+  if (threadCreating) return;
+  threadCreating = true;
+  var opened = false;
+  var pendingCompaction = [];
+  var streamDone = null;
+  fetch("/api/conversations/" + parentConvId + "/threads", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message_id: msgId }),
+  })
+    .then(function (r) {
+      if (!r.ok) {
+        return r.json().then(function (je) {
+          throw new Error((je && je.error) || "HTTP " + r.status);
+        }, function () { throw new Error("HTTP " + r.status); });
+      }
+      return r;
+    })
+    .then(function (r) {
+      // The SSE stream: event lines are "created" (the new thread's id +
+      // origin seq), "compaction" (the fork-time compaction, budget-gated
+      // — may never come), "error", "done".
+      var reader = r.body.getReader();
+      var decoder = new TextDecoder();
+      var buf = "";
+      var thread = null;
+      function handle(name, p) {
+        if (name === "created" && p) {
+          thread = p;
+          opened = true;
+          openThreadPane(p.id, parentConvId, p.origin_seq, p.title);
+          // The compaction events wait for the pane's history load (the
+          // row must land BELOW the copied prefix) — buffered here,
+          // flushed in order.
+          threadView.whenHistoryLoaded().then(function () {
+            pendingCompaction.forEach(function (c) { flushCompaction(c); });
+            pendingCompaction = [];
+          });
+        } else if (name === "compaction" && p) {
+          if (opened) { flushCompaction(p); } else { pendingCompaction.push(p); }
+        } else if (name === "error") {
+          streamDone = new Error((p && p.error) || "thread creation failed");
+        } else if (name === "done" && p) {
+          // The fork's stream ends: the live compaction row retires (the
+          // persisted summary row renders from the sync pull) and the
+          // pane re-pulls its tail (the summary row, the badge refresh).
+          if (opened) {
+            threadView.dismissLiveCompaction();
+            threadView.applyThreadMask();
+            threadView.flushSync();
+            refreshThreadBadges();
+          }
+        }
+      }
+      function flushCompaction(c) {
+        if (c.phase === "start") threadView.compactionStart();
+        else if (c.phase === "reasoning" && c.reasoning) threadView.compactionReasoning(c.reasoning);
+        else if (c.phase === "done") threadView.compactionSettle(c.from, c.to, c.summary);
+      }
+      return new Promise(function (resolve, reject) {
+        function pump() {
+          reader.read().then(function (res) {
+            if (res.done) { resolve(); return; }
+            buf += decoder.decode(res.value, { stream: true });
+            var idx;
+            while ((idx = buf.indexOf("\n\n")) >= 0) {
+              var chunk = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              var ev = "message", data = "";
+              chunk.split("\n").forEach(function (line) {
+                if (line.indexOf("event: ") === 0) ev = line.slice(7).trim();
+                else if (line.indexOf("data: ") === 0) data += line.slice(6);
+              });
+              if (!data) return; // a keepalive comment
+              var p = null;
+              try { p = JSON.parse(data); } catch (e) { return; }
+              if (ev === "error") reject(new Error((p && p.error) || "thread creation failed"));
+              else handle(ev, p);
+            }
+            pump();
+          }).catch(reject);
+        }
+        pump();
+      });
+    })
+    .catch(function (err) {
+      if (streamDone) err = streamDone;
+      if (opened) closeThreadPane();
+      alert("Couldn't start the thread: " + (err && err.message ? err.message : err));
+    })
+    .then(function () { threadCreating = false; });
+}
+
+if (threadPaneEl) {
+  $("threadPaneClose").addEventListener("click", function () { closeThreadPane(); });
+}
 
     var streamingConvs = {};
     var streamAborts = {};
@@ -4185,10 +4658,31 @@
       evSource = es;
       es.addEventListener("message", function (e) {
         var d; try { d = JSON.parse(e.data); } catch (err) { return; }
+        // The thread pane's conversation (the design log's CHAT THREADS):
+        // a reply in the open thread (another tab, or the fork's
+        // compaction summary row landing) syncs the PANE — its own view-
+        // scoped doSync. The main view's path is untouched.
+        var tconv = threadView && threadView.getConvId();
+        if (tconv && d.conversation_id === tconv) {
+          var tns = threadView.newestSeq();
+          if (tns === null || d.seq > tns) threadView.scheduleSync();
+          return;
+        }
         if (d.conversation_id !== mainView.getConvId()) { scheduleListSync(); return; }
         var ns = mainView.newestSeq();
         if (ns !== null && d.seq <= ns) return; // already rendered
         mainView.scheduleSync();
+      });
+      // The thread badge nudge (the design log's CHAT THREADS): a thread
+      // was created or a reply landed in it — the list syncs (the thread
+      // row's label + the parent's row metadata) and, when the parent is
+      // the open conversation, its rendered rows' badges refresh in place
+      // (a badge appears on the just-forked row, an existing count
+      // advances, a deleted thread's badge clears).
+      es.addEventListener("thread", function (e) {
+        scheduleListSync();
+        var d; try { d = JSON.parse(e.data); } catch (err) { return; }
+        if (d.conversation_id === mainView.getConvId()) refreshThreadBadges();
       });
       es.addEventListener("conversation", function (e) {
         scheduleListSync();
@@ -4461,9 +4955,18 @@
     // metadata: when · N msgs · workspace (messages abbreviated to "msgs",
     // each part omitted when it has nothing to say). The full timestamp
     // stays on the hover tooltip.
-    function buildConvRow(c, archived) {
+    function buildConvRow(c, archived, opts) {
+      var isThreadRow = !!(opts && opts.isThread);
       var row = document.createElement("div");
-      row.className = "conv-row" + (c.id === mainView.getConvId() ? " open" : "");
+      row.className = "conv-row"
+        + (c.id === mainView.getConvId() ? " open" : "")
+        + (isThreadRow ? " conv-row-thread" : "")
+        + (opts && opts.indent ? " conv-row-indented" : "");
+      // The open THREAD (the pane shows it — view #2): the row reads open
+      // too, even when the main view holds its parent instead.
+      if (isThreadRow && typeof threadView !== "undefined" && threadView && c.id === threadView.getConvId()) {
+        row.classList.add("open");
+      }
       var line1 = document.createElement("div");
       line1.className = "conv-line1";
       // The unread dot (the list row's max display seq is ahead of this
@@ -4477,7 +4980,9 @@
       }
       var title = document.createElement("div");
       title.className = "conv-label";
-      title.textContent = convLabel(c);
+      // The thread marker (the design log's CHAT THREADS): a forked
+      // conversation reads as a thread — the 🧵 prefix on its label.
+      title.textContent = (isThreadRow ? "🧵 " : "") + convLabel(c);
       title.title = convLabel(c); // full text on hover (the cell clamps at two lines)
       line1.appendChild(title);
       var dts = parseUtc(c.last_activity_at) || parseUtc(c.created_at);
@@ -4554,6 +5059,17 @@
       }
       row.appendChild(meta);
       row.addEventListener("click", function () {
+        // A thread row opens the PARENT in the main view (view #1) and
+        // the THREAD in the pane (view #2) — the deep-link shape (the
+        // design log's CHAT THREADS). The pane's own open() handles the
+        // page-switch case (a row click off the chat page returns there:
+        // mainView.open does, the pane follows).
+        if (isThreadRow) {
+          if (c.parent_conversation_id) mainView.open(c.parent_conversation_id);
+          openThreadById(c.id);
+          if (isMobileNav()) closeNav(); // picking a conversation returns to the chat (mobile drawer)
+          return;
+        }
         // A row ALWAYS opens that conversation — including the already-open
         // one when we're on another page (profile/search/workspace):
         // convID persists across page switches, so the plain id check
@@ -4630,7 +5146,14 @@
       $("activeSortMode").textContent = convSortModeLabels[convSort.mode] || convSort.mode;
       $("activeSortDir").textContent = convSort.dir === "asc" ? "↑" : "↓";
       // The active list.
+      // The thread children (the design log's CHAT THREADS): a thread row
+      // renders UNDER its parent (indented, one level — threads can't
+      // nest), in both sections. A thread whose parent sorts AFTER it (or
+      // whose parent is in the other section / absent) renders at its own
+      // sorted position — the consumed guard keeps it out of the second
+      // pass when its parent renders later.
       activeBox.innerHTML = "";
+      var consumed = {};
       if (!activeHits.length) {
         var msg = q ? "no conversations match." : (convs.length ? "" : "no conversations yet.");
         if (msg) {
@@ -4641,7 +5164,19 @@
           activeBox.appendChild(p);
         }
       }
-      activeHits.forEach(function (c) { activeBox.appendChild(buildConvRow(c, false)); });
+      activeHits.forEach(function (c) {
+        if (consumed[c.id]) return; // already rendered under its parent
+        consumed[c.id] = true; // marked at render time: a thread that sorts
+        // BEFORE its parent renders top-level here (with its 🧵 marker) and
+        // must NOT be re-rendered (indented) when the parent's turn comes
+        activeBox.appendChild(buildConvRow(c, false, { isThread: !!c.parent_conversation_id }));
+        activeHits.forEach(function (t) {
+          if (t.parent_conversation_id === c.id && !consumed[t.id]) {
+            consumed[t.id] = true;
+            activeBox.appendChild(buildConvRow(t, false, { isThread: true, indent: true }));
+          }
+        });
+      });
       // The archived list.
       archBox.innerHTML = "";
       if (archVisible && !archHits.length) {
@@ -4651,7 +5186,18 @@
         p2.textContent = q ? "no archived conversations match." : "nothing archived.";
         archBox.appendChild(p2);
       }
-      archHits.forEach(function (c) { archBox.appendChild(buildConvRow(c, true)); });
+      var consumedArch = {};
+      archHits.forEach(function (c) {
+        if (consumedArch[c.id]) return; // already rendered under its parent
+        consumedArch[c.id] = true; // same render-time rule as the active list
+        archBox.appendChild(buildConvRow(c, true, { isThread: !!c.parent_conversation_id }));
+        archHits.forEach(function (t) {
+          if (t.parent_conversation_id === c.id && !consumedArch[t.id]) {
+            consumedArch[t.id] = true;
+            archBox.appendChild(buildConvRow(t, true, { isThread: true, indent: true }));
+          }
+        });
+      });
     }
 
     // One PATCH against a conversation (archive / restore). Both are
@@ -4714,6 +5260,32 @@
         loadScopes(); // the search page's scope dropdowns (sanctioned sources)
         loadConvScopes();
         renderConvLists();
+        // The thread layer's late reshape (the design log's CHAT THREADS):
+        // the list just landed — the open conversation's thread state can
+        // now be judged. A THREAD sitting in the main view (a boot
+        // deep-link or a search hit that outraced the list) re-shapes into
+        // the deep-link shape (parent in the main view, the thread in the
+        // pane); a PARENT re-runs the restore rule (its remembered thread
+        // re-opens). openConversation's own hook can't see the list at
+        // boot — this is the list's late arrival catching up. A no-op for
+        // the common case (no threads, nothing remembered).
+        if (typeof mainView !== "undefined" && mainView && mainView.getConvId()) {
+          var openId = mainView.getConvId();
+          var openSum = (convs || []).filter(function (c) { return c.id === openId; })[0];
+          if (openSum && openSum.parent_conversation_id) {
+            mainView.open(openSum.parent_conversation_id);
+            openThreadById(openId);
+          } else if (openId && !threadBootRestoreDone) {
+            // The RESTORE rule runs only on the session's first list load:
+            // the boot's prime outran the list (the open parent's
+            // remembered thread must still re-open). Later loads are
+            // nudge-driven — re-running the restore there would re-open
+            // a pane the user deliberately closed. (A parent RE-OPENED by
+            // the user takes the openConversation hook, which always runs.)
+            threadBootRestoreDone = true;
+            onMainConvOpened(openId);
+          }
+        }
       } catch (err) {
         var box = $("historyList");
         box.innerHTML = "";

@@ -93,12 +93,23 @@ type Conversation struct {
 	// context compaction (the nudged results ride the history the
 	// summary folds away — a fresh context may be nudged again).
 	NudgeSeen string `json:"-"`
+
 	// LastWakeAt: the wake's 5-minute spacing stamp for this
 	// conversation (R1 — human-facing; R2 lives on the owning task row).
 	// Fixed-width RFC3339 seconds ("" = never woken). A wake scheduled
 	// within the spacing stays pending and fires at the next natural
 	// trigger (the loop guard — no cap, by design).
 	LastWakeAt string `json:"last_wake_at,omitempty"`
+
+	// Thread pointer (the design log's CHAT THREADS section — the v26
+	// migration): ParentConversationID nil = an ordinary conversation;
+	// set = the thread's parent (threads can't nest — the fork refuses a
+	// threaded parent). OriginMessageID is the id of the PARENT's row the
+	// thread forked from; OriginSeq is that row's seq in the thread's own
+	// copy (-1 on a plain conversation = no origin, every row is content).
+	ParentConversationID *string `json:"parent_conversation_id,omitempty"`
+	OriginMessageID      *int64  `json:"origin_message_id,omitempty"`
+	OriginSeq            int     `json:"origin_seq,omitempty"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -116,10 +127,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at, parent_conversation_id, origin_message_id, origin_seq`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt, &c.ParentConversationID, &c.OriginMessageID, &c.OriginSeq)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -148,10 +159,17 @@ func (s *UserStore) FindConversationByTitle(title string) (*Conversation, error)
 	return c, nil
 }
 
-// DeleteConversation removes a conversation and all of its message rows in
-// one transaction (the FTS5 index follows via its triggers). The
-// conversation row determines existence: a delete that matches nothing is
-// ErrNotFound and rolls back, so a missing id never touches message rows.
+// DeleteConversation removes a conversation, ITS THREADS, and all of
+// their message rows in one transaction (the FTS5 index follows via its
+// triggers; the threads' tool calls + attachments follow via their
+// message FKs). The conversation row determines existence: a delete that
+// matches nothing is ErrNotFound and rolls back, so a missing id never
+// touches message rows. The parent→thread cascade is explicit (the v25
+// pointer has no real FK — no table-rebuild for one) and one level deep:
+// threads can't nest, so a parent's children are the whole graph. The
+// thread's attachment rows share the PARENT's on-disk files (the rel_path
+// is parent-prefixed), so the parent's attachment dir is what holds them
+// (the agent-layer delete removes it).
 func (s *UserStore) DeleteConversation(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -176,6 +194,15 @@ func (s *UserStore) DeleteConversation(id string) error {
 	if _, err := tx.Exec(`DELETE FROM messages WHERE conversation_id = ?`, id); err != nil {
 		return err
 	}
+	// The threads forked from this conversation die with it (the design
+	// log's CHAT THREADS cascade — deleting the parent deletes its
+	// threads; they are views of its history, not independent owners).
+	if _, err := tx.Exec(`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE parent_conversation_id = ?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM conversations WHERE parent_conversation_id = ?`, id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -186,6 +213,214 @@ func (s *UserStore) HasMessages(convID string) (bool, error) {
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// ErrThreadNesting: the fork's parent is already a thread (threads can't
+// nest — a thread's history is the parent's, forking it again would make
+// the "origin" a copy-of-a-copy the parent never shows).
+var ErrThreadNesting = errors.New("threads can't nest")
+
+// ErrThreadTaskConversation: the fork's parent is owned by a system task
+// (a job run's transcript — invisible in the chat list, not threadable).
+var ErrThreadTaskConversation = errors.New("task conversations can't be threaded")
+
+// ErrThreadOrigin: the origin row is missing from the parent, or it is
+// not a threadable row (user/assistant only — compaction markers, check-
+// ins, and cards are context events, not points of the conversation to
+// fork from).
+var ErrThreadOrigin = errors.New("not a threadable message")
+
+// ForkConversation creates a THREAD (the design log's CHAT THREADS
+// section): a new conversation whose messages are a physical copy of the
+// parent's rows with seq <= origin (ALL roles — compaction markers,
+// check-ins, tool-carrying assistant rows; seq, content, reasoning,
+// signatures, models, and timestamps preserved, new row ids), the copied
+// rows' tool calls and attachments copied with them (new ids — the
+// attachment rows keep the PARENT's rel_path, i.e. the SAME on-disk files
+// under the parent's attachment dir: the parent owns the files and dies
+// with its threads, so the rows never outlive the files). The thread
+// inherits the parent's model, reasoning effort, workspace, skill set +
+// rendered snapshot; it gets a fresh id/title/timestamps, the freshly
+// baked frozen system prompt (the agent passes it — the store never
+// bakes), an empty purpose/topic, zeroed usage/nudge/purpose-turn state,
+// no owner task, no KV-cache holder (its context starts fresh on the
+// first call).
+//
+// The origin row must be a user/assistant row of the PARENT (anything
+// else is ErrThreadOrigin); the parent must be a plain conversation
+// (ErrThreadNesting / ErrThreadTaskConversation); a missing parent or
+// origin row is ErrNotFound / ErrThreadOrigin. One transaction: a failed
+// fork leaves the parent untouched and no partial thread behind. It
+// returns the new conversation + the origin row's seq — the pane's split
+// point (the copied prefix below it renders hidden, the row itself pins
+// as the origin header, the rows above are thread content).
+func (s *UserStore) ForkConversation(parentID string, originMessageID int64, title, systemPrompt string) (*Conversation, int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var parent Conversation
+	if err := scanConv(tx.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id = ?`, parentID), &parent); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, ErrNotFound
+		}
+		return nil, 0, err
+	}
+	if parent.ParentConversationID != nil {
+		return nil, 0, ErrThreadNesting
+	}
+	if parent.OwnerTaskID != nil {
+		return nil, 0, ErrThreadTaskConversation
+	}
+	var originSeq int
+	if err := tx.QueryRow(`SELECT seq FROM messages WHERE id = ? AND conversation_id = ?`, originMessageID, parentID).Scan(&originSeq); errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, ErrThreadOrigin
+	} else if err != nil {
+		return nil, 0, err
+	}
+	var role string
+	if err := tx.QueryRow(`SELECT role FROM messages WHERE id = ?`, originMessageID).Scan(&role); err != nil {
+		return nil, 0, err
+	}
+	if role != "user" && role != "assistant" {
+		return nil, 0, ErrThreadOrigin
+	}
+	id := newID()
+	now := nowUTC()
+	if _, err := tx.Exec(`INSERT INTO conversations (id, title, created_at, last_activity_at, state, frozen_system_prompt, active_model_id, reasoning_effort, workspace_id, skill_set, skill_block, skill_block_agents_hash, parent_conversation_id, origin_message_id, origin_seq)
+		VALUES (?,?,?,?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, title, now, now, systemPrompt, parent.ActiveModelID, parent.ReasoningEffort, parent.WorkspaceID, parent.SkillSet, parent.SkillBlock, parent.SkillBlockAgentsHash, parentID, originMessageID, originSeq); err != nil {
+		return nil, 0, err
+	}
+	// The copied prefix: every parent row up to and including the origin
+	// (new ids, everything else preserved — the thread replays the exact
+	// same context up to the origin, so its first call sends what the
+	// parent sent up to there).
+	if _, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to)
+		SELECT ?, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to
+		FROM messages WHERE conversation_id = ? AND seq <= ?`, id, parentID, originSeq); err != nil {
+		return nil, 0, err
+	}
+	// The copied rows' tool calls (the P7 sidecar): the SAME calls, new
+	// ids, remapped onto the COPIED message rows (joined by seq — unique
+	// per conversation). Without them the copied assistant rows would
+	// replay with dangling tool calls — a wire-illegal request for the
+	// fork-time compaction and the thread's first turn.
+	if _, err := tx.Exec(`INSERT INTO tool_calls (message_id, tool, args, result, success, created_at)
+		SELECT nm.id, tc.tool, tc.args, tc.result, tc.success, tc.created_at
+		FROM tool_calls tc
+		JOIN messages om ON om.id = tc.message_id
+		JOIN messages nm ON nm.conversation_id = ? AND nm.seq = om.seq
+		WHERE om.conversation_id = ? AND om.seq <= ?`, id, parentID, originSeq); err != nil {
+		return nil, 0, err
+	}
+	// The copied rows' attachments (the P20 rows): new ids, SAME rel_path
+	// (the shared files — see the func doc).
+	if _, err := tx.Exec(`INSERT INTO attachments (message_id, kind, ord, name, mime, size, sha256, rel_path, payload, source, node, created_at)
+		SELECT nm.id, at.kind, at.ord, at.name, at.mime, at.size, at.sha256, at.rel_path, at.payload, at.source, at.node, at.created_at
+		FROM attachments at
+		JOIN messages om ON om.id = at.message_id
+		JOIN messages nm ON nm.conversation_id = ? AND nm.seq = om.seq
+		WHERE om.conversation_id = ? AND om.seq <= ?`, id, parentID, originSeq); err != nil {
+		return nil, 0, err
+	}
+	c := &Conversation{}
+	if err := scanConv(tx.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id = ?`, id), c); err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return c, originSeq, nil
+}
+
+// ThreadInfo is one thread forked from a conversation row (the parent
+// message's badge data — the design log's CHAT THREADS section): the
+// thread's id + its reply count (the thread's displayable rows strictly
+// AFTER the origin — a just-forked thread has 0, and the badge appears
+// with the thread's first reply).
+type ThreadInfo struct {
+	ID      string
+	Replies int
+}
+
+// ThreadsByOrigin returns the conversation's threads keyed by the id of
+// the PARENT row they were forked from (one query — a conversation's
+// threads are few, and the parent's message endpoint attaches one entry
+// per badge row). A conversation with no threads returns an empty map.
+// (Threads themselves have no children — nesting is refused — so this is
+// always one level.)
+func (s *UserStore) ThreadsByOrigin(convID string) (map[int64][]ThreadInfo, error) {
+	rows, err := s.db.Query(`
+		SELECT t.origin_message_id, t.id,
+			(SELECT COUNT(*) FROM messages m
+			 WHERE m.conversation_id = t.id
+			   AND m.seq > t.origin_seq
+			   AND m.role IN ('user','assistant','summary','browser_flow','vault_flow'))
+		FROM conversations t
+		WHERE t.parent_conversation_id = ?
+		ORDER BY t.last_activity_at`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64][]ThreadInfo)
+	for rows.Next() {
+		var originID int64
+		var ti ThreadInfo
+		if err := rows.Scan(&originID, &ti.ID, &ti.Replies); err != nil {
+			return nil, err
+		}
+		out[originID] = append(out[originID], ti)
+	}
+	return out, rows.Err()
+}
+
+// ThreadCounts returns the number of DIRECT threads per parent
+// conversation in one pass (the conversation summary's thread_count —
+// the slim list + the single-conversation endpoint). Conversations with
+// no threads are absent.
+func (s *UserStore) ThreadCounts() (map[string]int, error) {
+	rows, err := s.db.Query(`
+		SELECT parent_conversation_id, COUNT(*)
+		FROM conversations
+		WHERE parent_conversation_id IS NOT NULL
+		GROUP BY parent_conversation_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var parentID string
+		var n int
+		if err := rows.Scan(&parentID, &n); err != nil {
+			return nil, err
+		}
+		out[parentID] = n
+	}
+	return out, rows.Err()
+}
+
+// ListThreads returns the conversation's direct threads in activity
+// order (nil when it has none) — the delete path's vector/KV sweep needs
+// the ids, and the agent layer keeps no other index of them.
+func (s *UserStore) ListThreads(parentID string) ([]Conversation, error) {
+	rows, err := s.db.Query(`SELECT `+convCols+` FROM conversations WHERE parent_conversation_id = ? ORDER BY last_activity_at`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Conversation
+	for rows.Next() {
+		var c Conversation
+		if err := scanConv(rows, &c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func (s *UserStore) ListConversations() ([]Conversation, error) {

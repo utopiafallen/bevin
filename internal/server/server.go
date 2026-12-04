@@ -372,6 +372,7 @@ func (a *App) routes() {
 	mux.HandleFunc("GET /api/conversations/{id}", a.chatGate(a.getConversation))
 	mux.HandleFunc("PATCH /api/conversations/{id}", a.chatGate(a.updateConversation))
 	mux.HandleFunc("DELETE /api/conversations/{id}", a.chatGate(a.deleteConversation))
+	mux.HandleFunc("POST /api/conversations/{id}/threads", a.chatGate(a.createThread))
 	mux.HandleFunc("GET /api/conversations/search", a.chatGate(a.searchConversations))
 	mux.HandleFunc("GET /api/search", a.chatGate(a.searchAll))
 	// Jobs (the board — design log: JOBS): the user-facing surface of
@@ -1360,6 +1361,7 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	a.threadParentNudge(u.Handle, convID)
 	writeJSON(w, http.StatusOK, map[string]any{"conversation_id": convID, "reply": reply})
 }
 
@@ -1687,6 +1689,170 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	// delays the response, and it is a no-op when push is off or the
 	// user has no subscribed devices.
 	a.pushTurnDone(u.Handle, convID, reply)
+	// The thread badge nudge (the design log's CHAT THREADS): a turn in a
+	// THREAD leaves the parent's origin-row badge one send stale — nudge
+	// the parent (the client re-pulls the parent's newest rows and updates
+	// the rendered badges in place). A no-op for plain conversations (one
+	// primary-key lookup — negligible on the hot path).
+	a.threadParentNudge(u.Handle, convID)
+}
+
+// threadParentNudge broadcasts a "thread" nudge to the conversation a given
+// conversation FORKED FROM (the design log's CHAT THREADS): when convID is
+// a thread, the parent's origin-row badge (the live reply count) is stale —
+// the client re-pulls the parent's newest rows and updates the rendered
+// badges in place, and syncs its list (the thread's row label / reply
+// count). A plain conversation is a no-op: one store lookup, one primary-key
+// read, one branch.
+func (a *App) threadParentNudge(handle, convID string) {
+	us, err := a.ag.UserStoreFor(handle)
+	if err != nil {
+		return
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil || conv.ParentConversationID == nil {
+		return
+	}
+	a.events.broadcast(handle, event{Type: "thread", ConversationID: *conv.ParentConversationID, Seq: conv.OriginSeq})
+}
+
+// createThread forks a thread off a conversation row (the design log's
+// CHAT THREADS section): POST /api/conversations/{id}/threads {message_id}.
+// The response is an SSE stream — "created" (the new thread's id + origin
+// seq: the client opens the pane at that point and loads the thread's
+// history), then the fork-time compaction events (only when the copied
+// prefix exceeds the budget — the "Compacting…" row animates live in the
+// pane), then "done". Refusals are plain JSON BEFORE the stream starts:
+// 404 (no parent, or no such row in it), 400 (a non-threadable row, a thread
+// parent, a task conversation). After the stream starts, a failure is an
+// "error" event (a fork failure — e.g. a concurrent delete — and the client
+// closes the pane); a COMPACTION failure never fires one (best-effort — the
+// thread stands with its full copied context).
+func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id := r.PathValue("id")
+	var req struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.MessageID == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message_id is required"})
+		return
+	}
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "store unavailable"})
+		return
+	}
+	// Pre-checks for clean 404/400 codes before the stream starts (the
+	// store's fork re-validates inside its own transaction — these are
+	// for the error codes, not for safety).
+	conv, err := us.GetConversation(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
+		} else {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	if conv.ParentConversationID != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "threads can't nest"})
+		return
+	}
+	if conv.OwnerTaskID != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "task conversations can't be threaded"})
+		return
+	}
+	origin, err := us.GetMessage(req.MessageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "message not found"})
+		} else {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	if origin.Role != "user" && origin.Role != "assistant" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only user or assistant messages can be threaded"})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	// The stream's write lock: the events write from the handler goroutine
+	// while the keepalive writes from its own — the ResponseWriter is not
+	// safe for concurrent use (the sendMessageStream idiom).
+	var streamMu sync.Mutex
+	writeEvent := func(name string, payload any) error {
+		streamMu.Lock()
+		defer streamMu.Unlock()
+		return sseEventWriter(w, flusher)(name, payload)
+	}
+	keepaliveStop := make(chan struct{})
+	defer close(keepaliveStop)
+	go func() {
+		ticker := time.NewTicker(streamKeepalive)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepaliveStop:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				streamMu.Lock()
+				_, werr := w.Write([]byte(": keepalive\n\n"))
+				if werr == nil {
+					flusher.Flush()
+				}
+				streamMu.Unlock()
+				if werr != nil {
+					return // the client is gone
+				}
+			}
+		}
+	}()
+
+	// The fork (one transaction — a failure leaves no partial thread).
+	conv, originSeq, err := a.ag.ForkThread(r.Context(), u.Handle, id, req.MessageID)
+	if err != nil {
+		_ = writeEvent("error", map[string]string{"error": err.Error()})
+		return
+	}
+	// "created" FIRST: the client opens the pane + loads the thread's
+	// history (the copied prefix) while the compaction events animate on
+	// top of it.
+	created := map[string]any{"id": conv.ID, "origin_seq": originSeq, "title": conv.Title}
+	_ = writeEvent("created", created)
+	// The parent's badge appears in every open tab immediately (the
+	// client's "thread" nudge: re-pull the parent's newest rows, update
+	// the badges in place, sync the list).
+	a.threadParentNudge(u.Handle, conv.ID)
+	// The FORK-TIME COMPACTION (budget-gated — see CompactThread): when
+	// the copied prefix exceeds it, the "Compacting…" row streams live
+	// into the pane. Best-effort: a failure is logged, the thread stands.
+	_ = a.ag.CompactThread(r.Context(), u.Handle, conv.ID, func(c provider.Chunk) error {
+		if c.CompactionPhase == "" {
+			return nil
+		}
+		return writeEvent("compaction", map[string]any{
+			"phase":     c.CompactionPhase,
+			"from":      c.CompactedFrom,
+			"to":        c.CompactedTo,
+			"reasoning": c.ReasoningDelta,   // non-empty only for phase "reasoning"
+			"summary":   c.CompactedSummary, // non-empty only for phase "done"
+		})
+	})
+	_ = writeEvent("done", created)
 }
 
 // notify sends a notification to a user (by handle) over every

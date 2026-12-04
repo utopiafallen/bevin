@@ -299,6 +299,120 @@ body.panel-chats .panel { display: flex; }
   min-height: 0;
 }
 
+/* ---- The thread pane (the design log's CHAT THREADS section) ----
+   The second chat view, beside the column. The column keeps its 4:3
+   cap but yields width: as a flex item it shrinks to make room (the
+   stage is a centered flex row — the pair stays centered together). */
+.thread-pane {
+  display: none;
+  flex-direction: column;
+  min-height: 0;
+  width: min(44rem, 44%);
+  flex: none;
+  margin-left: 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg, transparent);
+  overflow: hidden;
+}
+.thread-pane.open { display: flex; }
+/* The pane belongs to the chat page — the .stage keeps its width on the
+   other pages (search / profile / jobs ...), so hide the pane there even
+   while its "open" state is kept (returning to chat re-shows it). */
+body:not(.page-chat) .thread-pane { display: none !important; }
+/* The column yields its width to the pane (the 4:3 cap stays the MAX). */
+.stage.thread-open .column { min-width: 0; }
+
+/* The pane's thin header: the 🧵 marker, the thread's title (the origin
+   row's content is the pinned first row INSIDE the log — the design
+   log's "origin header"), and the close (the thread stays on the
+   server; the parent's badge / the list re-open it). */
+.thread-pane-head {
+  display: flex; align-items: center; gap: 0.5rem;
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.thread-pane-eyebrow {
+  font-size: 0.78rem; font-weight: 700; letter-spacing: 0.02em;
+  opacity: 0.85; flex: none;
+}
+.thread-pane-origin {
+  flex: 1; min-width: 0;
+  font-size: 0.82rem; opacity: 0.8;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.thread-pane-close {
+  flex: none;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: transparent; color: inherit;
+  font-size: 1rem; line-height: 1;
+  padding: 0.15rem 0.5rem; cursor: pointer;
+}
+.thread-pane-close:hover { background: var(--hover, rgba(127,127,127,.08)); }
+
+/* The pane's body: the cloned chat card fills it (the card's own
+   display:none is stripped by the JS clone step). */
+.thread-pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.thread-pane-body > .chat-card { flex: 1; width: 100%; max-width: none; }
+
+/* ---- The thread mask (the pane's view-scoped rendering) ----
+   The copied prefix hides; the origin row pins as the thread's root
+   (a distinct treatment — the reader sees exactly where the thread
+   starts); the "N replies" separator follows it. */
+.thread-hidden { display: none !important; }
+.thread-origin {
+  position: relative;
+  margin-top: 0.2rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent, #4a7);
+  border-radius: 10px;
+  background: var(--hover, rgba(127,127,127,.05));
+}
+.thread-sep {
+  display: flex; align-items: center; gap: 0.6rem;
+  margin: 0.55rem 0.1rem;
+  font-size: 0.74rem; opacity: 0.65;
+  flex: none;
+}
+.thread-sep::before, .thread-sep::after {
+  content: ""; flex: 1; height: 1px; background: var(--border);
+}
+
+/* ---- The thread affordances on the parent's rows ----
+   The badge: a chip on the row a thread forked from (the live reply
+   count — the "thread" nudge refreshes it in place). The hover button:
+   "reply in thread", visible when the row is hovered (never in the
+   pane — threads can't nest — and never on card/compaction rows). */
+.msg-thread-badge {
+  display: inline-flex; align-items: center; gap: 0.3rem;
+  margin-top: 0.35rem;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: transparent; color: inherit;
+  font-size: 0.74rem; padding: 0.12rem 0.6rem;
+  cursor: pointer;
+}
+.msg-thread-badge:hover { background: var(--hover, rgba(127,127,127,.08)); }
+.msg-thread-badge.has-replies { border-color: var(--accent, #4a7); opacity: 0.9; }
+.msg-thread-btn {
+  display: none;
+  margin-top: 0.35rem;
+  border: 1px dashed var(--border); border-radius: 999px;
+  background: transparent; color: inherit;
+  font-size: 0.72rem; padding: 0.1rem 0.55rem;
+  cursor: pointer; opacity: 0.75;
+}
+.msg-thread-btn:hover { opacity: 1; background: var(--hover, rgba(127,127,127,.08)); }
+.msg-user:hover > .msg-thread-btn,
+.msg-assistant:hover > .msg-thread-btn { display: inline-block; }
+
+/* ---- The history panel's thread rows ----
+   A thread conversation's list row: the 🧵 prefix (the JS adds it to
+   the label), indented under its parent when the parent renders. */
+.conv-row-indented { margin-left: 1.1rem; }
+.conv-row-indented .conv-line1 { border-left: 2px solid var(--border); margin-left: 0.3rem; padding-left: 0.4rem; }
+
 /* Centered fixed-height cards (login, onboarding). */
 .center-card { margin: auto; width: 100%; max-width: 26rem; }
 
@@ -644,6 +758,17 @@ body.page-chat .column { max-width: none; }
 @media (max-width: 839px) {
   .mobile-menu, .mobile-top-btn { display: grid; }
   .mobile-brand { display: flex; }
+  /* The thread pane (the design log's CHAT THREADS): a full-screen overlay
+     at the mobile breakpoint — there is no room beside the column. It
+     covers the whole app (above the floating bar, z-index high); the
+     close (×) returns to the parent. */
+  .thread-pane.open {
+    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+    width: 100%; height: 100%;
+    margin: 0; border: none; border-radius: 0;
+    z-index: 80;
+    background: var(--bg, #fff);
+  }
   /* Search + workspaces moved to the always-visible top bar — hide the rail
      (drawer) copies on mobile. They stay in the rail on desktop. */
   #searchBtn, #workspaceBtn { display: none; }
