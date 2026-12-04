@@ -25,6 +25,11 @@ const (
 	KindLlamaServer   = "llama-server"
 	KindFFmpeg        = "ffmpeg"
 	KindEmbeddingGGUF = "embedding-gguf"
+	// KindPoppler: the PDF parsing sidecar (poppler-utils — pdftotext /
+	// pdfimages / pdfinfo). Like ffmpeg it is a filesystem sidecar: the
+	// recorded "endpoint" is the pdftotext path, and the ingest derives
+	// the sibling tools from its directory.
+	KindPoppler = "poppler"
 )
 
 // SidecarManager handles sidecar provisioning with the safety invariants:
@@ -89,6 +94,13 @@ func (sm *SidecarManager) EnsureAll(ctx context.Context, cfg *config.ServerConfi
 		return fmt.Errorf("ffmpeg: %w", err)
 	}
 	cfg.Sidecars.FFmpeg = ef
+	// poppler: the PDF parsing sidecar (the ffmpeg pattern — system
+	// detection first, a Windows build download otherwise).
+	epo, err := sm.Ensure(ctx, cfg.DataDir, KindPoppler, cfg.Sidecars.Poppler)
+	if err != nil {
+		return fmt.Errorf("poppler: %w", err)
+	}
+	cfg.Sidecars.Poppler = epo
 	// The llama-server (embedder) is the slow one (a CPU model load can take
 	// minutes) — ensure it last so the fast sidecars come up first.
 	ep, err = sm.Ensure(ctx, cfg.DataDir, KindLlamaServer, cfg.Sidecars.LlamaServer)
@@ -119,6 +131,13 @@ func (sm *SidecarManager) EnsureConfigured(ctx context.Context, cfg *config.Serv
 			return fmt.Errorf("ffmpeg: %w", err)
 		}
 		cfg.Sidecars.FFmpeg = ef
+	}
+	if cfg.Sidecars.Poppler != "" {
+		epo, err := sm.Ensure(ctx, cfg.DataDir, KindPoppler, cfg.Sidecars.Poppler)
+		if err != nil {
+			return fmt.Errorf("poppler: %w", err)
+		}
+		cfg.Sidecars.Poppler = epo
 	}
 	if cfg.Sidecars.LlamaServer != "" {
 		ep, err := sm.Ensure(ctx, cfg.DataDir, KindLlamaServer, cfg.Sidecars.LlamaServer)
@@ -218,6 +237,21 @@ func defaultProbe(ctx context.Context, dataDir, kind, endpoint string) (bool, er
 		}
 		_, err := exec.CommandContext(ctx, p, "-version").CombinedOutput()
 		return err == nil, nil
+	case KindPoppler:
+		p := endpoint
+		if p == "" {
+			p = findSystemPoppler()
+		}
+		if p == "" {
+			return false, nil
+		}
+		out, err := exec.CommandContext(ctx, p, "-v").CombinedOutput()
+		if err == nil {
+			return true, nil
+		}
+		// Some poppler builds exit nonzero on -v after printing the
+		// version banner — a banner means the binary works.
+		return len(out) > 0, nil
 	case KindEmbeddingGGUF:
 		return fileExists(filepath.Join(SidecarDir(dataDir, "models"), "embeddinggemma-2-Q8_0.gguf")), nil
 	}
@@ -252,6 +286,16 @@ func findSystemFFmpeg() string {
 	return ""
 }
 
+// findSystemPoppler locates a system poppler-utils install (its
+// pdftotext on PATH — Debian/Ubuntu apt, Fedora dnf, macOS brew all
+// land it there).
+func findSystemPoppler() string {
+	if p, err := exec.LookPath("pdftotext"); err == nil {
+		return p
+	}
+	return ""
+}
+
 // ---- default install (real, best-effort) ----
 
 func defaultInstall(ctx context.Context, dataDir, kind string, preferredPort int) (string, error) {
@@ -262,6 +306,8 @@ func defaultInstall(ctx context.Context, dataDir, kind string, preferredPort int
 		return installLlamaServer(ctx, dataDir, preferredPort)
 	case KindFFmpeg:
 		return installFFmpeg(ctx, dataDir)
+	case KindPoppler:
+		return installPoppler(ctx, dataDir)
 	}
 	return "", fmt.Errorf("unknown sidecar %q", kind)
 }

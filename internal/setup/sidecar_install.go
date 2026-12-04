@@ -31,6 +31,9 @@ import (
 const (
 	qdrantVersion = "1.20.0"
 	llamaBuild    = "b12230"
+	// popplerVersion: the pinned poppler-windows release (the
+	// self-contained build — binaries + DLLs in Library/bin).
+	popplerVersion = "v26.09.0-0"
 
 	embedGGUFRepo     = "unsloth"
 	embedGGUFRepoPath = "embeddinggemma-2-GGUF"
@@ -530,6 +533,46 @@ func installFFmpeg(ctx context.Context, dataDir string) (string, error) {
 	return bin, nil
 }
 
+// installPoppler detects a system poppler first (poppler-utils — the
+// common case on Linux/macOS); otherwise it downloads the poppler-
+// windows build (the ffmpeg pattern: a per-OS self-contained release).
+// Returns the pdftotext path — the DLLs sit next to the binaries in
+// the release layout (Library/bin), and the ingest derives pdfimages /
+// pdfinfo from the same directory.
+func installPoppler(ctx context.Context, dataDir string) (string, error) {
+	if p := findSystemPoppler(); p != "" {
+		return p, nil
+	}
+	if runtime.GOOS != "windows" {
+		// Linux/macOS: poppler is a normal system dependency (a .deb /
+		// .rpm / brew formula, not a bundled archive) — ask for it.
+		return "", fmt.Errorf("poppler not found on PATH and no bundled %s build; install poppler-utils (Debian/Ubuntu: apt install poppler-utils; Fedora: dnf install poppler-utils; macOS: brew install poppler) or pass the pdftotext path in the wizard", runtime.GOOS)
+	}
+	dir := SidecarDir(dataDir, KindPoppler)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	bin := findBinary(dir, "pdftotext")
+	if bin == "" {
+		if url, err := popplerDownloadURL(ctx); err != nil {
+			return "", fmt.Errorf("poppler release lookup: %w", err)
+		} else if url != "" {
+			artifact := filepath.Join(dir, "poppler-artifact"+filepath.Ext(url))
+			if _, err := downloadResumable(ctx, url, artifact, KindPoppler, "poppler"); err != nil {
+				return "", err
+			}
+			if err := extractArtifact(artifact, dir); err != nil {
+				return "", err
+			}
+			bin = findBinary(dir, "pdftotext")
+		}
+	}
+	if bin == "" {
+		return "", fmt.Errorf("poppler not available for %s and not found on PATH", osArch())
+	}
+	return bin, nil
+}
+
 // ---- process launch (daemon) + health wait ----
 
 // linkSonames creates the unversioned soname symlinks the ELF loader needs
@@ -755,6 +798,15 @@ func ffmpegDownloadURL() string {
 		return "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 	}
 	return ""
+}
+
+// popplerDownloadURL resolves the poppler-windows release artifact (one
+// Release-<ver>.zip with the self-contained binaries + DLLs).
+func popplerDownloadURL(ctx context.Context) (string, error) {
+	match := func(n string) bool {
+		return strings.HasPrefix(n, "Release-") && strings.HasSuffix(n, ".zip")
+	}
+	return githubReleaseAsset(ctx, "oschwartz10612/poppler-windows", popplerVersion, match)
 }
 
 func embedDownloadURL(filename string) string {

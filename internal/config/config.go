@@ -366,6 +366,9 @@ type Sidecars struct {
 	Qdrant      string `toml:"qdrant" json:"qdrant"`
 	LlamaServer string `toml:"llama_server" json:"llama_server"`
 	FFmpeg      string `toml:"ffmpeg" json:"ffmpeg"`
+	// Poppler: the pdftotext path (the PDF ingest's poppler-utils — the
+	// ingest derives pdfimages/pdfinfo from the same directory).
+	Poppler string `toml:"poppler" json:"poppler"`
 }
 
 // Email is the server-managed SMTP configuration used to send email
