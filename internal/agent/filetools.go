@@ -143,7 +143,10 @@ func (a *Agent) refreshWorkspaceFileMeta(handle, containerPath, dataDir string, 
 		return // custom folder: not the mapped default layout
 	}
 	sum := sha256.Sum256(content)
-	if err := us.UpsertWorkspaceFile(ws.ID, path.Base(wsRel), wsRel, int64(len(content)), hex.EncodeToString(sum[:]), "agent", "doc", nowUTC()); err != nil {
+	// The row's kind follows the type registry (an edited file whose
+	// extension isn't on the allowlist is an asset row, not a doc).
+	kind := ClassifyFileType(path.Base(wsRel)).RowKind()
+	if err := us.UpsertWorkspaceFile(ws.ID, path.Base(wsRel), wsRel, int64(len(content)), hex.EncodeToString(sum[:]), "agent", kind, nowUTC()); err != nil {
 		log.Printf("edit_file metadata: %v", err)
 		return
 	}
