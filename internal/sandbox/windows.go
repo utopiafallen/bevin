@@ -1283,9 +1283,19 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 // file when the write fails (a killed process can leave one behind —
 // harmless, the next write stages under a fresh suffix).
 //
-// WRITE PHASES (the >60 s write investigation, the design log's SANDBOX
-// section): the operation has three phases, each of which can wedge on its
-// own and was once UNBOUNDED:
+// ROOT CAUSE OF THE >60 s WRITE (2026-12-04, measured in the host's running
+// container): the HCS stdin pipe does not reliably deliver the
+// end-of-stream after the host closes its write end, so a guest
+// ReadToEnd() blocks forever — the process never exits, every phase around
+// it is healthy (create ~5ms, feed ~0.8s, exit notification ~0.1s once the
+// process actually exits). The guest therefore reads EXACTLY len(base64)
+// characters (no EOF dependency), and the feed loops (writeAll) because a
+// single pipe Write can return a short count with no error — the remainder
+// would be silently dropped and the base64 truncated. Do not "simplify"
+// the read back to ReadToEnd.
+//
+// WRITE PHASES: the operation has three phases, each of which can wedge on
+// its own and was once UNBOUNDED:
 //
 //	create — a synchronous vmcompute call with no ctx parameter.
 //	stdin  — a blocking write into a pipe whose peer is the GUEST process;
@@ -1294,10 +1304,9 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 //	         BEFORE the deadline select even existed — a hung feed meant the
 //	         whole operation ran past the 60 s with no log and no error.
 //	wait   — the 60 s deadline. A lost exit notification (hcsshim's "failed
-//	         wait" — a wedged notification service, a container mid-teardown)
-//	         makes p.Wait() return an ERROR, not hang.
+//	         wait") makes p.Wait() return an ERROR, not hang.
 //
-// Every phase now races the same deadline (createProcessBounded, the feed
+// Every phase races the same deadline (createProcessBounded, the feed
 // goroutine, the wait select) and every completion — success or failure —
 // logs the per-phase durations, so the next slow write on the host says
 // WHICH phase ate the time (guest script slowness = wait phase; a wedged
@@ -1319,9 +1328,10 @@ func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path strin
 		return err
 	}
 	staged := path + ".bevin-" + suffix
+	b64 := base64.StdEncoding.EncodeToString(content)
 	script := fmt.Sprintf(
-		"try { $p='%s'; $s='%s'; $d=Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); Move-Item -LiteralPath $s -Destination $p -Force; exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 } finally { if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue } }",
-		psQuote(path), psQuote(staged))
+		"try { $p='%s'; $s='%s'; $d=Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; $x=$($n=%d; $b=New-Object char[] $n; $g=0; while ($g -lt $n) { $r=[Console]::In.Read($b, $g, $n - $g); if ($r -le 0) { break }; $g += $r }; if ($g -lt $n) { throw (\"SHORTREAD got=\" + $g + \" want=\" + $n) }; -join $b); [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String($x)); Move-Item -LiteralPath $s -Destination $p -Force; exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 } finally { if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue } }",
+		psQuote(path), psQuote(staged), len(b64))
 	pc := &hcsshim.ProcessConfig{
 		CommandLine:      powershellCommandLine(script),
 		WorkingDirectory: dataMount,
@@ -1340,15 +1350,14 @@ func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path strin
 	if err != nil {
 		return fmt.Errorf("writing %s failed (attaching to the process): %v", path, err)
 	}
-	b64 := base64.StdEncoding.EncodeToString(content)
 	// The feed runs in a goroutine: a blocking write must not be able to
 	// outrun the deadline (the old inline write was the unbounded phase).
 	feedCh := make(chan error, 1)
 	go func() {
-		_, werr := io.WriteString(stdin, b64)
-		cerr := stdin.Close() // EOF — the guest ReadToEnd returns
-		if werr != nil {
-			feedCh <- werr
+		ferr := writeAll(stdin, b64)
+		cerr := stdin.Close() // the script does not wait for EOF, but close it
+		if ferr != nil {
+			feedCh <- ferr
 		} else {
 			feedCh <- cerr
 		}
@@ -1411,6 +1420,25 @@ func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path strin
 		return fmt.Errorf("writing %s failed (exit %d): %s", path, code, strings.TrimSpace(errBuf.String()))
 	}
 	log.Printf("bevin: wrote %s (%d bytes) in %s (phases: create %s, stdin %s, wait %s, pid %d)", path, len(content), time.Since(t0), tCreate, tMid.Sub(tCreateEnd), time.Since(tMid), p.Pid())
+	return nil
+}
+
+// writeAll feeds s completely: a single Write to a pipe can return a SHORT
+// count with no error (the remainder is silently lost), so loop until all
+// of s is in the pipe.
+func writeAll(w io.Writer, s string) error {
+	for len(s) > 0 {
+		n, err := w.Write([]byte(s))
+		if n > 0 {
+			s = s[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("stdin feed: write stall (no progress)")
+		}
+	}
 	return nil
 }
 
