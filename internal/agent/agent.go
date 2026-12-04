@@ -439,6 +439,10 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// in-memory by design — see tasks.go).
 	a.tasks = newTaskSystem(a)
 	a.tasks.resetStaleOnBoot()
+	// The credential vault's stale-card sweep (the tasks' reset's
+	// sibling): a card pending when the process died or restarted can
+	// never resolve — settle its row so the UI offers no dead form.
+	a.settleStaleVaultCardsOnBoot()
 	// The cron system (design log: CRON): sync the code-defined built-ins
 	// into every user store, run ONE synchronous boot tick (the fire-once
 	// catch-up — a job overdue after a downtime gets exactly one

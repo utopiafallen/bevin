@@ -605,6 +605,27 @@ func (s *UserStore) ListMessages(convID string) ([]Message, error) {
 	return out, rows.Err()
 }
 
+// VaultFlowRows returns the user's vault card rows (the role=vault_flow
+// messages — one per vault_set call, few per user): the boot sweep
+// settles the ones still pending after a restart, and the card
+// endpoints' self-heal matches one by its id.
+func (s *UserStore) VaultFlowRows() ([]Message, error) {
+	rows, err := s.db.Query(`SELECT ` + msgCols + ` FROM messages WHERE role = 'vault_flow' ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		if err := scanMsg(rows, &m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // ListMessagesPaged returns one page of a conversation's DISPLAYABLE messages
 // for the chat log's lazy loading: the most recent limit of them in seq order,
 // optionally only those with seq < beforeSeq (the scroll-up cursor — the

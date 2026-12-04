@@ -1355,7 +1355,7 @@
       row.className = "vb-row";
       row.innerHTML =
         '<div class="vf-row">' +
-          '<div><select data-k>' +
+          '<div><span class="vf-label">Type</span><select data-k>' +
             '<option value="binary">a binary (the command\'s program)</option>' +
             '<option value="domain">a domain (the host reached)</option>' +
             '<option value="service">a service (through its surfaces)</option>' +
@@ -1494,9 +1494,17 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(f)
           }).then(function (r) {
-            if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+            if (!r.ok) return r.json().then(function (j) {
+              var e = new Error(j.error || ("HTTP " + r.status));
+              e.status = r.status;
+              throw e;
+            });
             applyVaultStatus(row, card, "completed");
           }).catch(function (e) {
+            // 409 = the card expired (bevin restarted while it was
+            // pending) — the server already settled the row; settle
+            // this tab's copy in place too (no dead form).
+            if (e.status === 409) { applyVaultStatus(row, card, "closed"); addErrorMsg(e.message); return; }
             var errEl = host.querySelector("[data-err]");
             if (errEl) errEl.textContent = e.message;
           });
@@ -1519,10 +1527,19 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({})
       }).then(function (r) {
-        if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+        if (!r.ok) return r.json().then(function (j) {
+          var e = new Error(j.error || ("HTTP " + r.status));
+          e.status = r.status;
+          throw e;
+        });
         var card = { name: (row.querySelector(".vault-title") || {}).textContent || "" };
         applyVaultStatus(row, card, "cancelled");
-      }).catch(function (e) { addErrorMsg("⚠ " + e.message); });
+      }).catch(function (e) {
+        // 409 = the card expired (a restart) — the server settled the
+        // row; settle this tab's copy in place too.
+        if (e.status === 409) applyVaultStatus(row, vaultCardFromRow(row), "closed");
+        addErrorMsg("⚠ " + e.message);
+      });
     }
 
     // ---- The vault section (the side-nav page): the entry list

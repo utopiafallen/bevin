@@ -455,8 +455,12 @@ func (a *App) vaultEndpoint(r *http.Request) (agent.Vault, bool) {
 // failed save leaves the card pending — the user sees the error and can
 // retry). The value's path ends in the ciphertext store.
 func (a *App) postVaultFlowComplete(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
 	f, ok := a.vaultEndpoint(r)
 	if !ok {
+		if a.staleVaultCard(w, r, u) {
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "card not found"})
 		return
 	}
@@ -474,7 +478,6 @@ func (a *App) postVaultFlowComplete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	u := auth.UserFromContext(r.Context())
 	name := strings.ToUpper(strings.TrimSpace(req.Name))
 	if err := svc.Save(u.Handle, name, strings.TrimSpace(req.Label), req.BindingsList(), req.Value); err != nil {
 		// The card stays pending — the user fixes the form and retries.
@@ -558,11 +561,31 @@ func (a *App) sanitizePastedCredential(convID, handle, name, value string) int {
 	return rewritten
 }
 
+// staleVaultCard is the card endpoints' self-heal, on their lookup miss:
+// the card's flow is gone from memory (a server restart while it was
+// pending — the flow maps are in-memory, the row is not) but the row
+// itself may still be pending. It settles that row in place (the
+// agent's SettleStaleVaultCard) and answers with the reason in words
+// the user can act on; a truly absent row falls through (the caller's
+// plain 404). Returns true when it answered.
+func (a *App) staleVaultCard(w http.ResponseWriter, r *http.Request, u *store.User) bool {
+	settled, _ := a.ag.SettleStaleVaultCard(u.Handle, r.PathValue("id"), r.PathValue("flow"))
+	if !settled {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]string{"error": "this card expired (bevin restarted while it was waiting) — add the entry from the vault section, or ask bevin to save it again"})
+	return true
+}
+
 // postVaultFlowCancel is the card's Cancel button (the tool returns the
 // graceful-failure result — the user declined).
 func (a *App) postVaultFlowCancel(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
 	f, ok := a.vaultEndpoint(r)
 	if !ok {
+		if a.staleVaultCard(w, r, u) {
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "card not found"})
 		return
 	}

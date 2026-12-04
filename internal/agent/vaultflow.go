@@ -38,6 +38,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -435,6 +437,99 @@ func (a *Agent) closeVaultFlows(state string) {
 	for _, f := range flows {
 		f.Finish(state)
 	}
+}
+
+// stampClosed is a card's "closed" (interrupted) outcome, as the row's
+// new content (the stale-card settling paths share it).
+func stampClosed(c vaultCard) string {
+	c.Status = flowStatusClosed
+	c.ResolvedAt = time.Now().UTC().Format(time.RFC3339)
+	b, _ := json.Marshal(c)
+	return string(b)
+}
+
+// settleStaleVaultCardsOnBoot (called from New, the tasks'
+// resetStaleOnBoot's sibling): a card still pending when the process
+// died or restarted can never resolve — the flow maps are in-memory by
+// design and the blocked tool call is gone — so its persisted row is
+// stamped with the "closed" outcome (interrupted): the UI must never
+// offer a form for a card the harness can no longer save. A graceful
+// shutdown already settles its cards (closeVaultFlows); this covers the
+// hard kill.
+func (a *Agent) settleStaleVaultCardsOnBoot() {
+	entries, err := os.ReadDir(filepath.Join(a.dataDir, "users"))
+	if err != nil {
+		return // no users dir yet (a fresh install)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			_ = a.settleStaleVaultCards(e.Name())
+		}
+	}
+}
+
+// settleStaleVaultCards stamps every PENDING vault card row the user
+// has (and whose flow is not live in memory) with the "closed" outcome
+// (the boot sweep — see settleStaleVaultCardsOnBoot).
+func (a *Agent) settleStaleVaultCards(handle string) error {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return err
+	}
+	rows, err := us.VaultFlowRows()
+	if err != nil {
+		return err
+	}
+	for _, m := range rows {
+		var c vaultCard
+		if err := json.Unmarshal([]byte(m.Content), &c); err != nil || c.Status != flowStatusPending {
+			continue
+		}
+		a.flowMu.Lock()
+		alive := a.vaultFlows[c.ID] != nil
+		a.flowMu.Unlock()
+		if alive {
+			continue
+		}
+		if err := us.UpdateMessageContent(m.ID, stampClosed(c)); err != nil {
+			_ = err // best effort per row (a failed stamp retries next boot)
+		}
+	}
+	return nil
+}
+
+// SettleStaleVaultCard is the card endpoints' self-heal (complete/cancel
+// call it when their in-memory lookup misses): if the named conversation
+// carries a PENDING card row for this flow id, the row is stamped closed
+// in place (the "interrupted" outcome) and the tab is nudged — a card
+// that expired (a restart while it waited) settles on first touch, and
+// the UI never offers a dead form. Returns true when it settled one.
+func (a *Agent) SettleStaleVaultCard(handle, convID, flowID string) (bool, error) {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return false, err
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range msgs {
+		if m.Role != roleVaultFlow {
+			continue
+		}
+		var c vaultCard
+		if err := json.Unmarshal([]byte(m.Content), &c); err != nil || c.ID != flowID || c.Status != flowStatusPending {
+			continue
+		}
+		if err := us.UpdateMessageContent(m.ID, stampClosed(c)); err != nil {
+			return false, err
+		}
+		if a.NotifyMessage != nil {
+			a.NotifyMessage(handle, convID, m.Seq)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // registerVaultTools registers the model's vault surface (the file

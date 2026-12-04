@@ -588,3 +588,123 @@ func mustJSON(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
 }
+
+// TestVaultFlowStaleCardSettling pins the restart contract: a card row
+// left PENDING by a process death (the flow maps are in-memory, the
+// row is not) must never offer a dead form — the endpoint's self-heal
+// settles one on first touch (in place, the "closed" outcome), the
+// boot sweep settles the rest (a fresh agent on the same data dir),
+// and a card whose flow is still live is untouched.
+func TestVaultFlowStaleCardSettling(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.ServerConfig{
+		Version: config.ConfigVersion,
+		Auth:    config.Auth{Mode: "internal", SessionSecret: "test-secret"},
+		Models: []config.Model{
+			{ID: "m1", Provider: "openai", BaseURL: "http://u", ModelID: "x", DisplayName: "X", MaxContext: 1000, Slots: 1, Enabled: true},
+		},
+	}
+	a, err := New(cfg, dir, WithVault(newFakeVaultSvc()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer a.Close()
+
+	us, err := a.userStore("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("stale-test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An orphan: the row a hard kill leaves behind (pending, no flow
+	// in the maps).
+	seed := func(id, name string) {
+		t.Helper()
+		card := vaultCard{ID: id, Name: name, Status: flowStatusPending, CreatedAt: "2026-12-03T00:00:00Z"}
+		content, _ := json.Marshal(card)
+		if _, err := us.AppendMessage(conv.ID, roleVaultFlow, string(content), "", "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rowStatus := func(id string) (string, string) {
+		t.Helper()
+		msgs, err := us.ListMessages(conv.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range msgs {
+			if m.Role != roleVaultFlow {
+				continue
+			}
+			var c vaultCard
+			if err := json.Unmarshal([]byte(m.Content), &c); err != nil || c.ID != id {
+				continue
+			}
+			return c.Status, c.ResolvedAt
+		}
+		t.Fatalf("no card row for %s", id)
+		return "", ""
+	}
+	seed("stale-one", "GH_PAT")
+
+	// (a) The self-heal: one orphan, settled in place.
+	settled, err := a.SettleStaleVaultCard("alice", conv.ID, "stale-one")
+	if err != nil || !settled {
+		t.Fatalf("self-heal settled = %v err = %v, want true", settled, err)
+	}
+	st, ra := rowStatus("stale-one")
+	if st != flowStatusClosed || ra == "" {
+		t.Fatalf("orphan after self-heal = %q/%q, want closed + resolved_at", st, ra)
+	}
+	// A second touch: settled already — nothing to self-heal.
+	if settled, _ := a.SettleStaleVaultCard("alice", conv.ID, "stale-one"); settled {
+		t.Fatal("the self-heal settled an already-settled card")
+	}
+	// A foreign id: no row, no settle.
+	if settled, _ := a.SettleStaleVaultCard("alice", conv.ID, "ghost"); settled {
+		t.Fatal("the self-heal settled a nonexistent card")
+	}
+	// Another user's store: the row is not there.
+	if settled, _ := a.SettleStaleVaultCard("mallory", conv.ID, "stale-one"); settled {
+		t.Fatal("the self-heal crossed user stores")
+	}
+
+	// (b) A second orphan + a LIVE card (the flow is in the maps):
+	// the sweep settles the orphan, leaves the live card pending.
+	seed("stale-two", "EXA_KEY")
+	a.VaultFlowTimeout = time.Hour
+	f, err := a.StartVaultFlow(context.Background(), "alice", conv.ID, VaultFlowPrefill{
+		Name: "live_one", Bindings: []vault.Binding{{Kind: "domain", Target: "api.exa.ai"}},
+	})
+	if err != nil {
+		t.Fatalf("StartVaultFlow: %v", err)
+	}
+	if err := a.settleStaleVaultCards("alice"); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := rowStatus("stale-two"); st != flowStatusClosed {
+		t.Fatalf("orphan after the sweep = %q, want closed", st)
+	}
+	if st, _ := rowStatus(f.ID()); st != flowStatusPending {
+		t.Fatalf("the LIVE card was settled by the sweep (state = %q)", st)
+	}
+	f.Cancel() // the live card settles normally (cancelled)
+
+	// (c) The boot sweep: a fresh agent on the same data dir settles
+	// the new orphan at New, and leaves the settled rows alone.
+	seed("stale-three", "DEPLOY_TOKEN")
+	cfg2 := *cfg
+	a2, err := New(&cfg2, dir, WithVault(newFakeVaultSvc()))
+	if err != nil {
+		t.Fatalf("New (restart): %v", err)
+	}
+	defer a2.Close()
+	if st, _ := rowStatus("stale-three"); st != flowStatusClosed {
+		t.Fatalf("orphan after the restart sweep = %q, want closed", st)
+	}
+	if st, _ := rowStatus(f.ID()); st != flowStatusCancelled {
+		t.Fatalf("the restart sweep touched a settled card (state = %q)", st)
+	}
+}

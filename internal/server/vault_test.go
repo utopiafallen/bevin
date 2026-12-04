@@ -297,6 +297,79 @@ func TestVaultCardEndpoints(t *testing.T) {
 	}
 }
 
+// TestVaultCardExpiredSelfHeal pins the expired-card contract (the
+// card's flow is gone from memory — a restart while it was pending,
+// the maps are in-memory, the row is not): complete/cancel on the dead
+// card settle the row in place (the "closed" outcome) and answer 409
+// with the reason in words the user can act on; a truly absent card
+// stays a plain 404.
+func TestVaultCardExpiredSelfHeal(t *testing.T) {
+	a, tok, ag := vaultTestApp(t)
+	convID := flowTestConversation(t, a, tok)
+
+	// The orphan: a pending card row with no live flow (a hard kill
+	// left it).
+	us, err := ag.UserStoreFor("dana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := map[string]any{"id": "expired-1", "name": "GH_PAT", "status": "pending", "created_at": "2026-12-03T00:00:00Z"}
+	content, _ := json.Marshal(card)
+	if _, err := us.AppendMessage(convID, "vault_flow", string(content), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel on the dead card: 409 + the row self-heals in place.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/expired-1/cancel", tok, nil))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expired cancel code = %d body=%s, want 409", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "expired") {
+		t.Fatalf("the 409 body does not explain the expiry: %s", w.Body.String())
+	}
+	msgs, _ := us.ListMessages(convID)
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "vault_flow" {
+			n++
+			if !strings.Contains(m.Content, `"status":"closed"`) {
+				t.Fatalf("the orphan row was not self-healed: %s", m.Content)
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d vault_flow rows, want 1 (in place — no append)", n)
+	}
+
+	// A second touch: the row is settled now — a plain 404 (nothing
+	// left to self-heal).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/expired-1/cancel", tok, nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("second touch code = %d, want 404", w.Code)
+	}
+
+	// A truly absent card: a plain 404.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/ghost-1/cancel", tok, nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("absent card code = %d, want 404", w.Code)
+	}
+
+	// complete takes the same path.
+	card = map[string]any{"id": "expired-2", "name": "EXA_KEY", "status": "pending", "created_at": "2026-12-03T00:00:00Z"}
+	content, _ = json.Marshal(card)
+	if _, err := us.AppendMessage(convID, "vault_flow", string(content), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/vault-flows/expired-2/complete", tok, map[string]any{"name": "EXA_KEY"}))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expired complete code = %d body=%s, want 409", w.Code, w.Body.String())
+	}
+}
+
 // TestVaultPasteFlow pins the PLAINTEXT-PASTE FLOW (the CREDENTIAL
 // VAULT design): the user pasted the credential into chat BEFORE the
 // card (a user message carries it, an assistant's tool call was built
