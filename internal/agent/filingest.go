@@ -252,6 +252,18 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 				if vgate {
 					gate = true // undecodable video: metadata only
 				}
+			case FilePDF:
+				var pgate bool
+				units, pgate, ierr = ingestPDFUnits(ctx, a.cfg.Sidecars.Poppler, p)
+				if pgate {
+					gate = true // not a parseable PDF / nothing extractable
+				}
+			case FileDOCX:
+				if u, okd := ingestDOCXUnits(data); okd {
+					units = u
+				} else {
+					gate = true // not a real docx / empty: metadata only
+				}
 			}
 			if ierr != nil {
 				logVectorIndexError("file index", ierr)
