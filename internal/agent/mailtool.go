@@ -90,7 +90,7 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 		// Live config (the npCfg pattern): an admin save applies from the
 		// next call, no restart.
 		if !a.agentMailState().Configured() {
-			return "agent mail is not enabled on this server (the admin has not configured an agent-mail provider), so I cannot send email. Tell the user the send is unavailable and offer an alternative (e.g. drafting the message in the conversation).", nil
+			return "agent mail is not enabled on this server (no agent-mail provider configured).", nil
 		}
 		convID := conversationFromContext(ctx)
 		fromAddr, err := a.sendAgentMail(ctx, handle, convID, p.To, p.Subject, p.Body)
@@ -100,11 +100,7 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 			// "do not resend / stop and report" guidance).
 			return fmt.Sprintf("send_agent_mail: %v", err), nil
 		}
-		res := fmt.Sprintf("Sent an email to %s from %s (subject: %q).", p.To, fromAddr, p.Subject)
-		if convID != "" {
-			res += " Replies to this message will land in this conversation."
-		}
-		return res, nil
+		return fmt.Sprintf("sent an email to %s from %s (subject: %q).", p.To, fromAddr, p.Subject), nil
 	}
 }
 

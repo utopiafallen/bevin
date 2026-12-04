@@ -131,7 +131,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 		// check (it is here, not in the description).
 		if ag != nil {
 			if conv, locked := ag.ActiveFlowFor(handle); locked {
-				return fmt.Sprintf("the browser is locked: a login flow with the user is in progress (conversation %s) — web_browser, including reads, is unavailable until the user completes or cancels it. Work from other sources in the meantime.", conv), nil
+				return fmt.Sprintf("the browser is locked: a login flow with the user is in progress (conversation %s) — web_browser, including reads, is unavailable until it completes or is cancelled.", conv), nil
 			}
 		}
 		// The per-user browser (lazy launch on first use). A host without a
@@ -159,9 +159,9 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 				return unavailable("openTab", err), nil
 			}
 			if t.Title != "" {
-				return fmt.Sprintf("opened tab %s at %s (loaded — title: %q). read to see the page.", t.ID, t.URL, t.Title), nil
+				return fmt.Sprintf("opened tab %s at %s (title: %q).", t.ID, t.URL, t.Title), nil
 			}
-			return fmt.Sprintf("opened tab %s at %s (loaded). read to see the page.", t.ID, t.URL), nil
+			return fmt.Sprintf("opened tab %s at %s.", t.ID, t.URL), nil
 		case "navigate":
 			if a.URL == "" {
 				return "navigate needs a url.", nil
@@ -174,9 +174,9 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 				return unavailable("navigate", err), nil
 			}
 			if title := inst.Title(ctx, tab); title != "" {
-				return fmt.Sprintf("navigated to %s (loaded — title: %q). read to see the page.", a.URL, title), nil
+				return fmt.Sprintf("navigated to %s (title: %q).", a.URL, title), nil
 			}
-			return fmt.Sprintf("navigated to %s (loaded). read to see the page.", a.URL), nil
+			return fmt.Sprintf("navigated to %s.", a.URL), nil
 		case "read":
 			tab, err := inst.ResolveTab(ctx, convID, a.Tab)
 			if err != nil {
@@ -267,7 +267,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			if ok {
 				return fmt.Sprintf("selector present and visible after %s.", took.Round(time.Millisecond)), nil
 			}
-			return fmt.Sprintf("the selector was not present and visible within %s (the page state may be final — read to see what is actually there).", timeout), nil
+			return fmt.Sprintf("the selector was not present and visible within %s.", timeout), nil
 		case "listTabs":
 			tabs, err := inst.ListTabs(ctx)
 			if err != nil {
@@ -325,7 +325,7 @@ func doElementAction(ctx context.Context, inst *browser.Instance, convID string,
 		if err := inst.ClickAt(ctx, session, x, y); err != nil {
 			return unavailable("click", err), nil
 		}
-		out := fmt.Sprintf("clicked %s — the page may have changed; read again before the next action.", key)
+		out := fmt.Sprintf("clicked %s.", key)
 		if note := interactionNote(ctx, inst, session, selector, "click"); note != "" {
 			out += " " + note
 		}
@@ -371,7 +371,7 @@ func interactionNote(ctx context.Context, inst *browser.Instance, session, selec
 	switch action {
 	case "click":
 		if !interactive {
-			return fmt.Sprintf("(note: the <%s> doesn't look interactive — no button/link role, cursor isn't pointer; the page may not have reacted. If nothing changed, look for a real button/link in the element table, or submit the form with Enter in the field.)", tag)
+			return fmt.Sprintf("(note: <%s> doesn't look interactive — the page may not have reacted; if nothing changed, use a real button/link from the element table)", tag)
 		}
 	case "type":
 		if !textLike {
@@ -392,7 +392,7 @@ func interactionNote(ctx context.Context, inst *browser.Instance, session, selec
 func unavailable(command string, err error) string {
 	msg := fmt.Sprintf("%s failed: %v.", command, err)
 	if strings.Contains(err.Error(), "net::ERR_") {
-		return msg + " (a page/network error — the URL or the network is the problem, not the browser; retrying the same call will fail the same way)"
+		return msg + " (page/network error — the URL or network is the problem; retrying the same call fails the same way)"
 	}
-	return msg + " (If the browser window was closed, the next call relaunches it — try the command again.)"
+	return msg + " (a dead browser relaunches on the next call — retry the command)"
 }

@@ -607,15 +607,15 @@ func (a *Agent) execRequestUserBrowser(ctx context.Context, handle string, args 
 	}
 	switch state {
 	case flowStatusCompleted:
-		return fmt.Sprintf("the user completed the browser flow for %s — they were at the keyboard in the browser window. Read the page (text) to see the state; if a gate (login form, 2FA prompt, challenge) is still up, call request_user_browser again to hand the browser back to them.", where), nil
+		return fmt.Sprintf("the user completed the browser flow for %s. Read the page to see the state; if a gate is still up, call request_user_browser again.", where), nil
 	case flowStatusCancelled:
-		return fmt.Sprintf("the user cancelled the browser flow for %s — they chose not to proceed. The browser is available again.", where), nil
+		return fmt.Sprintf("the user cancelled the browser flow for %s — the browser is available again.", where), nil
 	case flowStatusTimeout:
-		return fmt.Sprintf("the browser flow for %s timed out — the user did not respond within 10 minutes. The browser is available again; the flow can be requested again later.", where), nil
+		return fmt.Sprintf("the browser flow for %s timed out — the flow can be requested again.", where), nil
 	case flowStatusClosed:
-		return fmt.Sprintf("the browser flow for %s was interrupted by a server restart. The browser is available again.", where), nil
+		return fmt.Sprintf("the browser flow for %s was interrupted by a server restart.", where), nil
 	default: // the turn's context ended while pending — the flow continues
-		return "the turn was interrupted while the browser flow was pending — the flow continues (the user can still complete it); when work resumes, read the page to see where it stands.", nil
+		return "the turn was interrupted while the browser flow was pending — the flow continues (the user can still complete it).", nil
 	}
 }
 

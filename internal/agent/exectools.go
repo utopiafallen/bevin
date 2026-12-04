@@ -99,10 +99,10 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	// per-user environment (the scoping that makes it "the user's
 	// environment" — isolation + persistence from the runtime).
 	if a.envDenied(handle) {
-		return "the admin account has no user environment (the admin does not participate as a regular user) — this tool is unavailable.", nil
+		return "the admin account has no user environment — this tool is unavailable.", nil
 	}
 	if _, err := bk.Ensure(ctx, handle); err != nil {
-		return "the user's environment could not be started: " + err.Error() + " — tell the user their environment needs attention.", nil
+		return "the user's environment could not be started: " + err.Error(), nil
 	}
 	// Harness-driven vault substitution (the CREDENTIAL VAULT design):
 	// the @vault:NAME references in the command text are resolved HERE,
@@ -117,7 +117,7 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	if a.vaultSvc != nil && strings.Contains(ea.Command, vault.RefToken) {
 		sub, used, err := a.vaultSvc.Resolve(handle, conversationFromContext(ctx), ea.Command)
 		if err != nil {
-			return "vault substitution refused — the command was NOT run: " + err.Error() + ". Check vault_list for the entry's binding: a bound binary must be the command's program, a bound domain must be reached by the command, a bound service through one of its surfaces.", nil
+			return "vault substitution refused — the command was NOT run: " + err.Error() + ". Check vault_list for the entry's binding.", nil
 		}
 		ea.Command = sub
 		audit = vaultAuditLine(used)
@@ -148,7 +148,7 @@ func vaultAuditLine(used []string) string {
 	for _, n := range used {
 		names = append(names, "@vault:"+n)
 	}
-	return "vault: substituted " + strings.Join(names, ", ") + " (values never shown; vault values in the output are redacted to their names)\n"
+	return "vault: substituted " + strings.Join(names, ", ") + " (output values redacted to their names)\n"
 }
 
 // formatExecResult renders the model-facing exec result: the exit code +
@@ -183,7 +183,7 @@ func formatExecResult(res sandbox.Result) string {
 	out := b.String()
 	if len(out) > execOutputTailBytes {
 		omitted := len(out) - execOutputTailBytes
-		out = fmt.Sprintf("[%d bytes of earlier output omitted — re-run with a narrower command or head/tail]\n%s",
+		out = fmt.Sprintf("[%d bytes of earlier output omitted]\n%s",
 			omitted, out[len(out)-execOutputTailBytes:])
 	}
 	return out

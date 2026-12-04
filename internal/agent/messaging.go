@@ -69,7 +69,7 @@ func (a *Agent) execAgentMessage(ctx context.Context, handle string, args json.R
 		return fmt.Sprintf("message is too long (%d chars, max %d) — condense it (or write it to a file and say where).", len(text), maxAgentMsgLen), nil
 	}
 	if to == from {
-		return "you can't message your own conversation (it's you).", nil
+		return "you can't message your own conversation.", nil
 	}
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -89,5 +89,5 @@ func (a *Agent) execAgentMessage(ctx context.Context, handle string, args json.R
 	if _, err := us.SendAgentMessage(from, to, text); err != nil {
 		return fmt.Sprintf("could not queue the message: %v", err), nil
 	}
-	return fmt.Sprintf("queued to %q (conv %s) — it arrives at their next user turn; the roster shows it as pending until then.", recv.Title, recv.ID), nil
+	return fmt.Sprintf("queued to %q (conv %s).", recv.Title, recv.ID), nil
 }

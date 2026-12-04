@@ -343,12 +343,12 @@ func FormatRead(pr *PageRead) string {
 		out += "(" + settleNote(pr.Settle, pr.Took) + ")\n"
 	}
 	if pr.Aborted {
-		out += "(the page is enormous — the clean hit its node ceiling and the content may be PARTIAL; read with a selector to get a subtree)\n"
+		out += "(the clean hit its node ceiling — content may be PARTIAL; read with a selector for a subtree)\n"
 	}
 	out += "content:\n"
 	out += md
 	if els != "" {
-		out += "\n\ninteractive elements (click/type/select take the #N id, or a raw selector):\n" + els
+		out += "\n\ninteractive elements:\n" + els
 	}
 	return out
 }

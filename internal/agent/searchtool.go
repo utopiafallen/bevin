@@ -98,7 +98,7 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 	out, err := a.SearchAll(ctx, handle, q, p.Conversation, p.Workspace, limit)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return "the conversation or workspace id you gave does not exist — search again without that scope, or with an id from the user's data.", nil
+			return "the conversation or workspace id does not exist — search again without that scope.", nil
 		}
 		return fmt.Sprintf("search failed: %v", err), nil
 	}
@@ -200,7 +200,7 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 		b.WriteString("\n")
 	}
 	if wsHits := anySlice[workspaceHit](out["workspaces"]); len(wsHits) > 0 {
-		b.WriteString("WORKSPACES (title/description match — does a workspace already cover this?)\n")
+		b.WriteString("WORKSPACES (title/description match)\n")
 		for _, h := range wsHits {
 			anyHit = true
 			sig := fmt.Sprintf("%.0f%%", h.Score*100)

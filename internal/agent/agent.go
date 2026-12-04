@@ -2402,7 +2402,7 @@ func (a *Agent) npCfg() npCfg {
 // so it doesn't bias the model, and it is persistent (a stored, tail-appended
 // row — prefix-safe, unlike a system-prompt change) so the model sees the
 // trigger when it responds and its % declaration doesn't dangle with no cause.
-const checkinText = "Check-in: before your next action, call report_progress to state (1) your honest estimated completion percent for the user's goal and (2) your next step. If you are repeating an action without making progress, say so honestly — a low or declining percent is useful information, not a failure."
+const checkinText = "Check-in: call report_progress before your next action — your honest estimated completion percent and your next step (a low or declining percent is useful information, not a failure)."
 
 // stoppedNotice is the "stopped, not done" text appended to the reply when the
 // turn ends on the no-progress confidence threshold: the user must know the
@@ -2739,7 +2739,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				if err != nil {
 					return conv.ID, "", err
 				}
-				if cerr := us.CompleteToolCall(p7id, "not executed: the turn was stopped (no observed progress — the no-progress confidence reached its threshold)", false); cerr != nil {
+				if cerr := us.CompleteToolCall(p7id, "not executed: the turn was stopped (no observed progress)", false); cerr != nil {
 					return conv.ID, "", cerr
 				}
 				if emit != nil {

@@ -47,9 +47,9 @@ func registerReportProgress(r *ToolRegistry) error {
 				return "", fmt.Errorf("percent must be between 0 and 100 (got %d)", a.Percent)
 			}
 			if a.NextStep == "" {
-				return "", fmt.Errorf("next_step is required (one line on what you will do next)")
+				return "", fmt.Errorf("next_step is required")
 			}
-			return fmt.Sprintf("Noted: %d%% done. Next: %s. Continue working toward the goal.", a.Percent, a.NextStep), nil
+			return "noted.", nil
 		},
 	})
 }

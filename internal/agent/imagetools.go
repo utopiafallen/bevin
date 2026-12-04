@@ -207,7 +207,7 @@ func (a *Agent) imageAnalyze(ctx context.Context, handle string, args json.RawMe
 	}
 	images := turnImagesFromContext(ctx)
 	if len(images) == 0 {
-		return "no images are attached to this message — the user sent text only. Answer from the text, or ask the user to attach an image.", nil
+		return "no images are attached to this message (text only).", nil
 	}
 	n := 1
 	if ia.Image != nil {
@@ -219,7 +219,7 @@ func (a *Agent) imageAnalyze(ctx context.Context, handle string, args json.RawMe
 	img := images[n-1]
 	aux, ok := a.visionAux()
 	if !ok {
-		return "no vision model is configured right now, so the image cannot be analyzed — answer from the text, or ask the user to try again later.", nil
+		return "no vision model is configured right now — the image cannot be analyzed.", nil
 	}
 	// Pool choice (see the file header): the perception request submits to
 	// the aux's pool id — EXCEPT the self-deadlock case (the aux exactly

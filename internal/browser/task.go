@@ -199,9 +199,9 @@ func FormatCollect(rep *CollectReport) string {
 func collectStopLine(stop string) string {
 	switch stop {
 	case "bottom":
-		return "stop: the page's bottom was reached — this is the complete list"
+		return "stop: bottom reached — the complete list"
 	case "no-new":
-		return "stop: no new items after scrolling — the list looks exhausted (more may remain behind a control like a \"load more\" button)"
+		return "stop: no new items after scrolling — the list looks exhausted (more may hide behind a \"load more\" control)"
 	case "cap":
 		return fmt.Sprintf("stop: the item cap (%d) was hit — more may remain", collectMaxItems)
 	case "time":
@@ -247,7 +247,7 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 		done = append(done, k)
 	}
 	if len(failed) > 0 {
-		return fmt.Sprintf("filled %d of %d field(s); failed: %s — NOT submitted (fix the field, then retry with submit).",
+		return fmt.Sprintf("filled %d of %d field(s); failed: %s — submit NOT clicked (fix the field, then retry with submit).",
 			len(done), len(fields), strings.Join(failed, "; ")), nil
 	}
 	if submit == "" {
@@ -255,12 +255,12 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 	}
 	x, y, _, err := i.ElementTarget(ctx, session, convID, submit, false)
 	if err != nil {
-		return fmt.Sprintf("filled %d field(s) but submit %q failed (%v) — the form may be incomplete; read the page.",
+		return fmt.Sprintf("filled %d field(s) but submit %q failed: %v — not submitted; read the page.",
 			len(fields), submit, err), nil
 	}
 	if err := i.ClickAt(ctx, session, x, y); err != nil {
-		return fmt.Sprintf("filled %d field(s) but clicking submit %q failed: %v. read the page.",
+		return fmt.Sprintf("filled %d field(s) but the submit %q click failed: %v — not submitted; read the page.",
 			len(fields), submit, err), nil
 	}
-	return fmt.Sprintf("filled %d field(s) and submitted (%q clicked). read to see the result.", len(fields), submit), nil
+	return fmt.Sprintf("filled %d field(s) and submitted (%q clicked).", len(fields), submit), nil
 }

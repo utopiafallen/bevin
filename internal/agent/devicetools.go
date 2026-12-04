@@ -298,7 +298,7 @@ func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.R
 	if !ok {
 		return "", fmt.Errorf("the screen capture could not be attached to this turn (no turn context)")
 	}
-	return fmt.Sprintf("Screenshot of %s captured at %dx%d (%s, %d bytes) and attached to this turn as image %d — use image_analyze with {\"image\": %d, \"focus\": \"...\"} to inspect it.", v.Device, scr.W, scr.H, scr.Mime, len(data), n, n), nil
+	return fmt.Sprintf("Screenshot of %s captured at %dx%d (%s, %d bytes), attached as image %d.", v.Device, scr.W, scr.H, scr.Mime, len(data), n), nil
 }
 
 func (a *Agent) toolDeviceFile(ctx context.Context, handle string, args json.RawMessage) (string, error) {

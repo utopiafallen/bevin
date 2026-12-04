@@ -306,7 +306,7 @@ func TestPtySessionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wait: %v", err)
 	}
-	if !strings.Contains(res, "it is gone") {
+	if !strings.Contains(res, "sessions do not survive") {
 		t.Fatalf("unknown-session result = %q, want the gone result", res)
 	}
 

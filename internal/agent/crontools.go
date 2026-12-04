@@ -507,7 +507,7 @@ func (a *Agent) execCronPause(ctx context.Context, handle string, args json.RawM
 	if err := a.PauseJob(ctx, handle, ta.JobID); err != nil {
 		return fmt.Sprintf("job not paused: %v", err), nil
 	}
-	return fmt.Sprintf("paused job %s (it stops firing; resume with cron_resume)", ta.JobID), nil
+	return fmt.Sprintf("paused job %s.", ta.JobID), nil
 }
 
 func (a *Agent) execCronResume(ctx context.Context, handle string, args json.RawMessage) (string, error) {
@@ -518,7 +518,7 @@ func (a *Agent) execCronResume(ctx context.Context, handle string, args json.Raw
 	if err := a.ResumeJob(ctx, handle, ta.JobID); err != nil {
 		return fmt.Sprintf("job not resumed: %v", err), nil
 	}
-	return fmt.Sprintf("resumed job %s (next due tick fires it)", ta.JobID), nil
+	return fmt.Sprintf("resumed job %s.", ta.JobID), nil
 }
 
 func (a *Agent) execCronRun(ctx context.Context, handle string, args json.RawMessage) (string, error) {

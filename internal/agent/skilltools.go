@@ -511,7 +511,7 @@ func (a *Agent) resolveSkillRef(handle, convID, name, tier, wsOverride string) (
 		return skillRef{name: name, tier: "global"}, "", true
 	case "harness":
 		if skills.ByName(name) == nil {
-			return skillRef{}, fmt.Sprintf("no harness skill named %q (the harness skills ship with the build — skill_search lists them)", name), false
+			return skillRef{}, fmt.Sprintf("no harness skill named %q (skill_search lists them)", name), false
 		}
 		return skillRef{name: name, tier: "harness"}, "", true
 	case "workspace":
@@ -818,11 +818,13 @@ func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawM
 		return "could not record the load in this conversation: " + err.Error(), nil
 	}
 	a.recordSkillLoad(us, handle, ref)
-	note := "it is loaded for this conversation until skill_unload — the skill block carries it from the next compaction on"
-	if !fresh {
-		note = "it was already loaded"
+	var head string
+	if fresh {
+		head = fmt.Sprintf("loaded skill %q (%s).", f.Name, skillTierLabel(ref))
+	} else {
+		head = fmt.Sprintf("skill %q (%s) was already loaded.", f.Name, skillTierLabel(ref))
 	}
-	return fmt.Sprintf("loaded skill %q (%s) into this conversation — %s.\n\n%s\n\n%s", f.Name, skillTierLabel(ref), note, f.Description, f.Content), nil
+	return head + "\n\n" + f.Description + "\n\n" + f.Content, nil
 }
 
 // ---- load telemetry (the design log's SKILL SYSTEM section) ----

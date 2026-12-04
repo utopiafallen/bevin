@@ -183,14 +183,14 @@ func executeGeo(a *Agent, toolName string, body func(ctx context.Context, p geo.
 		// the real API — the structured result tells the model (and the
 		// user) the fix.
 		if !cfg.Enabled || cfg.Provider == "" {
-			return "the geo tools are not enabled on this server (the admin's Tools page, the geo section). Tell the user; there is no in-conversation workaround — estimates from your own knowledge are fine, just mark them as estimates.", nil
+			return "the geo tools are not enabled on this server — estimates from your own knowledge are fine, just mark them as estimates.", nil
 		}
 		if !cfg.Configured() {
-			return fmt.Sprintf("the geo tools are not configured (provider %q needs an API key — the admin's Tools page). Tell the user; estimates from your own knowledge are fine, just mark them as estimates.", cfg.Provider), nil
+			return fmt.Sprintf("the geo tools are not configured (provider %q needs an API key) — estimates from your own knowledge are fine, just mark them as estimates.", cfg.Provider), nil
 		}
 		p := newGeoProvider(cfg, a.quotaCounter())
 		if p == nil {
-			return fmt.Sprintf("the geo config has an unknown provider (%q — this build knows: google, nominatim; the admin's Tools page lists them). Tell the user.", cfg.Provider), nil
+			return fmt.Sprintf("the geo config has an unknown provider: %q (this build knows: google, nominatim).", cfg.Provider), nil
 		}
 		q := p.CheckQuota(toolName)
 		switch q.State {
@@ -200,7 +200,7 @@ func executeGeo(a *Agent, toolName string, body func(ctx context.Context, p geo.
 			warn := "\n(usage: " + q.Detail + ")"
 			out, hasData, err := body(ctx, p, args)
 			if err != nil {
-				return fmt.Sprintf("%s failed: %s. Retry once with simpler or broader arguments; if it fails again, tell the user plainly.", toolName, err), nil
+				return fmt.Sprintf("%s failed: %s — retry once with simpler or broader arguments.", toolName, err), nil
 			}
 			if !hasData {
 				return out, nil
@@ -209,7 +209,7 @@ func executeGeo(a *Agent, toolName string, body func(ctx context.Context, p geo.
 		}
 		out, hasData, err := body(ctx, p, args)
 		if err != nil {
-			return fmt.Sprintf("%s failed: %s. Retry once with simpler or broader arguments; if it fails again, tell the user plainly.", toolName, err), nil
+			return fmt.Sprintf("%s failed: %s — retry once with simpler or broader arguments.", toolName, err), nil
 		}
 		if !hasData {
 			return out, nil

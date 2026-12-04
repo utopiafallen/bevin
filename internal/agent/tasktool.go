@@ -76,7 +76,7 @@ func (a *Agent) execAdvanceTask(ctx context.Context, handle string, args json.Ra
 	}
 	a.tasks.setTerminalIntent(convID, state, note)
 	if state == "blocked" {
-		return "Recorded: this task settles as blocked — your note and final reply are the audit trail.", nil
+		return "Recorded — this task settles as blocked.", nil
 	}
-	return "Recorded: this task settles as done — your final reply is the completion summary.", nil
+	return "Recorded — this task settles as done.", nil
 }

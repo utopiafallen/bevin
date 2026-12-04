@@ -601,7 +601,7 @@ func TestHarnessSkills(t *testing.T) {
 	// ...but an explicit load still works (hiding is an offering choice,
 	// not an erasure), and unload clears it.
 	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"research","tier":"harness"}`)
-	if !strings.Contains(out, "loaded skill") {
+	if !strings.Contains(out, "loaded skill") && !strings.Contains(out, "was already loaded") {
 		t.Fatalf("explicit harness load while hidden = %s", out)
 	}
 	out = skToolRun(t, a, ctx, a.execSkillUnload, "u1", `{"name":"research"}`)

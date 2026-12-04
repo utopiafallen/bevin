@@ -81,7 +81,7 @@ func executeWebSearch(a *Agent) func(ctx context.Context, handle string, args js
 		// already knows how to do).
 		ws := a.webSearchState()
 		if !ws.Configured() {
-			return "web_search is not enabled on this server (the admin has not configured a search provider). To search the web, use web_browser: openTab a search-engine results page (e.g. https://www.bing.com/search?q=your+query) and read the results.", nil
+			return "web_search is not enabled on this server (no search provider configured) — use web_browser instead.", nil
 		}
 		prov, err := newSearchProvider(ws.Provider, websearch.Config{APIKey: ws.APIKey})
 		if err != nil {
@@ -96,7 +96,7 @@ func executeWebSearch(a *Agent) func(ctx context.Context, handle string, args js
 		}
 		results, err := prov.Search(ctx, p.Query, n)
 		if err != nil {
-			return fmt.Sprintf("web search failed: %v. Retry once; if it keeps failing, search via web_browser (a search-engine results page) or answer from what you already have.", err), nil
+			return fmt.Sprintf("web search failed: %v — retry once, or search via web_browser.", err), nil
 		}
 		return formatSearchResults(p.Query, results), nil
 	}
@@ -137,7 +137,7 @@ func formatSearchResults(query string, results []websearch.Result) string {
 	out := b.String()
 	const cap = 16000
 	if len(out) > cap {
-		out = out[:cap] + "\n[truncated — the remaining results were cut; search again with a narrower query if you need them]"
+		out = out[:cap] + "\n[truncated — remaining results cut]"
 	}
 	return out
 }

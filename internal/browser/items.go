@@ -129,7 +129,7 @@ func (i *Instance) ReadItems(ctx context.Context, tabID, selector string) (*Page
 // link when present), and the notices — the cap (more may remain below)
 // and the empty view.
 func BoundItems(pi *PageItems) string {
-	out := fmt.Sprintf("items: %d (visual order, deduped within the view; %d duplicate texts dropped; page %s)",
+	out := fmt.Sprintf("items: %d (%d duplicates dropped; page %s)",
 		len(pi.Items), pi.Dups, settleNote(pi.Settle, pi.Took))
 	for _, it := range pi.Items {
 		if it.URL != "" {
@@ -139,7 +139,7 @@ func BoundItems(pi *PageItems) string {
 		}
 	}
 	if len(pi.Items) >= itemCap {
-		out += "\n(the cap was hit — more items may remain below; scroll and readItems again)"
+		out += "\n(cap hit — more items may remain below; scroll and readItems again)"
 	}
 	if len(pi.Items) == 0 {
 		out += " (no matching items in view)"

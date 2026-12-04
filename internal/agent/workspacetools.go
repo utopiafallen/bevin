@@ -210,7 +210,7 @@ func (a *Agent) execWorkspaceCreate(ctx context.Context, handle string, args jso
 		os.RemoveAll(folder)
 		return "could not save the workspace: " + err.Error(), nil
 	}
-	return fmt.Sprintf("created workspace %s (\"%s\") — in the user's environment its folder is %s/workspaces/%s.", id, ca.Title, workspaceDataDirHint(), id), nil
+	return fmt.Sprintf("created workspace %s (\"%s\") — folder: %s/workspaces/%s.", id, ca.Title, workspaceDataDirHint(), id), nil
 }
 
 // execWorkspaceEdit — workspace_edit.

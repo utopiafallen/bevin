@@ -126,10 +126,10 @@ func (a *Agent) execCompactContext(ctx context.Context, handle string, args json
 	}
 	from, to, compacted, err := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, emitFromContext(ctx))
 	if err != nil {
-		return "the compaction failed (the summarization call errored) — the context is unchanged; continue with the work or retry once.", nil
+		return "compaction failed — the context is unchanged; continue or retry once.", nil
 	}
 	if !compacted {
-		return "the compaction produced no summary (the model returned an empty reply) — the context is unchanged; try again once.", nil
+		return "the compaction produced no summary (empty reply) — the context is unchanged; try again once.", nil
 	}
-	return fmt.Sprintf("context compacted from %d to %d tokens: the older turns are folded into a summary, the most recent %d messages stay verbatim.", from, to, prof.KeepLastMessages), nil
+	return fmt.Sprintf("context compacted from %d to %d tokens (the most recent %d messages kept verbatim).", from, to, prof.KeepLastMessages), nil
 }

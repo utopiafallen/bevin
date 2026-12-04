@@ -80,9 +80,8 @@ func TestAgentMailEnabled(t *testing.T) {
 	if !strings.Contains(res, "x@example.com") || !strings.Contains(res, "alice@example.com") {
 		t.Errorf("the success result should name the recipient + the from address: %.200s", res)
 	}
-	if !strings.Contains(res, "this conversation") {
-		t.Errorf("a conversation-stamped send should tell the model where replies land: %.200s", res)
-	}
+	// The reply-routing fact ("replies land in this conversation") lives in
+	// the tool description, not the result (the succinct-results pass).
 
 	// A send failure is a RESULT (the model's self-healing signal), never
 	// a turn error.

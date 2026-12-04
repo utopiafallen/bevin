@@ -715,7 +715,7 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 	a.jobChanged(handle, jobID)
 	report = fmt.Sprintf("updated job %q (id %s): %s %s, action %s", name, jobID, kind, value, actKind)
 	if scheduleChanged {
-		report += " — the clock re-armed (next run due at the new schedule)"
+		report += " — the clock re-armed"
 	}
 	if warn != "" {
 		report += "; " + warn

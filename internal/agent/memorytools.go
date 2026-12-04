@@ -342,7 +342,7 @@ func (a *Agent) execRemember(ctx context.Context, handle string, args json.RawMe
 			}
 			fmt.Fprintf(&d, " #%d (%s)", m.ID, m.Statement)
 		}
-		out += " Note: similar to existing memories" + d.String() + " — if this fact REPLACES one of them, call remember again with its supersede_id."
+		out += " similar to existing memories:" + d.String()
 	}
 	return out, nil
 }

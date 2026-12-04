@@ -136,7 +136,7 @@ func (i *Instance) Scroll(ctx context.Context, tabID, direction string, viewport
 func ScrollReport(sr *ScrollResult) string {
 	out := fmt.Sprintf("scrolled %s to %.0f of %.0f", sr.Target, sr.Top, sr.Max)
 	if sr.Bottom {
-		out += " (bottom reached — no more content below)"
+		out += " (bottom reached)"
 	} else {
 		out += " (more content may be below)"
 	}

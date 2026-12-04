@@ -26,7 +26,7 @@ func TestUnavailableHint(t *testing.T) {
 		t.Errorf("the command name and the underlying error must survive: %q", pageErr)
 	}
 	transportErr := unavailable("read", errors.New("websocket: close 1006 (abnormal closure)"))
-	if !strings.Contains(transportErr, "relaunches it") {
+	if !strings.Contains(transportErr, "relaunches") {
 		t.Errorf("transport error must keep the relaunch hint: %q", transportErr)
 	}
 	if strings.Contains(transportErr, "page/network error") {

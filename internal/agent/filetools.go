@@ -186,7 +186,7 @@ func (a *Agent) execEditFile(ctx context.Context, handle string, args json.RawMe
 		case errors.Is(err, sandbox.ErrNotRunning):
 			return "the user's container isn't running — file editing needs it (start it in the container UI).", nil
 		case errors.Is(err, sandbox.ErrFileNotFound):
-			return fmt.Sprintf("no file at %s — create it first (edit_file only edits existing files).", p), nil
+			return fmt.Sprintf("no file at %s — create it first.", p), nil
 		case errors.Is(err, sandbox.ErrIsDir):
 			return fmt.Sprintf("%s is a directory, not a file.", p), nil
 		default:
@@ -236,7 +236,7 @@ func editNearMiss(content, old string) string {
 		}
 	}
 	if best < 0 {
-		return "nothing similar in the file — look at the current content first (e.g. cat it), then edit what is actually there"
+		return "nothing similar in the file — read the current content first, then edit what is actually there"
 	}
 	start := best - 3
 	if start < 0 {

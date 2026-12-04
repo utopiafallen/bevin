@@ -74,7 +74,7 @@ func ptyUnknownSession(err error) bool {
 }
 
 func ptySessionGoneText(sessionID string) string {
-	return fmt.Sprintf("no session %q: it is gone (sessions do not survive the environment stopping or a bevin restart). Start a new one with env_pty_start if it is still needed.", sessionID)
+	return fmt.Sprintf("no session %q (sessions do not survive the environment stopping or a bevin restart) — start a new one with env_pty_start.", sessionID)
 }
 
 // ptyConvGuard is the task-conversation gate shared by the env_pty_*
@@ -94,7 +94,7 @@ func (a *Agent) ptyConvGuard(ctx context.Context, handle string) (string, string
 		return convID, "no such conversation: " + err.Error(), false
 	}
 	if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
-		return convID, "this is not a task conversation: the pty session tools (env_pty_*) belong to the task that interactive_exec started. In a user conversation, start the interactive command with interactive_exec instead.", false
+		return convID, "this is not a task conversation — the pty session tools belong to the task that interactive_exec started (use interactive_exec in a user conversation).", false
 	}
 	return convID, "", true
 }
@@ -239,7 +239,7 @@ func (a *Agent) execInteractiveExec(ctx context.Context, handle string, args jso
 	if conv, err := us.GetConversation(convID); err != nil {
 		return "no such conversation: " + err.Error(), nil
 	} else if conv.OwnerTaskID != nil && *conv.OwnerTaskID != "" {
-		return "this is a task conversation: a task cannot spawn another task (use the pty session tools directly — they are yours here).", nil
+		return "this is a task conversation: a task cannot spawn another task — use the pty session tools directly.", nil
 	}
 	// The JOBS fold: the background run is an immediate one-shot JOB
 	// (an `at` schedule due now + a task action) — the only
@@ -263,7 +263,7 @@ func (a *Agent) execInteractiveExec(ctx context.Context, handle string, args jso
 	if err != nil {
 		return "the background job could not be started: " + err.Error(), nil
 	}
-	return fmt.Sprintf("started job %s to run the command interactively; your turn ends here — the outcome (exit code, what was asked and answered, artifacts) will be reported back to this conversation when it settles.", jobID), nil
+	return fmt.Sprintf("started job %s to run the command interactively — your turn ends here; the outcome is reported back when it settles.", jobID), nil
 }
 
 // interactiveTaskMission is the task's unit of work (the framed first
@@ -426,10 +426,10 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	}
 	// Auto-ensure (the exec contract: the environment starts on first use).
 	if a.envDenied(handle) {
-		return "the admin account has no user environment (the admin does not participate as a regular user) — this tool is unavailable.", nil
+		return "the admin account has no user environment — this tool is unavailable.", nil
 	}
 	if _, err := bk.Ensure(ctx, handle); err != nil {
-		return "the user's environment could not be started: " + err.Error() + " — report the task blocked (advance_task) saying the environment needs attention.", nil
+		return "the user's environment could not be started: " + err.Error() + " — report the task blocked (advance_task) with this error.", nil
 	}
 	// The PTY SEAM's launch half (the CREDENTIAL VAULT — PTY SEAM
 	// design, identical to the exec seam): the launch command's
@@ -443,7 +443,7 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	if a.vaultSvc != nil && strings.Contains(cmd, vault.RefToken) {
 		sub, used, err := a.vaultSvc.Resolve(handle, convID, cmd)
 		if err != nil {
-			return "vault substitution refused — the session was NOT started: " + err.Error() + ". Check vault_list for the entry's allowlist: a bound binary must be the session's program, a bound domain must be reached, a bound service through one of its surfaces.", nil
+			return "vault substitution refused — the session was NOT started: " + err.Error() + ". Check vault_list for the entry's allowlist.", nil
 		}
 		cmd = sub
 		audit = vaultAuditLine(used)
@@ -462,7 +462,7 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	if res, werr := bk.PtyWait(ctx, handle, id, 2*time.Second); werr == nil {
 		first = renderPtyWait(res)
 	}
-	return audit + fmt.Sprintf("started pty session %s (command: %s). Read its output with env_pty_wait; send input with env_pty_input; end it with env_pty_close.\n%s",
+	return audit + fmt.Sprintf("started pty session %s (command: %s).\n%s",
 		id, pa.Command, first), nil
 }
 
@@ -547,7 +547,7 @@ func (a *Agent) execPtyInput(ctx context.Context, handle string, args json.RawMe
 	if a.vaultSvc != nil && strings.Contains(text, vault.RefToken) {
 		launch, known := a.ptySessionLaunch(ia.Session)
 		if !known {
-			return "vault substitution refused — the input was NOT sent: the session's launch command is not on record, so its allowlist cannot be checked against the session's program. Restart the session with env_pty_start.", nil
+			return "vault substitution refused — the input was NOT sent: the session's launch command is not on record, so its allowlist cannot be checked. Restart the session with env_pty_start.", nil
 		}
 		var (
 			sub  string
@@ -571,7 +571,7 @@ func (a *Agent) execPtyInput(ctx context.Context, handle string, args json.RawMe
 		}
 		return "the input could not be sent: " + err.Error(), nil
 	}
-	return audit + fmt.Sprintf("sent %d bytes to session %s — read the response with env_pty_wait.", len(text), ia.Session), nil
+	return audit + fmt.Sprintf("sent %d bytes to session %s.", len(text), ia.Session), nil
 }
 
 // execPtyClose — env_pty_close.
@@ -627,7 +627,7 @@ func renderPtyWait(res sandbox.PtyWaitResult) string {
 		b.WriteString("state: running")
 	}
 	if res.OmittedBytes > 0 {
-		fmt.Fprintf(&b, " (the last 64 KB is shown; %d earlier bytes fell out of the ring — re-run with a narrower command if you need them)", res.OmittedBytes)
+		fmt.Fprintf(&b, " (%d earlier bytes fell out of the 64 KB ring)", res.OmittedBytes)
 	}
 	b.WriteString("\n")
 	if res.NewOutput == "" {

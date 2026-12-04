@@ -124,7 +124,7 @@ func TestScrollReport(t *testing.T) {
 	out2 := ScrollReport(sr2)
 	for _, want := range []string{
 		"scrolled div#list to 4500 of 4500",
-		"bottom reached — no more content below",
+		"bottom reached",
 		"the page never went quiet — content is a snapshot",
 	} {
 		if !strings.Contains(out2, want) {
@@ -158,7 +158,7 @@ func TestBoundItems(t *testing.T) {
 	}
 	out := BoundItems(pi)
 	for _, want := range []string{
-		"items: 2 (visual order, deduped within the view; 2 duplicate texts dropped; page settled in 400ms)",
+		"items: 2 (2 duplicates dropped; page settled in 400ms)",
 		"\n1. First item",
 		"\n2. Second item (https://example.com/2)",
 	} {
@@ -174,7 +174,7 @@ func TestBoundItems(t *testing.T) {
 	for i := range capped.Items {
 		capped.Items[i] = ItemRef{N: i + 1, Text: fmt.Sprintf("item %d", i+1)}
 	}
-	if out := BoundItems(capped); !strings.Contains(out, "cap was hit") {
+	if out := BoundItems(capped); !strings.Contains(out, "cap hit") {
 		t.Fatalf("a full result must carry the cap notice:\\n%.300s", out)
 	}
 
