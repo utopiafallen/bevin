@@ -246,6 +246,12 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 				if agate {
 					gate = true // undecodable audio: metadata only
 				}
+			case FileVideo:
+				var vgate bool
+				units, vgate, ierr = ingestVideoUnits(ctx, a.cfg.Sidecars.FFmpeg, p)
+				if vgate {
+					gate = true // undecodable video: metadata only
+				}
 			}
 			if ierr != nil {
 				logVectorIndexError("file index", ierr)
