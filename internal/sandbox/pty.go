@@ -213,8 +213,9 @@ func newEnvLocks() *envLocks {
 	return &envLocks{m: map[string]*sync.Mutex{}}
 }
 
-// helperBinaryPath locates a shipped helper binary (bevin-pty, bevin-fs,
-// bevin-node …): next to the bevin binary first, then the PATH.
+// helperBinaryPath locates a shipped helper binary (bevin-pty,
+// bevin-node … — bevin-fs is different: it is EMBEDDED in the server,
+// internal/fsbin): next to the bevin binary first, then the PATH.
 func helperBinaryPath(name string) (string, error) {
 	self, err := os.Executable()
 	if err == nil {

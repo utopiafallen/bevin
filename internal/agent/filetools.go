@@ -180,6 +180,13 @@ func (a *Agent) execEditFile(ctx context.Context, handle string, args json.RawMe
 	if a.diskIsFrozen(handle) {
 		return "the user is over their disk cap — file writes are paused. Ask them to free up disk space first.", nil
 	}
+	// Auto-ensure (the exec tool's pattern): a stopped container is
+	// STARTED, not bounced back at the model — Ensure is idempotent (a
+	// running container is just a reattach state query; storage is never
+	// clobbered).
+	if _, err := bk.Ensure(ctx, handle); err != nil {
+		return "the user's environment could not be started: " + err.Error(), nil
+	}
 	data, err := bk.ReadFile(ctx, handle, p)
 	if err != nil {
 		switch {

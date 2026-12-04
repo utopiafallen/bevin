@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -317,6 +318,14 @@ func TestEditFileReplaces(t *testing.T) {
 	if got := bk.get("/data/workspaces/w1/app.go"); !strings.Contains(got, `println("hi")`) {
 		t.Fatalf("file = %q", got)
 	}
+	// Auto-ensure: edit_file ensures the container exactly once (a
+	// stopped container is started; a running one is a no-op query).
+	bk.mu.Lock()
+	ec := bk.ensureCalls
+	bk.mu.Unlock()
+	if ec != 1 {
+		t.Fatalf("ensureCalls = %d, want 1 (edit_file auto-ensures the container)", ec)
+	}
 }
 
 func TestEditFileNearMiss(t *testing.T) {
@@ -445,7 +454,10 @@ func TestEditFileFailureResults(t *testing.T) {
 		t.Fatalf("out = %s", out)
 	}
 
-	// Container not running: a distinct, actionable result.
+	// Container not running: a distinct, actionable result. (Auto-ensure
+	// ran first and SUCCEEDED in the fake — this flag simulates the
+	// container dying between Ensure and Read: the ReadFile error branch
+	// is the race fallback.)
 	bk.mu.Lock()
 	bk.notRunning = true
 	bk.mu.Unlock()
@@ -455,6 +467,18 @@ func TestEditFileFailureResults(t *testing.T) {
 	}
 	bk.mu.Lock()
 	bk.notRunning = false
+	bk.mu.Unlock()
+
+	// Ensure failure: the container could not be started at all.
+	bk.mu.Lock()
+	bk.ensureErr = errors.New("vmcompute refused")
+	bk.mu.Unlock()
+	out = run(`{"path":"/data/a.txt","old_string":"x","new_string":"y"}`)
+	if !strings.Contains(out, "could not be started") {
+		t.Fatalf("out = %s", out)
+	}
+	bk.mu.Lock()
+	bk.ensureErr = nil
 	bk.mu.Unlock()
 
 	// Disk-cap frozen: the global disk cap pauses file writes.

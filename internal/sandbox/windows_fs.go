@@ -13,6 +13,7 @@ import (
 
 	hcsshim "github.com/Microsoft/hcsshim"
 
+	"github.com/utopiafallen/bevin/internal/fsbin"
 	"github.com/utopiafallen/bevin/internal/fshelp"
 )
 
@@ -56,10 +57,6 @@ func (b *windowsBackend) fsHelperExe(dir string) (string, error) {
 // transport. (The dial always starts a fresh process — there is nothing
 // to reuse on this platform; replace is a no-op hint.)
 func (b *windowsBackend) dialFS(ctx context.Context, handle string, _ bool) (fsConn, error) {
-	helper, err := helperBinaryPath("bevin-fs")
-	if err != nil {
-		return nil, err
-	}
 	dir := b.fsHelperDir(handle)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("preparing the file helper's directory failed: %w", err)
@@ -68,10 +65,12 @@ func (b *windowsBackend) dialFS(ctx context.Context, handle string, _ bool) (fsC
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(helper)
-	if err != nil {
-		return nil, fmt.Errorf("reading the bevin-fs helper failed: %w", err)
-	}
+	// The helper comes from the SERVER'S EMBED (the design log's FILE
+	// HELPER section — single-binary deploy): the same static bevin-fs
+	// that cmd/bevin-fs builds, carried inside this bevin binary and
+	// written to disk HERE at helper start. Nothing is shipped next to
+	// the server.
+	data := fsbin.Bytes()
 	// A FRESH unique name per start (never overwriting the file a still-
 	// dying previous helper may hold open — Windows locks a running exe,
 	// and the bounded teardown wait can lose that race): the running

@@ -9,12 +9,13 @@
 //	        (--sock /data/.bevin-fs.sock — the host sees the same socket
 //	        file via the bind and dials it directly)
 //
-// It is built with the bevin binary (CGO_ENABLED=0, static) and copied
-// into the container at (re)start by the bevin server — the container
-// rootfs is never modified. The file operations are native (stage +
-// atomic rename) — no PowerShell, no base64, no EOF dependency: the
-// per-write interpreter cold start (~530 ms on windows) and the
-// multi-hop systemd-run dance on linux are both gone.
+// It is EMBEDDED in the bevin server binary (internal/fsbin — the
+// single-binary deploy: nothing is shipped next to the server) and
+// materialized into the container at (re)start by the bevin server —
+// the container rootfs is never modified. The file operations are
+// native (stage + atomic rename) — no PowerShell, no base64, no EOF
+// dependency: the per-write interpreter cold start (~530 ms on windows)
+// and the multi-hop systemd-run dance on linux are both gone.
 package main
 
 import (

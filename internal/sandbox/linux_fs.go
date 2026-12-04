@@ -6,11 +6,13 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/fsbin"
 	"github.com/utopiafallen/bevin/internal/fshelp"
 )
 
@@ -52,15 +54,23 @@ func (b *linuxBackend) dialFS(ctx context.Context, handle string, replace bool) 
 		}
 	}
 	// (Re)start: stop the previous unit (best effort — also the stale-
-	// version and bevin-restart-orphan path), copy the CURRENT binary
-	// into the container's tmpfs, start the unit.
+	// version and bevin-restart-orphan path), materialize the CURRENT
+	// helper (embedded in the server — single-binary deploy) into the
+	// container's tmpfs, start the unit.
 	_, _, _, _ = b.run(ctx, "", "systemd-run", "-M", m, "--wait", "--quiet",
 		"sh", "-c", "systemctl stop "+fsUnitName+" 2>/dev/null; true")
-	helper, err := helperBinaryPath("bevin-fs")
+	tmp, err := os.CreateTemp("", "bevin-fs-embed-*")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("materializing the embedded file helper failed: %w", err)
 	}
-	if _, errb, code, err := b.run(ctx, "", "machinectl", "copy-to", m, helper, "/run/bevin-fs"); err != nil || code != 0 {
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, werr := tmp.Write(fsbin.Bytes()); werr != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("materializing the embedded file helper failed: %w", werr)
+	}
+	tmp.Close()
+	if _, errb, code, err := b.run(ctx, "", "machinectl", "copy-to", m, tmpName, "/run/bevin-fs"); err != nil || code != 0 {
 		return nil, fmt.Errorf("installing the file helper into the container failed: %v (%s)", err, tail(errb))
 	}
 	if _, errb, code, err := b.run(ctx, "", "systemd-run", "-M", m, "--wait", "--quiet", "sh", "-c", "chmod 755 /run/bevin-fs"); err != nil || code != 0 {
