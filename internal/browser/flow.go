@@ -283,3 +283,39 @@ func (i *Instance) DispatchInput(ctx context.Context, tabID, method string, para
 	_, err = i.cdp.Call(ctx, session, method, params)
 	return err
 }
+
+// PageInputScale returns the factor that turns captured-frame
+// (device-pixel) coordinates into CDP Input coordinates (CSS pixels of
+// the page's viewport): the page's device-pixel ratio times its visual
+// zoom. A host browser at 125%/150% display scaling renders the page in
+// more physical pixels per CSS pixel — the screencast frame (and the
+// card preview) are physical pixels, Input.* dispatch is CSS — so
+// without the division every relayed click lands OFFSET by that factor
+// (the user's cursor sits on the button, the page gets a click that
+// misses it). A fetch failure yields 1 (the unscaled mapping — the
+// correct answer at 100% scaling; a degraded one on a scaled host,
+// which is the pre-fix behavior rather than a new failure).
+func (i *Instance) PageInputScale(ctx context.Context, tabID string) float64 {
+	session, err := i.SessionFor(ctx, tabID)
+	if err != nil {
+		return 1
+	}
+	raw, err := i.cdp.Call(ctx, session, "Page.getLayoutMetrics", map[string]any{})
+	if err != nil {
+		return 1
+	}
+	var m struct {
+		CSSVisualViewport struct {
+			DevicePixelRatio float64 `json:"devicePixelRatio"`
+			Scale            float64 `json:"scale"`
+		} `json:"cssVisualViewport"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 1
+	}
+	s := m.CSSVisualViewport.DevicePixelRatio * m.CSSVisualViewport.Scale
+	if s <= 0 {
+		return 1
+	}
+	return s
+}

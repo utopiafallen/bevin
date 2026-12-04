@@ -150,13 +150,14 @@ type browserFlow struct {
 	emit   func(provider.Chunk) error // the turn's SSE writer (nil = no live viewer)
 	a      *Agent
 
-	mu        sync.Mutex
-	card      flowCard
-	state     string // pending → one terminal state
-	castRefs  int    // stream clients with the screencast running
-	frame     FlowFrame
-	haveFrame bool
-	frameSig  chan struct{} // cap 1 (a failed send = a wake is already pending)
+	mu         sync.Mutex
+	card       flowCard
+	state      string  // pending → one terminal state
+	castRefs   int     // stream clients with the screencast running
+	inputScale float64 // page device px per CDP CSS px (0 = not fetched yet; browser.PageInputScale, cached for the flow's life)
+	frame      FlowFrame
+	haveFrame  bool
+	frameSig   chan struct{} // cap 1 (a failed send = a wake is already pending)
 
 	doneOnce sync.Once
 	done     chan struct{} // closed when the flow resolves
@@ -535,12 +536,33 @@ func (f *browserFlow) CurrentSnapshot(ctx context.Context) ([]byte, int, int, er
 
 // Input relays one user input event to the tab (the filtered half of the
 // the relay — see browser.DispatchInput's whitelist). Pending only.
+//
+// The coordinates the client sends are in CAPTURED-FRAME (device) pixels
+// (the canvas shows device pixels); CDP Input wants CSS pixels. The page's
+// devicePixelRatio × zoom bridges the two — fetched once (PageInputScale,
+// cached; a zoom change mid-flow degrades the mapping until the flow
+// ends, which is the pre-fix behavior for a scaled host anyway) and
+// applied to every coordinate the relay carries.
 func (f *browserFlow) Input(ctx context.Context, method string, params map[string]any) error {
 	f.mu.Lock()
 	pending := f.state == flowStatusPending
+	scale := f.inputScale
+	if pending && scale == 0 {
+		scale = f.inst.PageInputScale(ctx, f.TabID)
+		if scale > 0 {
+			f.inputScale = scale
+		}
+	}
 	f.mu.Unlock()
 	if !pending {
 		return errors.New("the flow is no longer pending")
+	}
+	if scale > 0 && scale != 1 {
+		for _, k := range []string{"x", "y", "deltaX", "deltaY"} {
+			if v, ok := params[k].(float64); ok {
+				params[k] = v / scale
+			}
+		}
 	}
 	return f.inst.DispatchInput(ctx, f.TabID, method, params)
 }

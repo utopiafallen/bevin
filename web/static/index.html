@@ -1211,9 +1211,11 @@
       return row;
     }
 
-    // (Re)renders the card's action row for its status: Complete / Cancel
-    // while pending, the outcome label once settled (in place — the same
-    // row, the same seq).
+    // (Re)renders the card's action row for its status: Open browser /
+    // Complete / Cancel while pending, the outcome label once settled
+    // (in place — the same row, the same seq). Complete hands the page
+    // back to the assistant (the user may have finished in the host's
+    // own browser window — the page is a real tab, not a mirror).
     function applyFlowStatus(row, status) {
       var actions = row.querySelector(".flow-actions");
       var statusEl = row.querySelector(".flow-status");
@@ -1226,6 +1228,15 @@
         openBtn.className = "btn btn-primary";
         openBtn.textContent = "Open browser";
         openBtn.addEventListener("click", function () { openFlowPopup(row); });
+        var completeBtn = document.createElement("button");
+        completeBtn.type = "button";
+        completeBtn.className = "btn";
+        completeBtn.textContent = "Complete";
+        completeBtn.addEventListener("click", function () {
+          var cid = row.getAttribute("data-conv");
+          var fid = row.getAttribute("data-flow-id");
+          if (cid && fid) finishFlow(cid, fid, "complete", row);
+        });
         var cancelBtn = document.createElement("button");
         cancelBtn.type = "button";
         cancelBtn.className = "btn btn-ghost";
@@ -1236,6 +1247,7 @@
           if (cid && fid) finishFlow(cid, fid, "cancel", row);
         });
         actions.appendChild(openBtn);
+        actions.appendChild(completeBtn);
         actions.appendChild(cancelBtn);
       } else {
         row.classList.remove("flow-pending");
@@ -1785,11 +1797,36 @@
         // EventSource reconnects on its own; a dead flow (the server
         // 404s the stream) ends it for good — say so instead of a blank
         // stage (the card's state is the truth either way).
-        if (flowPop.es === es && !flowPop.resolved && !flowPop.gotFrame) {
+        if (flowPop.es !== es || flowPop.resolved) return;
+        if (!flowPop.gotFrame) {
           $("flowHint").hidden = true;
           var b = $("flowBanner");
           b.hidden = false;
           b.textContent = "The live view is unavailable — check the card's state.";
+          return;
+        }
+        // Frames WERE flowing: the stage holds the last frame, so a dead
+        // stream reads as a FROZEN page (the "the view doesn't refresh"
+        // symptom). A blip reconnects on its own (onopen clears the
+        // timer); if the stream is still down 3s later, say so — the
+        // assistant's browser connection (or the server) is gone.
+        if (!flowPop.deadTimer) {
+          flowPop.deadTimer = setTimeout(function () {
+            flowPop.deadTimer = null;
+            if (flowPop.es === es && !flowPop.resolved) {
+              $("flowBanner").hidden = false;
+              $("flowBanner").textContent = "The live view stopped — the assistant's browser connection may be down (the card's state is still the truth).";
+            }
+          }, 3000);
+        }
+      };
+      es.onopen = function () {
+        // The stream (re)connected — the server sends a fresh capture on
+        // every connect, so a healthy reconnect restores the view and
+        // cancels the "view stopped" countdown.
+        if (flowPop.es === es && flowPop.deadTimer) {
+          clearTimeout(flowPop.deadTimer);
+          flowPop.deadTimer = null;
         }
       };
     }
@@ -1802,6 +1839,7 @@
       flowPop.cid = null;
       flowPop.fid = null;
       flowPop.row = null;
+      if (flowPop.deadTimer) { clearTimeout(flowPop.deadTimer); flowPop.deadTimer = null; }
       // An in-flight relay POST may still land; the server 404s a dead
       // flow's input, so it is harmless.
     }
@@ -1865,8 +1903,26 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
-        }).catch(function () {});
+        }).then(function (r) {
+          if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+        }).catch(function (e) { showFlowInputError(e); });
       });
+    }
+
+    // A relayed input event was REFUSED (the flow resolved mid-typing, the
+    // tab is gone, the assistant's browser connection is down): say so on
+    // the stage instead of failing silently — a silently dead relay is an
+    // unclickable page, which reads as "the cursor doesn't work".
+    // Throttled: a dead flow 409s every subsequent keystroke.
+    var flowInputErrAt = 0;
+    function showFlowInputError(e) {
+      if (flowPop.resolved) return; // the resolution banner is the final word
+      var now = Date.now();
+      if (now - flowInputErrAt < 4000) return;
+      flowInputErrAt = now;
+      var b = $("flowBanner");
+      b.hidden = false;
+      b.textContent = "⚠ the page could not receive that: " + e.message;
     }
 
     // The popup's input capture (attached once; every handler is a no-op

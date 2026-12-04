@@ -226,6 +226,13 @@ type fakeStreamCDP struct {
 	mu      sync.Mutex
 	methods []string
 	jpegB64 string
+	// Page.getLayoutMetrics' canned answer (the input-scale source —
+	// zero values = an unscaled page, the pre-fix mapping).
+	devicePixelRatio float64
+	pageScale        float64
+	// The last Input.dispatchMouseEvent's params (the scale test
+	// asserts on the coordinates CDP actually received).
+	lastMouse map[string]any
 }
 
 func (f *fakeStreamCDP) handle(w http.ResponseWriter, r *http.Request) {
@@ -245,20 +252,26 @@ func (f *fakeStreamCDP) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			ID     int    `json:"id"`
-			Method string `json:"method"`
+			ID     int            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
 		}
 		if err := json.Unmarshal(data, &req); err != nil {
 			continue
 		}
 		f.mu.Lock()
 		f.methods = append(f.methods, req.Method)
+		if req.Method == "Input.dispatchMouseEvent" {
+			f.lastMouse = req.Params
+		}
 		var resp string
 		switch req.Method {
 		case "Page.captureScreenshot":
 			resp = fmt.Sprintf(`{"id":%d,"result":{"data":"%s"}}`, req.ID, f.jpegB64)
 		case "Target.attachToTarget":
 			resp = fmt.Sprintf(`{"id":%d,"result":{"sessionId":"SESS-BANK"}}`, req.ID)
+		case "Page.getLayoutMetrics":
+			resp = fmt.Sprintf(`{"id":%d,"result":{"cssVisualViewport":{"devicePixelRatio":%v,"scale":%v}}}`, req.ID, f.devicePixelRatio, f.pageScale)
 		default:
 			resp = fmt.Sprintf(`{"id":%d,"result":{}}`, req.ID)
 		}
@@ -379,5 +392,70 @@ func TestBrowserFlowStreamFirstFrame(t *testing.T) {
 	// The live half is up too (the screencast started on connect).
 	if !fake.saw("Page.startScreencast") {
 		t.Fatal("Page.startScreencast was never issued (the live half is not up)")
+	}
+}
+
+// TestBrowserFlowInputScale pins the coordinate contract: the popup sends
+// CAPTURED-FRAME (device) pixels (the canvas shows device pixels), CDP
+// Input wants CSS pixels. A page rendered at devicePixelRatio 1.5 (a host
+// browser at 150% display scaling) must have every relayed coordinate
+// divided by 1.5 — without the division the click lands at 1.5× the
+// intended position (the user's cursor sits on the button, the page gets
+// a click that misses it — the "the cursor doesn't work" symptom).
+func TestBrowserFlowInputScale(t *testing.T) {
+	a, tok, ag := flowTestApp(t)
+	convID := flowTestConversation(t, a, tok)
+
+	fake := &fakeStreamCDP{jpegB64: testFlowJPEG(t, 320, 200), devicePixelRatio: 1.5, pageScale: 1}
+	cdpSrv := httptest.NewServer(http.HandlerFunc(fake.handle))
+	defer cdpSrv.Close()
+	u, err := url.Parse(cdpSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cdp, err := browser.Dial(context.Background(), "ws"+strings.TrimPrefix(cdpSrv.URL, "http")+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cdp.Close()
+	inst := browser.NewTestInstance(cdp, port, a.dataDir, map[string]string{convID: "tab-bank"})
+	browser.ForUserOverride = func(dataDir, handle string) (*browser.Instance, error) { return inst, nil }
+	defer func() { browser.ForUserOverride = nil }()
+
+	f, err := ag.StartBrowserFlow(context.Background(), "bob", convID, "login")
+	if err != nil {
+		t.Fatalf("StartBrowserFlow: %v", err)
+	}
+	defer f.Complete()
+
+	// A click at DEVICE pixels (300, 150) — the canvas's coordinate space.
+	body := `{"kind":"mouse","type":"mousePressed","x":300,"y":150,"button":"left","click_count":1}`
+	req := httptest.NewRequest(http.MethodPost, "/api/conversations/"+convID+"/browser-flows/"+f.ID()+"/input", strings.NewReader(body))
+	req.AddCookie(&http.Cookie{Name: "bevin_session", Value: tok})
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("input code = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	if !fake.saw("Page.getLayoutMetrics") {
+		t.Fatal("the flow never fetched the page's layout metrics (the scale division cannot happen)")
+	}
+	fake.mu.Lock()
+	mouse := fake.lastMouse
+	fake.mu.Unlock()
+	if mouse == nil {
+		t.Fatal("Input.dispatchMouseEvent never reached CDP")
+	}
+	// 300/1.5 = 200, 150/1.5 = 100 — the CSS-pixel coordinates.
+	if x, _ := mouse["x"].(float64); x != 200 {
+		t.Fatalf("CDP got x = %v, want 200 (device 300 divided by the page's 1.5 scale)", mouse["x"])
+	}
+	if y, _ := mouse["y"].(float64); y != 100 {
+		t.Fatalf("CDP got y = %v, want 100 (device 150 divided by the page's 1.5 scale)", mouse["y"])
 	}
 }
