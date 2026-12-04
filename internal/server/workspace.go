@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agent"
 	"github.com/utopiafallen/bevin/internal/auth"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -550,11 +551,14 @@ func (a *App) uploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	}
 	rel, _ := filepath.Rel(ws.FolderPath, target)
 	rel = filepath.ToSlash(rel)
-	kind := "doc"
-	if strings.HasPrefix(mimeDet, "image/") || strings.HasPrefix(mimeDet, "video/") ||
-		strings.HasPrefix(mimeDet, "audio/") || strings.HasPrefix(mimeDet, "font/") {
-		kind = "asset"
-	}
+	// The row's kind follows the shared type registry (the design
+	// log's MULTIMODAL INGEST): allowlisted extensions are docs
+	// (indexable — the embedder's surface is exactly the allowlist);
+	// everything else is an asset (stored + listed, never indexed).
+	// The old MIME heuristic is gone — it marked the embedder's real
+	// audio/video/image inputs "asset" (skipped) while letting PDFs
+	// through as "docs" the ingest could never embed.
+	kind := agent.ClassifyFileType(name).RowKind()
 	if _, err := us.AddWorkspaceFile(ws.ID, name, rel, mimeDet, written, hex.EncodeToString(hasher.Sum(nil)), "user", kind, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		log.Printf("workspace upload metadata: %v", err) // the file is on disk; metadata is best-effort
 	}
