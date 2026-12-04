@@ -173,7 +173,7 @@
               <input id="handle" placeholder="handle" autocomplete="username" required>
               <input id="password" type="password" placeholder="password" autocomplete="current-password" required>
               <button class="btn btn-primary" type="submit">Sign in</button>
-              <span id="loginErr" style="color:var(--danger, #c0392b); font-size:.85rem;"></span>
+              <span id="loginErr" style="color:var(--danger); font-size:.85rem;"></span>
             </form>
             <div id="oauthLogin" style="display:none; margin-top:.9rem;">
               <div style="display:flex; align-items:center; gap:.6rem; margin-bottom:.55rem;">
@@ -205,7 +205,7 @@
                 <div class="muted" style="font-size:.85rem; margin-bottom:.25rem;">Email for notifications <span>(optional)</span></div>
                 <input id="obEmail" type="email" placeholder="you@example.com" autocomplete="off">
               </div>
-              <span id="obErr" style="color:var(--danger, #c0392b); font-size:.85rem;"></span>
+              <span id="obErr" style="color:var(--danger); font-size:.85rem;"></span>
               <div style="display:flex; gap:.6rem; flex-wrap:wrap; margin-top:.2rem;">
                 <button class="btn btn-primary" type="submit">Start chatting</button>
                 <button class="btn btn-ghost" id="obSkip" type="button" title="Finish with the defaults">Skip for now</button>
@@ -1632,7 +1632,7 @@
       var mk = function (label, id, active) {
         var row = document.createElement("div");
         row.style.cssText = "padding:.35rem .5rem; border-radius:6px; cursor:pointer; font-size:.9rem;";
-        if (active) row.style.background = "var(--hover, rgba(127,127,127,.08));";
+        if (active) row.style.background = "var(--surface-2);";
         row.textContent = label;
         row.addEventListener("click", function () { pickWorkspace(id); });
         return row;
@@ -4550,7 +4550,7 @@
         var box = $("historyList");
         box.innerHTML = "";
         var p = document.createElement("p");
-        p.style.cssText = "font-size:.85rem; color:var(--danger, #c0392b); margin:0;";
+        p.style.cssText = "font-size:.85rem; color:var(--danger); margin:0;";
         p.textContent = "⚠ " + err.message;
         box.appendChild(p);
       }
@@ -4627,10 +4627,10 @@
           var item = document.createElement("div");
           item.className = "search-hit";
           item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; cursor:pointer;";
-          item.onmouseenter = function () { item.style.background = "var(--hover, rgba(127,127,127,.08));"; };
+          item.onmouseenter = function () { item.style.background = "var(--surface-2);"; };
           item.onmouseleave = function () { item.style.background = ""; };
           var head = document.createElement("div");
-          head.style.cssText = "font-size:.78rem; color:var(--text-muted, #666); margin-bottom:.15rem;";
+          head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
           var when = "";
           try { when = fmtWhen(new Date(h.created_at)); } catch (e) {}
           head.textContent = (h.role === "user" ? "you" : "bevin") + (when ? " · " + when : "") + " · " + (Math.round(h.score * 100) + "%");
@@ -4651,7 +4651,7 @@
           item.className = "search-hit";
           item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem;";
           var head = document.createElement("div");
-          head.style.cssText = "font-size:.78rem; color:var(--text-muted, #666); margin-bottom:.15rem;";
+          head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
           head.textContent = "bevin's memory" + (m.facet ? " · " + m.facet : "");
           var body = document.createElement("div");
           body.style.cssText = "font-size:.9rem;";
@@ -4691,7 +4691,7 @@
       } catch (err) {
         box.innerHTML = "";
         var p = document.createElement("p");
-        p.style.cssText = "font-size:.85rem; color:var(--danger, #c0392b);";
+        p.style.cssText = "font-size:.85rem; color:var(--danger);";
         p.textContent = "⚠ " + err.message;
         box.appendChild(p);
       }
@@ -4919,7 +4919,7 @@
     function wsMsg(text, isError) {
       var el = $("wsMsg");
       el.textContent = text;
-      el.style.color = isError ? "var(--danger, #c0392b)" : "";
+      el.style.color = isError ? "var(--danger)" : "";
       if (text) setTimeout(function () { if (el.textContent === text) el.textContent = ""; }, 4000);
     }
     async function loadWorkspaceCards() {

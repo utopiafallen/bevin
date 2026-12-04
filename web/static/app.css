@@ -188,7 +188,7 @@ body.panel-chats .panel { display: flex; }
    nothing to say. The unread dot marks conversations with persisted
    messages beyond this device's read watermark. */
 .conv-row { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 0.4rem; cursor: pointer; overflow: hidden; }
-.conv-row.open, .conv-row:hover { background: var(--hover, rgba(127,127,127,.08)); }
+.conv-row.open, .conv-row:hover { background: var(--surface-2); }
 .conv-line1 { display: flex; align-items: flex-start; gap: 0.5rem; padding: 0.45rem 0.5rem 0.1rem; }
 .conv-unread { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--danger); margin-top: 0.42rem; }
 .conv-label {
@@ -735,7 +735,7 @@ body.page-chat .column { max-width: none; }
 .ws-file-row.dir { color: var(--text-muted); }
 .ws-file-path {
   flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem;
+  font-family: var(--font-mono); font-size: 0.8rem;
 }
 .ws-file-size { flex: none; font-size: 0.75rem; color: var(--text-muted); }
 .ws-file-actions { flex: none; display: flex; gap: 0.5rem; align-items: center; }
@@ -799,8 +799,7 @@ body.page-chat .column { max-width: none; }
 }
 .job-pill.live { background: var(--brand-soft); border-color: var(--brand-strong); color: var(--brand-contrast); font-weight: 700; }
 .job-pill.ok { background: var(--brand-softer); color: var(--brand-contrast); }
-.job-pill.err { background: #F6D9CE; border-color: var(--accent); color: #7E3B1D; }
-[data-theme="dark"] .job-pill.err { background: #4A2A1C; color: #F0B49A; }
+.job-pill.err { background: color-mix(in srgb, var(--danger) 14%, transparent); border-color: var(--danger); color: var(--danger); }
 .job-meta { font-size: 0.78rem; color: var(--text-muted); white-space: nowrap; flex: none; }
 .job-actions { display: flex; gap: 0.25rem; flex: none; }
 .job-actions .btn { padding: 0.12rem 0.5rem; font-size: 0.75rem; }

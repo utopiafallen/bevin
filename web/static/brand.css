@@ -187,7 +187,7 @@ input:focus, textarea:focus, select:focus {
 .msg-user .bubble { background: var(--brand-soft); border-color: transparent; border-bottom-right-radius: 6px; }
 .msg-assistant { align-items: flex-start; align-self: flex-start; }
 .msg-assistant .bubble { border-bottom-left-radius: 6px; }
-.msg .error-text { color: var(--danger, #c0392b); }
+.msg .error-text { color: var(--danger); }
 /* Tool-call indicator rows: the model issued a tool call (one row per call,
    parallel calls stack). The chip pulses while the call is in flight and
    settles to ✓/✗ on completion; the model's next reply renders below.
@@ -200,7 +200,7 @@ input:focus, textarea:focus, select:focus {
   border-radius: 999px; padding: 0.16rem 0.7rem 0.16rem 0.5rem;
 }
 .tool-chip .tool-gear { flex: none; display: inline-flex; color: var(--brand-strong); }
-.tool-chip .tool-name { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 600; font-size: 0.72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool-chip .tool-name { font-family: var(--font-mono); font-weight: 600; font-size: 0.72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool-dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--brand); display: inline-flex; align-items: center; justify-content: center; font-size: 0.62rem; line-height: 1; color: var(--brand-contrast); }
 .tool-chip.pending .tool-dot { animation: toolpulse 1.1s ease-in-out infinite; }
 .tool-dot.ok, .tool-dot.bad { width: auto; height: auto; background: transparent; font-size: 0.78rem; font-weight: 700; }
@@ -342,7 +342,7 @@ input:focus, textarea:focus, select:focus {
 }
 .flow-meta { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; flex: 1; }
 .flow-title { font-weight: 700; font-size: 0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.flow-url { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.68rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-url { font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .flow-note { font-size: 0.8rem; color: var(--text-muted); }
 .flow-actions { display: flex; gap: 0.4rem; margin-top: 0.35rem; }
 .flow-actions .btn { padding: 0.25rem 0.7rem; font-size: 0.78rem; }
@@ -364,7 +364,7 @@ input:focus, textarea:focus, select:focus {
 .vault-meta { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
 .vault-title { font-weight: 700; font-size: 0.85rem; }
 .vault-note { font-size: 0.8rem; color: var(--text-muted); }
-.vault-binding { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.7rem; color: var(--text-muted); }
+.vault-binding { font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-muted); }
 .vault-form { display: flex; flex-direction: column; gap: 0.4rem; margin-top: 0.45rem; }
 .vault-form .vf-row { display: flex; gap: 0.4rem; }
 .vault-form .vf-row > * { flex: 1; min-width: 0; }
@@ -387,7 +387,7 @@ input:focus, textarea:focus, select:focus {
 .vault-status { font-size: 0.78rem; font-weight: 700; margin-top: 0.35rem; }
 .vault-status.completed { color: var(--ok); }
 .vault-status.cancelled, .vault-status.timeout, .vault-status.closed { color: var(--text-muted); }
-.vault-form-error { font-size: 0.75rem; color: var(--err, #c0392b); min-height: 0.9em; }
+.vault-form-error { font-size: 0.75rem; color: var(--danger); min-height: 0.9em; }
 
 /* The vault section (the side-nav page): the entry rows + the add form
    (the card's form, reused) + the audit trail. */
@@ -397,10 +397,10 @@ input:focus, textarea:focus, select:focus {
   background: var(--surface-2); border: 1px solid var(--border);
   border-radius: 10px; padding: 0.5rem 0.65rem;
 }
-.vault-entry-name { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 700; font-size: 0.82rem; }
+.vault-entry-name { font-family: var(--font-mono); font-weight: 700; font-size: 0.82rem; }
 .vault-entry-label { font-size: 0.78rem; color: var(--text-muted); flex: 1; min-width: 6rem; }
-.vault-entry-binding { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.7rem; color: var(--text-muted); }
-.vault-entry-value { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.78rem; user-select: all; }
+.vault-entry-binding { font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-muted); }
+.vault-entry-value { font-family: var(--font-mono); font-size: 0.78rem; user-select: all; }
 .vault-entry-actions { display: flex; gap: 0.3rem; }
 .vault-entry-actions .btn, .vault-entry-actions .icon-btn { padding: 0.2rem 0.55rem; font-size: 0.72rem; }
 .vault-access-list { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.78rem; }
@@ -421,7 +421,7 @@ input:focus, textarea:focus, select:focus {
 }
 .flow-popup-head { display: flex; align-items: center; gap: 0.6rem; padding: 0.6rem 0.9rem; border-bottom: 1px solid var(--border); min-width: 0; }
 .flow-popup-title { font-weight: 700; font-size: 0.88rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.flow-popup-url { flex: 1; min-width: 0; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.7rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-popup-url { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .flow-popup-state { flex: none; font-size: 0.7rem; font-weight: 700; padding: 0.1rem 0.5rem; border-radius: 999px; }
 .flow-popup-state.live { color: var(--ok); background: var(--surface-2); animation: thinking-pulse 1.6s ease-in-out infinite; }
 .flow-popup-state.done { color: var(--text-muted); background: var(--surface-2); }
