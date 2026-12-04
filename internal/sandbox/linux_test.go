@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/utopiafallen/bevin/internal/fshelp"
 )
 
 // fakeRun simulates the OS tools the linux backend drives (systemctl,
@@ -41,6 +44,10 @@ type fakeRun struct {
 	dirs map[string]bool
 	// mkdirs records the directories `mkdir -p` was asked to create.
 	mkdirs []string
+	// fsRoot is the fake CONTAINER for the file-helper tests: a real
+	// directory tree the in-process fshelp server operates on (the
+	// production dialer would need a real container).
+	fsRoot string
 }
 
 func (f *fakeRun) call(ctx context.Context, dir, name string, argv ...string) ([]byte, []byte, int, error) {
@@ -272,7 +279,7 @@ func newTestBackend(t *testing.T) (*linuxBackend, *fakeRun, string) {
 	if err := os.WriteFile(filepath.Join(baseRoot, "etc", "machine-id"), []byte("fixed-template-id\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeRun{copyFrom: map[string]string{}, started: map[string]bool{}, dataDir: dataDir, iptablesRules: map[string]bool{}, fs: map[string][]byte{}, dirs: map[string]bool{}}
+	fake := &fakeRun{copyFrom: map[string]string{}, started: map[string]bool{}, dataDir: dataDir, iptablesRules: map[string]bool{}, fs: map[string][]byte{}, dirs: map[string]bool{}, fsRoot: t.TempDir()}
 	b := &linuxBackend{
 		dataDir:     dataDir,
 		cfg:         Config{Enabled: true, Network: "veth"},
@@ -282,9 +289,46 @@ func newTestBackend(t *testing.T) (*linuxBackend, *fakeRun, string) {
 		pty:         newPtyRegistry(),
 		ptyReapAt:   map[string]time.Time{},
 		envMu:       newEnvLocks(),
+		fs:          newFsState(testFSDialer(fake.fsRoot)),
 	}
 	return b, fake, dataDir
 }
+
+// testFSDialer is the test stand-in for the production dialer: it runs
+// the REAL fshelp server (the same code the bevin-fs binary runs) on an
+// in-memory pipe pair, rooted at fake.fsRoot (the fake container fs). No
+// container, no systemd — the protocol + operation logic under test is
+// the production code.
+func testFSDialer(root string) fsDial {
+	return func(ctx context.Context, handle string, replace bool) (fsConn, error) {
+		client, server := net.Pipe()
+		go fshelp.Serve(server, root)
+		return &fsTestConn{c: client}, nil
+	}
+}
+
+// fsTestConn speaks the helper protocol over a plain net.Conn (the
+// in-memory pipe; the production conn types do the same over their
+// transports).
+type fsTestConn struct {
+	c  net.Conn
+	mu sync.Mutex
+}
+
+func (c *fsTestConn) exchange(ctx context.Context, req fshelp.Frame) (fshelp.Frame, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d, ok := ctx.Deadline(); ok {
+		_ = c.c.SetDeadline(d)
+		defer c.c.SetDeadline(time.Time{})
+	}
+	if err := req.Encode(c.c); err != nil {
+		return fshelp.Frame{}, err
+	}
+	return fshelp.Decode(c.c)
+}
+
+func (c *fsTestConn) close() { _ = c.c.Close() }
 
 func TestLinuxEnsureCreatesContainer(t *testing.T) {
 	b, fake, dataDir := newTestBackend(t)
@@ -781,19 +825,22 @@ func (f *fakeRun) runCat(wrapper string) int {
 	return 1
 }
 
-// TestLinuxReadFile reads a file from the (fake) container, and classifies
-// a missing file / a directory as ErrFileNotFound / ErrIsDir; a stopped
-// container and a relative path are refused.
+// TestLinuxReadFile reads a file from the (fake) container — through the
+// real in-process helper (testFSDialer) — and classifies a missing file /
+// a directory as ErrFileNotFound / ErrIsDir; a stopped container and a
+// relative path are refused.
 func TestLinuxReadFile(t *testing.T) {
 	b, fake, _ := newTestBackend(t)
 	ctx := context.Background()
 	if _, err := b.Ensure(ctx, "alice"); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
-	fake.mu.Lock()
-	fake.fs["/etc/hostname"] = []byte("bevin\n")
-	fake.dirs["/etc"] = true
-	fake.mu.Unlock()
+	if err := os.MkdirAll(filepath.Join(fake.fsRoot, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fake.fsRoot, "etc", "hostname"), []byte("bevin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	data, err := b.ReadFile(ctx, "alice", "/etc/hostname")
 	if err != nil {
@@ -816,54 +863,44 @@ func TestLinuxReadFile(t *testing.T) {
 	}
 }
 
-// TestLinuxWriteFileAtomic stages next to the destination and renames
-// (atomic), creates the parent directories, overwrites an existing file,
-// leaves no staged artifact behind, and refuses a stopped container or a
-// relative path.
+// TestLinuxWriteFileAtomic (through the real in-process helper) stages
+// next to the destination and renames (atomic), creates the parent
+// directories, overwrites an existing file, leaves no staged artifact
+// behind, and refuses a stopped container or a relative path.
 func TestLinuxWriteFileAtomic(t *testing.T) {
 	b, fake, _ := newTestBackend(t)
 	ctx := context.Background()
 	if _, err := b.Ensure(ctx, "alice"); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
+	dst := "/data/workspaces/w1/src/app.go"
 
-	if err := b.WriteFileAtomic(ctx, "alice", "/data/workspaces/w1/src/app.go", []byte("package main\n")); err != nil {
+	if err := b.WriteFileAtomic(ctx, "alice", dst, []byte("package main\n")); err != nil {
 		t.Fatalf("WriteFileAtomic: %v", err)
 	}
-	fake.mu.Lock()
-	if string(fake.fs["/data/workspaces/w1/src/app.go"]) != "package main\n" {
-		t.Fatalf("fs after write = %q", fake.fs["/data/workspaces/w1/src/app.go"])
-	}
-	var leftover []string
-	for k := range fake.fs {
-		if strings.HasPrefix(k, "/data/workspaces/w1/src/app.go.bevin-") {
-			leftover = append(leftover, k)
-		}
-	}
-	mkdirs := append([]string(nil), fake.mkdirs...)
-	fake.mu.Unlock()
-	if len(leftover) > 0 {
-		t.Fatalf("staged artifact left behind: %v", leftover)
+	got, err := os.ReadFile(filepath.Join(fake.fsRoot, "data", "workspaces", "w1", "src", "app.go"))
+	if err != nil || string(got) != "package main\n" {
+		t.Fatalf("fs after write = %q (err %v)", got, err)
 	}
 	// The parent directories were created.
-	foundMkdir := false
-	for _, d := range mkdirs {
-		if strings.Contains(d, "/data/workspaces/w1/src") {
-			foundMkdir = true
-		}
+	if _, err := os.Stat(filepath.Join(fake.fsRoot, "data", "workspaces", "w1", "src")); err != nil {
+		t.Fatalf("parent directories not created: %v", err)
 	}
-	if !foundMkdir {
-		t.Fatalf("parent directories not created: %v", mkdirs)
+	// No staged artifact left behind.
+	entries, err := os.ReadDir(filepath.Join(fake.fsRoot, "data", "workspaces", "w1", "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("staged artifact left behind: %v", entries)
 	}
 	// Overwrite: the existing file is replaced by the rename.
-	if err := b.WriteFileAtomic(ctx, "alice", "/data/workspaces/w1/src/app.go", []byte("package main // v2\n")); err != nil {
+	if err := b.WriteFileAtomic(ctx, "alice", dst, []byte("package main // v2\n")); err != nil {
 		t.Fatalf("WriteFileAtomic (overwrite): %v", err)
 	}
-	fake.mu.Lock()
-	got := string(fake.fs["/data/workspaces/w1/src/app.go"])
-	fake.mu.Unlock()
-	if got != "package main // v2\n" {
-		t.Fatalf("fs after overwrite = %q", got)
+	got, err = os.ReadFile(filepath.Join(fake.fsRoot, "data", "workspaces", "w1", "src", "app.go"))
+	if err != nil || string(got) != "package main // v2\n" {
+		t.Fatalf("fs after overwrite = %q (err %v)", got, err)
 	}
 	// A stopped container is refused.
 	if err := b.WriteFileAtomic(ctx, "bob", "/x", []byte("y")); !errors.Is(err, ErrNotRunning) {

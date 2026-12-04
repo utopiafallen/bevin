@@ -3,7 +3,6 @@ package sandbox
 import (
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -214,20 +213,20 @@ func newEnvLocks() *envLocks {
 	return &envLocks{m: map[string]*sync.Mutex{}}
 }
 
-// helperBinaryPath locates the bevin-pty helper (the linux pty's
-// in-container runner): next to the bevin binary first, then the PATH.
-func helperBinaryPath() (string, error) {
+// helperBinaryPath locates a shipped helper binary (bevin-pty, bevin-fs,
+// bevin-node …): next to the bevin binary first, then the PATH.
+func helperBinaryPath(name string) (string, error) {
 	self, err := os.Executable()
 	if err == nil {
-		p := filepath.Join(filepath.Dir(self), "bevin-pty")
+		p := filepath.Join(filepath.Dir(self), name)
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 			return p, nil
 		}
 	}
-	if p, err := lookPath("bevin-pty"); err == nil {
+	if p, err := lookPath(name); err == nil {
 		return p, nil
 	}
-	return "", errors.New("the bevin-pty helper binary is missing — build cmd/bevin-pty and ship it next to the bevin binary")
+	return "", fmt.Errorf("the %s helper binary is missing — build cmd/%s and ship it next to the bevin binary", name, name)
 }
 
 // lookPath is exec.LookPath without the import (the sandbox package keeps

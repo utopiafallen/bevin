@@ -120,7 +120,7 @@ func (b *linuxBackend) PtyStart(ctx context.Context, handle, command, cwd string
 	if rows <= 0 {
 		rows = ptyDefaultRows
 	}
-	helper, err := helperBinaryPath()
+	helper, err := helperBinaryPath("bevin-pty")
 	if err != nil {
 		return "", err
 	}

@@ -5,7 +5,6 @@ package sandbox
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,11 +60,6 @@ const (
 	hcsOwner       = "bevin"   // the Owner field used to find our containers
 	dataMount      = `C:\data` // where the user's data dir is mapped in
 
-	// containerFileOpTimeout is the guest-process deadline for the file
-	// reads/writes (a healthy write is milliseconds; 60s is the wedge
-	// detector — and the deadline path then verifies the artifact).
-	containerFileOpTimeout = 60 * time.Second
-
 	// scratchLayerID is the wclayer layer name for a container's scratch
 	// (its layer folder holds the sandbox.vhdx copy).
 	scratchLayerID = "scratch"
@@ -116,10 +110,16 @@ type windowsBackend struct {
 	ptySessions map[string]*winPtySession
 	keepalives  map[string]hcsshim.Process
 	envMu       *envLocks
+	// fs is the in-container file helper client (windows_fs.go — the
+	// design log's FILE HELPER section): ReadFile/WriteFileAtomic go
+	// through it instead of spawning a PowerShell per op.
+	fs *fsState
 }
 
 func newWindows(dataDir string, cfg Config) *windowsBackend {
-	return &windowsBackend{dataDir: dataDir, cfg: cfg, ptySessions: map[string]*winPtySession{}, keepalives: map[string]hcsshim.Process{}, envMu: newEnvLocks()}
+	b := &windowsBackend{dataDir: dataDir, cfg: cfg, ptySessions: map[string]*winPtySession{}, keepalives: map[string]hcsshim.Process{}, envMu: newEnvLocks()}
+	b.fs = newFsState(b.dialFS)
+	return b
 }
 
 // windowsState is the per-user bookkeeping kept in state.json (next to the
@@ -1174,270 +1174,82 @@ func drainCopies(done <-chan struct{}, timeout time.Duration) {
 	}
 }
 
-// psQuote escapes a value for a PowerShell SINGLE-quoted string (an embedded
-// single quote is doubled — the value can never break out of its argument).
-func psQuote(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
-}
-
-// powershellCommandLine returns the full guest command line running script
-// under the container's Windows PowerShell (the same CreateProcess path
-// ExecIn uses). The script must not contain a double-quote character
-// (single-quoted strings only) — the -Command argument is double-quoted.
-func powershellCommandLine(script string) string {
-	return `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -Command "` + script + `"`
-}
-
 // ReadFile reads a file from inside the user's container
 // (container-absolute path, e.g. C:\data\workspaces\<id>\app.go).
 //
-// Mechanism: a PowerShell process in the container (HCS CreateProcess)
-// base64-encodes the file's bytes and writes them to stdout — base64 keeps
-// the byte stream ASCII-safe over the process pipe (no console-encoding
-// mangling). A missing file is ErrFileNotFound, a directory ErrIsDir (both
-// wrapped, with the path).
-//
-// The whole operation is bounded by the deadline, phase by phase
-// (create / read / wait) — each phase's duration is logged (a slow op is
-// diagnosable from the console, see the WRITE PHASES note on
-// WriteFileAtomic).
+// Mechanism: the in-container file helper (windows_fs.go — the design
+// log's FILE HELPER section): a long-lived process per container, driven
+// over the framed pipe protocol. The helper reads the file natively and
+// sends the bytes back (no base64, no PowerShell, no per-op process
+// spawn — the ~530 ms interpreter cold start the old path paid on every
+// op is gone). A missing file is ErrFileNotFound, a directory ErrIsDir
+// (both wrapped, with the path). The whole operation is bounded by the
+// deadline; a helper that dies mid-op is replaced and the op retried
+// once, transparently (fsState.do).
 func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]byte, error) {
-	c, err := hcsshim.OpenContainer(b.containerID(handle))
-	if err != nil {
+	if _, err := hcsshim.OpenContainer(b.containerID(handle)); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotRunning, err)
 	}
-	defer c.Close()
-	execCtx, cancel := context.WithTimeout(ctx, containerFileOpTimeout)
+	execCtx, cancel := context.WithTimeout(ctx, fsOpTimeout)
 	defer cancel()
-	script := fmt.Sprintf(
-		"try { [Console]::Write([Convert]::ToBase64String([IO.File]::ReadAllBytes('%s'))); exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 }",
-		psQuote(path))
-	pc := &hcsshim.ProcessConfig{
-		CommandLine:      powershellCommandLine(script),
-		WorkingDirectory: dataMount,
-		CreateStdOutPipe: true,
-		CreateStdErrPipe: true,
-	}
 	t0 := time.Now()
-	p, err := createProcessBounded(execCtx, c, pc, path)
+	data, started, startDur, opDur, err := b.fs.read(execCtx, handle, path)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s failed (launching the process): %v", path, err)
+		log.Printf("bevin: read %s failed in %s (helper start %s, op %s): %v", path, time.Since(t0), startDur, opDur, err)
+		return nil, err
 	}
-	defer p.Close()
-	tCreateEnd := time.Now()
-	tCreate := time.Since(t0)
-	_, stdout, stderr, err := p.Stdio()
-	if err != nil {
-		return nil, fmt.Errorf("reading %s failed (attaching to the process): %v", path, err)
+	if started {
+		log.Printf("bevin: read %s (%d bytes) in %s (helper start %s, op %s)", path, len(data), time.Since(t0), startDur, opDur)
+	} else {
+		log.Printf("bevin: read %s (%d bytes) in %s (op %s)", path, len(data), time.Since(t0), opDur)
 	}
-	var outBuf, errBuf bytes.Buffer
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(&outBuf, stdout); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(&errBuf, stderr); done <- struct{}{} }()
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- p.Wait() }()
-	tMid := time.Now()
-	var waitErr error
-	select {
-	case <-execCtx.Done():
-		_ = p.Kill()
-		we := <-waitCh
-		drainCopies(done, 2*time.Second)
-		log.Printf("bevin: reading %s timed out after %s (pid %d, wait: %v; phases: create %s, mid %s, wait %s)", path, containerFileOpTimeout, p.Pid(), we, tCreate, tMid.Sub(tCreateEnd), time.Since(tMid))
-		return nil, fmt.Errorf("reading %s failed: %w", path, execCtx.Err())
-	case waitErr = <-waitCh:
-		drainCopies(done, 5*time.Second)
-	}
-	if waitErr != nil {
-		log.Printf("bevin: reading %s: wait returned an error (pid %d): %v (phases: create %s, wait %s)", path, p.Pid(), waitErr, tCreate, time.Since(tMid))
-		return nil, fmt.Errorf("reading %s failed: %w", path, waitErr)
-	}
-	if code, err := p.ExitCode(); err != nil || code != 0 {
-		msg := strings.TrimSpace(errBuf.String())
-		switch {
-		case strings.Contains(msg, "Could not find file"):
-			return nil, fmt.Errorf("%w: %s", ErrFileNotFound, path)
-		case strings.Contains(msg, "directory"):
-			return nil, fmt.Errorf("%w: %s", ErrIsDir, path)
-		default:
-			return nil, fmt.Errorf("reading %s failed (exit %d): %s", path, code, msg)
-		}
-	}
-	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(outBuf.String()))
-	if err != nil {
-		return nil, fmt.Errorf("reading %s failed (decoding): %v", path, err)
-	}
-	log.Printf("bevin: read %s (%d bytes) in %s (phases: create %s, mid %s, wait %s, pid %d)", path, len(data), time.Since(t0), tCreate, tMid.Sub(tCreateEnd), time.Since(tMid), p.Pid())
 	return data, nil
 }
 
 // WriteFileAtomic atomically writes content to a container-absolute path
-// (stage next to the destination + Move-Item rename — a concurrent reader
-// never observes a half-written file; the parent directory is created when
-// missing).
+// (the in-container helper stages next to the destination and renames it
+// into place — a concurrent reader never observes a half-written file;
+// the parent directory is created when missing).
 //
-// Mechanism: the content goes over the process's STDIN as base64 (byte-safe
-// over the pipe); PowerShell in the container decodes it, writes the staged
-// file, and renames it into place (same volume = an atomic rename, over an
-// existing file when there is one). The script's finally cleans the staged
-// file when the write fails (a killed process can leave one behind —
-// harmless, the next write stages under a fresh suffix).
+// Mechanism: the in-container file helper (windows_fs.go — the design
+// log's FILE HELPER section): the content goes over the helper's stdin
+// pipe as RAW bytes in a framed protocol (no base64 — the channel is a
+// trusted binary pipe, and framing needs no console-safe encoding; no
+// EOF dependency — the host keeps the pipe open for the helper's life).
+// The helper writes natively: stage + rename, with the staged file
+// cleaned up on failure.
 //
-// ROOT CAUSE OF THE >60 s WRITE (2026-12-04, measured in the host's running
-// container): the HCS stdin pipe does not reliably deliver the
-// end-of-stream after the host closes its write end, so a guest
-// ReadToEnd() blocks forever — the process never exits, every phase around
-// it is healthy (create ~5ms, feed ~0.8s, exit notification ~0.1s once the
-// process actually exits). The guest therefore reads EXACTLY len(base64)
-// characters (no EOF dependency), and the feed loops (writeAll) because a
-// single pipe Write can return a short count with no error — the remainder
-// would be silently dropped and the base64 truncated. Do not "simplify"
-// the read back to ReadToEnd.
+// WHY THE HELPER EXISTS (the history this replaced, keep it for context):
+// the old path spawned a PowerShell per op. The measured cost was ~530 ms
+// of interpreter cold start PER OP (the whole write was ~1.1 s for 256 KB
+// — the user's target is <100 ms), and the HCS stdin pipe does not
+// reliably deliver end-of-stream after a host close, which wedged the
+// first script's ReadToEnd() for the full 60 s deadline (the >60 s write
+// bug, root-caused 2026-12-04). A long-lived helper with a framed
+// protocol has neither cost: the process is started once per container,
+// and the frames never wait for EOF.
 //
-// WRITE PHASES: the operation has three phases, each of which can wedge on
-// its own and was once UNBOUNDED:
-//
-//	create — a synchronous vmcompute call with no ctx parameter.
-//	stdin  — a blocking write into a pipe whose peer is the GUEST process;
-//	         it blocks until the guest reads, so a slow PowerShell start (or
-//	         a wedged guest) blocks the writer. The old inline write ran
-//	         BEFORE the deadline select even existed — a hung feed meant the
-//	         whole operation ran past the 60 s with no log and no error.
-//	wait   — the 60 s deadline. A lost exit notification (hcsshim's "failed
-//	         wait") makes p.Wait() return an ERROR, not hang.
-//
-// Every phase races the same deadline (createProcessBounded, the feed
-// goroutine, the wait select) and every completion — success or failure —
-// logs the per-phase durations, so the next slow write on the host says
-// WHICH phase ate the time (guest script slowness = wait phase; a wedged
-// HCS service = create phase; a slow guest read = stdin phase).
-//
-// The artifact, not the notification, is the truth: on the deadline AND on
-// a wait error the destination is read back and compared — a matching file
-// is a SUCCESS (the write landed; only its completion signal was lost).
+// BOUNDS: the whole operation is bounded by fsOpTimeout (the exchange's
+// watchdog tears the transport down at the deadline); a helper that dies mid-op is replaced and the op retried once,
+// transparently (fsState.do). Every completion logs the phase durations
+// (helper start = first op only; op = frame round trip) so the next slow
+// file op says which phase ate the time.
 func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path string, content []byte) error {
-	c, err := hcsshim.OpenContainer(b.containerID(handle))
-	if err != nil {
+	if _, err := hcsshim.OpenContainer(b.containerID(handle)); err != nil {
 		return fmt.Errorf("%w: %v", ErrNotRunning, err)
 	}
-	defer c.Close()
-	execCtx, cancel := context.WithTimeout(ctx, containerFileOpTimeout)
+	execCtx, cancel := context.WithTimeout(ctx, fsOpTimeout)
 	defer cancel()
-	suffix, err := randomHex(8)
+	t0 := time.Now()
+	started, startDur, opDur, err := b.fs.write(execCtx, handle, path, content)
 	if err != nil {
+		log.Printf("bevin: write %s (%d bytes) failed in %s (helper start %s, op %s): %v", path, len(content), time.Since(t0), startDur, opDur, err)
 		return err
 	}
-	staged := path + ".bevin-" + suffix
-	b64 := base64.StdEncoding.EncodeToString(content)
-	script := fmt.Sprintf(
-		"try { $p='%s'; $s='%s'; $d=Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; $x=$($n=%d; $b=New-Object char[] $n; $g=0; while ($g -lt $n) { $r=[Console]::In.Read($b, $g, $n - $g); if ($r -le 0) { break }; $g += $r }; if ($g -lt $n) { throw (\"SHORTREAD got=\" + $g + \" want=\" + $n) }; -join $b); [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String($x)); Move-Item -LiteralPath $s -Destination $p -Force; exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 } finally { if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue } }",
-		psQuote(path), psQuote(staged), len(b64))
-	pc := &hcsshim.ProcessConfig{
-		CommandLine:      powershellCommandLine(script),
-		WorkingDirectory: dataMount,
-		CreateStdInPipe:  true,
-		CreateStdErrPipe: true,
-	}
-	t0 := time.Now()
-	p, err := createProcessBounded(execCtx, c, pc, path)
-	if err != nil {
-		return fmt.Errorf("writing %s failed (launching the process): %v", path, err)
-	}
-	defer p.Close()
-	tCreateEnd := time.Now()
-	tCreate := time.Since(t0)
-	stdin, _, stderr, err := p.Stdio()
-	if err != nil {
-		return fmt.Errorf("writing %s failed (attaching to the process): %v", path, err)
-	}
-	// The feed runs in a goroutine: a blocking write must not be able to
-	// outrun the deadline (the old inline write was the unbounded phase).
-	feedCh := make(chan error, 1)
-	go func() {
-		ferr := writeAll(stdin, b64)
-		cerr := stdin.Close() // the script does not wait for EOF, but close it
-		if ferr != nil {
-			feedCh <- ferr
-		} else {
-			feedCh <- cerr
-		}
-	}()
-	var errBuf bytes.Buffer
-	done := make(chan struct{}, 1)
-	go func() { _, _ = io.Copy(&errBuf, stderr); done <- struct{}{} }()
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- p.Wait() }()
-	tMid := time.Now()
-	var waitErr error
-	select {
-	case ferr := <-feedCh:
-		if ferr != nil {
-			// The guest died mid-feed (broken pipe): the wait settles it
-			// (non-zero exit, stderr carries the guest's view).
-			log.Printf("bevin: writing %s: stdin feed failed early (pid %d): %v", path, p.Pid(), ferr)
-		}
-	case <-execCtx.Done():
-		// The feed is still blocked: the kill breaks the pipe, so the
-		// feed goroutine exits (its result is buffered — no leak).
-		_ = p.Kill()
-		we := <-waitCh
-		drainCopies(done, 2*time.Second)
-		log.Printf("bevin: writing %s timed out after %s (pid %d, wait: %v; phases: create %s, stdin %s, wait %s)", path, containerFileOpTimeout, p.Pid(), we, tCreate, tMid.Sub(tCreateEnd), time.Since(tMid))
-		if ok, verr := b.verifyWritten(handle, path, content); ok {
-			return nil // the write landed — only the exit notification was lost
-		} else if verr != nil {
-			log.Printf("bevin: write verification of %s inconclusive: %v", path, verr)
-		}
-		return fmt.Errorf("writing %s failed: %w", path, execCtx.Err())
-	}
-	select {
-	case waitErr = <-waitCh:
-		drainCopies(done, 5*time.Second)
-	case <-execCtx.Done():
-		_ = p.Kill()
-		we := <-waitCh
-		drainCopies(done, 2*time.Second)
-		log.Printf("bevin: writing %s timed out after %s (pid %d, wait: %v; phases: create %s, stdin %s, wait %s)", path, containerFileOpTimeout, p.Pid(), we, tCreate, tMid.Sub(tCreateEnd), time.Since(tMid))
-		if ok, verr := b.verifyWritten(handle, path, content); ok {
-			return nil // the write landed — only the exit notification was lost
-		} else if verr != nil {
-			log.Printf("bevin: write verification of %s inconclusive: %v", path, verr)
-		}
-		return fmt.Errorf("writing %s failed: %w", path, execCtx.Err())
-	}
-	if waitErr != nil {
-		// A LOST exit notification (hcsshim's "failed wait") is not proof
-		// the write failed — the guest may have finished: verify.
-		log.Printf("bevin: writing %s: wait returned an error (pid %d): %v (phases: create %s, stdin %s, wait %s) — verifying the destination", path, p.Pid(), waitErr, tCreate, tMid.Sub(tCreateEnd), time.Since(tMid))
-		if ok, verr := b.verifyWritten(handle, path, content); ok {
-			return nil
-		} else if verr != nil {
-			log.Printf("bevin: write verification of %s inconclusive: %v", path, verr)
-		}
-		return fmt.Errorf("writing %s failed: %w", path, waitErr)
-	}
-	if code, err := p.ExitCode(); err != nil || code != 0 {
-		return fmt.Errorf("writing %s failed (exit %d): %s", path, code, strings.TrimSpace(errBuf.String()))
-	}
-	log.Printf("bevin: wrote %s (%d bytes) in %s (phases: create %s, stdin %s, wait %s, pid %d)", path, len(content), time.Since(t0), tCreate, tMid.Sub(tCreateEnd), time.Since(tMid), p.Pid())
-	return nil
-}
-
-// writeAll feeds s completely: a single Write to a pipe can return a SHORT
-// count with no error (the remainder is silently lost), so loop until all
-// of s is in the pipe.
-func writeAll(w io.Writer, s string) error {
-	for len(s) > 0 {
-		n, err := w.Write([]byte(s))
-		if n > 0 {
-			s = s[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return errors.New("stdin feed: write stall (no progress)")
-		}
+	if started {
+		log.Printf("bevin: wrote %s (%d bytes) in %s (helper start %s, op %s)", path, len(content), time.Since(t0), startDur, opDur)
+	} else {
+		log.Printf("bevin: wrote %s (%d bytes) in %s (op %s)", path, len(content), time.Since(t0), opDur)
 	}
 	return nil
 }
@@ -1476,20 +1288,6 @@ func createProcessBounded(ctx context.Context, c hcsshim.Container, pc *hcsshim.
 		}
 		return nil, ctx.Err()
 	}
-}
-
-// verifyWritten reads the destination back (a bounded, DETACHED context —
-// the caller's deadline is already spent) and compares it byte-for-byte:
-// true when the write demonstrably landed. A read-back failure is
-// inconclusive (it is reported as err, not as proof of failure).
-func (b *windowsBackend) verifyWritten(handle, path string, content []byte) (bool, error) {
-	vctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	got, err := b.ReadFile(vctx, handle, path)
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(got, content), nil
 }
 
 // ptySessionsGone tears the handle's sessions down with the container's
@@ -1534,6 +1332,10 @@ func (b *windowsBackend) Stop(_ context.Context, handle string) (Info, error) {
 	// durable either way).
 	_ = c.WaitTimeout(60 * time.Second)
 	c.Close()
+	// The file helper goes with the machine (its process dies with the
+	// container; the drop lets the exit notification be consumed before
+	// the process handle closes — the keepalive rule).
+	b.fs.drop(handle)
 	return Info{handle, b.diskState(handle)}, nil
 }
 
@@ -1610,6 +1412,11 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 	// silent. (Closing it BEFORE the terminate would re-create the
 	// hcsshim callback noise the held handle exists to avoid.)
 	b.closeKeepalive(handle)
+	// The file helper goes with the machine (drop = kill + bounded
+	// wait + handle close, after the termination above; its binary
+	// copy in the system temp is removed too).
+	b.fs.drop(handle)
+	_ = os.RemoveAll(b.fsHelperDir(handle))
 	// Release the on-host mounts FIRST — an active UnionFS filter, a
 	// mounted CIM volume, or an activated scratch VHD all lock files
 	// inside the per-user dir and would make RemoveAll fail.

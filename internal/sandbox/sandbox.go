@@ -238,6 +238,9 @@ type Backend interface {
 //	<data>/users/<handle>/.bevin-pty/   (linux) the pty session state files
 //	  (inside the MAPPED data dir — the container sees it at /data/.bevin-pty;
 //	  the helper writes, the host reads directly)
+//	<data>/users/<handle>/.bevin-fs/    (linux) the file helper's socket
+//	  (inside the MAPPED data dir — the bind mount carries the socket into
+//	  the container, so the host dials it directly)
 func SandboxRoot(dataDir string) string {
 	return filepath.Join(dataDir, "sandboxes")
 }

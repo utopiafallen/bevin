@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,6 +75,10 @@ type linuxBackend struct {
 	// concurrency rule: the environment is the queue, not the model slot).
 	pty   *ptyRegistry
 	envMu *envLocks
+	// fs is the in-container file helper client (linux_fs.go — the
+	// design log's FILE HELPER section): ReadFile/WriteFileAtomic go
+	// through it instead of the per-op systemd-run + machinectl dance.
+	fs *fsState
 	// ptyReapMu/ptyReapAt throttle the orphan reap on the already-running
 	// Ensure path (at most once a minute per handle).
 	ptyReapMu sync.Mutex
@@ -81,7 +86,9 @@ type linuxBackend struct {
 }
 
 func newLinux(dataDir string, cfg Config) *linuxBackend {
-	return &linuxBackend{dataDir: dataDir, cfg: cfg, run: osRun, machinesDir: defaultMachinesDir, unitBaseDir: defaultUnitBaseDir, pty: newPtyRegistry(), ptyReapAt: map[string]time.Time{}, envMu: newEnvLocks()}
+	b := &linuxBackend{dataDir: dataDir, cfg: cfg, run: osRun, machinesDir: defaultMachinesDir, unitBaseDir: defaultUnitBaseDir, pty: newPtyRegistry(), ptyReapAt: map[string]time.Time{}, envMu: newEnvLocks()}
+	b.fs = newFsState(b.dialFS)
+	return b
 }
 
 // Runtime reports whether the linux container runtime is ready (root,
@@ -672,11 +679,13 @@ func shellQuote(s string) string {
 // ReadFile reads a file from inside the user's container
 // (container-absolute path).
 //
-// Mechanism: the same capture dance as ExecIn — `systemd-run -M <m> --wait`
-// cats the file into a /run capture file (systemd-run's own stdout goes to
-// the journal; the /run file is the capture path), fetched with
-// `machinectl copy-from`. A missing file is ErrFileNotFound, a directory
-// ErrIsDir (both wrapped, with the path).
+// Mechanism: the in-container file helper (linux_fs.go — the design
+// log's FILE HELPER section): a long-lived helper unit per container,
+// driven over the unix socket in the bind-mounted data dir. The helper
+// reads the file natively and sends the bytes back (no systemd-run hop,
+// no capture file, no copy-from). A missing file is ErrFileNotFound, a
+// directory ErrIsDir (both wrapped, with the path). A helper that dies
+// mid-op is replaced and the op retried once, transparently (fsState.do).
 func (b *linuxBackend) ReadFile(ctx context.Context, handle, path string) ([]byte, error) {
 	if !strings.HasPrefix(path, "/") {
 		return nil, errors.New("path must be an absolute container path")
@@ -686,49 +695,33 @@ func (b *linuxBackend) ReadFile(ctx context.Context, handle, path string) ([]byt
 	} else if !ok {
 		return nil, ErrNotRunning
 	}
-	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, fsOpTimeout)
 	defer cancel()
-	m := b.machineName(handle)
-	suffix, err := randomHex(8)
+	t0 := time.Now()
+	data, started, startDur, opDur, err := b.fs.read(execCtx, handle, path)
 	if err != nil {
+		log.Printf("bevin: read %s failed in %s (helper start %s, op %s): %v", path, time.Since(t0), startDur, opDur, err)
 		return nil, err
 	}
-	unit := "bevin-file-" + suffix + ".service"
-	outPath := "/run/bevin-file-" + suffix + ".out"
-	errPath := "/run/bevin-file-" + suffix + ".err"
-	// cat the file into the capture file (the quoted path is ONE shell
-	// argument — it cannot inject).
-	wrapper := fmt.Sprintf("( cat -- %s > %s 2> %s )", shellQuote(path), outPath, errPath)
-	args := []string{"-M", m, "--wait", "--unit", unit, "/bin/sh", "-c", wrapper}
-	_, errb, code, err := b.run(execCtx, "", "systemd-run", args...)
-	if err != nil {
-		b.cleanupExec(ctx, m, unit, outPath, errPath)
-		return nil, fmt.Errorf("reading %s failed: %v (%s)", path, err, tail(errb))
+	if started {
+		log.Printf("bevin: read %s (%d bytes) in %s (helper start %s, op %s)", path, len(data), time.Since(t0), startDur, opDur)
+	} else {
+		log.Printf("bevin: read %s (%d bytes) in %s (op %s)", path, len(data), time.Since(t0), opDur)
 	}
-	res := b.collectOutput(ctx, m, outPath, errPath)
-	b.cleanupExec(ctx, m, unit, outPath, errPath)
-	if code != 0 {
-		msg := strings.TrimSpace(res.Stderr)
-		switch {
-		case strings.Contains(msg, "No such file"):
-			return nil, fmt.Errorf("%w: %s", ErrFileNotFound, path)
-		case strings.Contains(msg, "Is a directory"):
-			return nil, fmt.Errorf("%w: %s", ErrIsDir, path)
-		default:
-			return nil, fmt.Errorf("reading %s failed (exit %d): %s", path, code, tail([]byte(msg)))
-		}
-	}
-	return []byte(res.Stdout), nil
+	return data, nil
 }
 
 // WriteFileAtomic atomically writes content to a container-absolute path
-// (stage next to the destination + rename — a concurrent reader never
-// observes a half-written file; the parent directory is created when
-// missing).
+// (the in-container helper stages next to the destination and renames it
+// into place — a concurrent reader never observes a half-written file;
+// the parent directory is created when missing).
 //
-// Mechanism: a host temp file → `machinectl copy-to` into the container,
-// staged in the destination's OWN directory (same filesystem, so the final
-// `mv` is a rename(2), not a copy) → `systemd-run -M` moves it into place.
+// Mechanism: the in-container file helper (linux_fs.go — the design log's
+// FILE HELPER section): the content goes over the unix socket in the
+// bind-mounted data dir as a framed raw-bytes message (no host temp file,
+// no copy-to, no capture file — the old path was 2-3 machine hops per
+// write). A helper that dies mid-op is replaced and the op retried once,
+// transparently (fsState.do).
 func (b *linuxBackend) WriteFileAtomic(ctx context.Context, handle, path string, content []byte) error {
 	if !strings.HasPrefix(path, "/") {
 		return errors.New("path must be an absolute container path")
@@ -738,46 +731,18 @@ func (b *linuxBackend) WriteFileAtomic(ctx context.Context, handle, path string,
 	} else if !ok {
 		return ErrNotRunning
 	}
-	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, fsOpTimeout)
 	defer cancel()
-	m := b.machineName(handle)
-	suffix, err := randomHex(8)
+	t0 := time.Now()
+	started, startDur, opDur, err := b.fs.write(execCtx, handle, path, content)
 	if err != nil {
+		log.Printf("bevin: write %s (%d bytes) failed in %s (helper start %s, op %s): %v", path, len(content), time.Since(t0), startDur, opDur, err)
 		return err
 	}
-	dir := filepath.Dir(path)
-	staged := path + ".bevin-" + suffix
-	// 1. The parent directory must exist (the copy + move assume it).
-	if _, errb, code, err := b.run(execCtx, "", "systemd-run", "-M", m, "--wait", "--quiet", "/bin/mkdir", "-p", dir); err != nil || code != 0 {
-		return fmt.Errorf("creating %s failed: %v (%s)", dir, err, tail(errb))
-	}
-	// 2. The content, on the host (0644 — the mode the file lands with).
-	tmp, err := os.CreateTemp(os.TempDir(), "bevin-file-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(content); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	// 3. Stage inside the container, next to the destination.
-	if _, errb, code, err := b.run(execCtx, "", "machinectl", "copy-to", m, tmpName, staged); err != nil || code != 0 {
-		return fmt.Errorf("staging %s in the container failed: %v (%s)", staged, err, tail(errb))
-	}
-	// 4. The atomic move into place (same directory = rename(2), over
-	//    an existing file when there is one).
-	if _, errb, code, err := b.run(execCtx, "", "systemd-run", "-M", m, "--wait", "--quiet", "/bin/mv", "-f", staged, path); err != nil || code != 0 {
-		_, _, _, _ = b.run(execCtx, "", "systemd-run", "-M", m, "--wait", "--quiet", "/bin/rm", "-f", staged)
-		return fmt.Errorf("writing %s failed: %v (%s)", path, err, tail(errb))
+	if started {
+		log.Printf("bevin: wrote %s (%d bytes) in %s (helper start %s, op %s)", path, len(content), time.Since(t0), startDur, opDur)
+	} else {
+		log.Printf("bevin: wrote %s (%d bytes) in %s (op %s)", path, len(content), time.Since(t0), opDur)
 	}
 	return nil
 }
@@ -787,6 +752,10 @@ func (b *linuxBackend) Stop(ctx context.Context, handle string) (Info, error) {
 	// The interactive sessions go with the machine (clean teardown while
 	// the units are still reachable).
 	_ = b.PtyCloseAll(ctx, handle)
+	// The file helper goes with the machine too (its unit dies with the
+	// machine; the drop closes the host's socket).
+	b.fs.drop(handle)
+	b.fsUnitDown(ctx, handle)
 	if _, errb, code, err := b.run(ctx, "", "systemctl", "stop", "systemd-nspawn@"+b.machineName(handle)); err != nil || code != 0 {
 		return Info{handle, b.currentState(handle)}, fmt.Errorf("stopping the container failed: %v (%s)", err, tail(errb))
 	}
@@ -811,6 +780,11 @@ func (b *linuxBackend) Remove(ctx context.Context, handle string) error {
 	m := b.machineName(handle)
 	// The interactive sessions go with the machine (before the stop below).
 	_ = b.PtyCloseAll(ctx, handle)
+	// The file helper goes with the machine (socket closed + unit
+	// stopped before the machine goes; the stale socket file is removed
+	// with the data-dir leftovers).
+	b.fs.drop(handle)
+	b.fsUnitDown(ctx, handle)
 	if ok, err := b.running(ctx, handle); err != nil {
 		return err
 	} else if ok {
@@ -821,6 +795,11 @@ func (b *linuxBackend) Remove(ctx context.Context, handle string) error {
 	if err := os.RemoveAll(UserSandboxDir(b.dataDir, handle)); err != nil {
 		return fmt.Errorf("removing the container storage failed: %w", err)
 	}
+	// The helper's socket lives in the user data dir (the bind mount) —
+	// the machine is gone; a stale socket file would confuse the next
+	// helper's bind (it removes its own stale socket at start, but a
+	// clean Remove leaves nothing behind).
+	os.Remove(b.fsSocketPath(handle))
 	// Best-effort OS wiring removal (stale files here only affect the
 	// next ensure, which regenerates them).
 	os.Remove(b.dropInPath(handle))
