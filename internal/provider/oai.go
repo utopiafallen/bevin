@@ -344,6 +344,21 @@ type oaiEmbedResponse struct {
 	Data []oaiEmbedData `json:"data"`
 }
 
+// oaiEmbedItem is one input item of the multimodal embeddings call
+// (the llama.cpp server's /v1/embeddings input-item shape): optional
+// text plus a list of base64 media payloads (images / audio). A
+// text-only unit serializes with text alone; the server embeds the
+// (text, media) pair as one unified input.
+type oaiEmbedItem struct {
+	Text    string   `json:"text,omitempty"`
+	Content []string `json:"content,omitempty"`
+}
+
+type oaiEmbedUnitsRequest struct {
+	Model string         `json:"model"`
+	Input []oaiEmbedItem `json:"input"`
+}
+
 // b64encode is a small base64 helper.
 func b64encode(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
