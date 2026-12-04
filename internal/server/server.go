@@ -120,6 +120,10 @@ type App struct {
 	// events is the per-user nudge hub behind GET /api/me/events
 	// (multi-device sync); built in routes().
 	events *eventHub
+	// turns is the in-flight-turn fan-out behind GET
+	// /api/conversations/{id}/stream (the re-attach point for a turn the
+	// viewer left mid-way); built in routes().
+	turns *turnStreamer
 	// loginLimiter rate-limits /login (per IP + per handle); lazily built
 	// on first use (apps built by hand in tests get the same defaults).
 	loginLimitOnce sync.Once
@@ -340,6 +344,7 @@ func (a *App) Close() {
 
 func (a *App) routes() {
 	a.events = newEventHub()
+	a.turns = newTurnStreamer()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.health)
 	mux.HandleFunc("POST /login", a.login)
@@ -380,6 +385,10 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/jobs/{id}/stop-run", a.chatGate(a.stopJobRun))
 	mux.HandleFunc("DELETE /api/jobs/{id}", a.chatGate(a.deleteJob))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", a.chatGate(a.getMessages))
+	// The re-attach point for an in-flight turn (the streaming connection
+	// a viewer that left mid-turn loses — see turnstream.go): 409 when no
+	// turn is running.
+	mux.HandleFunc("GET /api/conversations/{id}/stream", a.chatGate(a.attachTurnStream))
 	mux.HandleFunc("GET /api/conversations/{id}/attachments/{att}", a.chatGate(a.getAttachment))
 	// The browser-flow surface (the design log's BROWSER FLOW): the card's
 	// static preview, the streaming popup (frame stream + input relay),
@@ -1451,6 +1460,31 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// The re-attach fan-out (turnstream.go): from here until end() below
+	// this turn is the conversation's in-flight live view. A viewer that
+	// leaves (navigating away aborts THIS stream) can re-attach via
+	// GET /api/conversations/{id}/stream and pick up the in-flight bubble
+	// (the reasoning + text the store does not have yet) and the live
+	// events from the attach point on.
+	a.turns.start(id)
+	// Safety net: a panic inside TurnStream (net/http closes the
+	// connection) must not strand the registry entry or its attached
+	// viewers — end() is idempotent, so the normal paths (which end
+	// first) are no-ops through the defer.
+	defer a.turns.end(id, "error", map[string]string{"error": "turn ended unexpectedly"})
+	// emitEvent: publish to the fan-out ALWAYS (the live view must survive
+	// the originating viewer leaving — that is the whole point of the
+	// registry) + write to the originating response (skipped when its
+	// client is gone — the turn keeps running either way).
+	emitEvent := func(name string, payload any) {
+		a.turns.publish(id, name, payload)
+		select {
+		case <-r.Context().Done():
+		default:
+			_ = writeEvent(name, payload)
+		}
+	}
+
 	// The emit callback is called synchronously (same goroutine as TurnStream),
 	// so capturing the final chunk's usage here is race-free.
 	var lastUsage *provider.Usage
@@ -1483,14 +1517,10 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		if c.Usage != nil {
 			lastUsage = c.Usage
 		}
-		// The client went away (navigated / closed the tab): the turn
-		// continues (its context is detached), but there is no viewer for
-		// the events — stop writing.
-		select {
-		case <-r.Context().Done():
-			return nil
-		default:
-		}
+		// (No up-front "client gone" skip: emitEvent publishes to the
+		// re-attach fan-out unconditionally — the live view must survive
+		// the originating viewer leaving — and skips the own-response
+		// write per event when that client is gone.)
 		// Live context usage: each model call's final chunk carries the
 		// API's usage for THAT call (the OAI wire sets include_usage). The
 		// UI updates the context bar on every one — during a long tool loop
@@ -1498,7 +1528,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// settled value. (It fires once per loop iteration, at the end of
 		// each call's stream.)
 		if c.Usage != nil {
-			_ = writeEvent("usage", map[string]any{
+			emitEvent("usage", map[string]any{
 				"prompt_tokens":     c.Usage.PromptTokens,
 				"completion_tokens": c.Usage.CompletionTokens,
 				"total_tokens":      c.Usage.TotalTokens,
@@ -1513,7 +1543,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// then settles it into a persistent "Context compacted from X to Y
 		// tokens" marker with the compacted context in a collapsed block.
 		if c.CompactionPhase != "" {
-			_ = writeEvent("compaction", map[string]any{
+			emitEvent("compaction", map[string]any{
 				"phase":     c.CompactionPhase,
 				"from":      c.CompactedFrom,
 				"to":        c.CompactedTo,
@@ -1535,7 +1565,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// same — the agent/store stay URL-free). The payload is text
 		// only: what the user types never reaches the agent.
 		if c.FlowID != "" {
-			_ = writeEvent("browser_flow", map[string]any{
+			emitEvent("browser_flow", map[string]any{
 				"id":           c.FlowID,
 				"seq":          c.FlowSeq,
 				"phase":        c.FlowPhase,
@@ -1556,7 +1586,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// the agent (it goes form → complete endpoint → ciphertext
 		// store).
 		if c.VaultID != "" {
-			_ = writeEvent("vault_flow", map[string]any{
+			emitEvent("vault_flow", map[string]any{
 				"id":       c.VaultID,
 				"seq":      c.VaultSeq,
 				"phase":    c.VaultPhase,
@@ -1574,9 +1604,9 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			// failure (the client just disconnected) is swallowed — it must
 			// never abort the in-flight turn.
 			if c.ToolDone {
-				_ = writeEvent("tool_done", map[string]any{"name": c.ToolName, "success": c.ToolSuccess})
+				emitEvent("tool_done", map[string]any{"name": c.ToolName, "success": c.ToolSuccess})
 			} else {
-				_ = writeEvent("tool", map[string]any{"name": c.ToolName})
+				emitEvent("tool", map[string]any{"name": c.ToolName})
 			}
 			return nil
 		}
@@ -1584,13 +1614,19 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			if ttft == 0 {
 				ttft = time.Since(start)
 			}
-			_ = writeEvent("message", map[string]any{"delta": c.TextDelta, "reasoning": c.ReasoningDelta})
+			emitEvent("message", map[string]any{"delta": c.TextDelta, "reasoning": c.ReasoningDelta})
 			return nil
 		}
 		return nil
 	})
 	if err != nil {
 		log.Printf("turn (stream %s): %v", u.Handle, err)
+		// Unregister the turn for the re-attach fan-out FIRST: a viewer
+		// arriving after the turn is over must get the 409 (the
+		// persisted history is the whole story), and the terminal
+		// reaches every attached viewer. The originating response gets
+		// the same terminal via its own write.
+		a.turns.end(id, "error", map[string]string{"error": err.Error()})
 		_ = writeEvent("error", map[string]string{"error": err.Error()})
 		// Web push (the PWA stage 2): an errored turn notifies too —
 		// the user must know the agent could not finish. convID is
@@ -1621,14 +1657,20 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	if seqs == nil {
 		seqs = []int{}
 	}
-	_ = writeEvent("done", map[string]any{
+	donePayload := map[string]any{
 		"conversation_id": convID,
 		"reply":           reply,
 		"usage":           usage,
 		"elapsed_ms":      elapsed.Milliseconds(),
 		"ttft_ms":         ttft.Milliseconds(),
 		"seqs":            seqs,
-	})
+	}
+	// The terminal for the re-attach fan-out (turnstream.go): every
+	// attached viewer — the tabs that re-attached mid-turn — sees done
+	// and closes its stream. Unregistering first bounds the registry:
+	// an attach racing the end gets the 409 and the store.
+	a.turns.end(id, "done", donePayload)
+	_ = writeEvent("done", donePayload)
 	// Web push (the PWA stage 2): the turn COMPLETION is the primary
 	// notification event — fired here (the settle point) on BOTH
 	// outcomes (the error path fires above). Fire-and-forget: it never
