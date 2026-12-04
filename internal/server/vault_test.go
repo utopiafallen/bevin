@@ -411,6 +411,82 @@ func TestVaultFlowMalformedConvID(t *testing.T) {
 	}
 }
 
+// TestVaultCardHistoryCard pins the history contract the browser card has
+// (TestBrowserFlowHistoryCard): the vault_flow card row is a DISPLAYABLE
+// role on the messages page. The live vault_flow stream event only reaches
+// the tab that was streaming, so the history endpoint must carry the row —
+// without it, navigating away (or a page reload) drops the card from the
+// view: a PENDING card the user can no longer see can never be completed
+// (it sits until the 10-minute timeout). The store's displayable filter
+// already counted the row (MessageCount / the paged query / the done
+// event's seqs) — displayMessages dropped it on the way out.
+func TestVaultCardHistoryCard(t *testing.T) {
+	a, tok, ag := vaultTestApp(t)
+	convID := flowTestConversation(t, a, tok)
+
+	// The card row, persisted the way StartVaultFlow persists it (the
+	// prefill JSON — the value is never in it).
+	us, err := ag.UserStoreFor("dana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := map[string]any{
+		"id": "dnbrl6mg660o-72536ef95995a113", "name": "GH_PAT", "label": "GitHub",
+		"bindings": []any{map[string]string{"kind": "domain", "target": "api.github.com"}},
+		"status":   "pending", "created_at": "2026-12-03T12:00:00Z",
+	}
+	content, _ := json.Marshal(card)
+	if _, err := us.AppendMessage(convID, "vault_flow", string(content), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// The messages page: the card row comes back (a displayable role)
+	// with its payload intact (no URL injection — the vault card has no
+	// served asset).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+convID+"/messages", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("messages code = %d body=%s", w.Code, w.Body.String())
+	}
+	var hist struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &hist); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range hist.Messages {
+		if m.Role != "vault_flow" {
+			continue
+		}
+		found = true
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(m.Content), &payload); err != nil {
+			t.Fatalf("the card content must be JSON: %v (%s)", err, m.Content)
+		}
+		if payload["id"] != "dnbrl6mg660o-72536ef95995a113" || payload["status"] != "pending" {
+			t.Fatalf("the card payload must keep its fields: %v", payload)
+		}
+	}
+	if !found {
+		t.Fatal("the vault_flow card row is not a displayable role on the messages page (the card vanishes on every re-render)")
+	}
+
+	// The paged path (the client's initial pull) carries it too.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+convID+"/messages?limit=20", tok, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("paged messages code = %d", w.Code)
+	}
+	paged := strings.Count(w.Body.String(), "vault_flow")
+	if paged != 1 {
+		t.Fatalf("the paged history carries the card row %d times, want 1", paged)
+	}
+}
+
 // TestVaultPasteFlow pins the PLAINTEXT-PASTE FLOW (the CREDENTIAL
 // VAULT design): the user pasted the credential into chat BEFORE the
 // card (a user message carries it, an assistant's tool call was built

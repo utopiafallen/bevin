@@ -2323,6 +2323,17 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			// relay invariant). The API layer injects the snapshot's served
 			// URL into it (getMessages), the same rule as the attachments.
 			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
+		case roleVaultFlow:
+			// A vault card (vault_set — the design log's CREDENTIAL VAULT):
+			// the card's small JSON payload (the prefill — the value never
+			// rides it). Displaying it from history is what keeps the card
+			// renderable after navigating away / a page reload: the live
+			// vault_flow stream event only reaches the tab that was
+			// streaming, so the history endpoint must carry the row (the
+			// store's displayable filter already counts it — omitting it
+			// here hid the card from every re-render, and a pending card
+			// the user can no longer see can never be completed).
+			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
 		}
 	}
 	return out
