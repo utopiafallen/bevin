@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,11 @@ const (
 	hcsServiceName = "vmcompute"
 	hcsOwner       = "bevin"   // the Owner field used to find our containers
 	dataMount      = `C:\data` // where the user's data dir is mapped in
+
+	// containerFileOpTimeout is the guest-process deadline for the file
+	// reads/writes (a healthy write is milliseconds; 60s is the wedge
+	// detector — and the deadline path then verifies the artifact).
+	containerFileOpTimeout = 60 * time.Second
 
 	// scratchLayerID is the wclayer layer name for a container's scratch
 	// (its layer folder holds the sandbox.vhdx copy).
@@ -446,10 +452,12 @@ func (b *windowsBackend) Ensure(ctx context.Context, handle string) (Info, error
 // notification has been closed"). Holding the handle until the process
 // actually exits lets the exit notification be consumed cleanly. The
 // handle is released (a) when a newer keepalive replaces it — the
-// previous process is dead by then, closing a dead handle is a no-op —
-// and (b) on Remove. A bevin restart orphans the in-memory handle; the
-// OS reclaims it with the process, and the reattach path never creates
-// a second keepalive for a running container.
+// previous process is dead by then, and a bounded WaitTimeout lets its
+// exit notification be consumed BEFORE the close (a close that wins the
+// race re-logs the hcsshim noise) — and (b) on Remove. A bevin restart
+// orphans the in-memory handle; the OS reclaims it with the process, and
+// the reattach path never creates a second keepalive for a running
+// container.
 func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container, handle string) error {
 	pc := &hcsshim.ProcessConfig{
 		CommandLine:      `C:\Windows\System32\cmd.exe /d /c ping 127.0.0.1 -t`,
@@ -459,12 +467,21 @@ func (b *windowsBackend) startKeepalive(ctx context.Context, c hcsshim.Container
 	if err != nil {
 		return fmt.Errorf("starting the container keepalive failed: %w", err)
 	}
+	var old hcsshim.Process
 	b.kaMu.Lock()
-	if old, ok := b.keepalives[handle]; ok {
-		_ = old.Close() // the replaced keepalive is dead (or dying) — release its handle
+	if op, ok := b.keepalives[handle]; ok {
+		old = op
 	}
 	b.keepalives[handle] = p
 	b.kaMu.Unlock()
+	if old != nil {
+		// The replaced keepalive died with its (stopped) container — give
+		// its exit notification a bounded time to be consumed before the
+		// handle closes (closing first unregisters the callback mid-
+		// notification: an hcsshim "failed wait" ERROR line).
+		_ = old.WaitTimeout(3 * time.Second)
+		_ = old.Close()
+	}
 	_ = ctx
 	return nil
 }
@@ -1116,13 +1133,18 @@ func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string
 	select {
 	case <-ctx.Done():
 		_ = p.Kill()
-		<-waitCh
+		wr := <-waitCh
 		drainCopies(copiesDone, 2*time.Second)
+		log.Printf("bevin: exec cancelled (pid %d, wait: %v, command: %s): %v", p.Pid(), wr.err, command, ctx.Err())
 		return Result{}, fmt.Errorf("exec cancelled: %w", ctx.Err())
 	case <-time.After(timeout):
 		_ = p.Kill()
-		<-waitCh
+		wr := <-waitCh
 		drainCopies(copiesDone, 2*time.Second)
+		// Forensics (the hcsshim "failed wait" lines carry these pids):
+		// without this a wedged exec only shows up as the model-facing
+		// deadline error with nothing to correlate.
+		log.Printf("bevin: exec timed out after %s (pid %d, wait: %v, command: %s)", timeout, p.Pid(), wr.err, command)
 		return Result{}, fmt.Errorf("exec timed out after %s", timeout)
 	case wr := <-waitCh:
 		// Wait returns an error for a non-zero exit code — the exit
@@ -1177,7 +1199,7 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 		return nil, fmt.Errorf("%w: %v", ErrNotRunning, err)
 	}
 	defer c.Close()
-	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, containerFileOpTimeout)
 	defer cancel()
 	script := fmt.Sprintf(
 		"try { [Console]::Write([Convert]::ToBase64String([IO.File]::ReadAllBytes('%s'))); exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 }",
@@ -1206,8 +1228,9 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 	select {
 	case <-execCtx.Done():
 		_ = p.Kill()
-		<-waitCh
+		we := <-waitCh
 		drainCopies(done, 2*time.Second)
+		log.Printf("bevin: reading %s timed out after %s (pid %d, wait: %v)", path, containerFileOpTimeout, p.Pid(), we)
 		return nil, fmt.Errorf("reading %s failed: %w", path, execCtx.Err())
 	case <-waitCh:
 		drainCopies(done, 5*time.Second)
@@ -1238,14 +1261,23 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 // Mechanism: the content goes over the process's STDIN as base64 (byte-safe
 // over the pipe); PowerShell in the container decodes it, writes the staged
 // file, and renames it into place (same volume = an atomic rename, over an
-// existing file when there is one).
+// existing file when there is one). The script's finally cleans the staged
+// file when the write fails (a killed process can leave one behind —
+// harmless, the next write stages under a fresh suffix).
+//
+// The deadline path: a 60-second timeout means the guest script did not
+// report completion — but it may still have COMPLETED (the exit
+// notification lost: a wedged HCS service, a container mid-teardown — the
+// same condition that makes hcsshim log its "failed wait" lines). The
+// artifact, not the notification, is the truth: the destination is read
+// back and compared, and a matching file is a SUCCESS.
 func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path string, content []byte) error {
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrNotRunning, err)
 	}
 	defer c.Close()
-	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, containerFileOpTimeout)
 	defer cancel()
 	suffix, err := randomHex(8)
 	if err != nil {
@@ -1253,7 +1285,7 @@ func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path strin
 	}
 	staged := path + ".bevin-" + suffix
 	script := fmt.Sprintf(
-		"try { $p='%s'; $s='%s'; $d=Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); Move-Item -LiteralPath $s -Destination $p -Force; exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 }",
+		"try { $p='%s'; $s='%s'; $d=Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); Move-Item -LiteralPath $s -Destination $p -Force; exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 } finally { if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue } }",
 		psQuote(path), psQuote(staged))
 	pc := &hcsshim.ProcessConfig{
 		CommandLine:      powershellCommandLine(script),
@@ -1281,8 +1313,16 @@ func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path strin
 	select {
 	case <-execCtx.Done():
 		_ = p.Kill()
-		<-waitCh
+		we := <-waitCh
 		drainCopies(done, 2*time.Second)
+		// Forensics for the next incident: the pid correlates with the
+		// hcsshim "failed wait" lines (they carry the container pids).
+		log.Printf("bevin: writing %s timed out after %s (pid %d, wait: %v) — verifying the destination", path, containerFileOpTimeout, p.Pid(), we)
+		if ok, verr := b.verifyWritten(handle, path, content); ok {
+			return nil // the write landed — only the exit notification was lost
+		} else if verr != nil {
+			log.Printf("bevin: write verification of %s inconclusive: %v", path, verr)
+		}
 		return fmt.Errorf("writing %s failed: %w", path, execCtx.Err())
 	case <-waitCh:
 		drainCopies(done, 5*time.Second)
@@ -1293,29 +1333,48 @@ func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path strin
 	return nil
 }
 
-// ptySessionsGone drops the handle's sessions from the registry: the
-// container's teardown (stop/remove) kills the console processes with the
-// machine — there is nothing to wait on, the bookkeeping just goes.
+// verifyWritten reads the destination back (a bounded, DETACHED context —
+// the caller's deadline is already spent) and compares it byte-for-byte:
+// true when the write demonstrably landed. A read-back failure is
+// inconclusive (it is reported as err, not as proof of failure).
+func (b *windowsBackend) verifyWritten(handle, path string, content []byte) (bool, error) {
+	vctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	got, err := b.ReadFile(vctx, handle, path)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(got, content), nil
+}
+
+// ptySessionsGone tears the handle's sessions down with the container's
+// teardown (stop/remove): kill + bounded exit wait + handle close per
+// session (closeWin). Dropping the registry entry WITHOUT closing the
+// handle (the old behavior) orphaned each session's hcsshim
+// waitBackground — the container's teardown then logged a "failed wait"
+// ERROR line per orphaned process (the exit notification dies with the
+// compute system), and the session's wait goroutine leaked until then.
 func (b *windowsBackend) ptySessionsGone(handle string) {
 	b.ptyMu.Lock()
-	defer b.ptyMu.Unlock()
+	var sessions []*winPtySession
 	for id, s := range b.ptySessions {
 		if s.handle != handle {
 			continue
 		}
-		s.mu.Lock()
-		if !s.exited {
-			s.exited = true
-			s.code = -1
-		}
-		s.mu.Unlock()
 		delete(b.ptySessions, id)
+		sessions = append(sessions, s)
+	}
+	b.ptyMu.Unlock()
+	for _, s := range sessions {
+		b.closeWin(s)
 	}
 }
 
 // Stop stops the user's container (the storage is preserved).
 func (b *windowsBackend) Stop(_ context.Context, handle string) (Info, error) {
-	// The interactive sessions die with the machine.
+	// The interactive sessions go with the machine — closed properly
+	// (kill + bounded wait + handle) so their exit notifications are
+	// consumed instead of orphaned.
 	b.ptySessionsGone(handle)
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err != nil {
@@ -1385,7 +1444,9 @@ func (b *windowsBackend) Restart(ctx context.Context, handle string) (Info, erro
 // Remove stops the user's container and deletes its persistent storage
 // (the user's data directory is untouched).
 func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
-	// The interactive sessions die with the machine.
+	// The interactive sessions go with the machine — closed properly
+	// (kill + bounded wait + handle) so their exit notifications are
+	// consumed instead of orphaned.
 	b.ptySessionsGone(handle)
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err == nil {

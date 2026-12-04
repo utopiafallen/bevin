@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -265,6 +266,11 @@ func (b *windowsBackend) closeWin(s *winPtySession) int {
 	select {
 	case <-s.exitCh:
 	case <-time.After(5 * time.Second):
+		// The guest did not die in 5s — the handle closes with the process
+		// still alive, and hcsshim logs its "failed wait" ERROR line for
+		// it. This line says bevin did that on purpose (otherwise the HCS
+		// line is uncorrelatable).
+		log.Printf("bevin: pty session %s did not exit 5s after kill (pid %d) — closing its handle", s.id, s.proc.Pid())
 	}
 	// Drain the output buffers (the pipes reach EOF on the child's exit).
 	done := make(chan struct{})
