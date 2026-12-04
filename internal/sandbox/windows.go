@@ -1054,6 +1054,14 @@ func copyFile(dst, src string) error {
 // ContainerDataDir is where the user's data dir is mapped in.
 func (b *windowsBackend) ContainerDataDir() string { return dataMount }
 
+// dataHostPath maps a container path under the data mount to the HOST
+// path of the same file (the MappedDirectory: one directory, two views).
+// ok=false: the path is elsewhere in the container — the caller uses the
+// guest-process path.
+func (b *windowsBackend) dataHostPath(handle, containerPath string) (string, bool) {
+	return mapDataPath(b.ContainerDataDir(), UserDataDir(b.dataDir, handle), containerPath)
+}
+
 // Exec runs a command string in the user's container, with the working
 // directory at the mapped user data dir.
 func (b *windowsBackend) Exec(ctx context.Context, handle, command string, timeout time.Duration) (Result, error) {
@@ -1188,12 +1196,19 @@ func powershellCommandLine(script string) string {
 // ReadFile reads a file from inside the user's container
 // (container-absolute path, e.g. C:\data\workspaces\<id>\app.go).
 //
-// Mechanism: a PowerShell process in the container (HCS CreateProcess)
+// Data-dir paths are read STRAIGHT FROM THE HOST (the data dir is a
+// mapped directory — the host path is the container's view; see
+// datapath.go): no container process, no HCS round trip, and the read
+// works even while the container is down. Other container paths ride the
+// guest process: a PowerShell in the container (HCS CreateProcess)
 // base64-encodes the file's bytes and writes them to stdout — base64 keeps
 // the byte stream ASCII-safe over the process pipe (no console-encoding
 // mangling). A missing file is ErrFileNotFound, a directory ErrIsDir (both
 // wrapped, with the path).
 func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]byte, error) {
+	if host, ok := b.dataHostPath(handle, path); ok {
+		return readFileHost(host, path)
+	}
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotRunning, err)
@@ -1254,24 +1269,41 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 }
 
 // WriteFileAtomic atomically writes content to a container-absolute path
-// (stage next to the destination + Move-Item rename — a concurrent reader
-// never observes a half-written file; the parent directory is created when
+// (stage next to the destination + rename — a concurrent reader never
+// observes a half-written file; the parent directory is created when
 // missing).
 //
-// Mechanism: the content goes over the process's STDIN as base64 (byte-safe
-// over the pipe); PowerShell in the container decodes it, writes the staged
-// file, and renames it into place (same volume = an atomic rename, over an
-// existing file when there is one). The script's finally cleans the staged
-// file when the write fails (a killed process can leave one behind —
-// harmless, the next write stages under a fresh suffix).
+// Data-dir paths are written STRAIGHT FROM THE HOST (the data dir is a
+// mapped directory — the host path is the container's view; see
+// datapath.go). That is the point of this file's existence: the original
+// mechanism routed every write through an HCS guest process (CreateProcess
+// + a PowerShell start + the exit notification), so a stressed container
+// service turned a millisecond file write into a 60-second "context
+// deadline exceeded" — the design log's SANDBOX section. A host write has
+// none of that: no process, no pipe, no notification to lose. It also
+// works while the container is down (the data is on the host either way).
 //
-// The deadline path: a 60-second timeout means the guest script did not
-// report completion — but it may still have COMPLETED (the exit
-// notification lost: a wedged HCS service, a container mid-teardown — the
-// same condition that makes hcsshim log its "failed wait" lines). The
-// artifact, not the notification, is the truth: the destination is read
-// back and compared, and a matching file is a SUCCESS.
+// Other container paths still ride the guest process: the content goes
+// over the process's STDIN as base64 (byte-safe over the pipe);
+// PowerShell in the container decodes it, writes the staged file, and
+// renames it into place (same volume = an atomic rename, over an existing
+// file when there is one). The script's finally cleans the staged file
+// when the write fails (a killed process can leave one behind — harmless,
+// the next write stages under a fresh suffix).
+//
+// The deadline path (guest writes only): a 60-second timeout means the
+// guest script did not report completion — but it may still have COMPLETED
+// (the exit notification lost: a wedged HCS service, a container
+// mid-teardown — the same condition that makes hcsshim log its "failed
+// wait" lines). The artifact, not the notification, is the truth: the
+// destination is read back and compared, and a matching file is a SUCCESS.
 func (b *windowsBackend) WriteFileAtomic(ctx context.Context, handle, path string, content []byte) error {
+	if host, ok := b.dataHostPath(handle, path); ok {
+		if err := writeFileAtomicHost(host, content); err != nil {
+			return fmt.Errorf("writing %s failed: %w", path, err)
+		}
+		return nil
+	}
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrNotRunning, err)

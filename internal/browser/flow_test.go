@@ -19,8 +19,10 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -54,13 +56,14 @@ func testJPEG(t *testing.T, w, h int) string {
 // acksBad), the pushed-but-unacked identifiers, and the screenshot
 // payload knob.
 type fakeFlow struct {
-	mu      sync.Mutex
-	bodies  []string
-	acks    []string
-	acksBad int
-	pushed  map[string]bool
-	push    chan []byte // raw event frames the test pushes to the client
-	jpegB64 string      // the Page.captureScreenshot payload
+	mu        sync.Mutex
+	bodies    []string
+	acks      []string
+	acksBad   int
+	pushed    map[string]bool
+	pushedRaw map[string]bool // the exact JSON tokens (type matters to Chrome)
+	push      chan []byte     // raw event frames the test pushes to the client
+	jpegB64   string          // the Page.captureScreenshot payload
 }
 
 // fakeFlowCDP is a CDP endpoint for the flow tests: canned answers for
@@ -70,7 +73,7 @@ type fakeFlow struct {
 // concurrent writes).
 func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 	t.Helper()
-	f := &fakeFlow{push: make(chan []byte, 16), pushed: map[string]bool{}}
+	f := &fakeFlow{push: make(chan []byte, 16), pushed: map[string]bool{}, pushedRaw: map[string]bool{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -112,13 +115,24 @@ func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 				f.mu.Lock()
 				f.bodies = append(f.bodies, string(data))
 				if req.Method == "Page.screencastFrameAck" {
-					// Chrome's rule: the command must arrive ON the
-					// real session (an unknown session is rejected
-					// before any handler sees it) and its sessionId
-					// param must be a pushed, unacked frame
-					// identifier (the PageHandler's per-cast counter).
-					sid, _ := req.Params["sessionId"].(string)
-					if req.SessionID == "SESS999" && f.pushed[sid] {
+					// Chrome's rule: the command must arrive ON
+					// the real session (an unknown session is
+					// rejected before any handler sees it) and its
+					// sessionId param must be the EXACT JSON token
+					// a pushed frame carried — same value AND same
+					// type (the PageHandler's counter is an int; a
+					// string param fails the binding, and a numeric
+					// event answered by a string ack fails too).
+					var rawReq struct {
+						Params struct {
+							Token json.RawMessage `json:"sessionId"`
+						} `json:"params"`
+					}
+					tokOK := json.Unmarshal(data, &rawReq) == nil
+					sid, _ := tokenString(req.Params["sessionId"])
+					rawTok := string(rawReq.Params.Token)
+					if req.SessionID == "SESS999" && tokOK && f.pushedRaw[rawTok] {
+						delete(f.pushedRaw, rawTok)
 						delete(f.pushed, sid)
 						f.acks = append(f.acks, sid)
 					} else {
@@ -153,15 +167,39 @@ func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 // shape: the top-level sessionId is the CDP session, and the params
 // sessionId is the FRAME IDENTIFIER (the PageHandler's per-cast counter)
 // — two different things, and the ack must ride the former while passing
-// back the latter.
+// back the latter. Modern Chrome carries the identifier as a JSON NUMBER
+// (older builds: a string); the ident arg models both (numeric strings
+// go out as numbers, like Chrome 151).
 func (f *fakeFlow) sendFrame(t *testing.T, jpegB64 string, w, h int, ident string) {
 	t.Helper()
-	ev := fmt.Sprintf(`{"method":"Page.screencastFrame","sessionId":"SESS999","params":{"data":%q,"sessionId":%q,"metadata":{"deviceWidth":%d,"deviceHeight":%d}}}`,
-		jpegB64, ident, w, h)
+	tok := `"` + ident + `"`
+	if n, err := strconv.Atoi(ident); err == nil {
+		tok = strconv.Itoa(n)
+	}
+	ev := fmt.Sprintf(`{"method":"Page.screencastFrame","sessionId":"SESS999","params":{"data":%q,"sessionId":%s,"metadata":{"deviceWidth":%d,"deviceHeight":%d}}}`,
+		jpegB64, tok, w, h)
 	f.mu.Lock()
 	f.pushed[ident] = true
+	f.pushedRaw[tok] = true
 	f.mu.Unlock()
 	f.push <- []byte(ev)
+}
+
+// tokenString normalizes a frame-identifier JSON value to its plain
+// string form (the fake's pushed-map key) — a number or a string;
+// anything else is invalid (ok=false), the way Chrome's int binding
+// would reject it.
+func tokenString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case float64:
+		if x == math.Trunc(x) {
+			return strconv.FormatInt(int64(x), 10), true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // saw reports whether a method reached the wire.
@@ -169,6 +207,19 @@ func (f *fakeFlow) saw(method string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	needle := `"method":"` + method + `"`
+	for _, b := range f.bodies {
+		if strings.Contains(b, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// sawBody reports whether the raw wire traffic contains a substring
+// (the type-preservation assertions).
+func (f *fakeFlow) sawBody(needle string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, b := range f.bodies {
 		if strings.Contains(b, needle) {
 			return true
@@ -363,6 +414,66 @@ drained:
 	}
 	if err := i.StopScreencast(ctx); err != nil {
 		t.Fatalf("final stop: %v", err)
+	}
+}
+
+// TestScreencastIdentTokenShapes pins the identifier's TYPE contract:
+// the ack must echo the frame identifier with the EXACT JSON type the
+// event carried — modern Chrome (151) sends a NUMBER (a hard-typed
+// string parse drops every frame on it — the stream died this way),
+// older builds sent a STRING (and Chrome's int binding rejects a string
+// ack — the stream would die after its in-flight cap). The fake accepts
+// both shapes and rejects a type mismatch, so a hard-typed acker fails
+// here.
+func TestScreencastIdentTokenShapes(t *testing.T) {
+	srv, f := fakeFlowCDP(t)
+	defer srv.Close()
+	i := newFlowInstance(t, srv)
+	defer i.cdp.Close()
+	ctx := context.Background()
+
+	frames := make(chan ScreencastFrame, 4)
+	if err := i.StartScreencast(ctx, "tabX", func(fr ScreencastFrame) { frames <- fr }); err != nil {
+		t.Fatalf("StartScreencast: %v", err)
+	}
+	defer func() { _ = i.StopScreencast(context.Background()) }()
+
+	// Push each shape and wait for its delivery before the next (no
+	// latest-wins clobber between the two asserts).
+	waitIdent := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			select {
+			case fr := <-frames:
+				if fr.SessionID == want {
+					return
+				}
+			case <-time.After(time.Until(deadline)):
+				t.Fatalf("frame with identifier %q never reached onFrame (the identifier parse is hard-typed)", want)
+			}
+		}
+	}
+	f.sendFrame(t, testJPEG(t, 20, 15), 20, 15, "7") // modern: a number
+	waitIdent("7")
+	f.sendFrame(t, testJPEG(t, 30, 20), 30, 20, "legacy-7") // older: a string
+	waitIdent("legacy-7")
+
+	ackDeadline := time.Now().Add(3 * time.Second)
+	for f.ackCount() < 2 && time.Now().Before(ackDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if f.ackCount() != 2 {
+		t.Fatalf("acks = %d, want 2 (one per pushed frame): %s", f.ackCount(), f.bodies)
+	}
+	if b := f.badAckCount(); b != 0 {
+		t.Fatalf("%d rejected ack(s) (the identifier must ride back with its own JSON type): %s", b, f.bodies)
+	}
+	if !f.sawBody(`"sessionId":7`) {
+		t.Fatalf("the numeric identifier must reach the wire as a number: %s", f.bodies)
+	}
+	if !f.sawBody(`"sessionId":"legacy-7"`) {
+		t.Fatalf("the string identifier must reach the wire as a string: %s", f.bodies)
 	}
 }
 

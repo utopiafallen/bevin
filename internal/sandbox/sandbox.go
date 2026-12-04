@@ -148,16 +148,22 @@ type Backend interface {
 
 	// ReadFile reads a file from INSIDE the user's container. path is a
 	// container-absolute path (the platform-native form: /etc/hosts on
-	// linux, C:\Windows\... on windows). The container must be running
-	// (ErrNotRunning); a missing path is ErrFileNotFound (wrapped), a
-	// directory ErrIsDir (wrapped).
+	// linux, C:\Windows\... on windows). Paths under the data dir may be
+	// served STRAIGHT FROM THE HOST (the data dir is a mapped directory —
+	// the host path is the container's view; see datapath.go), which needs
+	// no running container; other paths need one (ErrNotRunning). A
+	// missing path is ErrFileNotFound (wrapped), a directory ErrIsDir
+	// (wrapped).
 	ReadFile(ctx context.Context, handle, path string) ([]byte, error)
 
 	// WriteFileAtomic atomically writes content to a container-absolute
 	// path: it stages the new content next to the destination and renames
 	// it into place, so a concurrent reader never observes a half-written
-	// file. The parent directory is created when missing. The container
-	// must be running (ErrNotRunning).
+	// file. The parent directory is created when missing. Paths under the
+	// data dir are written straight from the host (the mapped directory —
+	// no container process, no HCS round trip, works while the container
+	// is down; see datapath.go); other paths need a running container
+	// (ErrNotRunning) and ride the guest process.
 	WriteFileAtomic(ctx context.Context, handle, path string, content []byte) error
 
 	// ContainerDataDir is where the user's data directory is mapped in

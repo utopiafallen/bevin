@@ -109,10 +109,11 @@ func (s *frameSlot) load() (ScreencastFrame, uint64, bool) {
 // time).
 type castState struct {
 	session  string
-	cancelCh chan struct{} // closed by StopScreencast
-	done     chan struct{} // closed when the pump exits
-	ackCh    chan string   // frame identifiers the acker must ack
-	slot     frameSlot
+	cancelCh chan struct{}        // closed by StopScreencast
+	done     chan struct{}        // closed when the pump exits
+	ackCh    chan json.RawMessage // the frame identifiers (the exact JSON
+	// tokens the frame events carried)
+	slot frameSlot
 }
 
 // StartScreencast begins streaming the tab's viewport to onFrame (CDP
@@ -139,7 +140,7 @@ func (i *Instance) StartScreencast(ctx context.Context, tabID string, onFrame fu
 		session:  session,
 		cancelCh: make(chan struct{}),
 		done:     make(chan struct{}),
-		ackCh:    make(chan string, 16),
+		ackCh:    make(chan json.RawMessage, 16),
 	}
 	st.slot.sig = make(chan struct{}, 1)
 
@@ -181,8 +182,14 @@ func (i *Instance) castRoute(params json.RawMessage) {
 		return
 	}
 	var p struct {
-		Data      string `json:"data"`
-		SessionID string `json:"sessionId"`
+		Data string `json:"data"`
+		// The frame identifier (the ack's sessionId param) as the RAW
+		// JSON token: modern Chrome sends a NUMBER (the per-cast
+		// counter), older builds sent a STRING — parsing to one fixed
+		// type silently drops every frame on the other (the whole
+		// stream died this way). The ack echoes the token back
+		// type-exact (castAcker), so both shapes work.
+		SessionID json.RawMessage `json:"sessionId"`
 		Metadata  struct {
 			DeviceWidth  int `json:"deviceWidth"`
 			DeviceHeight int `json:"deviceHeight"`
@@ -197,7 +204,7 @@ func (i *Instance) castRoute(params json.RawMessage) {
 	}
 	st.slot.store(ScreencastFrame{
 		Data:      raw,
-		SessionID: p.SessionID,
+		SessionID: identString(p.SessionID),
 		Width:     p.Metadata.DeviceWidth,
 		Height:    p.Metadata.DeviceHeight,
 	})
@@ -205,6 +212,16 @@ func (i *Instance) castRoute(params json.RawMessage) {
 	case st.ackCh <- p.SessionID:
 	default: // the acker is slow; dropping an ack only paces the stream
 	}
+}
+
+// identString renders a frame-identifier token in its plain form (a JSON
+// string unquoted, anything else — e.g. the numeric form — as-is).
+func identString(tok json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(tok, &s); err == nil {
+		return s
+	}
+	return string(tok)
 }
 
 // castPump forwards new frames to onFrame (the flow's push). It runs until
@@ -233,18 +250,20 @@ func (i *Instance) castPump(st *castState, onFrame func(ScreencastFrame)) {
 // different "sessionIds": the command is sent ON the cast's CDP session
 // (the one startScreencast used), and its sessionId PARAM is the frame
 // identifier the frame event carried — Chromium's PageHandler keeps a
-// per-cast counter (the protocol docs call it a "frame number") and only
-// accepts an ack whose param matches it. Sending the command on the
-// identifier's "session" targets a session that doesn't exist, Chrome
-// rejects it, the counter never decrements, and the stream dies after a
-// handful of frames. A slow or failing ack only PACES the stream; the
-// browser never needs more than a bounded backlog to keep a frame rate.
+// per-cast counter and only accepts an ack whose param matches it.
+// Sending the command on the identifier's "session" targets a session
+// that doesn't exist, Chrome rejects it, the counter never decrements,
+// and the stream dies after a handful of frames. The identifier is
+// echoed back as the EXACT JSON token the event carried (Chrome 151
+// sends a number; a string ack is rejected by its int binding) — and a
+// slow or failing ack only PACES the stream; the browser never needs
+// more than a bounded backlog to keep a frame rate.
 func (i *Instance) castAcker(st *castState) {
 	for {
 		select {
-		case ident := <-st.ackCh:
+		case tok := <-st.ackCh:
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, err := i.cdp.Call(cctx, st.session, "Page.screencastFrameAck", map[string]any{"sessionId": ident})
+			_, err := i.cdp.Call(cctx, st.session, "Page.screencastFrameAck", map[string]any{"sessionId": json.RawMessage(tok)})
 			cancel()
 			if err != nil {
 				log.Printf("bevin: screencast ack: %v", err)
