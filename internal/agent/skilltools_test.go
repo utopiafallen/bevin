@@ -53,11 +53,100 @@ func workspaceIDByTitle(t *testing.T, us *store.UserStore, want string) string {
 	}
 	t.Fatalf("workspace %q missing: %+v", want, wss)
 	return ""
+// testEmbedding wires a fake embedder into the agent (the skill_search
+// cosine path — the shared search needs a vector index; the fake's
+// constant vector makes every cosine 1.0, so every candidate clears
+// any floor: these tests exercise the mechanics — tier collection,
+// threshold, rendering — not the semantics).
+func testEmbedding(t *testing.T, a *Agent) {
+	t.Helper()
+	vec := make([]float32, 768)
+	for i := range vec {
+		vec[i] = 0.5
+	}
+	a.mu.Lock()
+	a.vec = newVectorIndex(&embedFake{vec: vec}, "emb-test", nil)
+	a.mu.Unlock()
+}
+
+// TestWorkspaceAgentsMDDiscovery — the workspace-layout convention:
+// the root AGENTS.md wins outright; absent, the SHALLOWEST one below
+// the workspace wins (a repo at <repo>/ beats .dni/<repo>/); the walk
+// skips .git/node_modules and files past the depth cap, and blank
+// files never count.
+func TestWorkspaceAgentsMDDiscovery(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	_, us := newTestConversation(t, a, "u1")
+	ws, err := us.CreateWorkspace("W", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := a.workspaceFolderRoot("u1")
+	wsDir := filepath.Join(root, ws.ID)
+	writeAt := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No file at all.
+	if c, h, r := a.workspaceAgentsMD("u1", ws.ID); c != "" || h != "" || r != "" {
+		t.Fatalf("empty workspace = (%q %q %q), want empty", c, h, r)
+	}
+
+	// The .dni/<repo>/ convention (depth 2) is found.
+	writeAt(".dni/myrepo/AGENTS.md", "repo conventions")
+	c, h, r := a.workspaceAgentsMD("u1", ws.ID)
+	if c != "repo conventions" || r != ".dni/myrepo/AGENTS.md" || h == "" {
+		t.Fatalf("discovery = (%q %q %q), want the .dni repo's file", c, h, r)
+	}
+
+	// A SHALLOWER file (depth 1) beats the depth-2 one.
+	writeAt("other/AGENTS.md", "shallow conventions")
+	c, _, r = a.workspaceAgentsMD("u1", ws.ID)
+	if c != "shallow conventions" || r != "other/AGENTS.md" {
+		t.Fatalf("shallow-first = (%q %q), want the depth-1 file", c, r)
+	}
+
+	// The ROOT wins outright.
+	writeAt("AGENTS.md", "root conventions")
+	c, _, r = a.workspaceAgentsMD("u1", ws.ID)
+	if c != "root conventions" || r != "" {
+		t.Fatalf("root priority = (%q %q), want the root file", c, r)
+	}
+
+	// .git and node_modules are never walked; a depth-4 file is past
+	// the cap; blank files don't count.
+	os.RemoveAll(filepath.Join(wsDir, "AGENTS.md"))
+	os.RemoveAll(filepath.Join(wsDir, "other"))
+	os.RemoveAll(filepath.Join(wsDir, ".dni"))
+	writeAt(".git/AGENTS.md", "vc junk")
+	writeAt("node_modules/pkg/AGENTS.md", "dep junk")
+	writeAt("a/b/c/d/AGENTS.md", "too deep")
+	writeAt("blank/AGENTS.md", "   \n")
+	if c, _, r := a.workspaceAgentsMD("u1", ws.ID); c != "" || r != "" {
+		t.Fatalf("junk/blank/deep discovered = (%q %q), want nothing", c, r)
+	}
+
+	// Equal depth → the lexicographically smaller path.
+	writeAt("x/AGENTS.md", "x conventions")
+	writeAt("y/AGENTS.md", "y conventions")
+	c, _, r = a.workspaceAgentsMD("u1", ws.ID)
+	if c != "x conventions" || r != "x/AGENTS.md" {
+		t.Fatalf("tie-break = (%q %q), want the lexicographically smaller", c, r)
+	}
 }
 
 func TestSkillSearchLoadUnload(t *testing.T) {
 	a, _, dir := newTestAgent(t)
 	defer a.Close()
+	testEmbedding(t, a)
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
 
@@ -529,6 +618,7 @@ func TestSkillBlockPrunesUnresolvable(t *testing.T) {
 func TestHarnessSkills(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
+	testEmbedding(t, a)
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
 
