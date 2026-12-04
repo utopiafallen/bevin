@@ -1776,6 +1776,14 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only user or assistant messages can be threaded"})
 		return
 	}
+	// One thread per message (the 2026-12-04 thread tweaks): a row that
+	// already carries a thread gets a 409 — its badge is the entry point
+	// to it. (The store re-checks inside the fork's transaction; this is
+	// the clean-code half, like the pre-checks above.)
+	if byOrigin, terr := us.ThreadsByOrigin(id); terr == nil && len(byOrigin[req.MessageID]) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "this message already has a thread"})
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})

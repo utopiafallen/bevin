@@ -238,6 +238,24 @@ func TestForkConversationRefusals(t *testing.T) {
 	if _, _, err := s.ForkConversation(thread.ID, mu.ID, "t2", "p"); !errors.Is(err, ErrThreadNesting) {
 		t.Fatalf("nested fork = %v, want ErrThreadNesting", err)
 	}
+	// One thread per message: the parent row mu already carries t1 —
+	// a second fork off the same origin is refused (the badge is the
+	// single entry point). Forking a DIFFERENT row of the same parent
+	// stays allowed.
+	if _, _, err := s.ForkConversation(parent.ID, mu.ID, "t3", "p"); !errors.Is(err, ErrThreadExists) {
+		t.Fatalf("second fork off one row = %v, want ErrThreadExists", err)
+	}
+	if _, err := s.AppendMessage(parent.ID, "assistant", "answer", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	ma, err := s.AppendMessage(parent.ID, "user", "next question", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Forking a DIFFERENT row of the same parent stays allowed.
+	if _, _, err := s.ForkConversation(parent.ID, ma.ID, "t4", "p"); err != nil {
+		t.Fatalf("fork off a different row = %v, want success", err)
+	}
 }
 
 // TestForkConversationDeleteCascade — deleting the parent deletes its
@@ -293,7 +311,8 @@ func TestForkConversationDeleteCascade(t *testing.T) {
 // id + reply count) and the parent's thread count (the summary's
 // thread_count): a just-forked thread has 0 replies, the count advances
 // with each displayable row after the origin (check-ins don't count),
-// and two threads on the same row both surface.
+// a second fork off the same row is refused (one thread per message),
+// and a thread off a different row surfaces under its own origin.
 func TestThreadsByOriginAndCounts(t *testing.T) {
 	s := openTestStore(t)
 	parent, err := s.CreateConversation("p", "m1")
@@ -302,8 +321,7 @@ func TestThreadsByOriginAndCounts(t *testing.T) {
 	}
 	mu, _ := s.AppendMessage(parent.ID, "user", "question", "", "", nil)
 	ma, _ := s.AppendMessage(parent.ID, "assistant", "answer", "", "", ptrStr("m1"))
-	// Two threads on the SAME origin row (Slack allows it): the second
-	// forks after the first's replies exist.
+	// The thread forks off the assistant row.
 	t1, _, err := s.ForkConversation(parent.ID, ma.ID, "t1", "p")
 	if err != nil {
 		t.Fatal(err)
@@ -342,20 +360,20 @@ func TestThreadsByOriginAndCounts(t *testing.T) {
 	if len(infos) != 1 || infos[0].Replies != 2 {
 		t.Fatalf("byOrigin after replies = %+v, want 2 replies", byOrigin)
 	}
-	// A second thread on the same origin row (forked from the PARENT's
-	// row — the parent's history didn't change): both threads surface,
-	// the fresh one at 0.
-	t2, _, err := s.ForkConversation(parent.ID, ma.ID, "t2", "p")
-	if err != nil {
-		t.Fatal(err)
+	// One thread per message: a second fork off the SAME origin row is
+	// refused — the badge is the single entry point to the thread (the
+	// map's per-origin slice is kept for the query's shape; a row
+	// surfaces at most one thread).
+	if _, _, err := s.ForkConversation(parent.ID, ma.ID, "t2", "p"); !errors.Is(err, ErrThreadExists) {
+		t.Fatalf("second fork off one row = %v, want ErrThreadExists", err)
 	}
 	byOrigin, err = s.ThreadsByOrigin(parent.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	infos = byOrigin[ma.ID]
-	if len(infos) != 2 || (infos[0].ID != t1.ID && infos[0].ID != t2.ID) || (infos[1].ID != t1.ID && infos[1].ID != t2.ID) {
-		t.Fatalf("byOrigin = %+v, want both threads", byOrigin)
+	if len(infos) != 1 || infos[0].ID != t1.ID || infos[0].Replies != 2 {
+		t.Fatalf("byOrigin after refused fork = %+v, want the one thread with 2 replies", byOrigin)
 	}
 	// A thread whose origin was the USER row has no thread pointer data
 	// on the assistant row (the badge is per origin row).
@@ -374,8 +392,8 @@ func TestThreadsByOriginAndCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts[parent.ID] != 3 {
-		t.Fatalf("thread counts = %+v, want three", counts)
+	if counts[parent.ID] != 2 {
+		t.Fatalf("thread counts = %+v, want two (t1 + t3 — t2 was refused)", counts)
 	}
 	// The parent's OWN rows are untouched by the forks.
 	pmsgs, _ := s.ListMessages(parent.ID)

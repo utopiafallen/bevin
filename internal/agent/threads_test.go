@@ -91,12 +91,16 @@ func TestForkThread(t *testing.T) {
 		t.Fatalf("parent rows = %d, want 4", len(pmsgs))
 	}
 
-	// Refusals: nesting (the thread is itself a thread parent), and a
+	// Refusals: nesting (the thread is itself a thread parent), a
 	// non-threadable origin (a row the chat log never renders — the
-	// summary role). A nonexistent row is a store-level 404 (the
-	// server maps it before the stream).
+	// summary role), and one thread per message (the origin row already
+	// carries the fork above). A nonexistent row is a store-level 404
+	// (the server maps it before the stream).
 	if _, _, err := a.ForkThread(ctx, "u1", conv.ID, originMsg); err != store.ErrThreadNesting {
 		t.Fatalf("fork from a thread = %v, want ErrThreadNesting", err)
+	}
+	if _, _, err := a.ForkThread(ctx, "u1", parent, originMsg); err != store.ErrThreadExists {
+		t.Fatalf("second fork off one row = %v, want ErrThreadExists", err)
 	}
 	sumMsg, err := us.AppendMessage(parent, "summary", "a compacted summary", "", "", nil)
 	if err != nil {

@@ -230,6 +230,11 @@ var ErrThreadTaskConversation = errors.New("task conversations can't be threaded
 // fork from).
 var ErrThreadOrigin = errors.New("not a threadable message")
 
+// ErrThreadExists: the parent row already carries a thread (one thread
+// per message — the origin row's badge is the single entry point to it;
+// the 2026-12-04 thread tweaks).
+var ErrThreadExists = errors.New("this message already has a thread")
+
 // ForkConversation creates a THREAD (the design log's CHAT THREADS
 // section): a new conversation whose messages are a physical copy of the
 // parent's rows with seq <= origin (ALL roles — compaction markers,
@@ -285,6 +290,16 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 	}
 	if role != "user" && role != "assistant" {
 		return nil, 0, ErrThreadOrigin
+	}
+	// One thread per message (the 2026-12-04 thread tweaks): a second
+	// fork off the same parent row is refused — the badge on the origin
+	// row is the single entry point to its thread.
+	var existing int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM conversations WHERE parent_conversation_id = ? AND origin_message_id = ?`, parentID, originMessageID).Scan(&existing); err != nil {
+		return nil, 0, err
+	}
+	if existing > 0 {
+		return nil, 0, ErrThreadExists
 	}
 	id := newID()
 	now := nowUTC()

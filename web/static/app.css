@@ -395,15 +395,24 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 }
 .msg-thread-badge:hover { background: var(--hover, rgba(127,127,127,.08)); }
 .msg-thread-badge.has-replies { border-color: var(--accent, #4a7); opacity: 0.9; }
+/* The threadable rows are FULL-WIDTH positioning contexts: the hover
+   thread icon has a stable home — the row's top-right corner — and,
+   being absolute, its appearance on hover reflows NOTHING (the log
+   never shifts when it shows). The content blocks keep the old 82%
+   wrap width the row cap used to give them. */
+.msg-user, .msg-assistant { align-self: stretch; max-width: none; position: relative; }
+.msg-user .bubble, .msg-user .msg-attach, .msg-user details.reasoning,
+.msg-assistant .bubble, .msg-assistant .msg-attach, .msg-assistant details.reasoning { max-width: 82%; }
+.msg-user .msg-head { padding-right: 2.4rem; } /* the icon's corner */
 .msg-thread-btn {
+  position: absolute; top: -0.15rem; right: 0;
   display: none;
-  margin-top: 0.35rem;
-  border: 1px dashed var(--border); border-radius: 999px;
-  background: transparent; color: inherit;
-  font-size: 0.72rem; padding: 0.1rem 0.55rem;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--text-muted);
+  font-size: 0.75rem; line-height: 1.3; padding: 0.05rem 0.45rem;
   cursor: pointer; opacity: 0.75;
 }
-.msg-thread-btn:hover { opacity: 1; background: var(--hover, rgba(127,127,127,.08)); }
+.msg-thread-btn:hover { opacity: 1; color: var(--text); background: var(--hover, rgba(127,127,127,.08)); }
 .msg-user:hover > .msg-thread-btn,
 .msg-assistant:hover > .msg-thread-btn { display: inline-block; }
 
@@ -427,10 +436,14 @@ body:not(.page-chat) .thread-pane { display: none !important; }
    changes. The composer + context row align to the same column. */
 body.page-chat .column { max-width: none; }
 
-#chatScroll {
+/* The pane's clone strips its ids (view #1 keeps them) — these rules are
+   carried by the CLASSES the factory binds on, so both chat views share
+   the exact layout (the pane's composer bottom-aligns because
+   .chat-scroll fills the flex column). */
+#chatScroll, .chat-scroll {
   flex: 1; min-height: 0; overflow-y: auto;
 }
-#chatLog {
+#chatLog, .chat-log {
   /* the centered message column inside the full-width scroll window */
   max-width: var(--col-43);
   margin: 0 auto;
@@ -442,14 +455,14 @@ body.page-chat .column { max-width: none; }
    horizontally, reflow vertically when full, and the list scrolls
    independently after two rows — always visible, never squeezed by the
    textarea), then the actions row (attach + send, right-aligned). */
-#chat {
+#chat, .chat-form {
   display: flex; flex-direction: column; gap: 0.45rem;
   width: 100%; max-width: var(--col-43);
   margin: 0 auto;
   padding-top: 0.6rem;
   border-top: 1px solid var(--border);
 }
-#chat #message {
+#chat #message, .chat-form .msg-input {
   width: 100%;
   /* The composer grows with its content (JS auto-resize on input), up to
      the fixed cap below, then scrolls; word-wrap is the textarea default.
@@ -474,12 +487,12 @@ body.page-chat .column { max-width: none; }
   display: flex; gap: 0.5rem; align-items: flex-end; flex: none;
   justify-content: flex-end;
 }
-#attachBtn {
+#attachBtn, .chat-form .attach-btn {
   width: 2.5rem; padding-left: 0; padding-right: 0;
   color: var(--text-muted); flex: none;
 }
-#attachBtn[hidden] { display: none; }
-#attachBtn:hover { color: var(--text); }
+#attachBtn[hidden], .chat-form .attach-btn[hidden] { display: none; }
+#attachBtn:hover, .chat-form .attach-btn:hover { color: var(--text); }
 /* The staged attachments (image thumbnails + the location chip) — the
    composer's middle row: a FLEX ROW OF ITS OWN. flex-wrap fills
    horizontally then reflows vertically (align-content:start packs the
@@ -814,7 +827,7 @@ body.page-chat .column { max-width: none; }
   .msg-stats { margin-left: 0.1rem; }
   .chat-ctx select { flex: 1; max-width: none; }
   .chat-ctx .ctx-viz { min-width: 100%; }
-  #chat { padding: 0.5rem 0.05rem 0.55rem; }
+  #chat, .chat-form { padding: 0.5rem 0.05rem 0.55rem; }
   .page-card { max-width: 100%; }
 
   /* Model picker rows on mobile: the score value renders INSIDE the bar (a

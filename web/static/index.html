@@ -1203,6 +1203,69 @@
       }
     }
 
+    // The thread affordance pass (the design log's CHAT THREADS section):
+    // a row gets the hover "reply in thread" icon when — and only when —
+    // it is threadable: a USER row that an assistant actually answered
+    // (a content row follows before the next user row — a thread forked
+    // off an unanswered question would copy a half-turn), or an
+    // ASSISTANT row that has content (a thinking/tool-call-only carrier
+    // is context plumbing, not a message to reply to). A row that
+    // already carries a thread (its badge, data-tid) never shows the
+    // icon — one thread per message (the server refuses a second fork
+    // too). The icon is absolute-positioned in the row's top-right
+    // corner: it appears and disappears on hover WITHOUT shifting the
+    // log (no in-flow element ever toggles). Runs after every render
+    // pass (history, older-page prepend, a finished turn, a sync) so
+    // live rows pick the icon up the moment their turn completes.
+    function refreshThreadAffordances() {
+      if (isThreadView || isThreadConvOf(convID)) return; // no nesting; a thread carries no thread data
+      var rows = chatLog.children;
+      var n = rows.length;
+      for (var i = 0; i < n; i++) {
+        var row = rows[i];
+        var cls = row.className || "";
+        var isUser = cls.indexOf("msg-user") !== -1;
+        var isAsst = cls.indexOf("msg-assistant") !== -1;
+        if (!isUser && !isAsst) continue;
+        var mid = row.getAttribute("data-mid") || "";
+        var ok = !!mid && !(row.getAttribute("data-tid") || "");
+        if (ok && isUser) {
+          // The answer: an assistant row with content before the next user row.
+          ok = false;
+          for (var j = i + 1; j < n; j++) {
+            var cc = rows[j].className || "";
+            if (cc.indexOf("msg-user") !== -1) break;
+            if (cc.indexOf("msg-assistant") !== -1 && rows[j].getAttribute("data-content")) { ok = true; break; }
+          }
+        } else if (ok && isAsst && !row.getAttribute("data-content")) {
+          ok = false; // thinking / tool-call-only carrier
+        }
+        var btn = row.querySelector(":scope > .msg-thread-btn");
+        if (ok) {
+          if (!btn) {
+            btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "msg-thread-btn";
+            btn.textContent = "\u{1F9F5}"; // 🧵 — the thread's marker everywhere
+            btn.title = "reply in thread";
+            (function (cid, m2) {
+              btn.addEventListener("click", function (e) {
+                e.stopPropagation();
+                if (typeof startThread === "function") {
+                  // data-mid is an attribute (a string) — the fork API
+                  // wants the message id as a NUMBER (an int64 field).
+                  startThread(cid, parseInt(m2, 10));
+                }
+              });
+            })(convID, mid);
+            row.appendChild(btn);
+          }
+        } else if (btn) {
+          btn.remove();
+        }
+      }
+    }
+
     // ---- The browser flow: the card + the streaming popup (the design
     // log's BROWSER FLOW). When the page the agent is on is behind a
     // HUMAN-ONLY gate (a login form, a 2FA code, a CAPTCHA), its
@@ -2074,7 +2137,32 @@
         // thread pane's "N replies" separator counts them (the done event
         // is the pane's only seq source for its own turns; a follow-up
         // sync would see them tagged and skip them, never re-running the
-        // mask).
+        // mask). The affordance pass re-runs too: the turn's user row
+        // becomes threadable the moment its answer row lands.
+        // The LIVE rows carry data-seq only (the history render is what
+        // tags data-mid/-content/-tid) — a tiny fetch supplies the
+        // affordance data for the newest rows so a fresh turn gets its
+        // icon without a reload. The convID re-check at resolve time:
+        // the user may have switched conversations in flight.
+        var affordConv = convID;
+        fetch("/api/conversations/" + affordConv + "/messages?limit=8").then(function (r) {
+          if (!r.ok) return null;
+          return r.json();
+        }).then(function (d) {
+          if (!d || convID !== affordConv) return;
+          (d.messages || []).forEach(function (m) {
+            if (typeof m.seq !== "number" || (m.role !== "user" && m.role !== "assistant")) return;
+            chatLog.querySelectorAll(
+              ':scope > .msg-user[data-seq="' + m.seq + '"], :scope > .msg-assistant[data-seq="' + m.seq + '"]'
+            ).forEach(function (row) {
+              row.setAttribute("data-mid", m.id || "");
+              row.setAttribute("data-tid", m.thread_id || "");
+              row.setAttribute("data-content", m.content ? "1" : "");
+            });
+          });
+          refreshThreadAffordances();
+        }).catch(function () {});
+        refreshThreadAffordances();
         applyThreadMask();
         return true;
       } else if (evt === "error") {
@@ -2693,22 +2781,18 @@
           if (m.role !== "user" && m.role !== "assistant") continue;
           var cls = rowEl.className || "";
           if (cls.indexOf("msg-user") === -1 && cls.indexOf("msg-assistant") === -1) continue;
+          // The affordance pass's data (refreshThreadAffordances reads
+          // these): the row's message id (the fork target), whether the
+          // row already carries a thread (one thread per message — the
+          // badge is the entry point), and whether the row has real
+          // content (a thinking/tool-call-only carrier is not
+          // threadable). The icon itself is pass-managed so it can
+          // appear and disappear without reflowing the log.
+          rowEl.setAttribute("data-mid", m.id || "");
+          rowEl.setAttribute("data-tid", m.thread_id || "");
+          rowEl.setAttribute("data-content", m.content ? "1" : "");
           if (typeof buildThreadBadge === "function" && m.thread_id) {
             rowEl.appendChild(buildThreadBadge(m, convID));
-          }
-          if (m.id && !isThreadConvOf(convID)) {
-            var tb = document.createElement("button");
-            tb.type = "button";
-            tb.className = "msg-thread-btn";
-            tb.textContent = "reply in thread";
-            tb.title = "Fork a thread off this message (Slack-style — the thread starts with this conversation's context up to here)";
-            (function (cid, mid) {
-              tb.addEventListener("click", function (e) {
-                e.stopPropagation();
-                if (typeof startThread === "function") startThread(cid, mid);
-              });
-            })(convID, m.id);
-            rowEl.appendChild(tb);
           }
         }
       }
@@ -2732,6 +2816,7 @@
         // appears with the delivery row; the reconciliation retires a
         // faded row the moment its message is delivered).
         renderPendingAgentQueue(d.pending_agent_messages);
+        refreshThreadAffordances(); // the hover icons (a user row looks AHEAD at its answer)
         historyOldestSeq = (d.messages && d.messages.length) ? d.messages[0].seq : null;
         historyNewestSeq = (d.messages && d.messages.length) ? d.messages[d.messages.length - 1].seq : null;
         historyHasMore = !!d.has_more;
@@ -2777,6 +2862,7 @@
         scrollEl.scrollTop = scrollEl.scrollHeight - oldHeight + oldTop;
         historyOldestSeq = msgs[0].seq;
         historyHasMore = !!d.has_more;
+        refreshThreadAffordances(); // the prepended rows carry their icons too
       } catch (e) { /* best-effort — the chat itself is unaffected */ } finally {
         noAutoScroll = false;
         historyLoading = false;
@@ -2951,6 +3037,7 @@
           if (last.seq > (historyNewestSeq || 0)) historyNewestSeq = last.seq;
           markConvSeen(); // the new rows are on screen: the watermark advances
           applyThreadMask(); // the pane's separator count follows the new rows
+          refreshThreadAffordances(); // a pulled turn's rows pick up the icon
           scrollChat(); // wasAtBottom — keep pinned (re-measured after the append)
         }
       } catch (e) { /* a sync is a convenience — never break the view */ }
@@ -3464,6 +3551,7 @@
       setThreadOrigin: function (s) { threadOriginSeq = typeof s === "number" ? s : -1; },
       threadOrigin: function () { return threadOriginSeq; },
       applyThreadMask: applyThreadMask,
+      refreshThreadAffordances: refreshThreadAffordances,
       compactionStart: addCompactionRow,
       compactionReasoning: appendCompactionReasoning,
       compactionSettle: settleCompactionRow,
@@ -3669,6 +3757,7 @@ async function refreshThreadBadges() {
         '.chat-log > .msg-user[data-seq="' + m.seq + '"], .chat-log > .msg-assistant[data-seq="' + m.seq + '"]');
       for (var i = 0; i < rows.length; i++) {
         var badge = rows[i].querySelector(":scope > .msg-thread-badge");
+        rows[i].setAttribute("data-tid", m.thread_id || ""); // the affordance pass re-reads it
         if (m.thread_id) {
           if (badge) {
             badge.setAttribute("data-thread-id", m.thread_id);
@@ -3684,6 +3773,9 @@ async function refreshThreadBadges() {
         }
       }
     });
+    // A newly forked row loses its icon (one thread per message — the
+    // badge is its entry point now); rows that lost a thread get it back.
+    if (typeof mainView.refreshThreadAffordances === "function") mainView.refreshThreadAffordances();
   } catch (e) { /* the nudge is a convenience — the next full load is correct */ }
 }
 
