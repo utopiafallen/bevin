@@ -43,6 +43,9 @@ func jobLine(v *JobView) string {
 	if strings.TrimSpace(v.HookSource) != "" {
 		line += " [hook]"
 	}
+	if v.DependsOnJobID != "" {
+		line += " [waits for " + v.DependsOnJobID + "]"
+	}
 	switch {
 	case !v.Enabled:
 		line += " — PAUSED"
@@ -76,6 +79,13 @@ func jobDetailLines(v *JobView) string {
 	}
 	fmt.Fprintf(&b, "owner: %s  state: %s  schedule: %s %s  action: %s\n",
 		v.Owner, state, v.ScheduleKind, v.ScheduleValue, v.ActionKind)
+	if v.DependsOnJobID != "" {
+		b.WriteString("dependency: " + v.DependsOnJobID)
+		if v.DepStateText != "" {
+			b.WriteString(" — " + v.DepStateText)
+		}
+		b.WriteString("\n")
+	}
 	if cfg := actionConfigLines(v.ActionConfig); cfg != "" {
 		b.WriteString(cfg)
 	}
@@ -203,6 +213,7 @@ type cronCreateArgs struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	OutputPolicy   string `json:"output_policy"`
 	TaskSignal     string `json:"task_signal"`
+	DependsOnJobID string `json:"depends_on_job_id"`
 	HookSource     string `json:"hook_source"`
 }
 
@@ -223,6 +234,7 @@ type cronUpdateArgs struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	OutputPolicy   string `json:"output_policy"`
 	TaskSignal     string `json:"task_signal"`
+	DependsOnJobID string `json:"depends_on_job_id"`
 	HookSource     string `json:"hook_source"`
 }
 
@@ -237,7 +249,8 @@ func jobSpecFromCreate(ca cronCreateArgs) JobSpec {
 		NotifyTitle: ca.NotifyTitle, NotifyBody: ca.NotifyBody, LogPath: ca.LogPath,
 		Command: ca.Command, Cwd: ca.Cwd, TimeoutSeconds: ca.TimeoutSeconds,
 		OutputPolicy: ca.OutputPolicy, TaskSignal: ca.TaskSignal,
-		HookSource: ca.HookSource,
+		DependsOnJobID: ca.DependsOnJobID,
+		HookSource:     ca.HookSource,
 	}
 }
 
@@ -285,25 +298,28 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 				"schedule_kind: 'interval' (repeats) or 'at' (one-shot, fires once and disables itself).\n" +
 				"schedule_value: for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds.\n" +
 				"action_kind: 'task' (run agent work — its result posts back to the conversation you create it from; needs task_title + task_description), 'notify' (push a notification; needs notify_title + notify_body), 'log' (append one line to a file; needs log_path), or 'command' (run a FIXED command in the user's environment — free and deterministic, no model turn; needs command; the command, cwd, and timeout are locked in at creation and never assembled from hook output — the hook may only gate the fire. output_policy: 'log' (default — append the captured output to log_path), 'notify' (web-push the output — notify_title/notify_body may use {{output}}), or 'task' (spawns a model task ONLY when the check signals something's here — needs task_title; task_signal: 'nonempty' (default: non-empty output), 'always', 'exit:<n>', or 'marker:<text>'; the captured output rides the task's prompt via {{output}} in task_description). Optional: cwd (container-absolute), timeout_seconds (default 120, max 300).\n" +
-				"Pass ONLY the fields the action kind needs." + cronHookContract,
+				"Pass ONLY the fields the action kind needs.\n" +
+				"depends_on_job_id: ONE-SHOT JOBS ONLY (schedule_kind 'at'): make this job wait for another job's COMPLETION before it fires — this is how task graphs are built from one-shot jobs (create the upstream jobs first, point the downstream ones at them). 'Complete' means the other job's run succeeded: a task action's task settled 'done', or a notify/log/command run settled (a command's, when its process exits). If the other job ends WITHOUT a successful action — its hook declined the fire, its run errored, its task settled blocked/canceled, or it was deleted/disabled before firing — this job is TERMINALLY SKIPPED (one audit row with the reason, then disabled; the edge ends, it never fires). While waiting, this job's due tick is NOT consumed — it re-checks every second and fires on the first tick after the dependency completes, whether that is before or after its own fire time. The other job must already exist, must be one-shot too, and the dependency chain must not loop back to this job (cycles and self-dependencies are refused). cron_run on a waiting job overrides the wait (an explicit 'run it now').\n" +
+				cronHookContract,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"name":             map[string]any{"type": "string", "description": "short job name (shown on the board)"},
-					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
-					"schedule_value":   map[string]any{"type": "string", "description": "Go duration / 'Nd' for interval; RFC3339 or unix seconds for at"},
-					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
-					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title; command action (output_policy 'task'): the conditional task's title"},
-					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command action (output_policy 'task'): may use {{output}} (the captured command output) and {{context.path}}"},
-					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title; command action (output_policy 'notify'): the push title (default: the job name)"},
-					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
-					"log_path":         map[string]any{"type": "string", "description": "log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
-					"command":          map[string]any{"type": "string", "description": "command action: the command line (the environment's shell interprets it) — fixed at creation"},
-					"cwd":              map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute path; default: the mapped data dir)"},
-					"timeout_seconds":  map[string]any{"type": "integer", "description": fmt.Sprintf("command action: max run time in seconds (default %d, max %d)", commandTimeoutDefaultSec, commandTimeoutMaxSec)},
-					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
-					"task_signal":      map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},
-					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
+					"name":              map[string]any{"type": "string", "description": "short job name (shown on the board)"},
+					"schedule_kind":     map[string]any{"type": "string", "enum": []string{"interval", "at"}},
+					"schedule_value":    map[string]any{"type": "string", "description": "Go duration / 'Nd' for interval; RFC3339 or unix seconds for at"},
+					"action_kind":       map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
+					"task_title":        map[string]any{"type": "string", "description": "task action: the run's title; command action (output_policy 'task'): the conditional task's title"},
+					"task_description":  map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command action (output_policy 'task'): may use {{output}} (the captured command output) and {{context.path}}"},
+					"notify_title":      map[string]any{"type": "string", "description": "notify action: the notification title; command action (output_policy 'notify'): the push title (default: the job name)"},
+					"notify_body":       map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
+					"log_path":          map[string]any{"type": "string", "description": "log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
+					"command":           map[string]any{"type": "string", "description": "command action: the command line (the environment's shell interprets it) — fixed at creation"},
+					"cwd":               map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute path; default: the mapped data dir)"},
+					"timeout_seconds":   map[string]any{"type": "integer", "description": fmt.Sprintf("command action: max run time in seconds (default %d, max %d)", commandTimeoutDefaultSec, commandTimeoutMaxSec)},
+					"output_policy":     map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
+					"task_signal":       map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},
+					"hook_source":       map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
+					"depends_on_job_id": map[string]any{"type": "string", "description": "ONE-SHOT ('at') JOBS ONLY: the id of another one-shot job this job waits for to complete before firing (the task-graph edge — see the tool description)"},
 				},
 				"required": []string{"name", "schedule_kind", "schedule_value", "action_kind"},
 			},
@@ -311,26 +327,27 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "cron_update",
-			Description: "Update a user-owned job's definition: REPLACE-OR-KEEP per field — pass job_id plus only the fields to change (a field you omit is kept). A schedule change re-arms the clock; a hook change (or any update of a hooked job) re-runs the same dry-run gate as cron_create. The command action's fields (command, cwd, timeout_seconds, output_policy, task_signal) work the same way. Built-in jobs refuse edits — pause them instead.",
+			Description: "Update a user-owned job's definition: REPLACE-OR-KEEP per field — pass job_id plus only the fields to change (a field you omit is kept). A schedule change re-arms the clock; a hook change (or any update of a hooked job) re-runs the same dry-run gate as cron_create. The command action's fields (command, cwd, timeout_seconds, output_policy, task_signal) work the same way. depends_on_job_id (one-shot jobs only) is replace-or-keep too — a waiting one-shot can swap which job it waits for, under the same one-shot-to-one-shot, no-cycle rules; an interval job cannot carry a dependency, and there is no clear verb (a clear is a delete + recreate). Built-in jobs refuse edits — pause them instead.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"job_id":           map[string]any{"type": "string"},
-					"name":             map[string]any{"type": "string"},
-					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
-					"schedule_value":   map[string]any{"type": "string"},
-					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
-					"task_title":       map[string]any{"type": "string"},
-					"task_description": map[string]any{"type": "string"},
-					"notify_title":     map[string]any{"type": "string"},
-					"notify_body":      map[string]any{"type": "string"},
-					"log_path":         map[string]any{"type": "string"},
-					"command":          map[string]any{"type": "string"},
-					"cwd":              map[string]any{"type": "string"},
-					"timeout_seconds":  map[string]any{"type": "integer"},
-					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}},
-					"task_signal":      map[string]any{"type": "string"},
-					"hook_source":      map[string]any{"type": "string"},
+					"job_id":            map[string]any{"type": "string"},
+					"name":              map[string]any{"type": "string"},
+					"schedule_kind":     map[string]any{"type": "string", "enum": []string{"interval", "at"}},
+					"schedule_value":    map[string]any{"type": "string"},
+					"action_kind":       map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
+					"task_title":        map[string]any{"type": "string"},
+					"task_description":  map[string]any{"type": "string"},
+					"notify_title":      map[string]any{"type": "string"},
+					"notify_body":       map[string]any{"type": "string"},
+					"log_path":          map[string]any{"type": "string"},
+					"command":           map[string]any{"type": "string"},
+					"cwd":               map[string]any{"type": "string"},
+					"timeout_seconds":   map[string]any{"type": "integer"},
+					"output_policy":     map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}},
+					"task_signal":       map[string]any{"type": "string"},
+					"hook_source":       map[string]any{"type": "string"},
+					"depends_on_job_id": map[string]any{"type": "string"},
 				},
 				"required": []string{"job_id"},
 			},
@@ -490,7 +507,8 @@ func (a *Agent) execCronUpdate(ctx context.Context, handle string, args json.Raw
 		NotifyTitle: ua.NotifyTitle, NotifyBody: ua.NotifyBody, LogPath: ua.LogPath,
 		Command: ua.Command, Cwd: ua.Cwd, TimeoutSeconds: ua.TimeoutSeconds,
 		OutputPolicy: ua.OutputPolicy, TaskSignal: ua.TaskSignal,
-		HookSource: ua.HookSource,
+		DependsOnJobID: ua.DependsOnJobID,
+		HookSource:     ua.HookSource,
 	}
 	report, err := a.UpdateJob(ctx, handle, ua.JobID, spec)
 	if err != nil {

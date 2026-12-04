@@ -155,26 +155,42 @@ func (cs *cronSystem) tick() {
 // tick" to retry on), so its clock lands at the tick, not a period
 // ahead. The row stays (disabled) — the audit's job_id references and
 // the record of what fired survive; re-enabling it re-runs it once.
+//
+// A dependent one-shot (depends_on_job_id set) whose dependency is not
+// yet settled is NOT evaluated at all: no audit row, no tick consumed,
+// no disable — its opportunity is its FIRE, and a waiting tick is not
+// one. The next tick re-evaluates (the job stays enabled + due), until
+// the dependency settles: satisfied -> the normal evaluation; failed ->
+// a terminal skip row + the disable (the graph edge ends, the board's
+// run history shows why).
 func (cs *cronSystem) evaluate(handle string, us *store.UserStore, j *store.CronJob, now int64) {
 	oneShot := j.ScheduleKind == "at"
+	if oneShot && j.DependsOnJobID != "" {
+		if state, _ := cs.dependencyState(us, j); state == depWaiting {
+			return // not yet an evaluation: re-check on the next tick
+		}
+	}
 	if oneShot {
 		// The one-shot is consumed by its single evaluation, whatever the
 		// outcome (the defer covers every return path below, the schedule
 		// error included).
 		defer func() { _ = us.SetCronJobEnabled(j.ID, false) }()
 	}
-	cs.runInstance(handle, us, j, now, true)
+	cs.runInstance(handle, us, j, now, true, true)
 	cs.notify(handle, j.ID)
 }
 
 // runInstance is one job's full instance — schedule sanity, the
-// skip-while-running guard, the hook (trigger + pre-action context
-// provider), the declared action, and the audit row. moveClock=true (the
-// scheduled tick) advances next_due_at: every outcome consumes the tick.
+// dependency gate (dependent one-shots), the skip-while-running guard,
+// the hook (trigger + pre-action context provider), the declared
+// action, and the audit row. moveClock=true (the scheduled tick)
+// advances next_due_at: every outcome consumes the tick.
 // moveClock=false (RunJobNow's run-now) leaves the schedule alone — a
-// manual extra does not consume the next scheduled fire. Returns the
-// audit row it recorded (RunJobNow reports it; the tick ignores it).
-func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.CronJob, now int64, moveClock bool) *store.CronRun {
+// manual extra does not consume the next scheduled fire. checkDep=false
+// (RunJobNow) bypasses the dependency gate — an explicit "run it now"
+// overrides the wait (the scheduled path checks). Returns the audit row
+// it recorded (RunJobNow reports it; the tick ignores it).
+func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.CronJob, now int64, moveClock, checkDep bool) *store.CronRun {
 	oneShot := j.ScheduleKind == "at"
 	var (
 		timeout  time.Duration
@@ -221,6 +237,19 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 		// fixed (cron_update re-arms the clock).
 		_ = us.SetCronJobEnabled(j.ID, false)
 		return run
+	}
+	// The dependency gate (dependent one-shots — the design log's CRON
+	// DEPENDENCIES section). The scheduled path re-checked in evaluate
+	// (the waiting case short-circuits there, unrecorded); a recompute
+	// here settles the outcome: satisfied falls through to the hook,
+	// failed records a TERMINAL skip (the at-defer disables the job —
+	// the graph edge ends; a dependency that can never complete must not
+	// leave the dependent re-evaluating every second forever).
+	if checkDep && oneShot && j.DependsOnJobID != "" {
+		if state, reason := cs.dependencyState(us, j); state == depFailed {
+			return record("skipped", false,
+				"dependency on job "+j.DependsOnJobID+" not met: "+reason, "", "", now)
+		}
 	}
 	// Skip-while-running (the locked instance semantics): if the previous
 	// instance is still live, this instance is skipped ENTIRELY. A task
@@ -342,7 +371,10 @@ func (cs *cronSystem) RunJobNow(ctx context.Context, handle, jobID string) (*sto
 		// here).
 		defer func() { _ = us.SetCronJobEnabled(j.ID, false) }()
 	}
-	run := cs.runInstance(handle, us, j, now, false)
+	// checkDep=false: the explicit "run it now" overrides a pending
+	// dependency (a scheduled wait is a scheduling constraint, not a
+	// manual-action gate).
+	run := cs.runInstance(handle, us, j, now, false, false)
 	cs.notify(handle, jobID)
 	return run, nil
 }
@@ -794,6 +826,86 @@ func (cs *cronSystem) cancelCommandRun(jobID string) bool {
 // isTerminalTaskState: a settled task (the in-flight instance is over).
 func isTerminalTaskState(state string) bool {
 	return state == "done" || state == "blocked" || state == "canceled"
+}
+
+// ---- one-shot dependencies (the design log's CRON DEPENDENCIES) --------
+
+// depState is a dependency edge's settlement (the dependent job's gate).
+const (
+	depSatisfied int = iota // the depended-on job completed successfully
+	depWaiting              // not settled yet (no run, or its run/task is live)
+	depFailed               // settled without a successful action (or gone)
+)
+
+// dependencyState settles the job's dependency edge (depends_on_job_id)
+// against live state. The depended-on job is one-shot (enforced at
+// create/update), so after its single evaluation it is disabled — the
+// edge has a terminal answer: its run's outcome (fired task done =
+// satisfied; anything else = failed) — while the run's TASK is still
+// live the edge is waiting (a one-shot's audit row closes at fire, but
+// the task's lifecycle belongs to the task system).
+//
+// The failure set is exactly "the dependency can never complete": the
+// job was deleted, was disabled before it ever ran, its hook declined
+// the fire, its run errored, or its task settled blocked/canceled. A
+// waiting edge never records anything (evaluate short-circuits) — a
+// dependent re-evaluates at the tick cadence (1 s) until this settles,
+// which is bounded by the dependency's own completion, so no hot loop:
+// every terminal answer lands in at most one tick after the dependency
+// settles.
+func (cs *cronSystem) dependencyState(us *store.UserStore, j *store.CronJob) (int, string) {
+	p, err := us.GetCronJob(j.DependsOnJobID)
+	if err != nil {
+		return depFailed, "the depended-on job no longer exists"
+	}
+	if p.ID == j.ID {
+		return depFailed, "the job depends on itself"
+	}
+	runs, err := us.ListCronRuns(p.ID, 1)
+	if err != nil {
+		// A read error is not a settlement (a store failure is not the
+		// dependency's answer): wait for the next tick.
+		return depWaiting, "the dependency's run record is unreadable"
+	}
+	if len(runs) == 0 {
+		if p.Enabled {
+			return depWaiting, "the depended-on job has not fired yet"
+		}
+		return depFailed, "the depended-on job was disabled before it ever ran"
+	}
+	run := runs[0]
+	switch run.Status {
+	case "fired":
+		if run.TaskID != "" {
+			t, terr := us.GetTask(run.TaskID)
+			if terr != nil {
+				return depFailed, "the depended-on run's task no longer exists"
+			}
+			switch t.State {
+			case "done":
+				return depSatisfied, ""
+			case "blocked":
+				return depFailed, "the depended-on task settled blocked"
+			case "canceled":
+				return depFailed, "the depended-on task was canceled"
+			default:
+				return depWaiting, "the depended-on task is still " + t.State
+			}
+		}
+		// A non-task action (notify / log / command): the action ran at
+		// fire; for a command the row stays open until the command exits.
+		if run.FinishedAt != nil {
+			return depSatisfied, ""
+		}
+		return depWaiting, "the depended-on run is still in flight"
+	case "skipped":
+		return depFailed, "the depended-on job's hook declined to fire (" + run.Reason + ")"
+	case "error":
+		return depFailed, "the depended-on job's run errored (" + run.Reason + ")"
+	default: // skipped-running — only possible for an interval dependency
+		// target, which create/update refuse; defensive: keep waiting.
+		return depWaiting, "the depended-on job's previous instance is still running"
+	}
 }
 
 // ---- built-ins -----------------------------------------------------------

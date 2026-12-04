@@ -382,7 +382,24 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		version: 21,
 		up: `
 			ALTER TABLE conversations ADD COLUMN purpose_turns INTEGER NOT NULL DEFAULT 0;
-			`,
+		`,
+	},
+	{
+		// v22 (2026-12-04): cron_jobs.depends_on_job_id — one-shot
+		// dependencies (the design log's CRON DEPENDENCIES section): an
+		// `at` job can wait for another one-shot job's COMPLETION before
+		// firing, so the agent can wire task graphs from one-shot jobs
+		// (upstream task done -> downstream task fires; the graph is
+		// jobs + the dependency edges, no new substrate). Plain TEXT, no
+		// FK (the P21 convention): a deleted dependency target is a
+		// FAILED dependency (the engine layer decides — it terminal-
+		// skips the dependent), never a dangling-reference error.
+		// (Landed as v21 in its branch; renumbered on the publish
+		// rebase — v21 went to purpose_turns the same day.)
+		version: 22,
+		up: `
+			ALTER TABLE cron_jobs ADD COLUMN depends_on_job_id TEXT;
+		`,
 	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
