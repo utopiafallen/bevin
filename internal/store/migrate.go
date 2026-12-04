@@ -401,6 +401,27 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE cron_jobs ADD COLUMN depends_on_job_id TEXT;
 		`,
 	},
+	{
+		// v23 (2026-12-04): cron_jobs.depends_on_jobs — the dependency
+		// SET (design log: CRON DEPENDENCIES, multi-edge follow-up):
+		// the single v22 edge becomes a JSON array of job IDs (the
+		// conversations.skill_set pattern — a JSON array of identifiers
+		// owned by the agent layer, never the UI), so a job may wait on
+		// SEVERAL upstream jobs (fan-in / join nodes in the task graph;
+		// diamonds allowed, cycles still refused at the agent layer).
+		// "[]" = no dependencies — and [] is the CLEAR path
+		// (cron_update with an empty set), where v22's single field was
+		// replace-or-keep only. The backfill moves a v22 single edge
+		// into the array (job ids are 24-hex, safe to interpolate); the
+		// v22 column stays (legacy: read once here, never written
+		// again).
+		version: 23,
+		up: `
+			ALTER TABLE cron_jobs ADD COLUMN depends_on_jobs TEXT NOT NULL DEFAULT '[]';
+			UPDATE cron_jobs SET depends_on_jobs = '["' || depends_on_job_id || '"]'
+			WHERE depends_on_job_id IS NOT NULL AND depends_on_job_id <> '';
+		`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

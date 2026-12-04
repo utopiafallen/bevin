@@ -52,15 +52,16 @@ func (a *Agent) jobView(us *store.UserStore, j *store.CronJob) *JobView {
 			v.CommandRunning = true
 		}
 	}
-	if j.DependsOnJobID != "" {
-		state, reason := a.crons.dependencyState(us, j)
+	deps := store.ParseDependsOnJobs(j.DependsOnJobs)
+	if len(deps) > 0 && a.crons != nil {
+		state, reason := a.crons.dependencySettlement(us, j, deps)
 		switch state {
 		case depSatisfied:
-			v.DepStateText = "dependency satisfied (job " + j.DependsOnJobID + " completed)"
+			v.DepStateText = "dependencies satisfied (" + strings.Join(deps, ", ") + " completed)"
 		case depFailed:
 			v.DepStateText = "dependency failed: " + reason
 		default:
-			v.DepStateText = "waiting on job " + j.DependsOnJobID + ": " + reason
+			v.DepStateText = "waiting: " + reason
 		}
 	}
 	runs, err := us.ListCronRuns(j.ID, 1)
@@ -304,9 +305,16 @@ type JobSpec struct {
 	TaskSignal     string `json:"task_signal"`     // "nonempty" (default) | "always" | "exit:<n>" | "marker:<text>"
 	OriginConv     string `json:"origin_conv"`
 	HookSource     string `json:"hook_source"`
-	// DependsOnJobID: the one-shot dependency (one-shot jobs only — the
-	// validation lives in validateJobDependency). On an update, "" = keep
-	// (replace-or-keep; a clear is a delete + recreate).
+	// DependsOnJobs: the one-shot dependency SET (one-shot jobs only —
+	// the validation lives in validateJobDependencies): the job waits
+	// for ALL of these jobs to complete before it fires (the task-graph
+	// join node). On an update: omitted = keep the current set; [] =
+	// CLEAR the set (the clear path — no delete + recreate); non-empty
+	// = replace the set.
+	DependsOnJobs []string `json:"depends_on_jobs"`
+	// DependsOnJobID is the deprecated single-edge alias (v22): a
+	// single ID = a one-element set. Kept only so a v22-era tool call
+	// never silently drops an edge; prefer DependsOnJobs.
 	DependsOnJobID string `json:"depends_on_job_id"`
 }
 
@@ -323,43 +331,74 @@ func validateJobSchedule(kind, value string) error {
 	}
 }
 
-// validateJobDependency checks a one-shot dependency edge (create and
-// update share it). The restriction (user-specified): dependencies are
-// ONE-SHOT TO ONE-SHOT — a repeating job has no single completion to
-// wait on, and a dependent one-shot waiting on a repeating job would
-// have an undefined "the" instance. The dependency target must exist
-// and be one-shot, and the edge must not close a cycle (walking the
-// target's chain back to this job). A cycle left unguarded is a
-// permanent mutual wait — both jobs due + enabled + re-evaluated every
-// tick, forever.
-func (a *Agent) validateJobDependency(us *store.UserStore, jobID, kind, dependsOn string) error {
-	if dependsOn == "" {
+// dedupeJobIDs drops duplicate dependency ids (keeping order; empties
+// dropped) — a set is a set: duplicate edges change nothing but would
+// clutter the reports.
+func dedupeJobIDs(ids []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// validateJobDependencies checks a one-shot's dependency SET (create
+// and update share it). The restriction (user-specified): dependencies
+// are ONE-SHOT TO ONE-SHOT — a repeating job has no single completion
+// to wait on, and a dependent one-shot waiting on a repeating job
+// would have an undefined "the" instance. Every target must exist, be
+// one-shot, and not be the job itself; and the graph must stay
+// ACYCLIC: for each target, walk the EXISTING edge graph forward (a
+// node's own depends_on_jobs set) and refuse if the walk reaches this
+// job — a direct or transitive back edge. A cycle left unguarded is a
+// permanent mutual wait (every member due + enabled + re-evaluated
+// every tick, forever). DIAMONDS — two upstreams sharing a common
+// upstream — are NOT cycles and are exactly what task graphs are for;
+// the walk is a reachability check, so shared nodes just stop being
+// re-expanded.
+func (a *Agent) validateJobDependencies(us *store.UserStore, jobID, kind string, deps []string) error {
+	if len(deps) == 0 {
 		return nil
 	}
 	if kind != "at" {
-		return errors.New("depends_on_job_id is for one-shot ('at') jobs only — a repeating job has no single completion to wait on")
-	}
-	if dependsOn == jobID {
-		return fmt.Errorf("a job cannot depend on itself (job %s)", jobID)
-	}
-	target, err := us.GetCronJob(dependsOn)
-	if err != nil {
-		return fmt.Errorf("depends_on_job_id: no such job %q (create it first — the dependency is set at create/update time)", dependsOn)
-	}
-	if target.ScheduleKind != "at" {
-		return fmt.Errorf("job %q is not a one-shot job — dependencies are one-shot to one-shot", dependsOn)
+		return errors.New("dependencies are for one-shot ('at') jobs only — a repeating job has no single completion to wait on")
 	}
 	seen := map[string]bool{}
-	for cur := dependsOn; cur != ""; {
-		if cur == jobID || seen[cur] {
-			return fmt.Errorf("dependency cycle: job %q would (transitively) wait for itself — remove the back edge", jobID)
+	for _, target := range deps {
+		if target == jobID {
+			return fmt.Errorf("a job cannot depend on itself (job %s)", jobID)
 		}
-		seen[cur] = true
-		step, err := us.GetCronJob(cur)
+		t, err := us.GetCronJob(target)
 		if err != nil {
-			break // the head was just validated; a mid-chain missing row cannot loop
+			return fmt.Errorf("no such dependency job %q (create it first — the dependency set is set at create/update time)", target)
 		}
-		cur = step.DependsOnJobID
+		if t.ScheduleKind != "at" {
+			return fmt.Errorf("job %q is not a one-shot job — dependencies are one-shot to one-shot", target)
+		}
+		queue := []string{target}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == jobID {
+				return fmt.Errorf("dependency cycle: job %q would (transitively) wait for itself — remove the back edge", jobID)
+			}
+			if seen[cur] {
+				continue
+			}
+			seen[cur] = true
+			step, err := us.GetCronJob(cur)
+			if err != nil {
+				continue // a missing row in the existing graph cannot loop back to us
+			}
+			for _, nx := range store.ParseDependsOnJobs(step.DependsOnJobs) {
+				queue = append(queue, nx)
+			}
+		}
 	}
 	return nil
 }
@@ -491,8 +530,18 @@ func (a *Agent) CreateJob(ctx context.Context, handle string, spec JobSpec) (job
 		return "", "", err
 	}
 	id := store.NewID()
-	if err := a.validateJobDependency(us, id, spec.ScheduleKind, spec.DependsOnJobID); err != nil {
+	deps := dedupeJobIDs(spec.DependsOnJobs)
+	if len(deps) == 0 && spec.DependsOnJobID != "" {
+		deps = []string{spec.DependsOnJobID} // the deprecated single-edge alias
+	}
+	if err := a.validateJobDependencies(us, id, spec.ScheduleKind, deps); err != nil {
 		return "", "", err
+	}
+	var depsJSON string
+	if len(deps) > 0 {
+		if b, merr := json.Marshal(deps); merr == nil {
+			depsJSON = string(b)
+		}
 	}
 	now := time.Now().Unix()
 	nextDue := now
@@ -506,8 +555,8 @@ func (a *Agent) CreateJob(ctx context.Context, handle string, spec JobSpec) (job
 		ID: id, Name: spec.Name, Owner: "user", Enabled: true,
 		ScheduleKind: spec.ScheduleKind, ScheduleValue: spec.ScheduleValue,
 		HookSource: spec.HookSource, ActionKind: spec.ActionKind, ActionConfig: cfg,
-		DependsOnJobID: spec.DependsOnJobID,
-		NextDueAt:      nextDue,
+		DependsOnJobs: depsJSON,
+		NextDueAt:     nextDue,
 	}
 	warn := ""
 	if strings.TrimSpace(spec.HookSource) != "" {
@@ -528,8 +577,9 @@ func (a *Agent) CreateJob(ctx context.Context, handle string, spec JobSpec) (job
 	a.jobChanged(handle, job.ID)
 	report = fmt.Sprintf("created job %q (id %s): %s %s, action %s — next run due in %s",
 		job.Name, job.ID, job.ScheduleKind, job.ScheduleValue, job.ActionKind, humanDueDelta(now, nextDue))
-	if job.DependsOnJobID != "" {
-		report += fmt.Sprintf(" — waits for job %s to complete first (its due tick is not consumed while waiting)", job.DependsOnJobID)
+	if n := len(store.ParseDependsOnJobs(job.DependsOnJobs)); n > 0 {
+		report += fmt.Sprintf(" — waits for job %s to complete first (its due tick is not consumed while waiting)",
+			strings.Join(store.ParseDependsOnJobs(job.DependsOnJobs), ", "))
 	}
 	if warn != "" {
 		report += "; " + warn
@@ -750,26 +800,40 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 	if err := validateJobSchedule(kind, value); err != nil {
 		return "", err
 	}
-	// The dependency (one-shot to one-shot, the create-time invariant):
-	// merged replace-or-keep ("" = keep). An interval job may not CARRY
-	// a dependency either — flipping an existing one-shot (which had one)
-	// to interval is refused rather than silently keeping a dead edge
-	// (the engine gates only one-shots): a clear is a delete + recreate
-	// (v1 has no clear verb).
-	depends := j.DependsOnJobID
-	if spec.DependsOnJobID != "" {
-		depends = spec.DependsOnJobID
+	// The dependency SET (one-shot to one-shot, the create-time
+	// invariant): the spec's set REPLACES the current one (omitted =
+	// keep; an explicit [] CLEARS it — the clear path, no delete +
+	// recreate). An interval job may not CARRY a dependency either —
+	// flipping an existing one-shot (which had one) to interval is
+	// refused rather than silently keeping a dead edge (the engine
+	// gates only one-shots).
+	var deps []string
+	replacedDeps := false
+	if spec.DependsOnJobs != nil {
+		deps = dedupeJobIDs(spec.DependsOnJobs)
+		replacedDeps = true
+	} else if spec.DependsOnJobID != "" {
+		deps = []string{spec.DependsOnJobID} // the deprecated single-edge alias
+		replacedDeps = true
+	} else {
+		deps = store.ParseDependsOnJobs(j.DependsOnJobs)
 	}
-	if depends != "" && kind != "at" {
-		return "", fmt.Errorf("an interval job cannot have a dependency (job %q would wait for %s) — dependencies are one-shot to one-shot: delete it and recreate it without one",
-			j.ID, depends)
+	if len(deps) > 0 && kind != "at" {
+		return "", fmt.Errorf("an interval job cannot carry a dependency (job %q would wait for %s) — dependencies are one-shot to one-shot: update it back to schedule_kind 'at', or clear the set (depends_on_jobs []) / delete and recreate it without one",
+			j.ID, strings.Join(deps, ", "))
 	}
-	if depends != "" {
-		if err := a.validateJobDependency(us, j.ID, kind, depends); err != nil {
+	if replacedDeps {
+		if err := a.validateJobDependencies(us, j.ID, kind, deps); err != nil {
 			return "", err
 		}
-		if depends != j.DependsOnJobID {
-			if err := us.SetCronJobDependsOn(j.ID, depends); err != nil {
+		depsJSON := "[]"
+		if len(deps) > 0 {
+			if b, merr := json.Marshal(deps); merr == nil {
+				depsJSON = string(b)
+			}
+		}
+		if depsJSON != j.DependsOnJobs {
+			if err := us.SetCronJobDependsOns(j.ID, depsJSON); err != nil {
 				return "", err
 			}
 		}
@@ -808,8 +872,12 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 	if scheduleChanged {
 		report += " — the clock re-armed"
 	}
-	if depends != "" {
-		report += fmt.Sprintf(" — waits for job %s to complete first", depends)
+	if replacedDeps {
+		if len(deps) == 0 {
+			report += " — the dependency set is cleared (the job no longer waits)"
+		} else {
+			report += fmt.Sprintf(" — waits for job %s to complete first", strings.Join(deps, ", "))
+		}
 	}
 	if warn != "" {
 		report += "; " + warn

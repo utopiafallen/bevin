@@ -25,9 +25,19 @@ func (p *gateProvider) Name() string { return "gate" }
 func (p *gateProvider) Chat(_ context.Context, _ string, _ provider.ChatRequest) (*provider.Result, error) {
 	p.mu.Lock()
 	p.calls++
+	gate := p.gate
 	p.mu.Unlock()
-	<-p.gate
+	<-gate
 	return &provider.Result{Text: "late answer"}, nil
+}
+
+// rearm swaps the (closed) gate for a fresh open one so a test can hold
+// successive WAVES of turns: calls already blocked keep their old (closed)
+// gate and pass; calls arriving after the rearm block on the new one.
+func (p *gateProvider) rearm() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gate = make(chan struct{})
 }
 
 func (p *gateProvider) Stream(_ context.Context, _ string, _ provider.ChatRequest, _ func(provider.Chunk) error) (*provider.Result, error) {

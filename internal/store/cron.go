@@ -43,12 +43,15 @@ type CronJob struct {
 	HookSource   string `json:"hook_source"`
 	ActionKind   string `json:"action_kind"` // "task" | "notify" | "log" | "command"
 	ActionConfig string `json:"action_config"`
-	// DependsOnJobID is the one-shot dependency (v21): the job waits for
-	// that job's completion before firing ("" = none). Settable on `at`
-	// jobs only — the restriction lives in the agent layer (the store
-	// stays dumb; a hand-written interval row with a dependency is inert:
-	// the engine gates dependencies on one-shot evaluation).
-	DependsOnJobID string `json:"depends_on_job_id,omitempty"`
+	// DependsOnJobs is the one-shot dependency SET (v22 single edge,
+	// v23 array): a JSON array of job IDs ("[]" / "" = none) the job
+	// waits for, all COMPLETED, before it fires (design log: CRON
+	// DEPENDENCIES). Settable on `at` jobs only, one edge per target,
+	// acyclic (diamonds allowed) — the restrictions live in the agent
+	// layer (the store stays dumb; a hand-written row with dependencies
+	// is inert for interval jobs: the engine gates on one-shot
+	// evaluation).
+	DependsOnJobs string `json:"depends_on_jobs,omitempty"`
 	// Clock state (unix seconds; NULL until first use).
 	LastFiredAt *int64 `json:"last_fired_at,omitempty"`
 	LastRunAt   *int64 `json:"last_run_at,omitempty"`
@@ -81,7 +84,7 @@ type CronRun struct {
 	TaskConvID *string `json:"task_conversation_id,omitempty"`
 }
 
-const cronJobCols = `id, name, owner, enabled, schedule_kind, schedule_value, hook_source, action_kind, action_config, depends_on_job_id, last_fired_at, last_run_at, last_status, last_reason, next_due_at, created_at, updated_at`
+const cronJobCols = `id, name, owner, enabled, schedule_kind, schedule_value, hook_source, action_kind, action_config, depends_on_jobs, last_fired_at, last_run_at, last_status, last_reason, next_due_at, created_at, updated_at`
 
 // cronRunCols is the cron_runs SELECT list (ListCronRuns and
 // LastFiredCronRun scan into the same shape — one definition).
@@ -91,7 +94,7 @@ func scanCronJob(rs interface{ Scan(...any) error }, j *CronJob) error {
 	var enabled int
 	var lastFired, lastRun *int64
 	err := rs.Scan(&j.ID, &j.Name, &j.Owner, &enabled, &j.ScheduleKind, &j.ScheduleValue,
-		&j.HookSource, &j.ActionKind, &j.ActionConfig, &j.DependsOnJobID, &lastFired, &lastRun,
+		&j.HookSource, &j.ActionKind, &j.ActionConfig, &j.DependsOnJobs, &lastFired, &lastRun,
 		&j.LastStatus, &j.LastReason, &j.NextDueAt, &j.CreatedAt, &j.UpdatedAt)
 	if err != nil {
 		return err
@@ -176,17 +179,36 @@ func (s *UserStore) UpsertCronJob(j CronJob) error {
 			updated_at = excluded.updated_at
 		WHERE owner = 'system'`,
 		j.ID, j.Name, j.Owner, boolInt(j.Enabled), j.ScheduleKind, j.ScheduleValue,
-		j.HookSource, j.ActionKind, j.ActionConfig, j.DependsOnJobID, j.LastFiredAt, j.LastRunAt,
+		j.HookSource, j.ActionKind, j.ActionConfig, j.DependsOnJobs, j.LastFiredAt, j.LastRunAt,
 		j.LastStatus, j.LastReason, j.NextDueAt, j.CreatedAt, j.UpdatedAt)
 	return err
 }
 
-// SetCronJobDependsOn sets a USER-owned job's one-shot dependency (the
-// cron_update path; "" is not accepted — the dependency is replace-or-keep
-// like the other definition fields, so a clear is a delete + recreate).
-func (s *UserStore) SetCronJobDependsOn(id, dependsOnJobID string) error {
-	res, err := s.db.Exec(`UPDATE cron_jobs SET depends_on_job_id = ?, updated_at = ? WHERE id = ? AND owner = 'user'`,
-		dependsOnJobID, time.Now().Unix(), id)
+// ParseDependsOnJobs decodes a P21 depends_on_jobs column (a JSON array
+// of job IDs; "" / "[]" = none). Defensive: invalid JSON is read as NO
+// edges — a corrupt edge never holds a job's fire, it lets it fire on
+// schedule (the alternative is a permanent wait on garbage data).
+func ParseDependsOnJobs(raw string) []string {
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	return ids
+}
+
+// SetCronJobDependsOns sets a USER-owned job's dependency set (the
+// cron_update path). depsJSON is the serialized set ("[]" clears it —
+// the CLEAR path, no delete + recreate); the agent layer validates
+// (one-shot to one-shot, targets exist, acyclic) before calling.
+func (s *UserStore) SetCronJobDependsOns(id, depsJSON string) error {
+	if depsJSON == "" {
+		depsJSON = "[]"
+	}
+	res, err := s.db.Exec(`UPDATE cron_jobs SET depends_on_jobs = ?, updated_at = ? WHERE id = ? AND owner = 'user'`,
+		depsJSON, time.Now().Unix(), id)
 	if err != nil {
 		return err
 	}
