@@ -57,8 +57,10 @@ func (i *Instance) Snapshot(ctx context.Context, tabID string) ([]byte, error) {
 }
 
 // ScreencastFrame is one Page.screencastFrame event's payload: the
-// viewport JPEG + the CDP session id the ack must name + the device
-// dimensions (the popup's canvas scales to them).
+// viewport JPEG + the frame identifier the ack must pass back (the
+// event's sessionId PARAM — Chromium's per-cast frame counter, NOT a CDP
+// session — see castAcker) + the device dimensions (the popup's canvas
+// scales to them).
 type ScreencastFrame struct {
 	Data      []byte
 	SessionID string
@@ -70,11 +72,15 @@ type ScreencastFrame struct {
 // and a slow consumer must keep the newest frame and drop older ones —
 // never queue stale pixels. The signal channel holds at most one token:
 // a failed (full) send means a wake is already pending, so no frame can
-// be silently lost.
+// be silently lost. The store generation lets the consumer skip STALE
+// wakes — a wake can be consumed after a newer store already rode that
+// same wake, and without the generation the latest frame would be
+// delivered twice.
 type frameSlot struct {
 	mu    sync.Mutex
 	frame ScreencastFrame
 	has   bool
+	seq   uint64
 	sig   chan struct{} // cap 1
 }
 
@@ -82,6 +88,7 @@ func (s *frameSlot) store(f ScreencastFrame) {
 	s.mu.Lock()
 	s.frame = f
 	s.has = true
+	s.seq++
 	s.mu.Unlock()
 	select {
 	case s.sig <- struct{}{}:
@@ -89,10 +96,12 @@ func (s *frameSlot) store(f ScreencastFrame) {
 	}
 }
 
-func (s *frameSlot) load() (ScreencastFrame, bool) {
+// load returns the latest frame + its store generation (the consumer
+// compares generations to skip a stale wake).
+func (s *frameSlot) load() (ScreencastFrame, uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.frame, s.has
+	return s.frame, s.seq, s.has
 }
 
 // castState is the instance's single active screencast (one per instance —
@@ -102,7 +111,7 @@ type castState struct {
 	session  string
 	cancelCh chan struct{} // closed by StopScreencast
 	done     chan struct{} // closed when the pump exits
-	ackCh    chan string   // session ids the acker must ack
+	ackCh    chan string   // frame identifiers the acker must ack
 	slot     frameSlot
 }
 
@@ -199,13 +208,17 @@ func (i *Instance) castRoute(params json.RawMessage) {
 }
 
 // castPump forwards new frames to onFrame (the flow's push). It runs until
-// StopScreencast cancels it.
+// StopScreencast cancels it. A stale wake (its slot generation was
+// already delivered under an earlier wake) is skipped, never
+// re-delivered.
 func (i *Instance) castPump(st *castState, onFrame func(ScreencastFrame)) {
 	defer close(st.done)
+	var lastSeen uint64
 	for {
 		select {
 		case <-st.slot.sig:
-			if f, ok := st.slot.load(); ok && onFrame != nil {
+			if f, gen, ok := st.slot.load(); ok && gen != lastSeen && onFrame != nil {
+				lastSeen = gen
 				onFrame(f)
 			}
 		case <-st.cancelCh:
@@ -215,15 +228,23 @@ func (i *Instance) castPump(st *castState, onFrame func(ScreencastFrame)) {
 }
 
 // castAcker acknowledges frames (Page.screencastFrameAck — the browser
-// holds back the next frame until its predecessor is acked). A slow or
-// failing ack only PACES the stream; the browser never needs more than a
-// bounded backlog to keep a frame rate.
+// holds back the next frame until its predecessor is acked; an un-acked
+// backlog of maxFramesInFlight freezes the stream). The ack rides TWO
+// different "sessionIds": the command is sent ON the cast's CDP session
+// (the one startScreencast used), and its sessionId PARAM is the frame
+// identifier the frame event carried — Chromium's PageHandler keeps a
+// per-cast counter (the protocol docs call it a "frame number") and only
+// accepts an ack whose param matches it. Sending the command on the
+// identifier's "session" targets a session that doesn't exist, Chrome
+// rejects it, the counter never decrements, and the stream dies after a
+// handful of frames. A slow or failing ack only PACES the stream; the
+// browser never needs more than a bounded backlog to keep a frame rate.
 func (i *Instance) castAcker(st *castState) {
 	for {
 		select {
-		case sid := <-st.ackCh:
+		case ident := <-st.ackCh:
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, err := i.cdp.Call(cctx, sid, "Page.screencastFrameAck", map[string]any{"sessionId": sid})
+			_, err := i.cdp.Call(cctx, st.session, "Page.screencastFrameAck", map[string]any{"sessionId": ident})
 			cancel()
 			if err != nil {
 				log.Printf("bevin: screencast ack: %v", err)

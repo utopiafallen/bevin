@@ -3,7 +3,9 @@ package browser
 // The browser-flow relay's browser side (flow.go) against a fake CDP
 // endpoint: the snapshot's payload check (a broken preview is an error,
 // not a broken image), the screencast's frame path (event → latest slot →
-// pump → onFrame, with the per-frame ack) and its lifecycle (one per
+// pump → onFrame, with the per-frame ack — the fake validates the ack
+// the way Chrome does: the command must ride the cast's session and pass
+// back the frame identifier, or it's a dead ack), its lifecycle (one per
 // instance, stop is idempotent, restart works), and the input relay's
 // whitelist (a refused method must not reach the wire — the XSS boundary
 // of the design log's BROWSER FLOW section).
@@ -46,12 +48,17 @@ func testJPEG(t *testing.T, w, h int) string {
 
 // fakeFlow is the fake CDP's state: the recorded wire (request bodies, in
 // order — the tests assert that a refused method never reaches it and
-// that a call carries the flattened session), the acked screencast
-// frames, and the screenshot payload knob.
+// that a call carries the flattened session), the VALID screencast acks
+// (Chrome's rule: the command must ride the real session and pass back
+// the frame identifier — anything else is rejected and counted in
+// acksBad), the pushed-but-unacked identifiers, and the screenshot
+// payload knob.
 type fakeFlow struct {
 	mu      sync.Mutex
 	bodies  []string
 	acks    []string
+	acksBad int
+	pushed  map[string]bool
 	push    chan []byte // raw event frames the test pushes to the client
 	jpegB64 string      // the Page.captureScreenshot payload
 }
@@ -63,7 +70,7 @@ type fakeFlow struct {
 // concurrent writes).
 func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 	t.Helper()
-	f := &fakeFlow{push: make(chan []byte, 16)}
+	f := &fakeFlow{push: make(chan []byte, 16), pushed: map[string]bool{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -93,9 +100,10 @@ func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 				return
 			case data := <-reqCh:
 				var req struct {
-					ID     int            `json:"id"`
-					Method string         `json:"method"`
-					Params map[string]any `json:"params"`
+					ID        int            `json:"id"`
+					Method    string         `json:"method"`
+					SessionID string         `json:"sessionId"`
+					Params    map[string]any `json:"params"`
 				}
 				if err := json.Unmarshal(data, &req); err != nil {
 					t.Errorf("decode request: %v", err)
@@ -104,8 +112,17 @@ func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 				f.mu.Lock()
 				f.bodies = append(f.bodies, string(data))
 				if req.Method == "Page.screencastFrameAck" {
-					if sid, _ := req.Params["sessionId"].(string); sid != "" {
+					// Chrome's rule: the command must arrive ON the
+					// real session (an unknown session is rejected
+					// before any handler sees it) and its sessionId
+					// param must be a pushed, unacked frame
+					// identifier (the PageHandler's per-cast counter).
+					sid, _ := req.Params["sessionId"].(string)
+					if req.SessionID == "SESS999" && f.pushed[sid] {
+						delete(f.pushed, sid)
 						f.acks = append(f.acks, sid)
+					} else {
+						f.acksBad++
 					}
 				}
 				jpeg := f.jpegB64
@@ -132,13 +149,18 @@ func fakeFlowCDP(t *testing.T) (*httptest.Server, *fakeFlow) {
 	return srv, f
 }
 
-// sendFrame pushes one Page.screencastFrame event (the flat event shape:
-// the top-level sessionId is the session the frame belongs to — the same
-// one the ack must name).
-func (f *fakeFlow) sendFrame(t *testing.T, session, jpegB64 string, w, h int) {
+// sendFrame pushes one Page.screencastFrame event in the REAL Chrome
+// shape: the top-level sessionId is the CDP session, and the params
+// sessionId is the FRAME IDENTIFIER (the PageHandler's per-cast counter)
+// — two different things, and the ack must ride the former while passing
+// back the latter.
+func (f *fakeFlow) sendFrame(t *testing.T, jpegB64 string, w, h int, ident string) {
 	t.Helper()
-	ev := fmt.Sprintf(`{"method":"Page.screencastFrame","sessionId":%q,"params":{"data":%q,"sessionId":%q,"metadata":{"deviceWidth":%d,"deviceHeight":%d}}}`,
-		session, jpegB64, session, w, h)
+	ev := fmt.Sprintf(`{"method":"Page.screencastFrame","sessionId":"SESS999","params":{"data":%q,"sessionId":%q,"metadata":{"deviceWidth":%d,"deviceHeight":%d}}}`,
+		jpegB64, ident, w, h)
+	f.mu.Lock()
+	f.pushed[ident] = true
+	f.mu.Unlock()
 	f.push <- []byte(ev)
 }
 
@@ -159,6 +181,12 @@ func (f *fakeFlow) ackCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.acks)
+}
+
+func (f *fakeFlow) badAckCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.acksBad
 }
 
 // newFlowInstance wires a test Instance over the fake (the tab's session
@@ -263,9 +291,9 @@ func TestFlowScreencastRelay(t *testing.T) {
 	// holds back the next frame until its predecessor is acked; a
 	// clobbered frame left unacked would stall the stream for good).
 	j1 := testJPEG(t, 20, 15)
-	f.sendFrame(t, "SESS999", j1, 20, 15)
+	f.sendFrame(t, j1, 20, 15, "1")
 	j2 := testJPEG(t, 30, 20)
-	f.sendFrame(t, "SESS999", j2, 30, 20)
+	f.sendFrame(t, j2, 30, 20, "2")
 
 	got := make([]ScreencastFrame, 0, 2)
 	deadline := time.Now().Add(3 * time.Second)
@@ -293,20 +321,29 @@ drained:
 			t.Fatalf("frame 1 = %d bytes %dx%d, want the pushed 20x15 (deliveries are in order, no duplicates)", len(first.Data), first.Width, first.Height)
 		}
 	}
-	for _, fr := range got {
-		if fr.SessionID != "SESS999" {
-			t.Fatalf("frame session = %q, want SESS999 (the ack must name it)", fr.SessionID)
+	// The frame identifiers ride through verbatim (got is a contiguous
+	// suffix of the pushed frames — "1", "2").
+	for k, fr := range got {
+		want := fmt.Sprintf("%d", len(got)-1+k)
+		if fr.SessionID != want {
+			t.Fatalf("frame %d identifier = %q, want %q", k+1, fr.SessionID, want)
 		}
 	}
 
 	// The acks: one per PUSHED frame (2) — independent of how many the
-	// slot delivered (a dropped frame is routed + acked too).
+	// slot delivered (a dropped frame is routed + acked too) — and every
+	// one VALID (the fake rejects an ack the way Chrome does: a command
+	// on an unknown session, or an unknown identifier, is a dead ack
+	// that strands the stream's in-flight budget).
 	ackDeadline := time.Now().Add(3 * time.Second)
 	for f.ackCount() < 2 && time.Now().Before(ackDeadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if f.ackCount() != 2 {
 		t.Fatalf("acks = %d, want one per pushed frame (the stream paces on them)", f.ackCount())
+	}
+	if b := f.badAckCount(); b != 0 {
+		t.Fatalf("%d rejected ack(s) (an ack must ride the cast's CDP session and pass back the frame identifier): %s", b, f.bodies)
 	}
 
 	// Stop: the wire carries Page.stopScreencast on the session.
@@ -339,12 +376,12 @@ func TestFrameSlotLatestWins(t *testing.T) {
 	s := frameSlot{}
 	s.sig = make(chan struct{}, 1)
 
-	if _, ok := s.load(); ok {
+	if _, _, ok := s.load(); ok {
 		t.Fatal("an empty slot must report no frame")
 	}
 	s.store(ScreencastFrame{Data: []byte("one"), Width: 20, Height: 15})
 	s.store(ScreencastFrame{Data: []byte("two"), Width: 30, Height: 20}) // clobbers "one"
-	f, ok := s.load()
+	f, _, ok := s.load()
 	if !ok || string(f.Data) != "two" || f.Width != 30 || f.Height != 20 {
 		t.Fatalf("after a clobber the slot holds %q %dx%d, want the LATEST ('two' 30x20)", f.Data, f.Width, f.Height)
 	}
@@ -371,7 +408,7 @@ func TestFrameSlotLatestWins(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("a store after the wake was consumed must leave a wake pending")
 	}
-	f, _ = s.load()
+	f, _, _ = s.load()
 	if string(f.Data) != "three" {
 		t.Fatalf("the slot holds %q, want the newest ('three')", f.Data)
 	}
