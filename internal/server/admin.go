@@ -90,6 +90,7 @@ func (a *App) adminSidecars(w http.ResponseWriter, r *http.Request) {
 		{setup.KindQdrant, cfg.Sidecars.Qdrant},
 		{setup.KindLlamaServer, cfg.Sidecars.LlamaServer},
 		{setup.KindFFmpeg, cfg.Sidecars.FFmpeg},
+		{setup.KindPoppler, cfg.Sidecars.Poppler},
 	} {
 		if sc.endpoint == "" {
 			rows = append(rows, row{sc.kind, "", false, "not configured"})

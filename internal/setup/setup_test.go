@@ -170,9 +170,10 @@ func TestFinalize(t *testing.T) {
 	if !m.IsSetup() {
 		t.Fatal("IsSetup should be true after finalize")
 	}
-	// sidecars: qdrant + llama probed (endpoints set) then installed; ffmpeg installed directly.
-	if fs.installs != 3 {
-		t.Fatalf("installs = %d, want 3", fs.installs)
+	// sidecars: qdrant + llama probed (endpoints set) then installed; ffmpeg +
+	// poppler installed directly.
+	if fs.installs != 4 {
+		t.Fatalf("installs = %d, want 4", fs.installs)
 	}
 	// The email config is saved to server.toml (the port default + the from
 	// address default are applied by Validate).

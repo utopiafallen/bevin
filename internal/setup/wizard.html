@@ -98,7 +98,7 @@ const PROBE_URL = "/setup/probe-model";
 const EMAIL_TEST_URL = "/setup/test-email";
 const AGENT_MAIL_TEST_URL = "/setup/test-agent-mail"; // the email step's agent-mail subsection tests the draft against it
 const PROFILES_URL = "/setup/profiles";
-let S = { admin: {handle:"",display_name:"",password:""}, server: {base_uri:""}, oauth: {enabled:false, name:"", client_id:"", client_secret:"", auth_url:"", token_url:"", userinfo_url:"", scopes:""}, models: [], modelDraft: {provider:"",base_url:"",api_key:"",model_id:"",display_name:"",max_context:"",context_auto:false,metadata:{reasoning:5,knowledge:5,speed:5},slots:1,profile:"general",enabled:true,auto_disabled:false,lockedTo:null}, editingIndex: -1, editOriginal: null, formError: null, aux: [], sidecars: {qdrant:"",llama_server:"",ffmpeg:""}, auxError: {}, sidecarStatus: null, sandboxStatus: null, email: {enabled:false, smtp_host:"", smtp_port:"", username:"", password:"", from_address:"", from_name:"", use_starttls:true}, agent_mail: {enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024, send_interval_seconds:5, recipient_cooldown_seconds:60, send_cap_per_window:5, send_window_seconds:600} };
+let S = { admin: {handle:"",display_name:"",password:""}, server: {base_uri:""}, oauth: {enabled:false, name:"", client_id:"", client_secret:"", auth_url:"", token_url:"", userinfo_url:"", scopes:""}, models: [], modelDraft: {provider:"",base_url:"",api_key:"",model_id:"",display_name:"",max_context:"",context_auto:false,metadata:{reasoning:5,knowledge:5,speed:5},slots:1,profile:"general",enabled:true,auto_disabled:false,lockedTo:null}, editingIndex: -1, editOriginal: null, formError: null, aux: [], sidecars: {qdrant:"",llama_server:"",ffmpeg:"",poppler:""}, auxError: {}, sidecarStatus: null, sandboxStatus: null, email: {enabled:false, smtp_host:"", smtp_port:"", username:"", password:"", from_address:"", from_name:"", use_starttls:true}, agent_mail: {enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024, send_interval_seconds:5, recipient_cooldown_seconds:60, send_cap_per_window:5, send_window_seconds:600} };
 
 // ---- per-step renderers ----
 function renderServer(){ const d=el("div",{},
@@ -260,7 +260,8 @@ function renderSandboxPanel(){
 }
 const SIDECAR_PLACEHOLDER = [
   {kind:"qdrant", name:"Qdrant", desc:"Vector database — workspace file search", status:"pending", message:"Waiting…", percent:0},
-  {kind:"ffmpeg", name:"ffmpeg", desc:"Media decoding — workspace ingest", status:"pending", message:"Waiting…", percent:0},
+  {kind:"ffmpeg", name:"ffmpeg", desc:"Media decoding — audio/video ingest", status:"pending", message:"Waiting…", percent:0},
+  {kind:"poppler", name:"poppler", desc:"PDF parsing — pdftotext/pdfimages", status:"pending", message:"Waiting…", percent:0},
   {kind:"llama-server", name:"llama-server", desc:"Local embedder (embeddinggemma-2)", status:"pending", message:"Waiting…", percent:0},
 ];
 function statusIcon(status){
