@@ -175,6 +175,11 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	// (the next model call re-records it). Best-effort: the re-bake and
 	// the marker must not fail on it.
 	_ = us.SetConversationLastUsage(conv.ID, 0)
+	// The relevance nudge's dedupe tracker is a fact about the CURRENT
+	// context too: the nudged results rode the history this compaction
+	// folds into the summary, so a fresh context may be nudged again
+	// (persisted — the reset survives a restart like the tracker does).
+	_ = us.ResetConversationNudgeSeen(conv.ID)
 	// Re-bake the frozen system prompt (see the func doc). The store is
 	// written first, then the in-memory row mirrors it — the turn's rebuilt
 	// request (and the marker's "to" estimate below) must carry the fresh

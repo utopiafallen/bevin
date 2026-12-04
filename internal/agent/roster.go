@@ -52,19 +52,12 @@ type rosterState struct {
 	// Delta-only announcements: a line is re-announced only when it
 	// changed since this conversation last saw the roster.
 	snap map[string]map[string]string
-	// nudgeSeen: convID -> the relevance-hint hit keys already announced
-	// to it (the relevance nudge's delta snapshot — the roster delta
-	// idiom: the same hit set is not re-nudged every turn). Ephemeral,
-	// like the rest of this state (a restart re-nudges, which is correct
-	// for a cold start).
-	nudgeSeen map[string]map[string]bool
 }
 
 func newRosterState() *rosterState {
 	return &rosterState{
-		inflight:  map[string]map[string]bool{},
-		snap:      map[string]map[string]string{},
-		nudgeSeen: map[string]map[string]bool{},
+		inflight: map[string]map[string]bool{},
+		snap:     map[string]map[string]string{},
 	}
 }
 
@@ -223,28 +216,28 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	// The relevance nudge (the design log's KNOWLEDGE CLASSES section): a
 	// hint that possibly relevant data exists (memories, other
 	// conversations' turns, doc chunks), with the query that was run so
-	// the agent can re-search differently. Delta-only (the nudgeSeen
-	// snapshot): already-nudged hits are not re-nudged. Best-effort: a
-	// search failure is a missed hint, never a failed turn.
+	// the agent can re-search differently. Delta-only against the
+	// conversation's PERSISTED tracker (nudge_seen on the row — survives
+	// a restart; the context compaction resets it): already-nudged hits
+	// are not re-nudged. Best-effort: a search or tracker failure is a
+	// missed hint, never a failed turn.
+	var freshHits []nudgeHit
 	if hits := a.relevanceNudge(ctx, us, handle, convID, userText); len(hits) > 0 {
-		a.roster.mu.Lock()
-		seen := a.roster.nudgeSeen[convID]
-		if seen == nil {
-			seen = map[string]bool{}
-			a.roster.nudgeSeen[convID] = seen
-		}
-		fresh := make([]nudgeHit, 0, len(hits))
-		for _, h := range hits {
-			if !seen[h.key] {
-				fresh = append(fresh, h)
+		var seenSet map[string]bool
+		if seen, serr := us.GetConversationNudgeSeen(convID); serr == nil {
+			seenSet = make(map[string]bool, len(seen))
+			for _, k := range seen {
+				seenSet[k] = true
 			}
 		}
-		for _, h := range fresh {
-			seen[h.key] = true
+		freshHits = make([]nudgeHit, 0, len(hits))
+		for _, h := range hits {
+			if !seenSet[h.key] {
+				freshHits = append(freshHits, h)
+			}
 		}
-		a.roster.mu.Unlock()
-		if len(fresh) > 0 {
-			relevanceLine := renderNudge(userText, fresh)
+		if len(freshHits) > 0 {
+			relevanceLine := renderNudge(userText, freshHits)
 			if nudgeLine == "" {
 				nudgeLine = relevanceLine
 			} else {
@@ -281,6 +274,18 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	text := strings.TrimRight(b.String(), "\n")
 	if _, err := us.AppendMessage(convID, roleCheckin, text, "", "", nil); err != nil {
 		return err
+	}
+	// The nudged hits are in this conversation's history now — record
+	// them in the PERSISTED tracker (marked only on a persisted row: the
+	// tracker must mean "surfaced", so it advances with the row, not
+	// before it). Best-effort: a failed mark re-nudges the same hits
+	// next turn (a duplicate hint, not a failure).
+	if len(freshHits) > 0 {
+		seenKeys := make([]string, len(freshHits))
+		for i, h := range freshHits {
+			seenKeys[i] = h.key
+		}
+		_ = us.AddConversationNudgeSeen(convID, seenKeys)
 	}
 	// The snapshot tracks what was ANNOUNCED about the siblings (the
 	// message/nudge sections don't change it).

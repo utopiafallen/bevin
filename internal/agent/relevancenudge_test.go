@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/utopiafallen/bevin/internal/profile"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/qdrant"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -82,7 +83,9 @@ func TestNudgeGateEmptyStore(t *testing.T) {
 	f.canned = []qdrant.Hit{
 		{ID: 1, Score: 0.99, Payload: map[string]any{"kind": "file", "workspace_id": "w", "path": "a.md", "content": "x"}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "anything at all")
+	// 8 words — clears the message-length gate (the point here is the
+	// data-presence gate, not the word gate).
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "anything at all really at all here today")
 	if hits != nil {
 		t.Fatalf("empty store nudged with %v, want nil (the gate)", hits)
 	}
@@ -106,11 +109,11 @@ func TestNudgeFileLeg(t *testing.T) {
 	if err := us.SetWorkspaceFileIngested(rows[0].ID, true); err != nil {
 		t.Fatalf("SetWorkspaceFileIngested: %v", err)
 	}
-	emb.vecs["how do we deploy?"] = unitVec(0)
+	emb.vecs["how do we deploy the service today now"] = unitVec(0)
 	f.canned = []qdrant.Hit{
 		{ID: 11, Score: 0.9, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "runbook.md", "name": "runbook.md", "chunk": float64(0), "content": "the deployment procedure: ..."}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "how do we deploy?")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "how do we deploy the service today now")
 	if len(hits) != 1 {
 		t.Fatalf("file leg hits = %v, want 1", hits)
 	}
@@ -133,11 +136,11 @@ func TestNudgeFileLegChunkLabel(t *testing.T) {
 	_ = us.UpsertWorkspaceFile(ws.ID, "b.md", "b.md", 10, "h", "agent", "doc", "")
 	rows, _ := us.ListWorkspaceFiles(ws.ID)
 	_ = us.SetWorkspaceFileIngested(rows[0].ID, true)
-	emb.vecs["q"] = unitVec(0)
+	emb.vecs["the chunked document question we asked here today"] = unitVec(0)
 	f.canned = []qdrant.Hit{
 		{ID: 22, Score: 0.8, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "b.md", "name": "b.md", "chunk": float64(2), "content": "deep chunk"}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "q")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the chunked document question we asked here today")
 	if len(hits) != 1 || !strings.HasSuffix(hits[0].identity, "(chunk 3)") {
 		t.Fatalf("chunk label = %v, want the (chunk 3) suffix", hits)
 	}
@@ -147,14 +150,14 @@ func TestNudgeFileLegChunkLabel(t *testing.T) {
 // cosine qualifies, one at 0.3 does not (the per-leg threshold).
 func TestNudgeMemoryLegThreshold(t *testing.T) {
 	a, us, _, emb, convID := nudgeSetup(t)
-	emb.vecs["the deploy question"] = unitVec(0)                                                                  // the query vector
+	emb.vecs["the deploy question about the service ops team"] = unitVec(0)                                       // the query vector
 	if _, err := us.CreateMemory("ops", "how to deploy the service", nil, 1, "test", unitVec(0.45)); err != nil { // cos = cos(0.45) ≈ 0.9
 		t.Fatalf("CreateMemory: %v", err)
 	}
 	if _, err := us.CreateMemory("kitchen", "how to bake bread", nil, 1, "test", unitVec(1.2)); err != nil { // cos = cos(1.2) ≈ 0.36
 		t.Fatalf("CreateMemory: %v", err)
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the deploy question")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the deploy question about the service ops team")
 	if len(hits) != 1 {
 		t.Fatalf("memory leg hits = %v, want exactly the 0.9-cosine memory", hits)
 	}
@@ -175,7 +178,7 @@ func TestNudgeMemoryLegThreshold(t *testing.T) {
 // Harness skills can never appear (they are not in the user store at all).
 func TestNudgeSkillsLeg(t *testing.T) {
 	a, us, _, emb, convID := nudgeSetup(t)
-	emb.vecs["deploy my sycl build"] = unitVec(0) // the query vector
+	emb.vecs["deploy my sycl build to the b70 box"] = unitVec(0) // the query vector
 	mk := func(name, desc, body string) {
 		if _, err := us.CreateSkill(name, desc, body, nil); err != nil {
 			t.Fatalf("CreateSkill: %v", err)
@@ -187,7 +190,7 @@ func TestNudgeSkillsLeg(t *testing.T) {
 	// string the leg builds; the map embedder keys on exact input).
 	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box")] = unitVec(0.45) // cos ≈ 0.9
 	emb.vecs[strings.TrimSpace("baking\nhow to bake bread")] = unitVec(1.2)                                 // cos ≈ 0.36
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box")
 	if len(hits) != 1 {
 		t.Fatalf("skills leg hits = %v, want exactly the deploy skill", hits)
 	}
@@ -214,7 +217,7 @@ func TestNudgeSkillsLeg(t *testing.T) {
 // appear (a nudge pointing at an unloadable skill would be a lie).
 func TestNudgeWorkspaceSkillsLeg(t *testing.T) {
 	a, us, _, emb, convID := nudgeSetup(t)
-	emb.vecs["deploy my sycl build"] = unitVec(0) // the query vector
+	emb.vecs["deploy my sycl build to the b70 box"] = unitVec(0) // the query vector
 	ws, err := us.CreateWorkspace("B70 Rig", "the gpu box", "")
 	if err != nil {
 		t.Fatalf("CreateWorkspace: %v", err)
@@ -236,7 +239,7 @@ func TestNudgeWorkspaceSkillsLeg(t *testing.T) {
 	// name+description scoring text.
 	emb.vecs[strings.TrimSpace("gpu-deploy\nhow to deploy builds to the b70 rig")] = unitVec(0.45) // cos ≈ 0.9
 	emb.vecs[strings.TrimSpace("bread\nhow to bake bread")] = unitVec(1.2)                         // cos ≈ 0.36
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box")
 	if len(hits) != 1 {
 		t.Fatalf("workspace skills leg hits = %v, want exactly the loaded workspace's gpu skill", hits)
 	}
@@ -283,7 +286,7 @@ func TestNudgeConversationLegExcludesSelf(t *testing.T) {
 	}
 	// Gate: one active memory (any embedding) opens it — orthogonal to
 	// the query vector so the memory leg adds nothing of its own.
-	emb.vecs["query"] = unitVec(0)
+	emb.vecs["the query about the conversation leg here now"] = unitVec(0)
 	if _, err := us.CreateMemory("ops", "seed", nil, 1, "test", unitVec(math.Pi/2)); err != nil {
 		t.Fatalf("CreateMemory: %v", err)
 	}
@@ -291,7 +294,7 @@ func TestNudgeConversationLegExcludesSelf(t *testing.T) {
 		{ID: 1, Score: 0.95, Payload: map[string]any{"conversation_id": convID, "seq": float64(4), "role": "user", "content": "my own earlier turn", "created_at": "t"}},
 		{ID: 2, Score: 0.9, Payload: map[string]any{"conversation_id": sib.ID, "seq": float64(9), "role": "assistant", "content": "the sibling's answer", "created_at": "t"}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "query")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the query about the conversation leg here now")
 	if len(hits) != 1 {
 		t.Fatalf("hits = %v, want only the sibling's (self excluded by mustNot)", hits)
 	}
@@ -333,24 +336,46 @@ func TestRenderNudgeShape(t *testing.T) {
 }
 
 // The DELTA: announceTurnStart nudges once for a hit set; the same hits
-// on the next turn do not re-append a checkin row (nudgeSeen snapshot).
+// on the next turn do not re-append a checkin row (the persisted tracker).
+// The tracker SURVIVES A RESTART (a fresh agent over the same data dir
+// does not re-nudge what the history already showed) and RESETS AT THE
+// NEXT CONTEXT COMPACTION (the nudged results folded into the summary —
+// a fresh context may be nudged again).
 func TestNudgeDeltaTurnStart(t *testing.T) {
-	a, us, f, emb, convID := nudgeSetup(t)
+	a, cfg, dir := newTestAgent(t)
+	t.Cleanup(a.Close)
+	f := &qdrantFileFake{t: t, coll: "user_u1"}
+	emb := &mapEmbedder{vecs: map[string][]float32{}, fall: []float32{1, 0, 0}}
+	srv := f.Server()
+	t.Cleanup(srv.Close)
+	vi := newVectorIndex(emb, "emb", qdrant.New(srv.URL))
+	a.mu.Lock()
+	a.vec = vi
+	a.mu.Unlock()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
 	ws, _ := us.CreateWorkspace("Deploy Docs", "", "")
 	_ = us.UpsertWorkspaceFile(ws.ID, "a.md", "a.md", 10, "h", "agent", "doc", "")
 	rows, _ := us.ListWorkspaceFiles(ws.ID)
 	_ = us.SetWorkspaceFileIngested(rows[0].ID, true)
-	emb.vecs["deployment query"] = unitVec(0)
+	emb.vecs["deployment query about the docs we kept earlier"] = unitVec(0)
 	f.canned = []qdrant.Hit{
 		{ID: 33, Score: 0.9, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "a.md", "name": "a.md", "chunk": float64(0), "content": "the answer"}},
 	}
+	conv0, err := us.CreateConversation("running", "m1")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	convID := conv0.ID
 	conv, err := us.GetConversation(convID)
 	if err != nil {
 		t.Fatalf("GetConversation: %v", err)
 	}
 	ctx := context.Background()
-	countHints := func() int {
-		msgs, err := us.ListMessages(convID)
+	countHints := func(uss *store.UserStore) int {
+		msgs, err := uss.ListMessages(convID)
 		if err != nil {
 			t.Fatalf("ListMessages: %v", err)
 		}
@@ -363,17 +388,17 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 		return n
 	}
 	// Turn 1: the fresh hit set → ONE checkin with the hint.
-	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query", conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv); err != nil {
 		t.Fatalf("announceTurnStart 1: %v", err)
 	}
-	if n := countHints(); n != 1 {
+	if n := countHints(us); n != 1 {
 		t.Fatalf("after turn 1: %d hint checkins, want 1", n)
 	}
-	// Turn 2: the same hit set → nothing new (the delta snapshot).
-	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query", conv); err != nil {
+	// Turn 2: the same hit set → nothing new (the delta tracker).
+	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv); err != nil {
 		t.Fatalf("announceTurnStart 2: %v", err)
 	}
-	if n := countHints(); n != 1 {
+	if n := countHints(us); n != 1 {
 		t.Fatalf("after turn 2: %d hint checkins, want still 1 (delta-only)", n)
 	}
 	// Turn 3: a NEW hit (a different doc) → the fresh one is announced.
@@ -381,10 +406,97 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 		ID: 44, Score: 0.88,
 		Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "b.md", "name": "b.md", "chunk": float64(0), "content": "the newer answer"},
 	})
-	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query", conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv); err != nil {
 		t.Fatalf("announceTurnStart 3: %v", err)
 	}
-	if n := countHints(); n != 2 {
+	if n := countHints(us); n != 2 {
 		t.Fatalf("after turn 3: %d hint checkins, want 2 (the new hit is fresh)", n)
+	}
+	// A RESTART (a fresh agent over the same data dir): the tracker is
+	// PERSISTED on the conversation row, so the same hits are still not
+	// re-nudged (an in-memory tracker would re-nudge here).
+	a.Close()
+	a2, err := New(cfg, dir)
+	if err != nil {
+		t.Fatalf("New (restart): %v", err)
+	}
+	defer a2.Close()
+	a2.mu.Lock()
+	a2.vec = vi
+	a2.mu.Unlock()
+	us2, err := a2.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore (restart): %v", err)
+	}
+	conv2, err := us2.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation (restart): %v", err)
+	}
+	if err := a2.announceTurnStart(ctx, us2, "u1", convID, "deployment query about the docs we kept earlier", conv2); err != nil {
+		t.Fatalf("announceTurnStart (restart): %v", err)
+	}
+	if n := countHints(us2); n != 2 {
+		t.Fatalf("after restart: %d hint checkins, want still 2 (the tracker survived the restart)", n)
+	}
+	// A COMPACTION: the tracker is a fact about the CURRENT context —
+	// the nudged results folded into the summary, so the context is
+	// fresh and the hits are fresh again (the same query re-nudges).
+	seen, err := us2.GetConversationNudgeSeen(convID)
+	if err != nil {
+		t.Fatalf("GetConversationNudgeSeen: %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("persisted tracker = %v, want both hit keys", seen)
+	}
+	fp := &fakeProvider{summarizeReply: "the summary of the old context"}
+	a2.providers["m1"] = fp
+	for i := 0; i < 45; i++ {
+		if _, err := us2.AppendMessage(convID, roleUser, "hello "+strings.Repeat("x", 100), "", "", nil); err != nil {
+			t.Fatalf("AppendMessage %d: %v", i, err)
+		}
+		if _, err := us2.AppendMessage(convID, roleAssistant, "hi", "", "", &conv2.ActiveModelID); err != nil {
+			t.Fatalf("AppendMessage %d: %v", i, err)
+		}
+	}
+	if _, _, _, err := a2.compactIfNeeded(ctx, us2, "u1", conv2, fp, 0, profile.Default(), false, nil); err != nil {
+		t.Fatalf("compactIfNeeded: %v", err)
+	}
+	seen, err = us2.GetConversationNudgeSeen(convID)
+	if err != nil {
+		t.Fatalf("GetConversationNudgeSeen (post-compaction): %v", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("tracker after compaction = %v, want reset (empty)", seen)
+	}
+	if err := a2.announceTurnStart(ctx, us2, "u1", convID, "deployment query about the docs we kept earlier", conv2); err != nil {
+		t.Fatalf("announceTurnStart (post-compaction): %v", err)
+	}
+	if n := countHints(us2); n != 3 {
+		t.Fatalf("after compaction + turn: %d hint checkins, want 3 (the compaction reset the tracker)", n)
+	}
+}
+
+// The MESSAGE-LENGTH gate: the nudge runs only when the user message
+// EXCEEDS nudgeWordGate words — the boundary pinned at both sides (7
+// words → nil, 8 words → the hit), with the data present so the only
+// gate in play is the word gate.
+func TestNudgeWordGate(t *testing.T) {
+	a, us, f, emb, convID := nudgeSetup(t)
+	ws, _ := us.CreateWorkspace("Docs", "", "")
+	_ = us.UpsertWorkspaceFile(ws.ID, "a.md", "a.md", 10, "h", "agent", "doc", "")
+	rows, _ := us.ListWorkspaceFiles(ws.ID)
+	_ = us.SetWorkspaceFileIngested(rows[0].ID, true)
+	emb.vecs["the sycl build deploy question here today now"] = unitVec(0)
+	f.canned = []qdrant.Hit{
+		{ID: 55, Score: 0.9, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "a.md", "name": "a.md", "chunk": float64(0), "content": "the answer"}},
+	}
+	// 7 words (the gate's floor) → no nudge.
+	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today"); hits != nil {
+		t.Fatalf("7-word message nudged with %v, want nil (the word gate)", hits)
+	}
+	// 8 words (exceeds the floor) → the hit.
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today now")
+	if len(hits) != 1 {
+		t.Fatalf("8-word message hits = %v, want 1 (the gate is exceeded)", hits)
 	}
 }

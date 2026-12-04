@@ -420,7 +420,24 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE cron_jobs ADD COLUMN depends_on_jobs TEXT NOT NULL DEFAULT '[]';
 			UPDATE cron_jobs SET depends_on_jobs = '["' || depends_on_job_id || '"]'
 			WHERE depends_on_job_id IS NOT NULL AND depends_on_job_id <> '';
-		`,
+			`,
+	},
+	{
+		// v24 (2026-12-04): conversations.nudge_seen — the relevance
+		// nudge's dedupe tracker (the hit keys already surfaced to this
+		// conversation) moved from the agent's in-memory roster state to
+		// the conversation row: a restart no longer re-nudges what the
+		// history already showed (the returned search results are a fact
+		// about the conversation, not about the process). A JSON array
+		// of identifiers owned by the agent layer (the skill_set /
+		// depends_on_jobs convention); RESET to [] at every context
+		// compaction (the nudged results ride the history the summary
+		// folds away — the tracker is a fact about the CURRENT context,
+		// and a fresh context may be nudged again).
+		version: 24,
+		up: `
+			ALTER TABLE conversations ADD COLUMN nudge_seen TEXT NOT NULL DEFAULT '[]';
+			`,
 	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)

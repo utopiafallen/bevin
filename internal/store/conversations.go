@@ -85,6 +85,14 @@ type Conversation struct {
 	// silence window: staleness is a fact about the conversation, not
 	// about the process.
 	PurposeTurns int `json:"-"`
+
+	// NudgeSeen: the relevance nudge's dedupe tracker — the hit keys
+	// already surfaced to this conversation (a JSON array, agent-layer
+	// owned — see the v24 migration). A restart must not re-nudge what
+	// the history already showed; the tracker is cleared at every
+	// context compaction (the nudged results ride the history the
+	// summary folds away — a fresh context may be nudged again).
+	NudgeSeen string `json:"-"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -102,10 +110,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -333,6 +341,97 @@ func (s *UserStore) BumpConversationPurposeTurns(id string) (int, error) {
 // purpose-nudge turn counter (0).
 func (s *UserStore) SetConversationPurposeTurns(id string, n int) error {
 	res, err := s.db.Exec(`UPDATE conversations SET purpose_turns = ? WHERE id = ?`, n, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// nudgeSeenCap: the tracker's retention cap — the KEPT half is the
+// newest (the keys append in turn order, the oldest drop first). The
+// tracker resets at every compaction, so a long conversation only
+// accumulates between compactions; 256 keys is far beyond one
+// context's worth of nudges.
+const nudgeSeenCap = 256
+
+// GetConversationNudgeSeen returns the conversation's relevance-nudge
+// dedupe tracker (the hit keys already surfaced to it — a JSON array on
+// the row, agent-layer owned). Corrupt or missing content comes back
+// empty (a lost tracker re-nudges: a duplicate hint, not a failure).
+func (s *UserStore) GetConversationNudgeSeen(id string) ([]string, error) {
+	var raw string
+	if err := s.db.QueryRow(`SELECT nudge_seen FROM conversations WHERE id = ?`, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// AddConversationNudgeSeen appends freshly surfaced hit keys to the
+// conversation's relevance-nudge tracker (deduped, capped at
+// nudgeSeenCap — the oldest drop first, so an evicted key re-nudges
+// again: the duplicate-hint failure mode, never a lost fresh one). One
+// read-modify-write transaction: a conversation runs one turn at a
+// time, but the write must not interleave with the row's other writers.
+func (s *UserStore) AddConversationNudgeSeen(id string, keys []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var raw string
+	if err := tx.QueryRow(`SELECT nudge_seen FROM conversations WHERE id = ?`, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	var ordered []string
+	if err := json.Unmarshal([]byte(raw), &ordered); err != nil {
+		ordered = nil // corrupt content: rebuild from the fresh keys
+	}
+	set := make(map[string]bool, len(ordered)+len(keys))
+	for _, k := range ordered {
+		set[k] = true
+	}
+	for _, k := range keys {
+		if !set[k] {
+			set[k] = true
+			ordered = append(ordered, k)
+		}
+	}
+	if len(ordered) > nudgeSeenCap {
+		ordered = ordered[len(ordered)-nudgeSeenCap:]
+	}
+	b, err := json.Marshal(ordered)
+	if err != nil {
+		return err
+	}
+	res, err := tx.Exec(`UPDATE conversations SET nudge_seen = ? WHERE id = ?`, string(b), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// ResetConversationNudgeSeen clears the conversation's relevance-nudge
+// tracker ([] — the context compaction's reset: the nudged results rode
+// the history the summary folded away, so a fresh context may be
+// nudged again).
+func (s *UserStore) ResetConversationNudgeSeen(id string) error {
+	res, err := s.db.Exec(`UPDATE conversations SET nudge_seen = '[]' WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}

@@ -12,9 +12,12 @@
 // The nudge is a hint, never a compulsion: the model may act on it, run a
 // different targeted search, or ignore it.
 //
-// Delta-only per conversation (the roster delta idiom): an in-memory
-// last-announced hit-set snapshot — the same hit set is not re-nudged every
-// turn of the same conversation.
+// Delta-only per conversation (the roster delta idiom): the hit keys
+// already surfaced to the conversation are not re-nudged. The tracker
+// PERSISTS on the conversation row (the nudge_seen column — a restart
+// does not re-nudge what the history already showed) and RESETS at the
+// next context compaction (the nudged results rode the history the
+// summary folded away — a fresh context may be nudged again).
 package agent
 
 import (
@@ -36,6 +39,12 @@ const (
 	// AND fewer than this many indexed messages (a fresh user is not worth
 	// a per-turn embed + search). Named tunable.
 	nudgeMsgGate = 20
+	// nudgeWordGate: the message-length gate — the nudge runs only when
+	// the user message EXCEEDS this many words (a greeting, a ping, or a
+	// one-line pointer is not a query: the embed + global search it would
+	// pay buys nothing, and a hint fired on "thanks" is noise). Named
+	// tunable.
+	nudgeWordGate = 7
 	// nudgeMaxHits: the top hits the nudge carries (across all legs,
 	// score-ordered). Named tunable.
 	nudgeMaxHits = 3
@@ -63,8 +72,8 @@ type nudgeHit struct {
 // message and returns the qualifying hits (score-ordered, capped). It
 // returns nil (not an error — the nudge is best-effort by construction:
 // a blip is a missed hint, never a broken turn) when: the vector index is
-// unconfigured, the message is empty, the data-presence gate fails, or no
-// leg cleared the threshold.
+// unconfigured, the message is empty or nudgeWordGate words or fewer,
+// the data-presence gate fails, or no leg cleared the threshold.
 func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle, convID, query string) []nudgeHit {
 	vi := a.vectorIndex()
 	if vi == nil {
@@ -72,6 +81,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	}
 	query = strings.TrimSpace(query)
 	if query == "" {
+		return nil
+	}
+	// The message-length gate (before the search's costs): a message of
+	// nudgeWordGate words or fewer is not a query.
+	if len(strings.Fields(query)) <= nudgeWordGate {
 		return nil
 	}
 	// The SKILLS the nudge may point at — the ones THIS conversation can
