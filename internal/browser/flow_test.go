@@ -373,9 +373,12 @@ drained:
 		}
 	}
 	// The frame identifiers ride through verbatim (got is a contiguous
-	// suffix of the pushed frames — "1", "2").
+	// suffix of the two pushed frames — "1","2" when both survive the
+	// latest-wins race, "2" alone when the first was clobbered: a
+	// suffix of length L out of N pushed frames starts at N-L+1).
+	const pushed = 2 // the two sendFrame calls above
 	for k, fr := range got {
-		want := fmt.Sprintf("%d", len(got)-1+k)
+		want := fmt.Sprintf("%d", pushed-len(got)+1+k)
 		if fr.SessionID != want {
 			t.Fatalf("frame %d identifier = %q, want %q", k+1, fr.SessionID, want)
 		}
