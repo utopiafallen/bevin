@@ -19,11 +19,8 @@ import (
 // AUDIO track rides the audio pipeline's windows as its own points
 // (the user's directive: audio in a video is embedded, not dropped).
 const (
-	videoFPS        = 1
-	videoMaxFrames  = 29
-	frameJPEGMagic0 = 0xFF
-	frameJPEGMagic1 = 0xD8
-	frameJPEGMagic2 = 0xFF
+	videoFPS       = 1
+	videoMaxFrames = 29
 )
 
 // ingestVideoUnits is the VIDEO pipeline: one ffmpeg pass extracts
@@ -158,12 +155,6 @@ func ingestVideoUnits(ctx context.Context, ffmpegPath, p string) ([]IndexedUnit,
 		return nil, true, nil
 	}
 	return units, false, nil
-}
-
-// isJPEG is the frame payload's magic check (the extractor is told to
-// emit JPEG; a failure must not ride into the index).
-func isJPEG(b []byte) bool {
-	return len(b) >= 3 && b[0] == frameJPEGMagic0 && b[1] == frameJPEGMagic1 && b[2] == frameJPEGMagic2
 }
 
 // ffprobePath locates the ffprobe beside the ffmpeg (the sidecar and

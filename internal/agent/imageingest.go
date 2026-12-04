@@ -9,13 +9,21 @@ package agent
 // image (the sweep leaves the row un-ingested — a rewrite can flip
 // it).
 func ingestImageUnits(data []byte) ([]IndexedUnit, bool) {
-	switch {
-	case len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF: // JPEG
-	case len(data) >= 8 &&
-		data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' &&
-		data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A: // PNG
-	default:
+	if !isJPEG(data) && !isPNG(data) {
 		return nil, false
 	}
 	return []IndexedUnit{{Media: [][]byte{data}, Kind: UnitImage}}, true
+}
+
+// isJPEG is the JPEG magic (FF D8 FF) — shared by the image and the
+// video frame-payload checks.
+func isJPEG(b []byte) bool {
+	return len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF
+}
+
+// isPNG is the PNG magic (89 50 4E 47 0D 0A 1A 0A).
+func isPNG(b []byte) bool {
+	return len(b) >= 8 &&
+		b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' &&
+		b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A
 }
