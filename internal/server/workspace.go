@@ -54,8 +54,19 @@ import (
 
 // wsMaxUploadBytes caps a single upload (the per-workspace global cap is
 // the server config's MaxWorkspaceSize; this keeps one request bounded).
-// A var (not a const) so the tests can shrink it.
-var wsMaxUploadBytes int64 = 256 << 20
+// 2 GB = the ingest media cap (the agent's ingestSizeCap): the largest
+// file indexing would do anything with — bigger ones reach the workspace
+// via exec or on disk, not the upload API. A var (not a const) so the
+// tests can shrink it.
+var wsMaxUploadBytes int64 = 2 << 30
+
+// wsUploadPartMax: one part of a session upload (below). 512 KB keeps a
+// single request under the most restrictive common reverse-proxy body
+// limit — nginx's default client_max_body_size is 1 m — so a 2 GB upload
+// is thousands of short, retryable requests instead of one giant body a
+// proxy can reject (or time out) "mysteriously". Bump it — client AND
+// server — if the fronting proxy is known to allow more.
+var wsUploadPartMax int64 = 1 << 19
 
 // wsWalkLimit caps how many entries a workspace walk returns (a personal
 // server will never get close; this is a runaway-symlink/clone guard).
@@ -607,6 +618,439 @@ func (c *uploadCapWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.written += int64(n)
 	return n, err
+}
+
+// ---- Chunked (session) uploads ----
+//
+// A multi-GB upload as one request body is exactly the shape a reverse
+// proxy fails "mysteriously": nginx's default client_max_body_size is
+// 1 m, and a long single request also meets idle/proxy timeouts. The
+// session upload splits a file into 512 KB parts — each its own short
+// request, under any sensible body limit — and the client retries a
+// dropped part (part writes are idempotent) instead of restarting the
+// file.
+//
+// In-flight sessions live OUTSIDE the workspace folder —
+// <data>/users/<handle>/uploads/<id>/ — so the listing walk and the
+// ingest sweep never see a half-arrived file. Finalize assembles the
+// parts (streaming, hashing) into the workspace, creates the P12 row,
+// and deletes the session: the end state is identical to the single-shot
+// upload. A session that never finalizes (a closed tab, a dead client)
+// is reaped by the lazy purge (1 h TTL, run on each init); cancel is the
+// polite path.
+
+type uploadSession struct {
+	UploadID    string `json:"upload_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	Dir         string `json:"dir"`
+	Size        int64  `json:"size"`
+	// BaseTotal is the workspace's disk total at init — the parts'
+	// budget headroom is maxSize - BaseTotal, re-checked per part.
+	BaseTotal int64 `json:"base_total"`
+	// Written = the sum of the part files' sizes (a retried part adds a
+	// delta, never a double count).
+	Written   int64     `json:"written"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// sessionUploadTTL: how long an unfinished session survives before the
+// lazy purge reaps it (a 2 GB upload over a slow line takes minutes, not
+// an hour).
+const sessionUploadTTL = time.Hour
+
+func sessionRoot(a *App, handle string) string {
+	return filepath.Join(a.dataDir, "users", handle, "uploads")
+}
+
+func sessionDir(a *App, handle, id string) string {
+	return filepath.Join(sessionRoot(a, handle), id)
+}
+
+// loadSession reads a session's meta (the id is spliced into a path, so a
+// malformed one is rejected before it touches the disk).
+func loadSession(a *App, handle, id string) (*uploadSession, error) {
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || len(id) > 128 {
+		return nil, errors.New("bad upload id")
+	}
+	b, err := os.ReadFile(filepath.Join(sessionDir(a, handle, id), "meta.json"))
+	if err != nil {
+		return nil, err
+	}
+	var s uploadSession
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, err
+	}
+	if s.UploadID != id {
+		return nil, errors.New("session mismatch")
+	}
+	return &s, nil
+}
+
+func saveSession(a *App, handle string, s *uploadSession) error {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(sessionDir(a, handle, s.UploadID), "meta.json"), b, 0o644)
+}
+
+func removeSession(a *App, handle, id string) {
+	os.RemoveAll(sessionDir(a, handle, id))
+}
+
+// purgeStaleSessions reaps sessions older than the TTL (the backstop for
+// a client that dies mid-upload).
+func purgeStaleSessions(a *App, handle string) {
+	root := sessionRoot(a, handle)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-sessionUploadTTL)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		s, err := loadSession(a, handle, e.Name())
+		if err != nil || s.CreatedAt.Before(cutoff) {
+			os.RemoveAll(filepath.Join(root, e.Name()))
+		}
+	}
+}
+
+// uploadTarget checks a (dir, name) pair against the workspace's
+// containment rules and returns the absolute target path — shared by init
+// and finalize so the two can never disagree.
+func uploadTarget(ws *store.Workspace, dirRel, name string) (string, error) {
+	clean := filepath.Base(filepath.Clean("/" + name))
+	if clean == "." || clean == ".." || clean == "" {
+		return "", errors.New("the file has no name")
+	}
+	if err := windowsPathOK(clean); err != nil {
+		return "", err
+	}
+	target, err := joinSafe(ws.FolderPath, path.Join(dirRel, clean))
+	if err != nil {
+		return "", err
+	}
+	if err := resolveInside(ws.FolderPath, target); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// POST /api/workspaces/{id}/files/upload — begin a chunked (session)
+// upload. Body: {"name": "f.mp4", "path": "docs" (optional dir), "size":
+// <declared bytes>}. The declared size is checked against BOTH caps
+// here, so a doomed upload is refused before a single part is sent.
+func (a *App) uploadInit(w http.ResponseWriter, r *http.Request) {
+	u, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+		Path string `json:"path"`
+		Size int64  `json:"size"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Size < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "size must be non-negative"})
+		return
+	}
+	if req.Size > wsMaxUploadBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("upload too large (max %d bytes per file)", wsMaxUploadBytes)})
+		return
+	}
+	dirRel, err := safeRelPath(req.Path)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	target, err := uploadTarget(ws, dirRel, req.Name)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if st, err := os.Stat(target); err == nil && st.IsDir() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a directory already exists at that path"})
+		return
+	}
+	_, currentTotal, err := walkWorkspace(ws.FolderPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	maxSize := a.liveCfg().MaxWorkspaceSize
+	if maxSize <= 0 {
+		maxSize = config.DefaultMaxWorkspaceSize
+	}
+	if currentTotal >= maxSize {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "the workspace is at its size limit"})
+		return
+	}
+	if currentTotal+req.Size > maxSize {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "the upload would exceed the workspace size limit"})
+		return
+	}
+	id := store.NewID()
+	if err := os.MkdirAll(sessionDir(a, u.Handle, id), 0o755); err != nil {
+		log.Printf("upload session mkdir: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start the upload"})
+		return
+	}
+	s := &uploadSession{
+		UploadID: id, WorkspaceID: ws.ID, Name: req.Name, Dir: dirRel,
+		Size: req.Size, BaseTotal: currentTotal, CreatedAt: time.Now().UTC(),
+	}
+	if err := saveSession(a, u.Handle, s); err != nil {
+		removeSession(a, u.Handle, id)
+		log.Printf("upload session meta: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start the upload"})
+		return
+	}
+	purgeStaleSessions(a, u.Handle)
+	writeJSON(w, http.StatusOK, map[string]string{"upload_id": id})
+}
+
+// POST /api/workspaces/{id}/files/upload/chunk?upload_id=..&part=N — one
+// 512 KB part of a session upload (raw body, not multipart). Part writes
+// are idempotent (a retry rewrites the same file), so a dropped request
+// is the client's to retry, not the session's to restart.
+func (a *App) uploadPart(w http.ResponseWriter, r *http.Request) {
+	u, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	s, err := loadSession(a, u.Handle, r.URL.Query().Get("upload_id"))
+	if err != nil || s.WorkspaceID != ws.ID {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such upload"})
+		return
+	}
+	part, err := strconv.Atoi(r.URL.Query().Get("part"))
+	if err != nil || part < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad part index"})
+		return
+	}
+	offset := int64(part) * wsUploadPartMax
+	if s.Size == 0 || offset >= s.Size {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "part index beyond the file"})
+		return
+	}
+	// The final part is shorter than the max — over it is a lying client.
+	maxPart := wsUploadPartMax
+	if rem := s.Size - offset; rem < maxPart {
+		maxPart = rem
+	}
+	partFile := filepath.Join(sessionDir(a, u.Handle, s.UploadID), fmt.Sprintf("part-%05d", part))
+	var prev int64
+	if st, err := os.Stat(partFile); err == nil {
+		prev = st.Size()
+	}
+	out, err := os.Create(partFile)
+	if err != nil {
+		log.Printf("upload part create: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not write the part"})
+		return
+	}
+	n, err := io.Copy(out, http.MaxBytesReader(w, r.Body, maxPart+1))
+	if cl := out.Close(); err == nil {
+		err = cl
+	}
+	if n > maxPart {
+		os.Remove(partFile)
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "part exceeds the size limit"})
+		return
+	}
+	if err != nil {
+		os.Remove(partFile)
+		log.Printf("upload part write: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not write the part"})
+		return
+	}
+	// Budget: the session's headroom, measured from its base total and
+	// re-checked per part (the incremental half of the upload cap).
+	maxSize := a.liveCfg().MaxWorkspaceSize
+	if maxSize <= 0 {
+		maxSize = config.DefaultMaxWorkspaceSize
+	}
+	if s.BaseTotal+s.Written+(n-prev) > maxSize {
+		removeSession(a, u.Handle, s.UploadID)
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "the upload would exceed the workspace size limit"})
+		return
+	}
+	s.Written += n - prev
+	_ = saveSession(a, u.Handle, s) // best-effort: the part files are the truth
+	writeJSON(w, http.StatusOK, map[string]int64{"written": s.Written})
+}
+
+// POST /api/workspaces/{id}/files/upload/finalize?upload_id=.. — assemble
+// the session's parts into the workspace file. Every expected part must
+// be present and the bytes must add up to the declared size; the file is
+// written as <target>.upload and renamed (the single-shot upload's
+// atomicity), hashed while copying, and given its P12 row. The session's
+// dir is deleted on success (a failed finalize keeps it — the client can
+// resend parts and retry).
+func (a *App) uploadFinalize(w http.ResponseWriter, r *http.Request) {
+	u, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	s, err := loadSession(a, u.Handle, r.URL.Query().Get("upload_id"))
+	if err != nil || s.WorkspaceID != ws.ID {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such upload"})
+		return
+	}
+	target, err := uploadTarget(ws, s.Dir, s.Name)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if st, err := os.Stat(target); err == nil && st.IsDir() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a directory already exists at that path"})
+		return
+	}
+	sd := sessionDir(a, u.Handle, s.UploadID)
+	required := (s.Size + wsUploadPartMax - 1) / wsUploadPartMax
+	// Every expected part present, and the bytes add up (a part that died
+	// mid-write would not).
+	var total int64
+	for i := int64(0); i < required; i++ {
+		st, err := os.Stat(filepath.Join(sd, fmt.Sprintf("part-%05d", i)))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the upload is incomplete (a part is missing)"})
+			return
+		}
+		total += st.Size()
+	}
+	if total != s.Size {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the upload is incomplete (sizes mismatch)"})
+		return
+	}
+	// Final budget gate: the init's walk can be stale (a concurrent
+	// upload in between) — re-walk before assembling, so the crossing is
+	// refused at the moment the bytes would land in the workspace.
+	_, curTotal, err := walkWorkspace(ws.FolderPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	maxSize := a.liveCfg().MaxWorkspaceSize
+	if maxSize <= 0 {
+		maxSize = config.DefaultMaxWorkspaceSize
+	}
+	if curTotal+s.Size > maxSize {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "the upload would exceed the workspace size limit"})
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		log.Printf("upload finalize mkdir: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	tmp := target + ".upload"
+	out, err := os.Create(tmp)
+	if err != nil {
+		log.Printf("upload finalize create: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	hasher := sha256.New()
+	mw := io.MultiWriter(out, hasher)
+	var head [512]byte
+	var headN int
+	fail := func(err error) {
+		out.Close()
+		os.Remove(tmp)
+		log.Printf("upload finalize: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "upload failed"})
+	}
+	for i := int64(0); i < required; i++ {
+		pf, err := os.Open(filepath.Join(sd, fmt.Sprintf("part-%05d", i)))
+		if err != nil {
+			fail(err)
+			return
+		}
+		if i == 0 {
+			// The head is consumed from the part stream — it must still
+			// reach the output (and the hash), or the file loses its
+			// first 512 bytes.
+			headN, _ = io.ReadFull(pf, head[:])
+			if headN > 0 {
+				if _, werr := mw.Write(head[:headN]); werr != nil {
+					pf.Close()
+					fail(werr)
+					return
+				}
+			}
+		}
+		if _, cerr := io.Copy(mw, pf); cerr != nil {
+			pf.Close()
+			fail(cerr)
+			return
+		}
+		pf.Close()
+	}
+	if cl := out.Close(); cl != nil {
+		os.Remove(tmp)
+		log.Printf("upload finalize close: %v", cl)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "upload failed"})
+		return
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		os.Remove(tmp)
+		log.Printf("upload finalize rename: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	removeSession(a, u.Handle, s.UploadID)
+	rel, _ := filepath.Rel(ws.FolderPath, target)
+	rel = filepath.ToSlash(rel)
+	mimeDet := http.DetectContentType(head[:headN])
+	kind := agent.ClassifyFileType(s.Name).RowKind()
+	if _, err := us.AddWorkspaceFile(ws.ID, s.Name, rel, mimeDet, s.Size, hex.EncodeToString(hasher.Sum(nil)), "user", kind, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		log.Printf("upload finalize metadata: %v", err) // the file is on disk; metadata is best-effort
+	}
+	refreshWorkspaceSize(us, ws)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"file": map[string]any{"name": s.Name, "path": rel, "size": s.Size, "mime": mimeDet, "kind": kind},
+		"size": s.BaseTotal + s.Size, // the workspace's approximate new total
+	})
+}
+
+// DELETE /api/workspaces/{id}/files/upload?upload_id=.. — abandon a
+// session (the client calls it on failure/abort; the TTL purge is the
+// backstop for a client that cannot).
+func (a *App) uploadCancel(w http.ResponseWriter, r *http.Request) {
+	u, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	if s, err := loadSession(a, u.Handle, r.URL.Query().Get("upload_id")); err == nil && s.WorkspaceID == ws.ID {
+		removeSession(a, u.Handle, s.UploadID)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
 // GET /api/workspaces/{id}/files/raw?path=... — download a workspace

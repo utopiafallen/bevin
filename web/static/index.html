@@ -9510,6 +9510,62 @@ if (threadPaneEl) {
     });
 
     $("wsUploadBtn").addEventListener("click", function () { $("wsUploadFile").click(); });
+    // Chunked (session) upload: the file goes out in 512 KB parts — each
+    // its own short request — so a reverse proxy with a body-size limit
+    // (nginx's default client_max_body_size is 1 m) or a mid-transfer
+    // timeout fails one retryable part, not the whole upload. A part
+    // write is idempotent, so retrying it is safe. Keep in sync with the
+    // server's wsUploadPartMax.
+    var WS_UPLOAD_PART = 1 << 19;
+
+    async function uploadWsFile(f) {
+      var msg = $("wsMsg");
+      msg.textContent = "Uploading " + f.name + "… 0%";
+      var uploadID = null;
+      try {
+        var r = await fetch("/api/workspaces/" + ws.current + "/files/upload", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: f.name, path: ws.dir, size: f.size })
+        });
+        if (await diskRedirect(r)) throw new Error("disk exceeded");
+        var d = await r.json();
+        if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+        uploadID = d.upload_id;
+        var parts = Math.ceil(f.size / WS_UPLOAD_PART);
+        for (var i = 0; i < parts; i++) {
+          var slice = f.slice(i * WS_UPLOAD_PART, (i + 1) * WS_UPLOAD_PART);
+          var pr = null, ok = false;
+          for (var attempt = 0; attempt < 3 && !ok; attempt++) {
+            if (attempt > 0) await new Promise(function (res) { setTimeout(res, 500); });
+            pr = await fetch("/api/workspaces/" + ws.current + "/files/upload/chunk?upload_id=" + encodeURIComponent(uploadID) + "&part=" + i, {
+              method: "POST", body: slice, headers: { "Content-Type": "application/octet-stream" }
+            });
+            ok = pr.ok;
+          }
+          if (!ok) {
+            var pe = {}; try { pe = await pr.json(); } catch (e) {}
+            throw new Error(pe.error || ("upload interrupted at part " + (i + 1) + " of " + parts));
+          }
+          msg.textContent = "Uploading " + f.name + "… " + Math.round(((i + 1) / parts) * 100) + "%";
+        }
+        var fr = await fetch("/api/workspaces/" + ws.current + "/files/upload/finalize?upload_id=" + encodeURIComponent(uploadID), { method: "POST" });
+        if (await diskRedirect(fr)) throw new Error("disk exceeded");
+        var fd = await fr.json();
+        if (!fr.ok) throw new Error(fd.error || ("HTTP " + fr.status));
+        msg.textContent = "";
+        await loadWsFiles();
+        return true;
+      } catch (err) {
+        // Abandon the session server-side (the TTL purge is the backstop
+        // if this request itself fails).
+        if (uploadID) {
+          fetch("/api/workspaces/" + ws.current + "/files/upload?upload_id=" + encodeURIComponent(uploadID), { method: "DELETE" }).catch(function () {});
+        }
+        wsMsg("⚠ " + err.message, true);
+        return false;
+      }
+    }
+
     $("wsUploadFile").addEventListener("change", function () {
       uploadWsFiles(Array.prototype.slice.call(this.files || []));
       this.value = "";
@@ -9533,29 +9589,16 @@ if (threadPaneEl) {
     wsFilesEl.addEventListener("drop", function (e) {
       uploadWsFiles(Array.prototype.slice.call((e.dataTransfer && e.dataTransfer.files) || []));
     });
-    // uploadWsFiles: one request per file, into ws.dir — the destination
-    // is the folder you are in (there is no path field anywhere on the
-    // page anymore; the button label and the breadcrumb show it).
+    // uploadWsFiles: one chunked upload session per file (uploadWsFile —
+    // 512 KB parts, defined above), into ws.dir — the destination is the
+    // folder you are in (there is no path field anywhere on the page; the
+    // button label and the breadcrumb show it). A failed upload stops the
+    // batch.
     async function uploadWsFiles(files) {
       if (!files.length || !ws.current) return;
       for (var i = 0; i < files.length; i++) {
-        var f = files[i];
-        var fd = new FormData();
-        fd.append("path", ws.dir);
-        fd.append("file", f);
-        wsMsg("Uploading " + (i + 1) + "/" + files.length + ": " + f.name + "…");
-        try {
-          var r = await fetch("/api/workspaces/" + ws.current + "/files", { method: "POST", body: fd });
-          if (await diskRedirect(r)) throw new Error("disk exceeded");
-          var d = await r.json();
-          if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
-        } catch (err) {
-          wsMsg("⚠ " + err.message, true);
-          return;
-        }
+        if (!await uploadWsFile(files[i])) return;
       }
-      wsMsg("");
-      await loadWsFiles();
     }
 
     $("wsDeleteWsBtn").addEventListener("click", async function () {
