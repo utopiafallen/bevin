@@ -316,8 +316,8 @@ const (
 // which ride the point's payload. One unit -> one point.
 type IndexedUnit struct {
 	Text     string
-	Media    []byte // nil = a text-only unit
-	Kind     string // one of the Unit* constants
+	Media    [][]byte // nil = a text-only unit (N=1 image/audio; N≤29 video frames)
+	Kind     string   // one of the Unit* constants
 	StartSec float64
 	EndSec   float64
 	Page     int

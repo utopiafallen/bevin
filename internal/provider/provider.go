@@ -311,9 +311,9 @@ type Provider interface {
 // so a figure attached to its chunk's text becomes one unified vector.
 type EmbedUnit struct {
 	Text string
-	// Content: raw media bytes (image bytes / 16 kHz mono WAV audio);
-	// nil = a text-only unit.
-	Content []byte
+	// Content: raw media payloads (N=1 for an image or an audio window;
+	// N≤29 for a video frame window); nil = a text-only unit.
+	Content [][]byte
 }
 
 // MediaEmbedder is the OPTIONAL multimodal embeddings capability:
