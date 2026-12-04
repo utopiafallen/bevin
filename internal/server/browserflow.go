@@ -125,6 +125,21 @@ func (a *App) streamBrowserFlow(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	var lastSeq int64
+	// The stream's FIRST frame: the page's current state (a fresh capture
+	// — CurrentSnapshot), sent before the live loop. The screencast is
+	// damage-driven, so a static page (the common case — the agent loaded
+	// and read it before the handoff) would emit no frame at all and the
+	// popup would open black. Best-effort: a failed capture falls through
+	// to the live frames (the client says "waiting" meanwhile).
+	if snap, sw, sh, serr := f.CurrentSnapshot(r.Context()); serr == nil {
+		if werr := writeEvent("frame", map[string]any{
+			"data": base64.StdEncoding.EncodeToString(snap),
+			"w":    sw,
+			"h":    sh,
+		}); werr != nil {
+			return // the client is gone; the screencast stops (deferred)
+		}
+	}
 	for {
 		fr, err := f.NextFrame(r.Context(), lastSeq)
 		if err != nil {

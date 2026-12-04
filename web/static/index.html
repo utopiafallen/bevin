@@ -1746,9 +1746,21 @@
       $("flowStage").focus();
       var es = new EventSource("/api/conversations/" + cid + "/browser-flows/" + fid + "/stream");
       flowPop.es = es;
+      // A quiet page emits no screencast frame, and the stream's initial
+      // snapshot can fail (a capture hiccup) — a silent black canvas
+      // reads as "broken" for no reason. Say what the stage is waiting
+      // for; the first real frame (or the status event) clears it.
+      setTimeout(function () {
+        if (flowPop.es === es && !flowPop.gotFrame && !flowPop.resolved) {
+          var b = $("flowBanner");
+          b.hidden = false;
+          b.textContent = "Waiting for the page's first frame — the live view updates as the page changes.";
+        }
+      }, 5000);
       es.addEventListener("frame", function (e) {
         var p; try { p = JSON.parse(e.data); } catch (err) { return; }
         flowPop.gotFrame = true;
+        if (!flowPop.resolved) $("flowBanner").hidden = true; // the "waiting for the first frame" note (the status message clears only on resolution)
         flowPop.fw = p.w || 0;
         flowPop.fh = p.h || 0;
         var img = new Image();

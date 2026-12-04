@@ -37,12 +37,14 @@ package agent
 // All failures are RESULTS back to the model, never a turn error.
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -122,6 +124,10 @@ type Flow interface {
 	// lifetime (refcounted — the screencast runs while a popup is open).
 	EnsureScreencast() error
 	ReleaseScreencast()
+	// CurrentSnapshot is the popup's first frame (the page's current
+	// state — a fresh capture; the screencast is damage-driven, so a
+	// static page would otherwise emit nothing).
+	CurrentSnapshot(ctx context.Context) ([]byte, int, int, error)
 	// Input relays one user input event (the filtered relay — see
 	// browser.DispatchInput's whitelist).
 	Input(ctx context.Context, method string, params map[string]any) error
@@ -497,6 +503,34 @@ func (f *browserFlow) ReleaseScreencast() {
 	if shouldStop {
 		_ = f.inst.StopScreencast(context.Background())
 	}
+}
+
+// CurrentSnapshot is a FRESH capture of the flow's tab (the same CDP path
+// as the card's request-time preview, plus the image dimensions for the
+// canvas mapping). The stream endpoint sends it as the popup's first
+// frame: a screencast frame is damage-driven — Chromium emits
+// Page.screencastFrame when the page repaints, so a page that finished
+// rendering before the handoff (the agent read it, so it is static by
+// then) would emit nothing, and the popup would open on a black canvas
+// waiting for a repaint that may never come. Pending only (a resolved
+// flow's stream 409s at EnsureScreencast before this runs).
+func (f *browserFlow) CurrentSnapshot(ctx context.Context) ([]byte, int, int, error) {
+	f.mu.Lock()
+	pending := f.state == flowStatusPending
+	inst, tabID := f.inst, f.TabID
+	f.mu.Unlock()
+	if !pending || inst == nil {
+		return nil, 0, 0, errors.New("the flow is no longer pending")
+	}
+	data, err := inst.Snapshot(ctx, tabID)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	cfg, cerr := jpeg.DecodeConfig(bytes.NewReader(data))
+	if cerr != nil {
+		return data, 0, 0, nil // the dimensions are optional — the client falls back to the image's own size
+	}
+	return data, cfg.Width, cfg.Height, nil
 }
 
 // Input relays one user input event to the tab (the filtered half of the
