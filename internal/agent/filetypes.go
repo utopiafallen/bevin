@@ -101,6 +101,14 @@ func ClassifyFileType(name string) FileType {
 // row-kind half of the registry.
 func (k FileType) IsDoc() bool { return k != FileUnknown }
 
+// IsMedia reports whether the kind is multimedia (image / audio /
+// video) — the ingest size cap's split (2026-12-04: the user raised the
+// multimedia cap to 2 GB, documents stay at 20 MB): the types whose
+// payload is one continuous stream the pipeline windows, not a document.
+func (k FileType) IsMedia() bool {
+	return k == FileImage || k == FileAudio || k == FileVideo
+}
+
 // RowKind is the P12 row's kind for the media kind: doc rows are
 // indexable, everything else is an asset.
 func (k FileType) RowKind() string {

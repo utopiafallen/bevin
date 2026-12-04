@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -41,12 +42,6 @@ import (
 )
 
 const (
-	// docIngestMaxBytes: files larger than this are metadata-only
-	// (2026-12-04: 1MB -> 20MB — media files are indexable docs now;
-	// 20MB of 16 kHz mono audio is ~10 minutes, a sensible single-file
-	// floor. A multi-hundred-megabyte corpus is still metadata-only —
-	// the point count would dwarf the index's purpose). Named tunable.
-	docIngestMaxBytes = 20 << 20
 	// ingestSweepInterval: the drift sweep's cadence (best-effort —
 	// upload-path rows wait at most this long for their points). Named
 	// tunable.
@@ -60,6 +55,31 @@ const (
 	// (the server's listing has its own, larger one).
 	ingestWalkLimit = 50_000
 )
+
+// The ingest size caps, by the file's type (the design log's MULTIMODAL
+// INGEST): a file PAST its cap is metadata-only — it keeps its listing
+// row (or gains none) but its content never enters the index. A DOCUMENT
+// (text / pdf / docx) stays at 20 MB — a point count past that dwarfs
+// the index's purpose. MULTIMEDIA (image / audio / video) rides the much
+// larger 2 GB media cap (2026-12-04, the user: "20 MB is too small for
+// multimedia files — raise it to 2 GB; documents can remain at 20 MB"):
+// the payload is one continuous stream the pipeline windows, and the cap
+// bounds the sidecar work, not the content. A var (not a const) so the
+// tests can shrink them.
+var (
+	docIngestMaxBytes   = int64(20 << 20)
+	mediaIngestMaxBytes = int64(2 << 30)
+)
+
+// ingestSizeCap is one file's ingest size cap by its type (multimedia
+// rides the media cap; everything else — documents and the un-ingestable
+// floor — stays at the doc cap).
+func ingestSizeCap(k FileType) int64 {
+	if k.IsMedia() {
+		return mediaIngestMaxBytes
+	}
+	return docIngestMaxBytes
+}
 
 // startIngestSweep launches the periodic drift sweep (the Agent's
 // background loops — the same shape as the cron tick's goroutine).
@@ -162,12 +182,12 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 		size := st.Size()
 		mt := st.ModTime().UTC().Format(time.RFC3339Nano)
 		row, hasRow := byPath[rel]
-		if size > docIngestMaxBytes {
+		if size > ingestSizeCap(ClassifyFileType(name)) {
 			// The ingest size cap: metadata only. If a row exists it
 			// keeps its size/hash current (the listing is truthful), and
 			// any points it had go (the content outgrew the index).
 			if hasRow {
-				sum := fileHashAt(p)
+				sum := hashFileAt(p)
 				if sum != "" {
 					_ = us.TouchWorkspaceFileHash(ws.ID, rel, size, sum, mt)
 				}
@@ -203,15 +223,32 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 		// Ingest by type (the design log's MULTIMODAL INGEST): every kind
 		// shares the hash -> drift -> ingest -> flag decision below; the
 		// per-type unit path differs — text rides the 8K chunker, image /
-		// audio their pipelines. Video / PDF / DOCX pipelines land later:
-		// until one does, the file is a doc row with no points (nothing
-		// is marked ingested, so a landing pipeline picks it up).
-		data, ok := readIngestContent(p)
-		if !ok {
-			return nil
+		// audio their pipelines.
+		//
+		// The content split is the size cap's companion: the sidecar
+		// pipelines (audio / video / pdf) read the file THEMSELVES, so a
+		// multi-GB media file is never loaded into memory — its hash is
+		// streamed and the pipeline takes the path. Only the in-memory
+		// pipelines (text / image / docx) load the bytes, and those are the
+		// kinds bounded by the 20 MB doc cap anyway.
+		kind := ClassifyFileType(name)
+		var data []byte
+		var sumHex string
+		switch kind {
+		case FileText, FileImage, FileDOCX:
+			b, ok := readIngestContent(p)
+			if !ok {
+				return nil
+			}
+			data = b
+			sum := sha256.Sum256(data)
+			sumHex = hex.EncodeToString(sum[:])
+		default:
+			sumHex = hashFileAt(p)
+			if sumHex == "" {
+				return nil // unreadable (vanished mid-walk): skip, not error
+			}
 		}
-		sum := sha256.Sum256(data)
-		sumHex := hex.EncodeToString(sum[:])
 		drifted := row.Hash == nil || *row.Hash != sumHex
 		if !row.Ingested || drifted {
 			if *ingested >= ingestSweepMaxFiles {
@@ -223,7 +260,6 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 			//     (the next pass re-examines — a rewrite can flip it);
 			//   ierr -> transient (a missing sidecar, an embedder blip):
 			//     log + retry next pass.
-			kind := ClassifyFileType(name)
 			var units []IndexedUnit
 			var textOK, gate bool
 			var ierr error
@@ -321,16 +357,22 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 // API records source='user' itself). Returns the row (un-ingested —
 // the caller's shared ingest path does the embedding, budgeted).
 func adoptWorkspaceFileRow(us *store.UserStore, ws store.Workspace, p, rel string, size int64, mt string) (*store.WorkspaceFile, error) {
-	b, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(b)
-	head := b
-	if len(head) > 512 {
-		head = head[:512]
+	defer f.Close()
+	// The row's hash STREAMS (the 2 GB media cap admits movies — the
+	// adoption must not load one); the 512-byte head is the content
+	// sniff for the row's mime.
+	h := sha256.New()
+	head := make([]byte, 512)
+	n, _ := f.Read(head)
+	_, _ = h.Write(head[:n])
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
 	}
-	return us.AddWorkspaceFile(ws.ID, filepath.Base(p), rel, http.DetectContentType(head), size, hex.EncodeToString(sum[:]), "agent", "doc", mt)
+	return us.AddWorkspaceFile(ws.ID, filepath.Base(p), rel, http.DetectContentType(head[:n]), size, hex.EncodeToString(h.Sum(nil)), "agent", "doc", mt)
 }
 
 // ingestWorkspaceFileAfterWrite is the AGENT write path's ingest point
@@ -436,13 +478,20 @@ func readIngestContent(p string) ([]byte, bool) {
 	return b, true
 }
 
-// fileHashAt hashes a file for the metadata-only path (the size-capped
-// files whose hash the row still needs current).
-func fileHashAt(p string) string {
-	b, err := os.ReadFile(p)
+// hashFileAt streams a file's sha256 hex ("" = unreadable — a vanished
+// file, a skip not an error). The streaming read is the point: both
+// callers meet files PAST the ingest cap (the metadata-only path) or
+// multi-GB media (the sidecar kinds' drift hash), and a 2 GB movie must
+// never load into memory.
+func hashFileAt(p string) string {
+	f, err := os.Open(p)
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

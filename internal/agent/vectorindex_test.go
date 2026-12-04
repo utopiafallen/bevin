@@ -46,6 +46,7 @@ func (e *embedFake) Embed(_ context.Context, _ string, inputs []string) ([][]flo
 type qdrantFake struct {
 	t        *testing.T
 	upserts  []map[string]any // each upsert's points array
+	deletes  []string         // one entry per delete request's URL path
 	searches []map[string]any
 	hits     []map[string]any
 }
@@ -78,6 +79,13 @@ func (q *qdrantFake) handler() http.HandlerFunc {
 			copy(res, q.hits)
 			b, _ := json.Marshal(map[string]any{"result": res})
 			_, _ = w.Write(b)
+		case r.Method == http.MethodPost && r.URL.Path == "/collections/user_alice/points/delete":
+			// The file ingestion's delete (drift re-ingest, the size cap
+			// clearing points, the workspace cascade) — a filter delete
+			// with wait=true (query param; the path carries no query in
+			// r.URL.Path).
+			q.deletes = append(q.deletes, r.URL.String())
+			_, _ = w.Write([]byte(`{"result":{"status":"acknowledged"}}`))
 		default:
 			q.t.Errorf("unexpected qdrant request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusInternalServerError)
