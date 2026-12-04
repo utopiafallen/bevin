@@ -370,6 +370,47 @@ func TestVaultCardExpiredSelfHeal(t *testing.T) {
 	}
 }
 
+// TestVaultFlowMalformedConvID pins the malformed-id diagnostic: a
+// client that stringifies a missing conversation id ("null") gets a 400
+// that names the problem, not the "card not found" 404 that would send
+// the user (or the log) hunting for a nonexistent card. (The 2026-12-03
+// client bug: buildVaultCard rendered the form before its callers
+// tagged the row with data-conv — every card's Save posted to
+// /api/conversations/null/….)
+func TestVaultFlowMalformedConvID(t *testing.T) {
+	a, tok, ag := vaultTestApp(t)
+	convID := flowTestConversation(t, a, tok)
+	// A live card: the malformed URL must still be a 400 (the id check
+	// comes before the flow lookup — it is not a card problem at all).
+	f, err := ag.StartVaultFlow(flowCtx(t, convID), "dana", convID, agent.VaultFlowPrefill{
+		Name:     "GH_PAT",
+		Bindings: []vault.Binding{{Kind: "domain", Target: "api.github.com"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Cancel()
+
+	for _, action := range []string{"complete", "cancel"} {
+		w := httptest.NewRecorder()
+		body := map[string]any{}
+		if action == "complete" {
+			body = map[string]any{"name": "GH_PAT"}
+		}
+		a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/null/vault-flows/"+f.ID()+"/"+action, tok, body))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s on /null/ code = %d body=%s, want 400", action, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "conversation id is missing") {
+			t.Fatalf("the 400 body does not name the missing id: %s", w.Body.String())
+		}
+	}
+	// The card is untouched (still pending — nothing was resolved).
+	if f.State() != "pending" {
+		t.Fatalf("card state = %q, want pending (the malformed request resolved nothing)", f.State())
+	}
+}
+
 // TestVaultPasteFlow pins the PLAINTEXT-PASTE FLOW (the CREDENTIAL
 // VAULT design): the user pasted the credential into chat BEFORE the
 // card (a user message carries it, an assistant's tool call was built

@@ -458,6 +458,13 @@ func (a *App) postVaultFlowComplete(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	f, ok := a.vaultEndpoint(r)
 	if !ok {
+		// A malformed conversation id (a client bug stringified a
+		// missing id — "null" is the JS signature): a 400 that says so,
+		// not the "card not found" 404 that points at the card.
+		if id := r.PathValue("id"); id == "" || id == "null" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "malformed request — the card's conversation id is missing"})
+			return
+		}
 		if a.staleVaultCard(w, r, u) {
 			return
 		}
@@ -583,6 +590,13 @@ func (a *App) postVaultFlowCancel(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	f, ok := a.vaultEndpoint(r)
 	if !ok {
+		// A malformed conversation id (a client bug stringified a
+		// missing id — "null" is the JS signature): a 400 that says so,
+		// not the "card not found" 404 that points at the card.
+		if id := r.PathValue("id"); id == "" || id == "null" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "malformed request — the card's conversation id is missing"})
+			return
+		}
 		if a.staleVaultCard(w, r, u) {
 			return
 		}

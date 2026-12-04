@@ -1475,7 +1475,12 @@
 
     // (Re)renders the card's form / outcome for its status: the form
     // while pending, the outcome label once settled (in place — the
-    // same row, the same seq).
+    // same row, the same seq). The conversation / card ids are read at
+    // ACTION time, not build time: buildVaultCard renders the form
+    // BEFORE its callers tag the row with data-conv (the attribute
+    // lands after the build returns) — a build-time capture posted
+    // every card to /api/conversations/null/… and the server 404'd
+    // ("card not found") even a perfectly live card.
     function applyVaultStatus(row, card, status) {
       var host = row.querySelector(".vault-form-host");
       var statusEl = row.querySelector(".vault-status");
@@ -1483,12 +1488,13 @@
       if (status === "pending") {
         row.classList.add("vault-pending");
         statusEl.hidden = true;
-        var cid = row.getAttribute("data-conv");
-        var fid = row.getAttribute("data-vault-id");
         host.appendChild(buildVaultForm(card, function (f) {
           // Complete: the harness saves the value and resolves the
           // card. A failed save (a validation error) keeps the card
           // pending — the error shows on the form, the user retries.
+          var cid = row.getAttribute("data-conv");
+          var fid = row.getAttribute("data-vault-id");
+          if (!cid || !fid) { addErrorMsg("⚠ this card has no conversation attached — reload the page"); return; }
           fetch("/api/conversations/" + cid + "/vault-flows/" + fid + "/complete", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1509,7 +1515,10 @@
             if (errEl) errEl.textContent = e.message;
           });
         }), function () {
-          if (cid && fid) finishVaultCard(cid, fid, row);
+          var cid = row.getAttribute("data-conv");
+          var fid = row.getAttribute("data-vault-id");
+          if (!cid || !fid) { addErrorMsg("⚠ this card has no conversation attached — reload the page"); return; }
+          finishVaultCard(cid, fid, row);
         });
       } else {
         row.classList.remove("vault-pending");
