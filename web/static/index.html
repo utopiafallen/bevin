@@ -2873,7 +2873,14 @@
           settleAllToolRows();
           if (streamAsst) {
             if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
-            else if (streamAsst.t0) { streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted \u00b7 \u2248 " + streamAsst.lastEst + " tokens"; }
+            else if (streamAsst.t0) {
+              streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted \u00b7 \u2248 " + streamAsst.lastEst + " tokens";
+              // The raw partial, on the row: the sync pull's self-heal
+              // adopts it when the turn's full reply lands (a prefix
+              // match — the rendered text can't be compared, markdown
+              // rewrites it; the raw buf is the exact prefix).
+              streamAsst.m.dataset.interrupted = streamAsst.buf;
+            }
           }
           if (err && err.status === 401) { me = null; showLogin(); return; }
           try { addErrorMsg("\u26a0 " + err.message); } catch (e) {}
@@ -3078,7 +3085,14 @@
           settleAllToolRows(); // the stream died — no row may keep pulsing
           if (streamAsst) {
             if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
-            else if (streamAsst.t0) { streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted · ≈ " + streamAsst.lastEst + " tokens"; }
+            else if (streamAsst.t0) {
+              streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted · ≈ " + streamAsst.lastEst + " tokens";
+              // The raw partial, on the row: the sync pull's self-heal
+              // adopts it when the turn's full reply lands (a prefix
+              // match — the rendered text can't be compared, markdown
+              // rewrites it; the raw buf is the exact prefix).
+              streamAsst.m.dataset.interrupted = streamAsst.buf;
+            }
           }
           // 401 = the session died mid-session (server restarted, cookie
           // lost): re-auth instead of stranding the user on a dead page.
@@ -3617,15 +3631,49 @@
             // when the live row count didn't 1:1 map to the persisted
             // seqs): adopt the matching untagged bubble instead of
             // rendering the reply a second time.
+            var adopted = false;
             for (var ai = log.children.length - 1; ai >= 0; ai--) {
               var ael = log.children[ai];
               if (ael.className !== "msg msg-assistant" || ael.getAttribute("data-seq")) continue;
               var ab = ael.querySelector(".bubble");
-              if (ab && ab.textContent === m.content) {
+              if (!ab) continue;
+              if (ab.textContent === m.content) {
                 ael.setAttribute("data-seq", String(m.seq));
-                return;
+                adopted = true;
+                break;
+              }
+              // The stream broke MID-REPLY (the "⚠ network error" case —
+              // the turn continued server-side, its full reply is this
+              // row): the interrupted bubble carries its raw partial
+              // (dataset.interrupted, set on the stream's error path).
+              // A prefix match adopts it IN PLACE — re-render the full
+              // text through the same paint path the history rows use,
+              // retire the "interrupted" stats — instead of rendering
+              // the reply a second time.
+              var partial = ael.dataset.interrupted;
+              if (partial && m.content.indexOf(partial) === 0) {
+                ael.setAttribute("data-seq", String(m.seq));
+                ab.innerHTML = '<div class="md-tail"></div>';
+                paint({
+                  m: ael,
+                  bubble: ab,
+                  tail: ab.querySelector(".md-tail"),
+                  buf: m.content,
+                  cut: 0,
+                  raf: 0,
+                  t0: 0,
+                  r0: 0,
+                  lastEst: 0,
+                  stats: ael.querySelector(".msg-stats")
+                });
+                var st = ael.querySelector(".msg-stats");
+                if (st) { st.hidden = true; st.textContent = ""; }
+                ael.removeAttribute("data-interrupted");
+                adopted = true;
+                break;
               }
             }
+            if (adopted) return;
           }
           renderHistoryMessage(m);
           appended++;

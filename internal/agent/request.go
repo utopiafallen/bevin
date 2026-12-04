@@ -24,14 +24,33 @@ const (
 	// report_progress (the design log's no-progress section). It is a stored
 	// transcript row (so the model sees the trigger when it responds — a
 	// one-shot removed check-in would leave the model's % declaration dangling
-	// with no visible cause) and is IN the model's request (buildRequest does
-	// not exclude it — only roleSystem/roleSummary are excluded). It maps to a
-	// provider USER message on the wire (universally supported, and it appears
-	// at the tail in transcript order — prefix-safe: the prior prompt stays a
-	// prefix, unlike a system-prompt CHANGE). It is filtered from the UI (like
-	// summary/tool rows) — it is a harness instruction, not user content.
+	// with no visible cause) and is IN the model's request (modelFacingRole
+	// admits it). It maps to a provider USER message on the wire
+	// (universally supported, and it appears at the tail in transcript order
+	// — prefix-safe: the prior prompt stays a prefix, unlike a system-prompt
+	// CHANGE). It is filtered from the UI (like summary/tool rows) — it is a
+	// harness instruction, not user content.
 	roleCheckin = "checkin"
 )
+
+// modelFacingRole reports whether a stored row belongs in a model request:
+// the provider's own roles plus the check-in (assistantFacing maps it to a
+// USER message on the wire). Everything else is EXCLUDED — an INCLUSION
+// list, deliberately: the display-only card rows (browser_flow, vault_flow
+// — UI state, never model text) and the rows the request sends separately
+// (system = the frozen prompt, summary = the compaction framing) must never
+// reach a model. A template-strict model server rejects an unknown role
+// outright (llama.cpp's Jinja template raises "Unexpected message role")
+// and bricks the conversation from that row on — an exclusion list
+// (everything except system/summary) let the card rows through exactly
+// that way. A new display-only role is safe by default here.
+func modelFacingRole(role string) bool {
+	switch role {
+	case roleUser, roleAssistant, roleTool, roleCheckin:
+		return true
+	}
+	return false
+}
 
 // estimateTokens is a rough prompt-size estimate. There is no local tokenizer
 // (the models are external); the profile's CharsPerToken factor (general:
@@ -235,15 +254,16 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 			latestSummarySeq = msgs[i].Seq
 		}
 	}
-	// Raw messages for the request (role in user/assistant/tool, seq after
-	// the latest summary). When the summary is the latest (stored after all
-	// the raw messages), there are no raw messages since it, so the last
-	// KeepLastMessages messages are sent verbatim (the chat resumes exactly
-	// where it left off). When there's no summary, all the raw messages are
-	// sent.
+	// Raw messages for the request (model-facing roles only — see
+	// modelFacingRole; the card rows are display state, never model text —
+	// seq after the latest summary). When the summary is the latest (stored
+	// after all the raw messages), there are no raw messages since it, so the
+	// last KeepLastMessages messages are sent verbatim (the chat resumes
+	// exactly where it left off). When there's no summary, all the raw
+	// messages are sent.
 	messages := make([]store.Message, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Role == roleSystem || m.Role == roleSummary {
+		if !modelFacingRole(m.Role) {
 			continue
 		}
 		if m.Seq > latestSummarySeq {
@@ -255,7 +275,7 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 		// Send the last KeepLastMessages verbatim (the chat resumes exactly
 		// where it left off).
 		for _, m := range msgs {
-			if m.Role == roleSystem || m.Role == roleSummary {
+			if !modelFacingRole(m.Role) {
 				continue
 			}
 			messages = append(messages, m)
@@ -316,9 +336,9 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 	return req, tokens
 }
 
-// latestSummaryAndMessages returns the latest summary's content + the raw
-// messages since it (role in user/assistant/tool, seq after the summary's
-// seq).
+// latestSummaryAndMessages returns the latest summary's content + the
+// model-facing messages since it (modelFacingRole only — the card rows are
+// display state, never model text; seq after the summary's seq).
 func latestSummaryAndMessages(msgs []store.Message) (prevSummary string, messages []store.Message) {
 	latestSummarySeq := -1
 	for _, m := range msgs {
@@ -329,7 +349,7 @@ func latestSummaryAndMessages(msgs []store.Message) (prevSummary string, message
 	}
 	messages = make([]store.Message, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Role == roleSummary || m.Role == roleSystem {
+		if !modelFacingRole(m.Role) {
 			continue
 		}
 		if m.Seq > latestSummarySeq {
