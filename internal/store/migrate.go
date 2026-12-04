@@ -436,8 +436,99 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		// and a fresh context may be nudged again).
 		version: 24,
 		up: `
-			ALTER TABLE conversations ADD COLUMN nudge_seen TEXT NOT NULL DEFAULT '[]';
-			`,
+				ALTER TABLE conversations ADD COLUMN nudge_seen TEXT NOT NULL DEFAULT '[]';
+				`,
+	},
+	{
+		// v25 (2026-12-04): agent messaging v2 — the unified transport
+		// (one table, one lifecycle, one addressing convention, one
+		// delivery channel).
+		//
+		// agent_messages gains the message model: kind (note | question
+		// | result | heartbeat), attach (one workspace file path — the
+		// file bus as cargo), reply_to_message_id (REPLY-TO ADDRESSING —
+		// the message being answered; "thread" is reserved for the
+		// conversation-fork feature, never this), state (pending |
+		// delivered | bounced; the legacy delivered_at backfills it),
+		// bounce_reason (target_deleted | target_closed | expired —
+		// lazy discovery at contact points, no timers), expires_at (the
+		// kind TTL: 24h note/question/result, 1h heartbeat), delivery_ref
+		// (the consuming row/turn id — the receipt's substance).
+		// Pre-existing pending rows backfill as note/pending with their
+		// expiry computed from created_at + 24h; most are already expired
+		// by first contact (the sweep on the first turn finds them).
+		//
+		// Clock values: fixed-width RFC3339 SECONDS ("…T12:00:00Z") —
+		// comparable lexicographically (the v13 caveat: RFC3339Nano's
+		// variable fractional width does not compare).
+		//
+		// tasks + conversations gain last_wake_at (the wake's 5-minute
+		// spacing: R2 on the task row, R1 on the conversation row).
+		//
+		// messages gains the delivery-row fields for role=agentmsg rows
+		// (every delivered agent message is a first-class row in the
+		// target conversation — the row IS the delivery): from_display
+		// (the identity line "bevin from conversation <…>", frozen at
+		// delivery), am_kind, am_from_conversation (the reply ADDRESS —
+		// the wire framing's "to=<sender>"; stored so the shared wire
+		// renderer needs no store access), am_reply_to (the message
+		// answered — the "re:" chip), am_attach (the envelope's file
+		// reference), agent_message_id (the audit join back to the queue
+		// row: state, receipts, TTL). All empty/nil on other roles.
+		//
+		// messages_fts gains from_display as an indexed column ("bevin
+		// from conversation X" must be searchable — the verification
+		// search that fooled the agent on 2026-12-04 finds post-backs
+		// unambiguously): an external-content FTS5 table cannot grow a
+		// column, so it is dropped, recreated with the wider column set,
+		// re-attached with its triggers, and rebuilt from the content
+		// table.
+		version: 25,
+		up: `
+				ALTER TABLE agent_messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'note';
+				ALTER TABLE agent_messages ADD COLUMN attach TEXT NOT NULL DEFAULT '';
+				ALTER TABLE agent_messages ADD COLUMN reply_to_message_id INTEGER;
+				ALTER TABLE agent_messages ADD COLUMN state TEXT NOT NULL DEFAULT 'pending';
+				ALTER TABLE agent_messages ADD COLUMN bounce_reason TEXT;
+				ALTER TABLE agent_messages ADD COLUMN expires_at TEXT;
+				ALTER TABLE agent_messages ADD COLUMN delivery_ref TEXT;
+				UPDATE agent_messages SET state = 'delivered' WHERE delivered_at IS NOT NULL;
+				UPDATE agent_messages SET expires_at = strftime('%Y-%m-%dT%H:%M:%SZ', datetime(created_at, '+24 hours'));
+				CREATE INDEX IF NOT EXISTS idx_am_from ON agent_messages(from_conversation, created_at);
+				CREATE INDEX IF NOT EXISTS idx_am_state ON agent_messages(to_conversation, state);
+
+				ALTER TABLE tasks ADD COLUMN last_wake_at TEXT NOT NULL DEFAULT '';
+				ALTER TABLE conversations ADD COLUMN last_wake_at TEXT NOT NULL DEFAULT '';
+
+				ALTER TABLE messages ADD COLUMN from_display TEXT NOT NULL DEFAULT '';
+				ALTER TABLE messages ADD COLUMN am_kind TEXT NOT NULL DEFAULT '';
+				ALTER TABLE messages ADD COLUMN am_from_conversation TEXT NOT NULL DEFAULT '';
+				ALTER TABLE messages ADD COLUMN am_reply_to INTEGER;
+				ALTER TABLE messages ADD COLUMN am_attach TEXT NOT NULL DEFAULT '';
+				ALTER TABLE messages ADD COLUMN agent_message_id INTEGER;
+
+				DROP TRIGGER IF EXISTS messages_ai;
+				DROP TRIGGER IF EXISTS messages_ad;
+				DROP TRIGGER IF EXISTS messages_au;
+				DROP TABLE IF EXISTS messages_fts;
+				CREATE VIRTUAL TABLE messages_fts USING fts5(
+					content,
+					from_display,
+					content='messages', content_rowid='id',
+					tokenize='porter unicode61'
+				);
+				CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+					INSERT INTO messages_fts(rowid, content, from_display) VALUES (new.id, new.content, new.from_display);
+				END;
+				CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+					INSERT INTO messages_fts(messages_fts, rowid, content, from_display) VALUES ('delete', old.id, old.content, old.from_display);
+				END;
+				CREATE TRIGGER messages_au AFTER UPDATE OF content ON messages BEGIN
+					INSERT INTO messages_fts(messages_fts, rowid, content, from_display) VALUES ('delete', old.id, old.content, old.from_display);
+					INSERT INTO messages_fts(rowid, content, from_display) VALUES (new.id, new.content, new.from_display);
+				END;
+				INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+				`,
 	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)

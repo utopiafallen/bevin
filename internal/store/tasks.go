@@ -40,6 +40,13 @@ type Task struct {
 	MemoryStart  *int64   `json:"memory_start,omitempty"`
 	MemoryEnd    *int64   `json:"memory_end,omitempty"`
 	Dependencies []string `json:"depends_on,omitempty"`
+	// LastWakeAt: the wake's 5-minute spacing stamp for this task's
+	// conversation (R2 — the agent-facing recipient; R1 wakes stamp the
+	// conversation row). Fixed-width RFC3339 seconds ("" = never
+	// woken) — a wake scheduled within the spacing stays pending and
+	// fires at the next natural trigger (the loop guard — no cap, by
+	// design).
+	LastWakeAt string `json:"last_wake_at,omitempty"`
 }
 
 // The task states. "canceled" (code-only; the columns are unconstrained
@@ -53,10 +60,10 @@ var taskTerminal = map[string]bool{"done": true, "blocked": true, "canceled": tr
 // TaskStateValid reports whether s is a known task state.
 func TaskStateValid(s string) bool { return taskStates[s] }
 
-const taskCols = `id, title, description, state, created_at, updated_at, conversation_id, origin_conversation_id, model, memory_start, memory_end, owner`
+const taskCols = `id, title, description, state, created_at, updated_at, conversation_id, origin_conversation_id, model, memory_start, memory_end, owner, last_wake_at`
 
 func scanTask(rs interface{ Scan(...any) error }, t *Task) error {
-	return rs.Scan(&t.ID, &t.Title, &t.Description, &t.State, &t.CreatedAt, &t.UpdatedAt, &t.ConversationID, &t.OriginConversationID, &t.Model, &t.MemoryStart, &t.MemoryEnd, &t.Owner)
+	return rs.Scan(&t.ID, &t.Title, &t.Description, &t.State, &t.CreatedAt, &t.UpdatedAt, &t.ConversationID, &t.OriginConversationID, &t.Model, &t.MemoryStart, &t.MemoryEnd, &t.Owner, &t.LastWakeAt)
 }
 
 // taskOwners are the valid values of tasks.owner (Refinement B).
@@ -236,6 +243,14 @@ func (s *UserStore) SetTaskModel(id, model string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetTaskLastWake stamps the wake spacing clock for this task's
+// conversation (R2 — the agent-facing recipient). Fixed-width RFC3339
+// seconds.
+func (s *UserStore) SetTaskLastWake(id, at string) error {
+	_, err := s.db.Exec(`UPDATE tasks SET last_wake_at = ? WHERE id = ?`, at, id)
+	return err
 }
 
 // CurationWatermark returns the highest memory id a DONE curation task

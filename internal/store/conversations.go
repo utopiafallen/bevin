@@ -93,6 +93,12 @@ type Conversation struct {
 	// context compaction (the nudged results ride the history the
 	// summary folds away — a fresh context may be nudged again).
 	NudgeSeen string `json:"-"`
+	// LastWakeAt: the wake's 5-minute spacing stamp for this
+	// conversation (R1 — human-facing; R2 lives on the owning task row).
+	// Fixed-width RFC3339 seconds ("" = never woken). A wake scheduled
+	// within the spacing stays pending and fires at the next natural
+	// trigger (the loop guard — no cap, by design).
+	LastWakeAt string `json:"last_wake_at,omitempty"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -110,10 +116,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -158,6 +164,14 @@ func (s *UserStore) DeleteConversation(id string) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
+	}
+	// The bounce hook (agent messaging v2): the target conversation is
+	// gone — its pending inbound queue rows bounce (target_deleted) and
+	// stay in the table as the audit trail (the queue rows have no FK —
+	// only the conversation and its messages go).
+	if _, err := tx.Exec(`UPDATE agent_messages SET state = ?, bounce_reason = ? WHERE to_conversation = ? AND state = ?`,
+		AgentMsgBounced, AgentMsgBounceDeleted, id, AgentMsgPending); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM messages WHERE conversation_id = ?`, id); err != nil {
 		return err
@@ -257,7 +271,26 @@ func (s *UserStore) SetConversationArchived(id string, archived bool) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	// The bounce hook (agent messaging v2): a closed (archived) target
+	// stops receiving queued agent messages — the pending inbound bounces
+	// (target_closed) instead of waiting for a turn that the list no
+	// longer promotes. A RESTORE (archived=false) un-bounces nothing
+	// (bounces are terminal; the audit stands).
+	if archived {
+		if _, err := s.db.Exec(`UPDATE agent_messages SET state = ?, bounce_reason = ? WHERE to_conversation = ? AND state = ?`,
+			AgentMsgBounced, AgentMsgBounceClosed, id, AgentMsgPending); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// SetConversationLastWake stamps the wake spacing clock for this
+// conversation (R1 — the human-facing recipient; R2 wakes stamp the
+// owning task row). Fixed-width RFC3339 seconds.
+func (s *UserStore) SetConversationLastWake(id, at string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET last_wake_at = ? WHERE id = ?`, at, id)
+	return err
 }
 
 // SetConversationModel changes the conversation's active model. (The in-flight
@@ -597,14 +630,50 @@ type Message struct {
 	// marker ("Context compacted from X to Y tokens").
 	CompactedFrom int `json:"compacted_from,omitempty"`
 	CompactedTo   int `json:"compacted_to,omitempty"`
+	// The delivery-row fields (role=agentmsg rows ONLY — every delivered
+	// agent message is a first-class row in the target conversation; the
+	// row IS the delivery, serving both the user (the visible bubble)
+	// and the model (the wire framing). All empty/nil on other roles.)
+	// FromDisplay: the identity line "bevin from conversation <…>" —
+	// FROZEN at delivery (a later title change doesn't rewrite history).
+	FromDisplay string `json:"from_display,omitempty"`
+	// AMKind: the queue row's kind (note|question|result|heartbeat) —
+	// the bubble's kind chip + the wire framing.
+	AMKind string `json:"am_kind,omitempty"`
+	// AMFromConv: the sender's conv id — the reply ADDRESS (the wire
+	// framing's "to=<sender>"). Stored (not joined at wire time) so the
+	// shared wire renderer needs no store access.
+	AMFromConv string `json:"am_from_conversation,omitempty"`
+	// AMReplyTo: the agent_messages.id this message answers (REPLY-TO
+	// ADDRESSING — the "re:" chip; nil = not a reply).
+	AMReplyTo *int64 `json:"am_reply_to,omitempty"`
+	// AMAttach: the envelope's file reference (one workspace file path;
+	// "" = none).
+	AMAttach string `json:"am_attach,omitempty"`
+	// AgentMessageID: the source queue row — the audit join back to
+	// state, receipts, TTL.
+	AgentMessageID *int64 `json:"agent_message_id,omitempty"`
 }
 
 // Messages are searched in the per-user vector DB (semantic) + FTS5 (lexical);
 // they carry no local embedding column.
-const msgCols = `id, conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to`
+const msgCols = `id, conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to, from_display, am_kind, am_from_conversation, am_reply_to, am_attach, agent_message_id`
 
 func scanMsg(rs interface{ Scan(...any) error }, m *Message) error {
-	return rs.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.Reasoning, &m.ReasoningSignature, &m.Seq, &m.CreatedAt, &m.ModelID, &m.CompactedFrom, &m.CompactedTo)
+	var (
+		replyTo sql.NullInt64
+		srcAMID sql.NullInt64
+	)
+	if err := rs.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.Reasoning, &m.ReasoningSignature, &m.Seq, &m.CreatedAt, &m.ModelID, &m.CompactedFrom, &m.CompactedTo, &m.FromDisplay, &m.AMKind, &m.AMFromConv, &replyTo, &m.AMAttach, &srcAMID); err != nil {
+		return err
+	}
+	if replyTo.Valid {
+		m.AMReplyTo = &replyTo.Int64
+	}
+	if srcAMID.Valid {
+		m.AgentMessageID = &srcAMID.Int64
+	}
+	return nil
 }
 
 // AppendMessage adds a message to a conversation with the next seq (atomic).
@@ -644,6 +713,49 @@ func (s *UserStore) AppendMessage(convID, role, content, reasoning, reasoningSig
 		s.AfterAppend(convID, next)
 	}
 	return &Message{ID: id, ConversationID: convID, Role: role, Content: content, Reasoning: reasoning, ReasoningSignature: reasoningSignature, Seq: next, CreatedAt: now, ModelID: modelID}, nil
+}
+
+// AppendAgentMessageRow appends one DELIVERY row (role is set by the
+// caller — the agent layer's roleAgentMsg): the first-class message row
+// an delivered agent message becomes in the TARGET conversation (the row
+// IS the delivery — it serves both the user (the visible bubble) and the
+// model (the wire framing)). content is the CLEAN message text (no
+// presentation baked in — the framing is added at wire time); the
+// delivery fields (fromDisplay/kind/fromConv/replyTo/attach/srcAMID)
+// carry the envelope (the identity line, FROZEN here at delivery; the
+// reply address; the "re:" pointer; the file reference; the audit join
+// back to the queue row). Atomic like AppendMessage (seq + insert +
+// touch); the FTS trigger indexes content AND from_display.
+func (s *UserStore) AppendAgentMessageRow(convID, role, content, fromDisplay, kind, fromConv string, replyTo *int64, attach string, srcAMID *int64) (*Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("append agentmsg: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var next int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE conversation_id = ?`, convID).Scan(&next); err != nil {
+		return nil, fmt.Errorf("append agentmsg: seq: %w", err)
+	}
+	now := nowUTC()
+	res, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, seq, created_at, from_display, am_kind, am_from_conversation, am_reply_to, am_attach, agent_message_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		convID, role, content, next, now, fromDisplay, kind, fromConv, replyTo, attach, srcAMID)
+	if err != nil {
+		return nil, fmt.Errorf("append agentmsg: insert: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, fmt.Errorf("append agentmsg: lastid: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE conversations SET last_activity_at = ? WHERE id = ?`, now, convID); err != nil {
+		return nil, fmt.Errorf("append agentmsg: touch: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("append agentmsg: commit: %w", err)
+	}
+	if s.AfterAppend != nil {
+		s.AfterAppend(convID, next)
+	}
+	return &Message{ID: id, ConversationID: convID, Role: role, Content: content, Seq: next, CreatedAt: now, FromDisplay: fromDisplay, AMKind: kind, AMFromConv: fromConv, AMReplyTo: replyTo, AMAttach: attach, AgentMessageID: srcAMID}, nil
 }
 
 // SetMessageCompaction stamps the prompt size in tokens before/after the
