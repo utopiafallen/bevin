@@ -304,6 +304,29 @@ type Provider interface {
 	Embed(ctx context.Context, model string, inputs []string) ([][]float32, error)
 }
 
+// EmbedUnit is one unit of the multimodal embeddings path (the design
+// log's MULTIMODAL INGEST): optional text plus one inline media payload
+// (raw bytes — the provider base64s it at the wire). A unit maps 1:1 to
+// an embedding: the backend embeds the (text, media) pair as ONE input,
+// so a figure attached to its chunk's text becomes one unified vector.
+type EmbedUnit struct {
+	Text string
+	// Content: raw media bytes (image bytes / 16 kHz mono WAV audio);
+	// nil = a text-only unit.
+	Content []byte
+}
+
+// MediaEmbedder is the OPTIONAL multimodal embeddings capability:
+// backends whose /v1/embeddings accepts interleaved text + media
+// (the llama.cpp embedding server) implement it. Provider.Embed
+// (text only) stays the universal path — a corpus ingested against a
+// backend without the seam simply takes the text-only route.
+type MediaEmbedder interface {
+	Provider
+	// EmbedUnits returns one embedding per unit, in unit order.
+	EmbedUnits(ctx context.Context, model string, units []EmbedUnit) ([][]float32, error)
+}
+
 // defaultHTTP returns the shared http.Client used by providers.
 func defaultHTTP() *http.Client { return &http.Client{Timeout: 10 * time.Minute} }
 

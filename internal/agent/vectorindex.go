@@ -32,13 +32,14 @@ import (
 )
 
 const (
-	// The conversation index stores the embedder's FULL native output (the
-	// local embeddinggemma-2 returns 768-dim) — conversation
-	// history is a small per-user corpus, so there is no reason to MRL-
-	// truncate it (the 512-dim MRL storage remains the design for the large
-	// workspace-file corpus, where point size matters at scale). The
-	// collection dimension is learned from the first embedding, so a
-	// different-dim embedder later works without code changes.
+	// The index stores the embedder's FULL native output (the local
+	// embeddinggemma-2 returns 768-dim) — user directive 2026-12-04:
+	// 768 native, no MRL truncation. Conversation history is a small
+	// per-user corpus and the workspace-file corpus (text chunks +
+	// media units) rides the same collection, so one native dim serves
+	// both. The collection dimension is learned from the first
+	// embedding, so a different-dim embedder later works without code
+	// changes.
 	//
 	// queryPrefix is the task prefix the embedding model expects on search
 	// queries (text only, per the model card).
@@ -66,17 +67,22 @@ type SearchHit struct {
 	Score          float64 `json:"score"`
 }
 
-// FileHit is one semantically-matched workspace-file chunk (the file
-// content leg). The point's
-// payload carries the file's identity (workspace + path) and the chunk
-// text; the score is the raw cosine (the nudge's per-leg threshold
-// applies to it directly).
+// FileHit is one semantically-matched workspace-file unit (the file
+// content leg — the design log's KNOWLEDGE CLASSES section). The point's
+// payload carries the file's identity (workspace + path), the unit's
+// coordinates (kind + time window / page — a hit lands ON the unit, not
+// just the file), and the unit's text; the score is the raw cosine (the
+// nudge's per-leg threshold applies to it directly).
 type FileHit struct {
 	WorkspaceID string  `json:"workspace_id"`
 	Path        string  `json:"path"`
 	Name        string  `json:"name,omitempty"`
 	Chunk       int     `json:"chunk"`
-	Content     string  `json:"content"` // the matched chunk's text
+	Content     string  `json:"content"` // the matched unit's text
+	Unit        string  `json:"unit,omitempty"`
+	T0          float64 `json:"t0,omitempty"` // the unit's window start (seconds; audio/video)
+	T1          float64 `json:"t1,omitempty"` // the unit's window end (seconds)
+	Page        int     `json:"page,omitempty"`
 	Score       float64 `json:"score"`
 }
 
@@ -292,6 +298,120 @@ func (v *vectorIndex) IndexFile(ctx context.Context, handle string, wf store.Wor
 	return v.qd.Upsert(ctx, coll, pts)
 }
 
+// The unit-kind labels (the design log's payload addition): how a file
+// point maps back onto the file. A search hit lands on a UNIT, not just
+// a file — the kind + coordinates (time window / page) ride the point's
+// payload so the model can say "the 3:40-4:30 window of the podcast" or
+// "the figure on page 12".
+const (
+	UnitTextChunk   = "text-chunk"
+	UnitImage       = "image"
+	UnitAudioWindow = "audio-window"
+	UnitVideoFrames = "video-frames"
+)
+
+// IndexedUnit is one indexable unit of a file (the MULTIMODAL INGEST
+// pipeline's output): the text to embed plus optional inline media (raw
+// bytes — image bytes / 16 kHz mono WAV) and the unit's coordinates,
+// which ride the point's payload. One unit -> one point.
+type IndexedUnit struct {
+	Text     string
+	Media    []byte // nil = a text-only unit
+	Kind     string // one of the Unit* constants
+	StartSec float64
+	EndSec   float64
+	Page     int
+}
+
+// IndexUnits indexes one file's units (the multimodal ingest path):
+// one point per unit, the payload carrying the unit's kind +
+// coordinates (the IndexFile payload, plus unit/t0/t1/page). The
+// document prefix rides each unit's text (the same family as
+// IndexFile's input); a media-only unit carries the prefix as its whole
+// text (the figure gets its document's identity in the unified
+// embedding). Embedding: one call carries all units (the local embedder
+// batches) — via the MediaEmbedder seam when any unit carries media
+// (a backend without the seam is a hard error: a media unit would
+// silently degrade to text), the plain text Embed otherwise. Point ids
+// are row id + unit ordinal, so re-ingesting the same file overwrites
+// the same points.
+func (v *vectorIndex) IndexUnits(ctx context.Context, handle string, wf store.WorkspaceFile, units []IndexedUnit, workspaceTitle string) error {
+	if len(units) == 0 {
+		return nil
+	}
+	prefix := "title: " + workspaceTitle + " | path: " + wf.RelativePath + " | text: "
+	barePrefix := strings.TrimSuffix(prefix, "text: ")
+	anyMedia := false
+	for _, u := range units {
+		if len(u.Media) > 0 {
+			anyMedia = true
+			break
+		}
+	}
+	var vecs [][]float32
+	var err error
+	if anyMedia {
+		me, ok := v.emb.(provider.MediaEmbedder)
+		if !ok {
+			return fmt.Errorf("index units: units carry media but the embedder has no multimodal path")
+		}
+		pu := make([]provider.EmbedUnit, len(units))
+		for i, u := range units {
+			text := u.Text
+			if text == "" {
+				text = barePrefix // a media-only unit: the prefix IS its text
+			} else {
+				text = prefix + text
+			}
+			pu[i] = provider.EmbedUnit{Text: text, Content: u.Media}
+		}
+		vecs, err = me.EmbedUnits(ctx, v.embModel, pu)
+	} else {
+		texts := make([]string, len(units))
+		for i, u := range units {
+			if u.Text == "" {
+				texts[i] = barePrefix
+			} else {
+				texts[i] = prefix + u.Text
+			}
+		}
+		vecs, err = v.emb.Embed(ctx, v.embModel, texts)
+	}
+	if err != nil {
+		return fmt.Errorf("embed units: %w", err)
+	}
+	if len(vecs) != len(units) {
+		return fmt.Errorf("embed units: %d vectors for %d units", len(vecs), len(units))
+	}
+	coll := v.collection(handle)
+	if err := v.ensureCollection(ctx, coll, vecs[0]); err != nil {
+		return err
+	}
+	pts := make([]qdrant.Point, len(units))
+	for i, u := range units {
+		payload := map[string]any{
+			"kind":         "file",
+			"workspace_id": wf.WorkspaceID,
+			"path":         wf.RelativePath,
+			"name":         wf.Name,
+			"chunk":        i,
+			"unit":         u.Kind,
+		}
+		if u.StartSec > 0 || u.EndSec > 0 {
+			payload["t0"] = u.StartSec
+			payload["t1"] = u.EndSec
+		}
+		if u.Page > 0 {
+			payload["page"] = u.Page
+		}
+		if u.Text != "" {
+			payload["content"] = u.Text
+		}
+		pts[i] = qdrant.Point{ID: filePointID(wf.ID, i), Vector: vecs[i], Payload: payload}
+	}
+	return v.qd.Upsert(ctx, coll, pts)
+}
+
 // DeleteFile removes one file's points (a re-ingest clears the stale
 // chunk set first — a shrunken file would otherwise keep its old tail
 // chunks; a deletion removes them for good). The payload match (kind +
@@ -345,6 +465,10 @@ func (v *vectorIndex) SearchFiles(ctx context.Context, handle, query, workspaceI
 			Name:        str(h.Payload["name"]),
 			Chunk:       int64to(h.Payload["chunk"]),
 			Content:     str(h.Payload["content"]),
+			Unit:        str(h.Payload["unit"]),
+			T0:          float64to(h.Payload["t0"]),
+			T1:          float64to(h.Payload["t1"]),
+			Page:        int64to(h.Payload["page"]),
 			Score:       h.Score,
 		})
 	}
@@ -545,6 +669,18 @@ func int64to(v any) int {
 		return n
 	case int64:
 		return int(n)
+	}
+	return 0
+}
+
+func float64to(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
 	}
 	return 0
 }

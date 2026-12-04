@@ -193,7 +193,15 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 			if h.Chunk > 0 {
 				chunk = fmt.Sprintf(" (chunk %d)", h.Chunk+1)
 			}
-			fmt.Fprintf(&b, "- %s%s%s [%d%%] %s\n", wsLabel, h.Path, chunk, int64(h.Score*100+0.5), snippet(h.Content, searchFileSnippet))
+			coord := ""
+			if h.Unit == UnitAudioWindow || h.Unit == UnitVideoFrames {
+				if h.T1 > 0 {
+					coord = fmt.Sprintf(" @%ds-%ds", int64(h.T0), int64(h.T1))
+				}
+			} else if h.Page > 0 {
+				coord = fmt.Sprintf(" (page %d)", h.Page)
+			}
+			fmt.Fprintf(&b, "- %s%s%s%s [%d%%] %s\n", wsLabel, h.Path, chunk, coord, int64(h.Score*100+0.5), snippet(h.Content, searchFileSnippet))
 		}
 		b.WriteString("\n")
 	}

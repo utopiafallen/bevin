@@ -198,3 +198,30 @@ func (l *Llama) Embed(ctx context.Context, model string, inputs []string) ([][]f
 	}
 	return out, nil
 }
+
+// EmbedUnits is the multimodal embeddings path (the design log's
+// MULTIMODAL INGEST): the llama.cpp server's input-item shape, one item
+// per unit ({text, content:[base64]}), media inline. One unit -> one
+// embedding, returned in unit order (indexed by the response's index).
+func (l *Llama) EmbedUnits(ctx context.Context, model string, units []EmbedUnit) ([][]float32, error) {
+	items := make([]oaiEmbedItem, len(units))
+	for i, u := range units {
+		items[i] = oaiEmbedItem{Text: u.Text}
+		if len(u.Content) > 0 {
+			items[i].Content = []string{b64encode(u.Content)}
+		}
+	}
+	b, _ := json.Marshal(oaiEmbedUnitsRequest{Model: model, Input: items})
+	var ev oaiEmbedResponse
+	if err := l.do(ctx, http.MethodPost, "/embeddings", b, &ev); err != nil {
+		return nil, err
+	}
+	out := make([][]float32, len(ev.Data))
+	for _, d := range ev.Data {
+		if d.Index < 0 || d.Index >= len(out) {
+			return nil, fmt.Errorf("embed units: out-of-range index %d", d.Index)
+		}
+		out[d.Index] = d.Embedding
+	}
+	return out, nil
+}
