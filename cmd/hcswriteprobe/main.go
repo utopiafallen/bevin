@@ -163,8 +163,8 @@ func run(user string, count int, sizes []int, probed string) error {
 		allWait = append(allWait, wait...)
 		perSize[label(n)] = [3]float64{medianMs(create), medianMs(stdin), medianMs(wait)}
 		wd := ""
-		if wedged {
-			wd = "  *** WEDGED WAIT (hit the 120s guard)"
+		if wedged > 0 {
+			wd = fmt.Sprintf("  *** %d WEDGED WAIT(S) (hit the 120s guard)", wedged)
 		}
 		fmt.Printf("write %s: n=%d%s\n", label(n), count, wd)
 		for _, ph := range []phase{{"create", create}, {"stdin", stdin}, {"wait", wait}} {
@@ -249,7 +249,7 @@ func baseline(c hcsshim.Container, count int) error {
 
 // writeRun reproduces bevin's WriteFileAtomic guest script for the given
 // payload size, count times, and returns the per-phase durations.
-func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdin, wait []time.Duration, wedged bool, err error) {
+func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdin, wait []time.Duration, wedged int, err error) {
 	content := make([]byte, size)
 	for i := range content {
 		content[i] = byte('a' + i%26)
@@ -258,7 +258,7 @@ func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdi
 	staged := probed + `\probe.staged`
 	final := probed + `\probe.bin`
 	if err := os.MkdirAll(probed, 0o755); err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, nil, wedged, err
 	}
 	script := fmt.Sprintf(
 		"try { $p='%s'; $s='%s'; $d=Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; [IO.File]::WriteAllBytes($s, [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); Move-Item -LiteralPath $s -Destination $p -Force; exit 0 } catch { [Console]::Error.Write($_.Exception.Message); exit 1 } finally { if (Test-Path -LiteralPath $s) { Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue } }",
@@ -274,7 +274,7 @@ func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdi
 		t0 := time.Now()
 		p, err := c.CreateProcess(pc)
 		if err != nil {
-			return create, stdin, wait, false, err
+			return create, stdin, wait, wedged, err
 		}
 		create = append(create, time.Since(t0))
 		tCreate := time.Now()
@@ -282,7 +282,7 @@ func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdi
 		if err != nil {
 			_ = p.Kill()
 			_ = p.Close()
-			return create, stdin, wait, false, err
+			return create, stdin, wait, wedged, err
 		}
 		_, werr := io.WriteString(stdinW, b64)
 		cerr := stdinW.Close()
@@ -299,9 +299,13 @@ func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdi
 		select {
 		case werrWait = <-waitCh:
 		case <-time.After(waitGuard):
+			// WEDGED — the exit notification never came. Inspect FIRST:
+			// if the guest process is still alive (stuck), it is visible
+			// to the guest's own process table right now.
+			inspect(c, p.Pid(), final, staged)
 			_ = p.Kill()
 			werrWait = fmt.Errorf("wait guard hit (120s) — WEDGED")
-			wedged = true
+			wedged++
 		}
 		wait = append(wait, time.Since(tw))
 		code, cerrExit := p.ExitCode()
@@ -309,12 +313,61 @@ func writeRun(c hcsshim.Container, size, count int, probed string) (create, stdi
 		if werr != nil {
 			return create, stdin, wait, wedged, fmt.Errorf("iteration %d: stdin feed: %v (stderr: %s)", i+1, werr, strings.TrimSpace(errBuf.String()))
 		}
-		if werrWait != nil || cerrExit != nil || code != 0 {
+		if werrWait != nil {
+			// Wedged: inspected + killed. Keep the (120s) sample and go
+			// on — the distribution says whether it recurs.
+			log.Printf("iteration %d: WEDGED (exit state: code=%d err=%v) — continuing", i+1, code, cerrExit)
+			continue
+		}
+		if cerrExit != nil || code != 0 {
 			return create, stdin, wait, wedged, fmt.Errorf("iteration %d: wait=%v exit=%d err=%v (stderr: %s)", i+1, werrWait, code, cerrExit, strings.TrimSpace(errBuf.String()))
 		}
 	}
 	_ = os.Remove(final)
 	return create, stdin, wait, wedged, nil
+}
+
+// inspect runs a diagnostic process in the container while the wedged
+// process is still (probably) alive. It answers the one question the
+// wait alone cannot: alive-and-stuck (a guest startup/I-O stall) vs
+// gone-but-undelivered (a lost exit notification).
+func inspect(c hcsshim.Container, wedgedPid int, final, staged string) {
+	fmt.Printf("---- container inspect (wedged pid %d) ----\n", wedgedPid)
+	script := fmt.Sprintf(
+		"$w=%d; $f='%s'; $s='%s'; try { Write-Output ('total-processes=' + (Get-Process).Count); Get-Process | Where-Object { $_.ProcessName -match 'powershell|cmd' } | Select-Object Id,ProcessName,Responding | Format-Table -AutoSize | Out-String; Write-Output ('wedged-pid-alive=' + [bool](Get-Process -Id $w -ErrorAction SilentlyContinue)); Write-Output ('final-exists=' + (Test-Path -LiteralPath $f)); Write-Output ('staged-exists=' + (Test-Path -LiteralPath $s)) } catch { [Console]::Error.Write($_.Exception.Message) }",
+		wedgedPid, psQuote(final), psQuote(staged))
+	pc := &hcsshim.ProcessConfig{
+		CommandLine:      psExe + ` -NoProfile -NonInteractive -Command "` + script + `"`,
+		WorkingDirectory: dataMount,
+		CreateStdOutPipe: true,
+		CreateStdErrPipe: true,
+	}
+	p, err := c.CreateProcess(pc)
+	if err != nil {
+		fmt.Printf("inspect: create failed: %v\n", err)
+		return
+	}
+	defer p.Close()
+	_, stdout, stderr, _ := p.Stdio()
+	var out, errb strings.Builder
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(&out, io.LimitReader(stdout, 65536)); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(&errb, io.LimitReader(stderr, 8192)); done <- struct{}{} }()
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- p.Wait() }()
+	select {
+	case <-waitCh:
+	case <-time.After(30 * time.Second):
+		fmt.Println("inspect: timed out (30s) — killing the inspector")
+		_ = p.Kill()
+		<-waitCh
+	}
+	_ = p.Close()
+	fmt.Print(out.String())
+	if errb.Len() > 0 {
+		fmt.Println("inspect stderr:", errb.String())
+	}
+	fmt.Println("---- inspect done")
 }
 
 func psQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
