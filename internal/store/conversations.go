@@ -78,6 +78,13 @@ type Conversation struct {
 	// in-turn compaction trigger does (agent.go), so they never understate
 	// dense content.
 	LastUsageTokens int `json:"-"`
+
+	// PurposeTurns: user turns since the last set_purpose (the purpose
+	// nudge's cadence counter, roster.go). Persisted rather than
+	// in-memory so a restart doesn't grant the conversation a fresh
+	// silence window: staleness is a fact about the conversation, not
+	// about the process.
+	PurposeTurns int `json:"-"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -95,10 +102,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -297,6 +304,35 @@ func (s *UserStore) SetConversationKVBackend(id, backend string) error {
 // CURRENT context and a compaction shrinks that context).
 func (s *UserStore) SetConversationLastUsage(id string, tokens int) error {
 	res, err := s.db.Exec(`UPDATE conversations SET last_usage_tokens = ? WHERE id = ?`, tokens, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// BumpConversationPurposeTurns atomically increments the conversation's
+// purpose-nudge turn counter (the turn-start check-in's cadence) and
+// returns the new value (set_purpose resets it to 0 via
+// SetConversationPurposeTurns).
+func (s *UserStore) BumpConversationPurposeTurns(id string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`UPDATE conversations SET purpose_turns = purpose_turns + 1 WHERE id = ? RETURNING purpose_turns`, id).Scan(&n)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+	return n, nil
+}
+
+// SetConversationPurposeTurns is the set_purpose-side reset of the
+// purpose-nudge turn counter (0).
+func (s *UserStore) SetConversationPurposeTurns(id string, n int) error {
+	res, err := s.db.Exec(`UPDATE conversations SET purpose_turns = ? WHERE id = ?`, n, id)
 	if err != nil {
 		return err
 	}

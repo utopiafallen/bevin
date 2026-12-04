@@ -18,22 +18,25 @@ import (
 //
 // The coordination machinery is AWARENESS, not exclusion: no leases, no
 // claims, no tracking of what the harness can't see. The in-memory state
-// below (in-flight set, last-announced snapshots, nudge counters) is
+// below (in-flight set, last-announced snapshots, seen-nudge set) is
 // deliberately ephemeral — a restart re-announces the full roster, which is
-// correct: a cold start knows nothing.
+// correct: a cold start knows nothing. The purpose-nudge counter is the one
+// exception — it lives on the conversation row (store v21), because
+// staleness is a fact about the conversation, not about the process.
 const (
-	// purposeNudgeCadence: the purpose nudge fires at most once this many
-	// user turns apart per conversation (the design's ~5-10 turn tunable,
-	// the sole updater of the rolling purpose — a background whisper, not a
-	// per-turn demand).
+	// purposeNudgeCadence: the purpose nudge fires EVERY this many user
+	// turns per conversation (turns 7, 14, 21, … until answered) — the
+	// design's ~5-10 turn tunable, a background whisper that re-arms
+	// after each nudge instead of demanding attention every turn;
+	// set_purpose restarts the count.
 	purposeNudgeCadence = 7
 )
 
 // rosterQuietGrace: a sibling whose last activity is within this window is
-// "active" on the roster (presence-only: the conversation list is unbounded
-// in theory, so the roster shows who is RUNNING or recently ACTIVE — never
-// the long tail of idle conversations). A var, not a const, as a test seam
-// (tests shrink it to 0 to age a sibling into idle deterministically).
+// "active" on the roster (presence-only — the roster shows who is RUNNING
+// or recently ACTIVE, never the long tail of idle conversations). A var as
+// a test seam (tests shrink it to 0 to age a sibling into idle
+// deterministically).
 var rosterQuietGrace = 15 * time.Minute
 
 // rosterState is the in-memory awareness state (all maps keyed per
@@ -49,9 +52,6 @@ type rosterState struct {
 	// Delta-only announcements: a line is re-announced only when it
 	// changed since this conversation last saw the roster.
 	snap map[string]map[string]string
-	// purposeTurns: convID -> user turns since the last set_purpose (the
-	// nudge cadence counter; reset by the tool call itself).
-	purposeTurns map[string]int
 	// nudgeSeen: convID -> the relevance-hint hit keys already announced
 	// to it (the relevance nudge's delta snapshot — the roster delta
 	// idiom: the same hit set is not re-nudged every turn). Ephemeral,
@@ -62,10 +62,9 @@ type rosterState struct {
 
 func newRosterState() *rosterState {
 	return &rosterState{
-		inflight:     map[string]map[string]bool{},
-		snap:         map[string]map[string]string{},
-		purposeTurns: map[string]int{},
-		nudgeSeen:    map[string]map[string]bool{},
+		inflight:  map[string]map[string]bool{},
+		snap:      map[string]map[string]string{},
+		nudgeSeen: map[string]map[string]bool{},
 	}
 }
 
@@ -95,24 +94,6 @@ func (a *Agent) isInflight(handle, convID string) bool {
 	return a.roster.inflight[handle][convID]
 }
 
-// purposeNudgeDue counts the turn and reports whether the purpose nudge is
-// due (and how many turns since the last set_purpose, for the "N turns old"
-// wording — staleness visible, never silent).
-func (a *Agent) purposeNudgeDue(convID string) (due bool, turns int) {
-	a.roster.mu.Lock()
-	defer a.roster.mu.Unlock()
-	a.roster.purposeTurns[convID]++
-	n := a.roster.purposeTurns[convID]
-	return n >= purposeNudgeCadence, n
-}
-
-// purposeSet is called by the set_purpose tool: the cadence restarts.
-func (a *Agent) purposeSet(convID string) {
-	a.roster.mu.Lock()
-	defer a.roster.mu.Unlock()
-	a.roster.purposeTurns[convID] = 0
-}
-
 // rosterStateWord is the roster's state word for a sibling conversation +
 // whether it is IN the roster at all. The roster is presence-only: running
 // (a turn in-flight right now — the turn bracket) or active (activity
@@ -136,10 +117,9 @@ func rosterStateWord(c store.Conversation, inFlight bool) (state string, present
 	return "", false
 }
 
-// rosterLine is one roster entry: state word + title + purpose + the
-// conversation id (the id is what agent_message takes — the model needs no
-// other lookup). No purpose = title only (the visible fallback: an
-// unstated purpose degrades to the title, never asserts a dead world).
+// rosterLine: one roster entry. The id is what agent_message takes (the
+// model needs no other lookup). No purpose = title only — an unstated
+// purpose degrades to the title, never asserts a dead world.
 func rosterLine(c store.Conversation, state string) string {
 	line := fmt.Sprintf("%s · %q", state, c.Title)
 	if c.Purpose != "" {
@@ -149,17 +129,15 @@ func rosterLine(c store.Conversation, state string) string {
 }
 
 // announceTurnStart runs at the start of every user turn, after the user
-// message is persisted: it computes (a) the roster delta — which sibling
-// lines changed since this conversation's last announcement, (b) the
-// messages the siblings queued to this conversation (delivered NOW, at this
-// user turn — v1 never spawns work for an idle recipient), (c) the
-// purpose nudge (when due), and (d) the relevance nudge (the design log's
-// KNOWLEDGE CLASSES section — the global pre-search over the user's raw
-// latest message, delta-only). If any part is non-empty, ONE roleCheckin
-// row is appended (in the model's request, filtered from the UI); the
-// roster snapshot updates when the roster part was announced, and the
-// queued messages are marked delivered only after the append succeeded (a
-// failed append leaves them queued for the next turn).
+// message is persisted: it assembles the turn-start checkin — roster
+// delta, queued sibling messages (delivered NOW, at this user turn — v1
+// never spawns work for an idle recipient), the purpose nudge (when due),
+// the relevance nudge (the design log's KNOWLEDGE CLASSES section,
+// delta-only). If any part is non-empty, ONE roleCheckin row is appended
+// (in the model's request, filtered from the UI); the roster snapshot
+// updates when the roster part was announced, and the queued messages are
+// marked delivered only after the append succeeded (a failed append leaves
+// them queued for the next turn).
 func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, handle, convID, userText string, self *store.Conversation) error {
 	convs, err := us.ListConversations()
 	if err != nil {
@@ -170,9 +148,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		return err
 	}
 
-	// The roster: the siblings PRESENT right now (running or active —
-	// presence-only: the conversation list is unbounded in theory, so the
-	// announcement is bounded to who is actually around; see
+	// The roster: the siblings PRESENT right now (presence-only — see
 	// rosterStateWord).
 	newSnap := map[string]string{}
 	convExists := map[string]bool{}
@@ -201,10 +177,8 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 			lines = append(lines, "~ "+line)
 		}
 	}
-	// Departures (in the last snapshot, not present now): deleted
-	// ("no longer exists") vs simply went idle ("went idle" — it still
-	// exists, it is just no longer around). Each is announced once, at the
-	// departure; nothing is tracked beyond that.
+	// Departures (in the last snapshot, not present now): deleted ("no
+	// longer exists") vs simply went idle ("went idle" — it still exists).
 	if !firstAnnounce {
 		for id, line := range oldSnap {
 			if _, ok := newSnap[id]; ok {
@@ -233,9 +207,12 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	// The rolling-purpose nudge (the sole updater). It fires regardless of
 	// whether any sibling is present: the purpose also labels this
 	// conversation in the user's chat list, so it serves the user directly,
-	// not only the siblings.
+	// not only the siblings. The counter lives on the conversation row (the
+	// bump is the increment — see the file header).
 	var nudgeLine string
-	if due, turns := a.purposeNudgeDue(convID); due {
+	if turns, err := us.BumpConversationPurposeTurns(convID); err != nil {
+		return err
+	} else if turns%purposeNudgeCadence == 0 {
 		if self.Purpose == "" {
 			nudgeLine = "PURPOSE CHECK: this conversation has no stated purpose — call set_purpose to state it (a short phrase, goal-first). It labels this conversation in the user's chat list and on your siblings' roster."
 		} else {
@@ -243,14 +220,12 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		}
 	}
 
-	// The relevance nudge (the design log's KNOWLEDGE CLASSES section):
-	// the global pre-search over the user's raw latest message — a hint
-	// that possibly relevant data exists (memories, other conversations'
-	// turns, doc chunks), with the query that was run so the agent can
-	// re-search differently. Delta-only: hits this conversation has
-	// already been nudged about are not re-nudged (the nudgeSeen
-	// snapshot). Best-effort: a search failure is a missed hint, never a
-	// failed turn.
+	// The relevance nudge (the design log's KNOWLEDGE CLASSES section): a
+	// hint that possibly relevant data exists (memories, other
+	// conversations' turns, doc chunks), with the query that was run so
+	// the agent can re-search differently. Delta-only (the nudgeSeen
+	// snapshot): already-nudged hits are not re-nudged. Best-effort: a
+	// search failure is a missed hint, never a failed turn.
 	if hits := a.relevanceNudge(ctx, us, handle, convID, userText); len(hits) > 0 {
 		a.roster.mu.Lock()
 		seen := a.roster.nudgeSeen[convID]
@@ -279,7 +254,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	}
 
 	if len(lines) == 0 && len(msgLines) == 0 && nudgeLine == "" {
-		return nil // nothing new — the turn runs without an announcement
+		return nil
 	}
 	var b strings.Builder
 	if len(lines) > 0 {
@@ -315,7 +290,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		a.roster.mu.Unlock()
 	}
 	// The messages are in this conversation's history now — mark them
-	// delivered (a failed append returned before this point).
+	// delivered.
 	if len(msgLines) > 0 {
 		return us.MarkAgentMessagesDelivered(convID)
 	}

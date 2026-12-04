@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -345,6 +346,151 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 	ci = lastCheckin(t, us, ca.ID)
 	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "7 turns old") {
 		t.Fatalf("turn 14: want the staleness nudge, got %q", ci)
+	}
+}
+
+// TestPurposeNudgeRearms: an ignored nudge RE-ARMS (the next nudge is a
+// full cadence later, not the next turn) — the nudge is a background
+// whisper, and the "N turns old" wording keeps counting so the model can
+// see how far the purpose has drifted. Solo conversation, no siblings.
+func TestPurposeNudgeRearms(t *testing.T) {
+	a, us, _ := newRosterTestAgent(t)
+	ca := newRosterConversation(t, a, "Solo")
+	ctx := context.Background()
+
+	// Turns 1-6: quiet; turn 7: due.
+	for i := 1; i <= 6; i++ {
+		before := countCheckins(t, us, ca.ID)
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if after := countCheckins(t, us, ca.ID); after != before {
+			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
+		}
+	}
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t7", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "PURPOSE CHECK") {
+		t.Fatalf("turn 7: want the nudge, got %q", ci)
+	}
+	// Turns 8-13: QUIET again — the nudge re-armed (the old sticky
+	// behavior nudged every turn once due).
+	for i := 8; i <= 13; i++ {
+		before := countCheckins(t, us, ca.ID)
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if after := countCheckins(t, us, ca.ID); after != before {
+			t.Fatalf("turn %d: the nudge must have re-armed, got %q", i, lastCheckin(t, us, ca.ID))
+		}
+	}
+	// Turn 14: due again — still no purpose stated.
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t14", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "no stated purpose") {
+		t.Fatalf("turn 14: want the no-purpose nudge, got %q", ci)
+	}
+
+	// Now state a purpose (the cadence restarts) and let it go stale:
+	// the staleness wording counts UP across re-arms (7, then 14).
+	ll, ok := a.tools.Get("set_purpose")
+	if !ok {
+		t.Fatal("set_purpose not registered")
+	}
+	tctx := context.WithValue(ctx, ctxConversationKey, ca.ID)
+	if out, err := ll.Execute(tctx, "u1", []byte(`{"purpose":"staying on topic"}`)); err != nil || !strings.Contains(out, "purpose updated") {
+		t.Fatalf("set_purpose = %q, %v", out, err)
+	}
+	quiet := func(start, end int) {
+		for i := start; i <= end; i++ {
+			before := countCheckins(t, us, ca.ID)
+			if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("q%d", i), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if after := countCheckins(t, us, ca.ID); after != before {
+				t.Fatalf("turn q%d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
+			}
+		}
+	}
+	quiet(15, 20) // counter 1-6
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q21", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "7 turns old") {
+		t.Fatalf("turn q21: want the 7-turns-old nudge, got %q", ci)
+	}
+	quiet(22, 27) // counter 8-13
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q28", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "14 turns old") {
+		t.Fatalf("turn q28: want the 14-turns-old nudge (the count kept running), got %q", ci)
+	}
+}
+
+// TestPurposeNudgeCounterSurvivesRestart: the nudge counter lives on the
+// conversation row — an agent restart (fresh in-memory state) continues
+// the count instead of granting the conversation a fresh silence window.
+func TestPurposeNudgeCounterSurvivesRestart(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	fake := &fakeProvider{}
+	a.mu.Lock()
+	a.providers["m1"] = fake
+	a.mu.Unlock()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := us.CreateConversation("Survivor", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// Six turns under the first process: quiet (the 7th would nudge).
+	for i := 1; i <= 6; i++ {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conv, err := us.GetConversation(ca.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.PurposeTurns != 6 {
+		t.Fatalf("PurposeTurns after 6 turns = %d, want 6 (the counter must be persisted)", conv.PurposeTurns)
+	}
+	a.Close()
+
+	// A restarted process on the same data dir: fresh in-memory roster
+	// state, but the counter comes from the row — the 7th turn nudges.
+	cfg := &config.ServerConfig{
+		Version: config.ConfigVersion,
+		Auth:    config.Auth{Mode: "internal", SessionSecret: "test-secret"},
+		Models: []config.Model{
+			{ID: "m1", Provider: "openai", BaseURL: "http://u", ModelID: "x", DisplayName: "X", MaxContext: 1000, Slots: 1, Enabled: true},
+		},
+	}
+	b, err := New(cfg, dir)
+	if err != nil {
+		t.Fatalf("restart New: %v", err)
+	}
+	defer b.Close()
+	b.mu.Lock()
+	b.providers["m1"] = &fakeProvider{}
+	b.mu.Unlock()
+	// A fresh store handle (a.Close() closed the old one).
+	us2, err := b.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.Turn(ctx, "u1", ca.ID, "t7", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ci := lastCheckin(t, us2, ca.ID)
+	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "no stated purpose") {
+		t.Fatalf("post-restart turn 7: want the nudge (the counter survived), got %q", ci)
 	}
 }
 

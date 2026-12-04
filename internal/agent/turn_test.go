@@ -542,13 +542,25 @@ func TestTurnSummarizesOnBudget(t *testing.T) {
 		t.Fatalf("full history not retained: %d user/assistant turns, want >= 45", fullMsgs)
 	}
 	// The latest request used the summary (a second system part) + a small set of
-	// recent turns (not the full history).
-	last := fp.lastCall()
-	if len(last.System) < 2 {
-		t.Fatalf("latest request System = %d parts, want >= 2 (frozen prompt + summary)", len(last.System))
+	// recent turns (not the full history). With the re-armed nudge cadence the
+	// compaction resets the context periodically, so the LAST call of the run is
+	// not guaranteed to be a post-compaction one — assert on the latest call that
+	// DID carry the summary.
+	var lastSummarized *provider.ChatRequest
+	for i := range fp.allCalls() {
+		c := fp.allCalls()[i]
+		if isSummarizeRequest(c) {
+			continue
+		}
+		if len(c.System) >= 2 {
+			lastSummarized = &c
+		}
 	}
-	if len(last.Messages) >= 45 {
-		t.Fatalf("latest request sent %d messages, want fewer (compacted into the summary)", len(last.Messages))
+	if lastSummarized == nil {
+		t.Fatalf("no request carried the summary (frozen prompt + summary) — the stored summary was never used")
+	}
+	if len(lastSummarized.Messages) >= 45 {
+		t.Fatalf("latest summarized request sent %d messages, want fewer (compacted into the summary)", len(lastSummarized.Messages))
 	}
 }
 

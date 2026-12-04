@@ -8,12 +8,12 @@ import (
 )
 
 // set_purpose (concurrent-instances, layer 2): the model's self-report of
-// this conversation's GOAL — a short, goal-first phrase (a few words, not
-// a sentence) that doubles as the user's list label (rendered in place of
-// the title) and the roster line shown to sibling conversations (a
-// collision with a parallel conversation is a one-glance call). The
-// cadence nudge is the only thing that asks for it; the call is the sole
-// updater (staleness is visible via the nudge's "N turns old" wording).
+// this conversation's GOAL. It doubles as the user's list label (rendered
+// in place of the title) and the roster line shown to sibling
+// conversations (a collision with a parallel conversation is a one-glance
+// call). The cadence nudge is the only thing that asks for it; the call is
+// the sole updater (staleness is visible via the nudge's "N turns old"
+// wording).
 type purposeArgs struct {
 	Purpose string `json:"purpose"`
 	Topic   string `json:"topic"`
@@ -70,9 +70,13 @@ func (a *Agent) execSetPurpose(ctx context.Context, handle string, args json.Raw
 	if err := us.SetConversationSummary(convID, purpose, topic); err != nil {
 		return fmt.Sprintf("could not update the purpose: %v", err), nil
 	}
-	a.purposeSet(convID)
-	// The purpose IS the user's list label now (it renders in place of
-	// the title): nudge every open tab so the label updates live.
+	// The nudge cadence restarts (the counter lives on the conversation
+	// row — a fresh purpose is not stale).
+	if err := us.SetConversationPurposeTurns(convID, 0); err != nil {
+		return fmt.Sprintf("could not update the purpose: %v", err), nil
+	}
+	// The purpose IS the user's list label — nudge every open tab so it
+	// updates live.
 	if a.NotifyConversation != nil {
 		a.NotifyConversation(handle, convID)
 	}

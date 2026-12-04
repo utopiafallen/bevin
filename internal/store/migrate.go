@@ -372,6 +372,18 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			UPDATE conversations SET skill_block = '__MIGRATE__' WHERE skill_set != '';
 			`,
 	},
+	{
+		// v21 (2026-12-03): conversations.purpose_turns — the
+		// purpose-nudge cadence counter (user turns since the last
+		// set_purpose) moved from the agent's in-memory roster state to
+		// the conversation row: a restart no longer grants the
+		// conversation a fresh silence window (staleness is a fact about
+		// the conversation, not about the process).
+		version: 21,
+		up: `
+			ALTER TABLE conversations ADD COLUMN purpose_turns INTEGER NOT NULL DEFAULT 0;
+			`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 
