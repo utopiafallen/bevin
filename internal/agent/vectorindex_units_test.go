@@ -46,7 +46,7 @@ func TestIndexUnitsMedia(t *testing.T) {
 	wf := store.WorkspaceFile{ID: 7, WorkspaceID: "ws1", Name: "podcast.mp3", RelativePath: "notes/podcast.mp3"}
 	units := []IndexedUnit{
 		{Text: "intro with the host", Kind: UnitAudioWindow, StartSec: 0, EndSec: 300},
-		{Text: "", Media: []byte("fake-audio-bytes"), Kind: UnitAudioWindow, StartSec: 300, EndSec: 600},
+		{Text: "", Media: [][]byte{[]byte("fake-audio-bytes")}, Kind: UnitAudioWindow, StartSec: 300, EndSec: 600},
 	}
 	if err := vi.IndexUnits(ctx, "alice", wf, units, "Research"); err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestIndexUnitsMedia(t *testing.T) {
 	if emb.units[1].Text != "title: Research | path: notes/podcast.mp3 | " {
 		t.Fatalf("unit1 text = %q, want the bare document prefix", emb.units[1].Text)
 	}
-	if string(emb.units[1].Content) != "fake-audio-bytes" {
+	if len(emb.units[1].Content) != 1 || string(emb.units[1].Content[0]) != "fake-audio-bytes" {
 		t.Fatalf("unit1 media = %q, want the raw bytes", emb.units[1].Content)
 	}
 	// One point per unit; the payload carries kind + window coordinates.
@@ -137,7 +137,7 @@ func TestIndexUnitsMediaWithoutSeam(t *testing.T) {
 
 	wf := store.WorkspaceFile{ID: 11, WorkspaceID: "ws1", Name: "fig.png", RelativePath: "fig.png"}
 	err := vi.IndexUnits(context.Background(), "alice", wf, []IndexedUnit{
-		{Text: "", Media: []byte("x"), Kind: UnitImage},
+		{Text: "", Media: [][]byte{[]byte("x")}, Kind: UnitImage},
 	}, "Research")
 	if err == nil || !strings.Contains(err.Error(), "no multimodal path") {
 		t.Fatalf("err = %v, want the no-multimodal-path error", err)

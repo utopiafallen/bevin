@@ -218,8 +218,8 @@ func (l *Llama) EmbedUnits(ctx context.Context, model string, units []EmbedUnit)
 	items := make([]oaiEmbedItem, len(units))
 	for i, u := range units {
 		items[i] = oaiEmbedItem{Text: u.Text}
-		if len(u.Content) > 0 {
-			items[i].Content = []string{b64encode(u.Content)}
+		for _, c := range u.Content {
+			items[i].Content = append(items[i].Content, b64encode(c))
 		}
 	}
 	b, _ := json.Marshal(oaiEmbedUnitsRequest{Model: model, Input: items})

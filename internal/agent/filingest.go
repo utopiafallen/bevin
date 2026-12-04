@@ -200,29 +200,59 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 		} else if !fileDocShaped(row) {
 			return nil // an asset row: nothing to embed
 		}
-		// The media pipelines (image / audio / video / pdf / docx — the
-		// design log's MULTIMODAL INGEST) ingest their kinds through a
-		// per-type unit path that lands separately from the text doc
-		// chunker. Until one lands for a kind, the file is a doc row with
-		// no points (the sweep re-examines it each pass — nothing is
-		// marked ingested, so a landing pipeline picks it up).
-		if ClassifyFileType(name) != FileText {
-			return nil
-		}
-		// The ingest decision (shared by new and existing rows): the
-		// hash decides — a match with ingested=1 is done; a mismatch
-		// drifts (stale points first, then re-ingest); ingested=0 needs
-		// its first ingestion.
-		content, ok := readDocContent(p)
+		// Ingest by type (the design log's MULTIMODAL INGEST): every kind
+		// shares the hash -> drift -> ingest -> flag decision below; the
+		// per-type unit path differs — text rides the 8K chunker, image /
+		// audio their pipelines. Video / PDF / DOCX pipelines land later:
+		// until one does, the file is a doc row with no points (nothing
+		// is marked ingested, so a landing pipeline picks it up).
+		data, ok := readIngestContent(p)
 		if !ok {
 			return nil
 		}
-		sum := sha256.Sum256(content)
+		sum := sha256.Sum256(data)
 		sumHex := hex.EncodeToString(sum[:])
 		drifted := row.Hash == nil || *row.Hash != sumHex
 		if !row.Ingested || drifted {
 			if *ingested >= ingestSweepMaxFiles {
 				return nil // budget spent — the rest rolls forward
+			}
+			// The per-type outcome, decided before any mutation:
+			//   textOK / units != nil -> index below;
+			//   gate -> the content is not that kind: leave everything
+			//     (the next pass re-examines — a rewrite can flip it);
+			//   ierr -> transient (a missing sidecar, an embedder blip):
+			//     log + retry next pass.
+			kind := ClassifyFileType(name)
+			var units []IndexedUnit
+			var textOK, gate bool
+			var ierr error
+			switch kind {
+			case FileText:
+				if validDocContent(data) {
+					textOK = true
+				} else {
+					gate = true // binary masquerading as text: metadata only
+				}
+			case FileImage:
+				if u, okimg := ingestImageUnits(data); okimg {
+					units = u
+				} else {
+					gate = true // not a real JPEG/PNG: metadata only
+				}
+			case FileAudio:
+				var agate bool
+				units, agate, ierr = ingestAudioUnits(ctx, a.cfg.Sidecars.FFmpeg, p)
+				if agate {
+					gate = true // undecodable audio: metadata only
+				}
+			}
+			if ierr != nil {
+				logVectorIndexError("file index", ierr)
+				return nil
+			}
+			if gate {
+				return nil
 			}
 			if drifted {
 				if err := us.TouchWorkspaceFileHash(ws.ID, rel, size, sumHex, mt); err != nil {
@@ -232,8 +262,13 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 					logVectorIndexError("file delete points", err)
 				}
 			}
-			if err := a.vec.IndexFile(ctx, handle, row, string(content), ws.Title); err != nil {
-				logVectorIndexError("file index", err)
+			if textOK {
+				ierr = a.vec.IndexFile(ctx, handle, row, string(data), ws.Title)
+			} else {
+				ierr = a.vec.IndexUnits(ctx, handle, row, units, ws.Title)
+			}
+			if ierr != nil {
+				logVectorIndexError("file index", ierr)
 				return nil
 			}
 			if err := us.SetWorkspaceFileIngested(row.ID, true); err != nil {
@@ -371,12 +406,13 @@ func readFileMaybe(p string) []byte {
 	return b
 }
 
-// readDocContent reads a file for ingestion (the size cap is enforced by
-// the caller; a read failure or non-doc content means "skip", not
-// "error").
-func readDocContent(p string) ([]byte, bool) {
+// readIngestContent reads a file for ingestion (raw bytes — the text
+// pipeline content-gates (validDocContent) after the read; the media
+// pipelines take the bytes directly). A read failure (the file
+// vanished mid-walk) means "skip", not "error".
+func readIngestContent(p string) ([]byte, bool) {
 	b, err := os.ReadFile(p)
-	if err != nil || !validDocContent(b) {
+	if err != nil {
 		return nil, false
 	}
 	return b, true
