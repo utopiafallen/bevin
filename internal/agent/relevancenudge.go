@@ -221,42 +221,45 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		}
 	}
 	// THE SKILLS leg: the user's global skills + the loaded workspace's
-	// skills (the collection above), scored in Go (the memories
-	// precedent — no Qdrant for this leg; a handful of rows, on-the-fly
-	// embeds). The SCORE rides name+description only: the per-turn embed
-	// stays cheap as workspaces accumulate, and a short query matches a
-	// one-line trigger better than the average of a whole document; the
-	// SNIPPET the hint shows still carries the content head. Harness
-	// skills are out (the collection's comment says why).
+	// skills (the collection above), through the SHARED cosine search —
+	// the same implementation skill_search runs (the design decision:
+	// the nudge effectively calls skill_search, with the nudge's own
+	// interrupting floor instead of the tool's configured one). The
+	// SCORE rides name+description only: the per-turn embed stays cheap
+	// as workspaces accumulate, and a short query matches a one-line
+	// trigger better than the average of a whole document; the SNIPPET
+	// the hint shows still carries the content head. Harness skills are
+	// out (the collection's comment says why).
 	if hasSkills && qvec != nil {
-		scoreSkill := func(name, desc, body, key, identity string) {
-			text := strings.TrimSpace(name + "\n" + desc)
-			if text == "" {
-				return
-			}
-			if svec, err := vi.embedInputs(ctx, []string{text}); err == nil {
-				if c := cosine(qvec, svec); c >= nudgeThreshold {
-					out = append(out, nudgeHit{
-						key:      key,
-						identity: identity,
-						text:     desc + "\n" + body,
-						score:    c,
-						action:   "skill_load it",
-					})
-				}
-			}
-		}
+		cands := make([]skillCandidate, 0, len(globalSkills)+len(wsSkills))
 		for _, s := range globalSkills {
-			scoreSkill(s.Name, s.Description, s.Content,
-				"skill:"+s.Name, fmt.Sprintf("skill %q", s.Name))
+			cands = append(cands, skillCandidate{name: s.Name, desc: s.Description, body: s.Content})
 		}
 		for _, f := range wsSkills {
-			identity := fmt.Sprintf("skill %q", f.Name)
-			if wsTitle != "" {
-				identity = fmt.Sprintf("skill %q (workspace %q)", f.Name, wsTitle)
+			cands = append(cands, skillCandidate{name: f.Name, desc: f.Description, body: f.Content, wsID: wsID})
+		}
+		// The nudge's qvec (already embedded for the memory leg) — the
+		// shared search scores against it, so the leg pays no extra
+		// query embed; the leg keeps its best-effort contract (a nil
+		// qvec skips it, as before).
+		if scored, err := a.searchSkillsVec(ctx, qvec, cands, nudgeThreshold); err == nil {
+			for _, s := range scored {
+				identity := fmt.Sprintf("skill %q", s.name)
+				if s.wsID != "" && wsTitle != "" {
+					identity = fmt.Sprintf("skill %q (workspace %q)", s.name, wsTitle)
+				}
+				key := "skill:" + s.name
+				if s.wsID != "" {
+					key = "skill:ws:" + s.wsID + ":" + s.name
+				}
+				out = append(out, nudgeHit{
+					key:      key,
+					identity: identity,
+					text:     s.desc + "\n" + s.body,
+					score:    s.score,
+					action:   "skill_load it",
+				})
 			}
-			scoreSkill(f.Name, f.Description, f.Content,
-				"skill:ws:"+wsID+":"+f.Name, identity)
 		}
 	}
 	if len(out) == 0 {

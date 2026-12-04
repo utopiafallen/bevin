@@ -53,20 +53,23 @@ type ServerConfig struct {
 	// notification / share links via PublicURL as they land). Optional:
 	// blank is fine for a local-only setup, but required when OAuth is
 	// enabled (Validate enforces it).
-	BaseURI          string     `toml:"base_uri" json:"base_uri"`
-	Logging          Logging    `toml:"logging"`
-	Auth             Auth       `toml:"auth"`
-	Models           []Model    `toml:"models"`
-	Aux              []AuxModel `toml:"aux"`
-	Embedder         Embedder   `toml:"embedder" json:"embedder"`
-	Sidecars         Sidecars   `toml:"sidecars" json:"sidecars"`
-	Email            Email      `toml:"email" json:"email"`
-	Push             Push       `toml:"push" json:"push"`
-	AgentMail        AgentMail  `toml:"agent_mail" json:"agent_mail"`
-	Sandbox          Sandbox    `toml:"sandbox" json:"sandbox"`
-	NoProgress       NoProgress `toml:"no_progress" json:"no_progress"`
-	Tools            Tools      `toml:"tools" json:"tools"`
-	MaxWorkspaceSize int64      `toml:"max_workspace_size"`
+	BaseURI    string     `toml:"base_uri" json:"base_uri"`
+	Logging    Logging    `toml:"logging"`
+	Auth       Auth       `toml:"auth"`
+	Models     []Model    `toml:"models"`
+	Aux        []AuxModel `toml:"aux"`
+	Embedder   Embedder   `toml:"embedder" json:"embedder"`
+	Sidecars   Sidecars   `toml:"sidecars" json:"sidecars"`
+	Email      Email      `toml:"email" json:"email"`
+	Push       Push       `toml:"push" json:"push"`
+	AgentMail  AgentMail  `toml:"agent_mail" json:"agent_mail"`
+	Sandbox    Sandbox    `toml:"sandbox" json:"sandbox"`
+	NoProgress NoProgress `toml:"no_progress" json:"no_progress"`
+	Tools      Tools      `toml:"tools" json:"tools"`
+	// Skills — the skill tier's discovery knobs (the design log's
+	// SKILLS section: skill_search's floor).
+	Skills           Skills `toml:"skills" json:"skills"`
+	MaxWorkspaceSize int64  `toml:"max_workspace_size"`
 }
 
 // Tools is the admin's tool-level settings (server.toml [tools]): per-tool
@@ -77,6 +80,17 @@ type ServerConfig struct {
 type Tools struct {
 	WebSearch WebSearch `toml:"web_search" json:"web_search"`
 	Geo       Geo       `toml:"geo" json:"geo"`
+}
+
+// Skills — the skill tier's discovery knobs (the design log's SKILLS
+// section).
+type Skills struct {
+	// SearchThreshold: skill_search's cosine floor — the query
+	// against each skill's name+description (the shared search the
+	// nudge's SKILLS leg runs too, with its own floor). 0 (the
+	// default) = the lenient built-in value: an explicit search errs
+	// toward recall, unlike the nudge's interrupting floor.
+	SearchThreshold float64 `toml:"search_threshold" json:"search_threshold"`
 }
 
 // Geo is the geo tools' settings (server.toml [tools.geo], the design log's

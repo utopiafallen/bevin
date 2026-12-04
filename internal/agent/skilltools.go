@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -355,8 +357,12 @@ func (a *Agent) renderSkillBlockFromSources(us *store.UserStore, handle string, 
 		kept = append(kept, key)
 		b.WriteString(fmt.Sprintf("\n### Skill: %s (%s)\n%s\n\n%s\n", f.Name, scope, f.Description, f.Content))
 		if key == codeSkillKey {
-			if content, hash := a.workspaceAgentsMD(handle, conv.WorkspaceID); content != "" {
-				b.WriteString("\n### Project conventions (AGENTS.md)\n" + content + "\n" + agentsMDGuidance + "\n")
+			if content, hash, rel := a.workspaceAgentsMD(handle, conv.WorkspaceID); content != "" {
+				heading := "### Project conventions (AGENTS.md)"
+				if rel != "" {
+					heading = "### Project conventions (AGENTS.md — " + rel + ")"
+				}
+				b.WriteString("\n" + heading + "\n" + content + "\n" + agentsMDGuidance + "\n")
 				agentsHash = hash
 			}
 		}
@@ -417,22 +423,77 @@ const codeSkillKey = "harness:code"
 // them — the harness can't tell edit N from the last edit, the model can.
 const agentsMDGuidance = "When you finish editing this file, call compact_context so the context re-baselines under the new conventions."
 
-// workspaceAgentsMD reads the loaded workspace's root AGENTS.md: the
-// file's bytes ("" = absent, blank, or unreadable — best-effort, a
-// permission hiccup never kills a render) + the sha256 hex of the bytes
-// (the snapshot's hash, compared live by the server's staleness hint —
+// workspaceAgentsMD reads the loaded workspace's project conventions
+// (AGENTS.md): the root file first, and when it is absent the
+// SHALLOWEST AGENTS.md anywhere below the workspace (the
+// workspace-layout convention — repos live under .dni/<repo>/ so code
+// + vc artifacts never enter the index, and a repo's own AGENTS.md must
+// still be found). The discovery is a shallowest-first, depth-capped
+// walk: root (0) beats <repo>/ (1) beats .dni/<repo>/ (2) beats
+// .dni/<repo>/<sub>/ (3); equal depth → the lexicographically smaller
+// path; .git and node_modules are never walked. Returns the file's
+// bytes ("" = absent, blank, or unreadable — best-effort, a permission
+// hiccup never kills a render) + the sha256 hex of the bytes (the
+// snapshot's hash, compared live by the server's staleness hint —
 // content, not mtime: git checkouts and 9p-mounted drives lie about
-// mtime).
-func (a *Agent) workspaceAgentsMD(handle, workspaceID string) (string, string) {
+// mtime) + the path relative to the workspace root ("" = the root
+// itself).
+func (a *Agent) workspaceAgentsMD(handle, workspaceID string) (string, string, string) {
 	if workspaceID == "" {
-		return "", ""
+		return "", "", ""
 	}
-	data, err := os.ReadFile(filepath.Join(a.workspaceFolderRoot(handle), workspaceID, agentsMDName))
-	if err != nil || strings.TrimSpace(string(data)) == "" {
-		return "", ""
+	wsRoot := filepath.Join(a.workspaceFolderRoot(handle), workspaceID)
+	readAt := func(p string) (string, string) {
+		data, err := os.ReadFile(p)
+		if err != nil || strings.TrimSpace(string(data)) == "" {
+			return "", ""
+		}
+		sum := sha256.Sum256(data)
+		return string(data), hex.EncodeToString(sum[:])
 	}
-	sum := sha256.Sum256(data)
-	return string(data), hex.EncodeToString(sum[:])
+	// 1) The root (the highest priority — the current behavior).
+	if content, hash := readAt(filepath.Join(wsRoot, agentsMDName)); content != "" {
+		return content, hash, ""
+	}
+	// 2) The shallowest below (the .dni/<repo>/ convention).
+	var bestPath, bestContent, bestHash string
+	bestDepth := -1
+	_ = filepath.WalkDir(wsRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(wsRoot, p)
+		if rerr != nil || rel == "." {
+			return nil
+		}
+		depth := strings.Count(rel, string(os.PathSeparator))
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules":
+				return filepath.SkipDir
+			}
+			if depth >= 3 {
+				return filepath.SkipDir // a file in it would be deeper than the cap
+			}
+			return nil
+		}
+		if d.Name() != agentsMDName || depth > 3 {
+			return nil
+		}
+		content, hash := readAt(p)
+		if content == "" {
+			return nil
+		}
+		if bestDepth == -1 || depth < bestDepth || (depth == bestDepth && p < bestPath) {
+			bestPath, bestDepth, bestContent, bestHash = p, depth, content, hash
+		}
+		return nil
+	})
+	if bestPath == "" {
+		return "", "", ""
+	}
+	rel, _ := filepath.Rel(wsRoot, bestPath)
+	return bestContent, bestHash, filepath.ToSlash(rel)
 }
 
 // ---- tier resolution ----
@@ -558,11 +619,11 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	// prompt; this is how skills are found).
 	if err := r.Register(Tool{
 		Name:        "skill_search",
-		Description: "Search the user's skills by name/description/content (substring terms). The harness skills that ship with bevin are always available, as are global skills; a loaded workspace's skills too. No skill list is injected — this is the way to find skills.",
+		Description: "Semantic search over the user's skills: cosine similarity of the query against each skill's name + description (the one-line trigger). Harness skills that ship with bevin are always available, as are global skills; a loaded workspace's skills too. No skill list is injected — this is the way to find skills.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"q":     map[string]any{"type": "string", "description": "the search text (space-separated terms)"},
+				"q":     map[string]any{"type": "string", "description": "the search text (plain language is fine — it is embedded, not matched)"},
 				"limit": map[string]any{"type": "integer", "description": "max results (default 10)"},
 			},
 			"required": []string{"q"},
@@ -690,51 +751,23 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 	if limit > searchToolMaxTop {
 		limit = searchToolMaxTop
 	}
-	terms := strings.Fields(strings.ToLower(q))
-	// rank: 0 name hit, 1 description hit, 2 content-only hit.
-	matchRank := func(f wsSkillFile) (int, bool) {
-		hitName, hitDesc, hitContent := false, false, false
-		for _, t := range terms {
-			hitName = hitName || strings.Contains(strings.ToLower(f.Name), t)
-			hitDesc = hitDesc || strings.Contains(strings.ToLower(f.Description), t)
-			hitContent = hitContent || strings.Contains(strings.ToLower(f.Content), t)
-		}
-		switch {
-		case hitName:
-			return 0, true
-		case hitDesc:
-			return 1, true
-		case hitContent:
-			return 2, true
-		default:
-			return 0, false
-		}
-	}
-
-	type hit struct {
-		rank    int
-		f       wsSkillFile // name + description (the listing surface)
-		ws      string      // "" for global / harness
-		harness bool        // the tier is the build's (not a store row)
-	}
-	var hits []hit
+	// The candidate set: the global skills + the loaded workspace's
+	// skills + the harness tier (the build ships it; hidden per user =
+	// not offered).
+	var cands []skillCandidate
 	convID := conversationFromContext(ctx)
 	loadedWS := a.loadedWorkspace(handle, convID)
 	tierNote := ""
 	if us, _ := a.userStoreOrResult(handle); us != nil {
 		if skills, err := us.ListSkills(); err == nil {
 			for _, sk := range skills {
-				if r, ok := matchRank(wsSkillFile{Name: sk.Name, Description: sk.Description, Content: sk.Content}); ok {
-					hits = append(hits, hit{rank: r, f: wsSkillFile{Name: sk.Name, Description: sk.Description}})
-				}
+				cands = append(cands, skillCandidate{name: sk.Name, desc: sk.Description, body: sk.Content})
 			}
 		}
 	}
 	if loadedWS != "" {
 		for _, f := range listWsSkills(a.wsSkillsDir(handle, loadedWS)) {
-			if r, ok := matchRank(f); ok {
-				hits = append(hits, hit{rank: r, f: wsSkillFile{Name: f.Name, Description: f.Description}, ws: loadedWS})
-			}
+			cands = append(cands, skillCandidate{name: f.Name, desc: f.Description, body: f.Content, wsID: loadedWS})
 		}
 	} else {
 		tierNote = "(no workspace is loaded in this conversation — no workspace skills are available; the global + harness skills are)"
@@ -747,32 +780,31 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 		if hidden[hs.Name] {
 			continue
 		}
-		if r, ok := matchRank(wsSkillFile{Name: hs.Name, Description: hs.Description, Content: hs.Content}); ok {
-			hits = append(hits, hit{rank: r, f: wsSkillFile{Name: hs.Name, Description: hs.Description}, harness: true})
-		}
+		cands = append(cands, skillCandidate{name: hs.Name, desc: hs.Description, body: hs.Content, harness: true})
 	}
-	if len(hits) == 0 {
-		return fmt.Sprintf("SKILLS\n(no skill matches %q) %s", q, tierNote), nil
+	// The SHARED cosine search (skill_search's configured floor — the
+	// nudge's SKILLS leg calls the same function with its own).
+	threshold := skillSearchThreshold(a.cfg)
+	scored, err := a.searchSkills(ctx, q, cands, threshold)
+	if err != nil {
+		return "skill search: " + err.Error(), nil
 	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].rank != hits[j].rank {
-			return hits[i].rank < hits[j].rank
-		}
-		return hits[i].f.Name < hits[j].f.Name
-	})
-	if len(hits) > limit {
-		hits = hits[:limit]
+	if len(scored) == 0 {
+		return fmt.Sprintf("SKILLS\n(no skill matches %q above the %.0f%% floor) %s", q, threshold*100, tierNote), nil
+	}
+	if len(scored) > limit {
+		scored = scored[:limit]
 	}
 	var b strings.Builder
 	b.WriteString("SKILLS\n")
-	for _, h := range hits {
+	for _, s := range scored {
 		switch {
-		case h.ws != "":
-			fmt.Fprintf(&b, "- [workspace %s] %s: %s\n", h.ws, h.f.Name, h.f.Description)
-		case h.harness:
-			fmt.Fprintf(&b, "- [harness] %s: %s\n", h.f.Name, h.f.Description)
+		case s.wsID != "":
+			fmt.Fprintf(&b, "- [workspace %s] %s (%.2f): %s\n", s.wsID, s.name, s.score, s.desc)
+		case s.harness:
+			fmt.Fprintf(&b, "- [harness] %s (%.2f): %s\n", s.name, s.score, s.desc)
 		default:
-			fmt.Fprintf(&b, "- [global] %s: %s\n", h.f.Name, h.f.Description)
+			fmt.Fprintf(&b, "- [global] %s (%.2f): %s\n", s.name, s.score, s.desc)
 		}
 	}
 	if tierNote != "" {
@@ -780,6 +812,17 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 	}
 	b.WriteString("skill_load {name} for the full content (it then joins this conversation).")
 	return b.String(), nil
+}
+
+// skillSearchThreshold resolves the configured floor (the config's
+// skills.search_threshold; 0/unset = the lenient default — an
+// explicit search errs toward recall, unlike the nudge's interrupting
+// floor).
+func skillSearchThreshold(cfg *config.ServerConfig) float64 {
+	if cfg != nil && cfg.Skills.SearchThreshold > 0 {
+		return cfg.Skills.SearchThreshold
+	}
+	return defaultSkillSearchThreshold
 }
 
 func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawMessage) (string, error) {

@@ -2220,7 +2220,7 @@ func (a *Agent) AgentsMDStatus(handle, convID string) string {
 	if err != nil || conv.SkillBlock == nil || conv.SkillBlockAgentsHash == nil || *conv.SkillBlockAgentsHash == "" {
 		return "none"
 	}
-	_, liveHash := a.workspaceAgentsMD(handle, conv.WorkspaceID)
+	_, liveHash, _ := a.workspaceAgentsMD(handle, conv.WorkspaceID)
 	if liveHash != "" && liveHash == *conv.SkillBlockAgentsHash {
 		return "ok"
 	}
