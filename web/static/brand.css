@@ -187,6 +187,47 @@ input:focus, textarea:focus, select:focus {
 .msg-user .bubble { background: var(--brand-soft); border-color: transparent; border-bottom-right-radius: 6px; }
 .msg-assistant { align-items: flex-start; align-self: flex-start; }
 .msg-assistant .bubble { border-bottom-left-radius: 6px; }
+/* Inter-agent delivery rows (agent messaging v2): the .msg-system CARD —
+   a sibling of the chat bubbles, deliberately a card and not a speech
+   bubble: the panel fill (--surface-2, "a person is not speaking"), the
+   hairline border, the slightly-less-round 14px radius (the 18px chat
+   bubbles keep the round speech shape) and the 16px mark in place of an
+   avatar tell the user one of the user's other bevin conversations
+   spoke. No new brand tokens — the existing palette + chip grammar. */
+.msg-system { align-items: flex-start; align-self: flex-start; max-width: 75%; }
+.msg-system .msg-head { align-items: center; }
+.msg-system .sys-mark { flex: none; width: 16px; height: 16px; opacity: 0.9; }
+.msg-system .who { font-size: 0.7rem; }
+.msg-system .when { margin-left: auto; }
+/* The subdued system chips (kind, "re: #N", pending) — the chip grammar,
+   panel-toned (not the brand-soft chat chips): system, not a person. */
+.sys-chip {
+  background: var(--surface-2); color: var(--text-muted);
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  padding: 0.04rem 0.55rem; font-size: 0.66rem; font-weight: 700;
+  white-space: nowrap;
+}
+.msg-system .bubble {
+  background: var(--surface-2); border-radius: 14px; padding: 0.55rem 0.85rem;
+  font-weight: 500;
+}
+/* The result variant: a 3px left border in the job-state color (+ the
+   state chip) so a post-back scans at a glance in a busy chat. */
+.msg-system.result-ok .bubble { border-left: 3px solid var(--ok); }
+.msg-system.result-ok .sys-chip.state { color: var(--ok); border-color: var(--ok); }
+.msg-system.result-warn .bubble { border-left: 3px solid var(--warn); }
+.msg-system.result-warn .sys-chip.state { color: var(--warn); border-color: var(--warn); }
+/* The collapsed long body (the existing details pattern). */
+.msg-system details { margin: 0; font-size: 0.85rem; max-width: 100%; }
+.msg-system details summary { cursor: pointer; font-size: 0.72rem; font-weight: 700; color: var(--text-muted); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg-system details pre { white-space: pre-wrap; font-family: inherit; margin: 0.3rem 0 0; }
+/* The attach reference (one workspace file path, under the body). */
+.msg-system .sys-attach { margin-top: 0.4rem; font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-muted); word-break: break-all; }
+/* The PENDING variant (the audit trail for the waiting window): an
+   undelivered inbound message renders FADED — a pure UI read of the
+   queue; the solid bubble appears with the delivery row (the instant
+   the model gets it). */
+.msg-system.pending { opacity: 0.6; }
 .msg .error-text { color: var(--danger); }
 /* Tool-call indicator rows: the model issued a tool call (one row per call,
    parallel calls stack). The chip pulses while the call is in flight and

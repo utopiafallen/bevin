@@ -546,15 +546,23 @@ func TestAgentMessageQueueAndDelivery(t *testing.T) {
 		t.Fatalf("an idle recipient got %d announcements without a user turn", n)
 	}
 
-	// Beta's next user turn: the message is delivered in the announcement
-	// (the delivery section IS the never-silent guarantee — the roster is
-	// presence-only, no per-line pending notes) + marked delivered.
+	// Beta's next user turn: the message is delivered as a FIRST-CLASS
+	// agentmsg row at the turn's start (the never-silent guarantee —
+	// visible in the thread AND in the built request), and is marked
+	// delivered. The legacy hidden sibling section is gone.
 	if _, _, err := a.Turn(ctx, "u1", cb.ID, "hi", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	ci := lastCheckin(t, us, cb.ID)
-	if !strings.Contains(ci, "Messages from your sibling") || !strings.Contains(ci, `"Alpha"`) || !strings.Contains(ci, "the 500 is a nil deref in session.go") {
-		t.Fatalf("delivery missing from the announcement: %q", ci)
+	row := findAgentMsgRow(t, us, cb.ID, "the 500 is a nil deref in session.go")
+	if row == nil {
+		msgs, _ := us.ListMessages(cb.ID)
+		t.Fatalf("delivery missing as an agentmsg row: %+v", msgs)
+	}
+	if row.FromDisplay != "bevin from conversation Alpha" {
+		t.Fatalf("delivery row identity = %q, want the sender's frozen line", row.FromDisplay)
+	}
+	if ci := lastCheckin(t, us, cb.ID); ci != "" && strings.Contains(ci, "Messages from your sibling") {
+		t.Fatalf("the legacy hidden sibling section is back: %q", ci)
 	}
 	pending, _ = us.PendingAgentMessages(cb.ID)
 	if len(pending) != 0 {

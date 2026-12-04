@@ -2350,6 +2350,136 @@
     var historyHasMore = false;  // older messages still exist
     var historyLoading = false;  // a page load is in flight
     var noAutoScroll = false;    // suppress the per-message scroll-to-bottom (older-page prepend)
+    // An inter-agent delivery row (agent messaging v2, spec §7): the
+    // .msg-system CARD — the header is the identity line (from_display,
+    // frozen at delivery) preceded by the 16px mark, then the kind chip
+    // (note/question/result/heartbeat), a "re: #N" chip when the message
+    // answers an earlier one, and the timestamp. The body is the plain
+    // message text (long bodies collapse, the existing details pattern);
+    // the attach path lists under it. The result variant scans at a
+    // glance: the job-state left border + chip (the post-back framing
+    // "is complete:" / "is blocked:" names the state — the bubble's
+    // content carries it, the border just makes it findable). The
+    // heartbeat is a compact one-line pill (the .tool-chip precedent —
+    // system events render as pills, not bubbles). faded=true renders
+    // the PENDING variant (the undelivered queue read — the solid bubble
+    // appears with the delivery row).
+    function buildAgentMsgRow(m, faded) {
+      var kind = m.am_kind || "note";
+      var log = chatLog;
+      // The heartbeat: the compact pill variant (status, not content).
+      if (kind === "heartbeat") {
+        var hbRow = document.createElement("div");
+        hbRow.className = "msg-tool" + (faded ? " pending" : "");
+        var hb = document.createElement("span");
+        hb.className = "tool-chip" + (faded ? " pending" : "");
+        var hbTxt = document.createElement("span");
+        hbTxt.className = "tool-name";
+        var hbWho = m.from_display || "bevin";
+        hbTxt.textContent = "heartbeat — " + hbWho;
+        if (m.am_reply_to) hbTxt.textContent += " · re: #" + m.am_reply_to;
+        if (faded) hbTxt.textContent += " · pending";
+        hbTxt.title = hbWho + (m.content ? "\n\n" + m.content : "");
+        hb.appendChild(hbTxt);
+        hbRow.appendChild(hb);
+        log.appendChild(hbRow);
+        return hbRow;
+      }
+      var el = document.createElement("div");
+      el.className = "msg msg-system" + (faded ? " pending" : "");
+      // The result variant: the job-state border + chip (the post-back
+      // framing names the state in the text).
+      if (kind === "result") {
+        if ((m.content || "").indexOf("is blocked:") !== -1) el.className += " result-warn";
+        else el.className += " result-ok";
+      }
+      var head = document.createElement("div");
+      head.className = "msg-head";
+      var mark = document.createElement("img");
+      mark.className = "sys-mark";
+      mark.src = "/logo-mark.svg";
+      mark.alt = "";
+      head.appendChild(mark);
+      var who = document.createElement("span");
+      who.className = "who";
+      who.textContent = m.from_display || "bevin";
+      head.appendChild(who);
+      var chip = function (text, cls) {
+        var c = document.createElement("span");
+        c.className = "sys-chip" + (cls ? " " + cls : "");
+        c.textContent = text;
+        head.appendChild(c);
+        return c;
+      };
+      if (kind === "result") chip((m.content || "").indexOf("is blocked:") !== -1 ? "blocked" : "complete", "state");
+      else chip(kind);
+      if (m.am_reply_to) chip("re: #" + m.am_reply_to);
+      if (faded) chip("pending");
+      var when = document.createElement("span");
+      when.className = "when";
+      var dts = parseUtc(m.created_at);
+      if (dts) { when.textContent = fmtWhen(dts); when.title = dts.toUTCString(); }
+      head.appendChild(when);
+      el.appendChild(head);
+      var bubble = document.createElement("div");
+      bubble.className = "bubble";
+      var text = m.content || "";
+      var COLLAPSE_AT = 600; // the long-body threshold (the details pattern)
+      if (text.length > COLLAPSE_AT) {
+        var det = document.createElement("details");
+        var sum = document.createElement("summary");
+        var firstLine = "";
+        text.split("\n").forEach(function (l) { if (!firstLine && l.trim()) firstLine = l.trim(); });
+        if (firstLine.length > 90) firstLine = firstLine.slice(0, 90) + "…";
+        sum.textContent = firstLine || "(message)";
+        var pre = document.createElement("pre");
+        pre.textContent = text;
+        det.appendChild(sum);
+        det.appendChild(pre);
+        bubble.appendChild(det);
+      } else {
+        bubble.textContent = text;
+      }
+      if (m.am_attach) {
+        var att = document.createElement("div");
+        att.className = "sys-attach";
+        att.textContent = "📎 " + m.am_attach;
+        att.title = "The message carries this workspace file — open it with the file tools";
+        bubble.appendChild(att);
+      }
+      el.appendChild(bubble);
+      log.appendChild(el);
+      return el;
+    }
+
+    // The pending-queue render (spec §10's faded variant): reconciles the
+    // log's faded pending rows against the detail payload's queue (a pure
+    // UI read — no model-side effect). A row's message delivered (or
+    // bounced) while the conversation was open: the faded row retires (the
+    // delivery row — a solid bubble — is the record). A new queue entry:
+    // a faded row appends (queue order — oldest first).
+    function renderPendingAgentQueue(pending) {
+      var log = chatLog;
+      if (!pending) return;
+      var live = {};
+      pending.forEach(function (p) { live[p.id] = p; });
+      var existing = log.querySelectorAll("[data-pending-am]");
+      for (var i = 0; i < existing.length; i++) {
+        var id = parseInt(existing[i].getAttribute("data-pending-am"), 10);
+        if (!live[id]) existing[i].remove(); // delivered or bounced — the solid row (or nothing) is the record
+      }
+      pending.forEach(function (p) {
+        if (log.querySelector('[data-pending-am="' + p.id + '"]')) return;
+        var el = buildAgentMsgRow({
+          role: "agentmsg", content: p.text, created_at: p.created_at,
+          from_display: p.from_display, am_kind: p.kind,
+          am_reply_to: p.reply_to, am_attach: ""
+        }, true);
+        el.setAttribute("data-pending-am", String(p.id));
+        el.title = "Pending — delivered at the next turn (or the conversation is being woken)";
+      });
+    }
+
     function renderHistoryMessage(m) {
       var log = chatLog;
       var before = log.children.length;
@@ -2445,6 +2575,13 @@
           vaultRow.setAttribute("data-conv", convID || "");
           log.appendChild(vaultRow);
         }
+      } else if (m.role === "agentmsg") {
+        // An inter-agent delivery row (agent messaging v2, spec §7):
+        // the .msg-system card (identity line + kind chip + "re: #N"
+        // + time; the result variant accented; the heartbeat the
+        // compact pill). The row IS the delivery — the solid bubble is
+        // the record the model got.
+        buildAgentMsgRow(m, false);
       }
       // Tag every element this row added (a message may add several — the
       // bubble + tool rows) with the persisted seq.
@@ -2468,6 +2605,11 @@
         var d = await r.json();
         if (chatLog.children.length > 0) return; // chat started meanwhile
         (d.messages || []).forEach(renderHistoryMessage);
+        // The undelivered inbound queue (agent messaging v2, spec §10):
+        // the faded pending rows (a pure UI read — the solid bubble
+        // appears with the delivery row; the reconciliation retires a
+        // faded row the moment its message is delivered).
+        renderPendingAgentQueue(d.pending_agent_messages);
         historyOldestSeq = (d.messages && d.messages.length) ? d.messages[0].seq : null;
         historyNewestSeq = (d.messages && d.messages.length) ? d.messages[d.messages.length - 1].seq : null;
         historyHasMore = !!d.has_more;
@@ -2671,6 +2813,11 @@
           renderHistoryMessage(m);
           appended++;
         });
+        // The pending-queue reconciliation (agent messaging v2, spec
+        // §10): a message delivered by this pull retires its faded row
+        // (the solid delivery row just rendered above is the record);
+        // a new queue entry appends a faded row.
+        renderPendingAgentQueue(d.pending_agent_messages);
         if (appended) {
           if (wasEmpty) {
             // The log had no persisted rows at all: this pull IS the
@@ -2711,8 +2858,11 @@
         // The browser-flow card counts too: it is one of the turn's
         // persisted display rows (its live copy already carries its
         // data-seq from the browser_flow event — the mapping re-confirms
-        // it).
-        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault") cands.push(c);
+        // it). The .msg-system inter-agent delivery rows count too
+        // (agent messaging v2 — delivered at this turn's start, between
+        // the user row and the reply; the heartbeat's pill row rides the
+        // msg-tool candidate above).
+        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault" || c.className.indexOf("msg msg-system") !== -1) cands.push(c);
       }
       if (cands.length !== seqs.length) return; // can't map — the sync pull reconciles
       cands.forEach(function (el, k) { el.setAttribute("data-seq", String(seqs[k])); });
@@ -4380,6 +4530,24 @@
       if (c.workspace_id) {
         var wsName = wsTitles[c.workspace_id] || c.workspace_id;
         meta.appendChild(bit(wsName, "Workspace: " + wsName));
+      }
+      // The agent-messaging markers (spec §10): the inbound pending
+      // count (faded bubbles when the conversation is open) + the
+      // outbound awaiting-reply count (questions this conversation
+      // asked that are still unanswered).
+      if (c.pending_agent_in > 0) {
+        var pp = document.createElement("span");
+        pp.className = "conv-pill conv-pill-pending";
+        pp.textContent = c.pending_agent_in + (c.pending_agent_in === 1 ? " pending" : " pending");
+        pp.title = "Agent message(s) queued for this conversation — delivered at the next turn (or it is being woken)";
+        meta.appendChild(pp);
+      }
+      if (c.awaiting_reply_out > 0) {
+        var ar = document.createElement("span");
+        ar.className = "conv-pill conv-pill-awaiting";
+        ar.textContent = c.awaiting_reply_out === 1 ? "awaiting reply" : "awaiting " + c.awaiting_reply_out + " replies";
+        ar.title = "Question(s) this conversation sent that haven't been answered yet";
+        meta.appendChild(ar);
       }
       for (var mi = 0; mi < meta.children.length; mi++) {
         if (mi > 0) meta.insertBefore(document.createTextNode(" \u00b7 "), meta.children[mi]);

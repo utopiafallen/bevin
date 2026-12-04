@@ -31,6 +31,24 @@ const (
 	// CHANGE). It is filtered from the UI (like summary/tool rows) — it is a
 	// harness instruction, not user content.
 	roleCheckin = "checkin"
+	// roleAgentMsg is the DELIVERY ROW of an agent message (agent
+	// messaging v2): every delivered message from a sibling conversation
+	// becomes a first-class row in the TARGET conversation — the row IS
+	// the delivery, serving both the user (the visible system-class
+	// bubble: the identity line, the kind chip, the "re:" pointer) and
+	// the model (a USER-role wire message, self-describing — the framing
+	// is added at wire time from the row's delivery fields; the stored
+	// content stays CLEAN). It is admitted to model requests exactly
+	// like the check-in (a harness injection, NEVER an assistant row —
+	// the 2026-12-04 post-back incident: an unmarked assistant row reads
+	// as the model's own earlier speech and defeats the verification
+	// search). It is a DISPLAYED row (the bubble), unlike the check-in.
+	// The wire framing carries the reply ADDRESS (am_from_conversation)
+	// so the recipient can reply via agent_message(to=<sender>,
+	// reply_to=<id>) without any lookup (REPLY-TO ADDRESSING — this is
+	// not a "thread"; that word is reserved for the conversation-fork
+	// feature).
+	roleAgentMsg = "agentmsg"
 )
 
 // modelFacingRole reports whether a stored row belongs in a model request:
@@ -46,7 +64,7 @@ const (
 // that way. A new display-only role is safe by default here.
 func modelFacingRole(role string) bool {
 	switch role {
-	case roleUser, roleAssistant, roleTool, roleCheckin:
+	case roleUser, roleAssistant, roleTool, roleCheckin, roleAgentMsg:
 		return true
 	}
 	return false
@@ -117,6 +135,19 @@ func withTimestamp(m store.Message) string {
 	return "[" + marker + "] " + m.Content
 }
 
+// agentMsgRowID is the delivery row's source queue-row id for the wire
+// framing (the "#N" the identity line carries and the reply instruction
+// points at). A missing id (a malformed row — should not happen: the
+// delivery fields are set together at append) degrades to 0: the framing
+// still self-describes, and a 0 reply_to is cleanly rejected at send
+// (the recipient retries with the id it should have had).
+func agentMsgRowID(m store.Message) int64 {
+	if m.AgentMessageID == nil {
+		return 0
+	}
+	return *m.AgentMessageID
+}
+
 // assistantFacing renders one stored message as the neutral provider message
 // the model receives. Only USER messages carry the UTC timestamp marker —
 // the model's own earlier replies are sent with their plain stored content
@@ -135,7 +166,8 @@ func assistantFacing(m store.Message, includeReasoning bool) provider.Message {
 		text = withTimestamp(m)
 	}
 	role := provider.Role(m.Role)
-	if m.Role == roleCheckin {
+	switch m.Role {
+	case roleCheckin:
 		// The no-progress check-in is a harness instruction: sent as a USER
 		// message on the wire (the only role every provider supports mid-
 		// transcript, and it lands at the tail in transcript order —
@@ -143,6 +175,29 @@ func assistantFacing(m store.Message, includeReasoning bool) provider.Message {
 		// speaking — withTimestamp only stamps roleUser, and this is
 		// roleCheckin).
 		role = provider.RoleUser
+	case roleAgentMsg:
+		// The inter-agent delivery row (agent messaging v2): a USER-role
+		// wire message (a harness injection — never an assistant row, the
+		// post-back disguise that fooled the verification search),
+		// SELF-DESCRIBING: the identity line (frozen at delivery), the
+		// source message id, the kind, then the CLEAN stored text; a
+		// question carries the reply instruction (REPLY-TO ADDRESSING —
+		// the recipient replies with agent_message(to=<sender>,
+		// reply_to=<id>); a note/result does not expect one). The
+		// attach path (when present) rides as its own line — the file
+		// bus reference the recipient reads with its own tools. The
+		// stored content is untouched (the framing is wire-time, like
+		// the timestamp marker); the row's created_at is not stamped
+		// into the text (the bubble shows it; the framing is the
+		// message, not a wall-clock note).
+		role = provider.RoleUser
+		text = fmt.Sprintf("%s (#%d, kind=%s): %s", m.FromDisplay, agentMsgRowID(m), m.AMKind, m.Content)
+		if m.AMAttach != "" {
+			text += "\nattached file: " + m.AMAttach
+		}
+		if m.AMKind == "question" {
+			text += fmt.Sprintf("\nto reply: agent_message(to=%s, reply_to=%d)", m.AMFromConv, agentMsgRowID(m))
+		}
 	}
 	pm := provider.Message{Role: role, Text: text}
 	if m.Role == roleAssistant && includeReasoning && m.Reasoning != "" {

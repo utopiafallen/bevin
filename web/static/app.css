@@ -207,6 +207,21 @@ body.panel-chats .panel { display: flex; }
   padding: 0 0.5rem 0.45rem;
 }
 .conv-meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The agent-messaging list markers (agent messaging v2, spec §10): the
+   "N pending" pill (inbound queued — the faded bubbles when the
+   conversation is open) + the "awaiting reply" marker (outbound
+   questions still unanswered). The pill tone: panel surface + muted
+   text (a status, not a person); the pending pill carries a soft
+   pulse so the waiting window is visible without being loud. */
+.conv-pill {
+  flex: none; font-size: 0.66rem; font-weight: 700;
+  background: var(--surface-2); color: var(--text-muted);
+  border: 1px solid var(--border); border-radius: var(--radius-pill, 999px);
+  padding: 0.04rem 0.5rem; white-space: nowrap;
+}
+.conv-pill-pending { animation: convpill-pulse 2.2s ease-in-out infinite; }
+.conv-pill-awaiting { color: var(--warn); border-color: var(--warn); }
+@keyframes convpill-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 
 /* ---- mobile: the floating top bar (always visible) ----
    Left: hamburger + the current-conversation button (#roomBtn, was the bevin

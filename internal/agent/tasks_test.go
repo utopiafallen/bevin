@@ -22,13 +22,20 @@ type gateProvider struct {
 
 func (p *gateProvider) Name() string { return "gate" }
 
-func (p *gateProvider) Chat(_ context.Context, _ string, _ provider.ChatRequest) (*provider.Result, error) {
+func (p *gateProvider) Chat(ctx context.Context, _ string, _ provider.ChatRequest) (*provider.Result, error) {
 	p.mu.Lock()
 	p.calls++
 	gate := p.gate
 	p.mu.Unlock()
-	<-gate
-	return &provider.Result{Text: "late answer"}, nil
+	// Like the real providers, the model call honors the turn's context:
+	// whichever comes first releases it — the gate when the test closes
+	// it, the deadline/cancel when the turn outlives its ctx.
+	select {
+	case <-gate:
+		return &provider.Result{Text: "late answer"}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // rearm swaps the (closed) gate for a fresh open one so a test can hold
@@ -176,19 +183,43 @@ func TestTaskSpawnRunsAndCompletes(t *testing.T) {
 	if reply == nil || !contains(reply.Content, "ships on Fridays") {
 		t.Fatalf("task conversation has no assistant reply: %+v", msgs)
 	}
-	// The completion summary was posted to the origin (an assistant message
-	// — the audit trail the user reads in their own conversation).
+	// The completion summary was posted to the origin as a MARKED
+	// agentmsg row (agent messaging v2 — the unmarked assistant
+	// post-back that fooled the verification search is gone): the
+	// frozen identity line, the result kind, the job framing, and the
+	// queue-row audit join.
 	omsgs, err := us.ListMessages(origin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(omsgs) != 1 {
-		t.Fatalf("origin has %d messages, want 1 (the completion summary)", len(omsgs))
+	var posted *store.Message
+	for i := range omsgs {
+		if omsgs[i].Role == roleAgentMsg && contains(omsgs[i].Content, "ships on Fridays") {
+			posted = &omsgs[i]
+			break
+		}
 	}
-	s := omsgs[0]
-	if s.Role != roleAssistant || !contains(s.Content, "Job \"nightly review\" is complete:") || !contains(s.Content, "ships on Fridays") {
-		t.Fatalf("origin message = %+v, want the framed completion summary", s)
+	if posted == nil {
+		t.Fatalf("origin has no agentmsg post-back row: %+v", omsgs)
 	}
+	if posted.FromDisplay != "bevin from conversation task: nightly review" || posted.AMKind != store.AgentMsgResult || posted.AgentMessageID == nil {
+		t.Fatalf("post-back row = %+v, want the marked delivery (identity line + result kind + audit join)", *posted)
+	}
+	// The idle origin is woken by the result (the wake turn runs
+	// asynchronously) — wait for it to complete so Close() can't race
+	// the turn's writes.
+	waitFor(t, func() bool {
+		msgs, err := us.ListMessages(origin)
+		if err != nil {
+			return false
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == roleAssistant {
+				return true
+			}
+		}
+		return false
+	}, "the post-back's wake turn to finish")
 }
 
 // TestTaskNoOriginStaysLocal: a harness task with no origin runs on any
@@ -571,11 +602,30 @@ func TestTaskAdvanceBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(omsgs) != 1 {
-		t.Fatalf("origin has %d messages, want 1 (the blocked summary)", len(omsgs))
+	// The idle origin is woken by the blocked summary (async) — wait for
+	// the wake's reply row so the counts below are stable and Close()
+	// can't race the turn's writes.
+	waitFor(t, func() bool {
+		msgs, err := us.ListMessages(origin)
+		if err != nil {
+			return false
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == roleAssistant {
+				return true
+			}
+		}
+		return false
+	}, "the blocked-summary wake turn to finish")
+	omsgs, err = us.ListMessages(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(omsgs) != 4 {
+		t.Fatalf("origin has %d messages, want 4 (the blocked summary + the wake's trigger + the turn-start check-in + the wake's reply): %+v", len(omsgs), omsgs)
 	}
 	s := omsgs[0]
-	if s.Role != roleAssistant || !contains(s.Content, `Job "fetch the archive" is blocked:`) ||
+	if s.Role != roleAgentMsg || !contains(s.Content, `Job "fetch the archive" is blocked:`) ||
 		!contains(s.Content, "the archive API key is not configured") ||
 		!contains(s.Content, "I could not finish") {
 		t.Fatalf("origin message = %+v, want the blocked summary (framing + note + reply)", s)
@@ -614,11 +664,30 @@ func TestTaskAdvanceDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(omsgs) != 1 {
-		t.Fatalf("origin has %d messages, want 1", len(omsgs))
+	// The idle origin is woken by the result (async) — wait for the
+	// wake's reply row so the counts below are stable and Close() can't
+	// race the turn's writes.
+	waitFor(t, func() bool {
+		msgs, err := us.ListMessages(origin)
+		if err != nil {
+			return false
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == roleAssistant {
+				return true
+			}
+		}
+		return false
+	}, "the complete-summary wake turn to finish")
+	omsgs, err = us.ListMessages(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(omsgs) != 4 {
+		t.Fatalf("origin has %d messages, want 4 (the complete summary + the wake's trigger + the turn-start check-in + the wake's reply): %+v", len(omsgs), omsgs)
 	}
 	s := omsgs[0]
-	if !contains(s.Content, `Job "pull the archive" is complete:`) || !contains(s.Content, "archived 12 items") || !contains(s.Content, "12 items stored") {
+	if s.Role != roleAgentMsg || !contains(s.Content, `Job "pull the archive" is complete:`) || !contains(s.Content, "archived 12 items") || !contains(s.Content, "12 items stored") {
 		t.Fatalf("origin message = %+v, want the complete summary (note + reply)", s)
 	}
 }

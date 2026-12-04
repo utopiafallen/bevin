@@ -1083,7 +1083,17 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore})
+	// The agent-messaging pending queue (spec §10): the undelivered
+	// inbound messages ride the DETAIL payload — the UI renders them as
+	// faded bubbles (a pure UI read of the queue; the solid bubble
+	// appears with the delivery row). Always present (null when empty —
+	// the client guards) so the open-conversation render has one
+	// round-trip.
+	pending, perr := a.ag.PendingAgentMessagesFor(u.Handle, id)
+	if perr != nil {
+		pending = nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore, "pending_agent_messages": pending})
 }
 
 // getAttachment serves one stored attachment's bytes (the disk half of P20 —

@@ -74,6 +74,17 @@ func (a *Agent) execAdvanceTask(ctx context.Context, handle string, args json.Ra
 	if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
 		return "this conversation is not a task — advance_task only reports the outcome of the task a conversation is working.", nil
 	}
+	task, terr := us.GetTask(*conv.OwnerTaskID)
+	if terr == nil && (task.State == "done" || task.State == "blocked" || task.State == "canceled") {
+		// TERMINAL TASK: a clean no-op that names the state (agent
+		// messaging v2, spec §5 — the wake-turn case). The task has
+		// settled: a report from a continuation turn (a user follow-up,
+		// a wake acting on a sibling message) must not re-open it — and
+		// recording an intent here would only leak into the in-memory
+		// terminal map (a terminal task is never re-run, so it is never
+		// consumed).
+		return fmt.Sprintf("the task is already %s — there is nothing to advance. (If the user wants new work, start a new job.)", task.State), nil
+	}
 	a.tasks.setTerminalIntent(convID, state, note)
 	if state == "blocked" {
 		return "Recorded — this task settles as blocked.", nil

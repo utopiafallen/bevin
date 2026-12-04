@@ -87,6 +87,44 @@ func (a *Agent) isInflight(handle, convID string) bool {
 	return a.roster.inflight[handle][convID]
 }
 
+// waitBackground blocks (up to bound) until the agent's background work
+// is quiescent — no turn in flight, no wake scheduled/running, no live
+// task run. Close uses it so nothing writes into the stores after they
+// close. The wake accounting is the load-bearing read: a wake counts in
+// wakes.inFlight BEFORE its goroutine starts (a scheduled-but-not-yet-
+// entered turn is invisible to the roster's in-flight set), and a task
+// run counts in tasks.running from dispatch to settle. Nil-safe (a zero
+// Agent — hand-built in tests — has no task system or roster).
+func (a *Agent) waitBackground(bound time.Duration) {
+	deadline := time.Now().Add(bound)
+	for {
+		runs, wakes := 0, 0
+		if a.tasks != nil {
+			a.tasks.mu.Lock()
+			runs = len(a.tasks.running)
+			for _, n := range a.tasks.wakes.inFlight {
+				wakes += n
+			}
+			a.tasks.mu.Unlock()
+		}
+		turns := 0
+		if a.roster != nil {
+			a.roster.mu.Lock()
+			for _, set := range a.roster.inflight {
+				turns += len(set)
+			}
+			a.roster.mu.Unlock()
+		}
+		if runs == 0 && wakes == 0 && turns == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // rosterStateWord is the roster's state word for a sibling conversation +
 // whether it is IN the roster at all. The roster is presence-only: running
 // (a turn in-flight right now — the turn bracket) or active (activity
@@ -121,24 +159,46 @@ func rosterLine(c store.Conversation, state string) string {
 	return line + fmt.Sprintf(" (conv %s)", c.ID)
 }
 
-// announceTurnStart runs at the start of every user turn, after the user
-// message is persisted: it assembles the turn-start checkin — roster
-// delta, queued sibling messages (delivered NOW, at this user turn — v1
-// never spawns work for an idle recipient), the purpose nudge (when due),
-// the relevance nudge (the design log's KNOWLEDGE CLASSES section,
-// delta-only). If any part is non-empty, ONE roleCheckin row is appended
-// (in the model's request, filtered from the UI); the roster snapshot
-// updates when the roster part was announced, and the queued messages are
-// marked delivered only after the append succeeded (a failed append leaves
-// them queued for the next turn).
+// announceTurnStart runs at the start of every user turn (and every WAKE
+// turn), after the turn's triggering row is persisted: it delivers the
+// conversation's queued inbound agent messages as FIRST-CLASS agentmsg
+// rows (the row IS the delivery — the visible bubble + the model's wire
+// framing; spec §7), assembles the turn-start checkin — roster delta,
+// the sender-side receipts (spec §8), the purpose nudge (when due), the
+// relevance nudge (delta-only) — and, if any part is non-empty, appends
+// ONE roleCheckin row (in the model's request, filtered from the UI).
+// The roster snapshot updates when the roster part was announced; each
+// queued message is marked delivered only after ITS delivery row was
+// appended (a failed append leaves it queued for the next trigger).
 func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, handle, convID, userText string, self *store.Conversation) error {
 	convs, err := us.ListConversations()
 	if err != nil {
 		return err
 	}
+	// The lazy expiry (spec §9b): the check-in build sweeps BEFORE it
+	// renders — an expired row bounces and never delivers (and is never
+	// woken: the wake trigger sweeps the same way).
+	_, _ = us.SweepExpiredAgentMessages()
 	pending, err := us.PendingAgentMessages(convID)
 	if err != nil {
 		return err
+	}
+	// The queued sibling messages, delivered NOW — one first-class row
+	// per message (spec §7). The delivery path lands on the queue row's
+	// delivery_ref (the receipt's "delivered (wake/turn/send)"): a wake
+	// turn (its trigger rides the ctx) marks via=wake, a natural user
+	// turn via=turn. A failed append leaves the message pending for the
+	// next trigger (the deferral path) — a delivery row never fails the
+	// turn.
+	via := deliverViaTurn
+	if _, isWake := wakeTriggerFromContext(ctx); isWake {
+		via = deliverViaWake
+	}
+	for i := range pending {
+		if _, err := a.deliverAgentMessage(us, &pending[i], via); err != nil {
+			// best-effort: it stays pending (the UI's faded bubble
+			// stands — the message is on the record, undelivered)
+		}
 	}
 
 	// The roster: the siblings PRESENT right now (presence-only — see
@@ -185,17 +245,13 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		}
 	}
 
-	// The queued sibling messages, addressed by sender (a deleted sender
-	// degrades to its id — the message itself is never lost).
-	var msgLines []string
-	for _, m := range pending {
-		sender, err := us.GetConversation(m.FromConversation)
-		who := "conv " + m.FromConversation
-		if err == nil {
-			who = fmt.Sprintf("%q (conv %s)", sender.Title, sender.ID)
-		}
-		msgLines = append(msgLines, fmt.Sprintf("- from %s: %s", who, m.Text))
-	}
+	// The sender-side receipts (spec §8 — STATE ONLY: this computation
+	// never schedules a model turn): what happened to the messages THIS
+	// conversation sent since its last turn (delivered + via which
+	// path, awaiting-reply for questions, pending age, bounced). The
+	// "since" watermark is the sender's last activity BEFORE this
+	// turn's triggering row (self is the pre-turn snapshot).
+	receipts := a.senderReceiptLines(us, self)
 
 	// The rolling-purpose nudge (the sole updater). It fires regardless of
 	// whether any sibling is present: the purpose also labels this
@@ -246,7 +302,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		}
 	}
 
-	if len(lines) == 0 && len(msgLines) == 0 && nudgeLine == "" {
+	if len(lines) == 0 && len(receipts) == 0 && nudgeLine == "" {
 		return nil
 	}
 	var b strings.Builder
@@ -261,9 +317,9 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		}
 		b.WriteString("\n")
 	}
-	if len(msgLines) > 0 {
-		b.WriteString("Messages from your sibling conversations:\n")
-		for _, l := range msgLines {
+	if len(receipts) > 0 {
+		b.WriteString("Messages you sent since your last turn:\n")
+		for _, l := range receipts {
 			b.WriteString(l + "\n")
 		}
 		b.WriteString("\n")
@@ -294,10 +350,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		a.roster.snap[convID] = newSnap
 		a.roster.mu.Unlock()
 	}
-	// The messages are in this conversation's history now — mark them
-	// delivered.
-	if len(msgLines) > 0 {
-		return us.MarkAgentMessagesDelivered(convID)
-	}
+	// The delivered messages were marked at delivery (each after its row
+	// persisted) — there is nothing left to mark here.
 	return nil
 }

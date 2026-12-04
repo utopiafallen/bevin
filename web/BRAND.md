@@ -58,7 +58,10 @@ CSS custom properties in `web/static/brand.css`:
 
 ## Components (already styled in `brand.css`)
 `.brand`, `.btn` / `.btn-primary` / `.btn-ghost`, inputs + focus ring,
-`.card`, `.msg`/`.msg-user`/`.msg-assistant` (chat bubbles), `.chip`, `.swatch`,
+`.card`, `.msg`/`.msg-user`/`.msg-assistant` (chat bubbles),
+`.msg-system` (the inter-agent delivery card — panel-toned, no speech
+tail, 16px mark; result accented, heartbeat the compact pill, undelivered
+faded), `.chip`, `.swatch`,
 `.theme-toggle`. Reference the tokens, not raw hex.
 
 ## Assets

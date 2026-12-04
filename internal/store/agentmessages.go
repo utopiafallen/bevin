@@ -203,6 +203,16 @@ func (s *UserStore) CountPendingAgentMessages(from, to string) (int, error) {
 	return n, err
 }
 
+// CountPendingAgentMessagesTo counts the conversation's undelivered
+// INBOUND queue (the conversation list row's "N pending" pill — spec
+// §10). Run the expiry sweep first when the count feeds a display
+// (an expired pending is not pending the user is waiting on).
+func (s *UserStore) CountPendingAgentMessagesTo(toConvID string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM agent_messages WHERE to_conversation = ? AND state = ?`, toConvID, AgentMsgPending).Scan(&n)
+	return n, err
+}
+
 // MarkAgentMessageDelivered stamps one queue row delivered, naming the
 // consuming delivery row (the receipt's substance). The caller runs it
 // AFTER the delivery row is persisted in the target's history — marking

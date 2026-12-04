@@ -101,10 +101,15 @@ func (r *memoryRetriever) RecallHistory(ctx context.Context, query string, query
 	return out, nil
 }
 
-// safeFTSQuery turns plain text into a safe FTS5 query: each whitespace token
-// becomes a quoted phrase, ORed together (a loose lexical candidate set).
-// Returns "" when there are no usable tokens.
-func safeFTSQuery(query string) string {
+// SanitizeFTSQuery converts free text into a safe FTS5 expression: each
+// whitespace-separated token is double-quoted (embedded quotes dropped),
+// OR-joined (a partial match ranks, the caller filters). SearchMessages
+// passes its argument to FTS5 MATCH VERBATIM — this is the sanitization
+// its contract requires of callers (user or model text carrying FTS5
+// operator characters — ":", "(", "OR", "*", … — would otherwise be
+// parsed as syntax: "task: nightly" is a column-qualified term, not a
+// search).
+func SanitizeFTSQuery(query string) string {
 	var parts []string
 	for _, t := range strings.Fields(query) {
 		t = strings.ReplaceAll(t, `"`, "")
@@ -118,3 +123,6 @@ func safeFTSQuery(query string) string {
 	}
 	return strings.Join(parts, " OR ")
 }
+
+// safeFTSQuery is the unexported spelling kept for in-package callers.
+func safeFTSQuery(query string) string { return SanitizeFTSQuery(query) }

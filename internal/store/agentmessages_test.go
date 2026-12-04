@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"database/sql"
+	"testing"
+)
 
 // TestAgentMessageQueue is the store-level half of the unified agent
 // transport (v2): send queues (pending, kind, expiry), pending lists
@@ -210,5 +213,126 @@ func TestAgentMessageDeliveryRow(t *testing.T) {
 	}
 	if msgs[0].Role != "agentmsg" {
 		t.Fatalf("delivery row role = %q, want agentmsg", msgs[0].Role)
+	}
+}
+
+// TestMigrateV25AgentMessagingBackfill rolls a v25 file back to the v24
+// shape (the legacy agent_messages table, no delivery columns, no
+// last_wake_at, version 24) and verifies the v25 migration: the backfill
+// (delivered_at -> 'delivered', created_at + 24h expiry, note/pending
+// defaults), the new columns landing, and the FTS rebuild (content and
+// from_display both searchable).
+func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
+	dir := t.TempDir()
+	us, err := OpenUser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Roll the file to the v24 shape (what the previous build wrote).
+	if _, err := us.db.Exec(`
+		DROP TRIGGER IF EXISTS messages_ai;
+		DROP TRIGGER IF EXISTS messages_ad;
+		DROP TRIGGER IF EXISTS messages_au;
+		DROP TABLE IF EXISTS messages_fts;
+		CREATE TABLE agent_messages_v24 AS
+			SELECT id, from_conversation, to_conversation, text, delivered_at, created_at FROM agent_messages;
+		DROP TABLE agent_messages;
+		ALTER TABLE agent_messages_v24 RENAME TO agent_messages;
+		INSERT INTO agent_messages (id, from_conversation, to_conversation, text, delivered_at, created_at) VALUES
+			(1, 'a', 'b', 'an old delivered note', '2026-12-01T10:00:00Z', '2026-12-01T09:00:00Z'),
+			(2, 'a', 'b', 'an old pending note', NULL, '2026-12-01T09:30:00Z');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"from_display", "am_kind", "am_from_conversation", "am_reply_to", "am_attach", "agent_message_id"} {
+		if _, err := us.db.Exec(`ALTER TABLE messages DROP COLUMN ` + c); err != nil {
+			t.Fatalf("dropping messages.%s: %v", c, err)
+		}
+	}
+	if _, err := us.db.Exec(`ALTER TABLE tasks DROP COLUMN last_wake_at`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN last_wake_at`); err != nil {
+		t.Fatal(err)
+	}
+	// The version table carries one row per APPLIED migration — drop
+	// the v25 row (the max becomes 24).
+	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {
+		t.Fatal(err)
+	}
+	if err := us.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: the v25 step applies to the v24 file.
+	us, err = OpenUser(dir)
+	if err != nil {
+		t.Fatalf("re-open (v24 file): %v", err)
+	}
+	defer us.Close()
+
+	// The queue rows backfilled: the delivered row stays delivered; the
+	// pending row becomes a note with created_at + 24h expiry.
+	all, err := us.SentAgentMessages("a", "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("want 2 backfilled queue rows, got %d (%v)", len(all), err)
+	}
+	var gotDelivered, gotPending bool
+	for _, m := range all {
+		switch m.ID {
+		case 1:
+			if m.State != AgentMsgDelivered || m.Kind != AgentMsgNote {
+				t.Fatalf("delivered row backfill = state %q kind %q, want delivered/note", m.State, m.Kind)
+			}
+			gotDelivered = true
+		case 2:
+			if m.State != AgentMsgPending || m.Kind != AgentMsgNote {
+				t.Fatalf("pending row backfill = state %q kind %q, want pending/note", m.State, m.Kind)
+			}
+			if m.ExpiresAt != "2026-12-02T09:30:00Z" {
+				t.Fatalf("pending row expiry backfill = %q, want created_at + 24h", m.ExpiresAt)
+			}
+			gotPending = true
+		}
+	}
+	if !gotDelivered || !gotPending {
+		t.Fatalf("backfill rows missing: delivered=%v pending=%v", gotDelivered, gotPending)
+	}
+	// The new columns landed (the SELECTs parse — no rows required).
+	for name, q := range map[string]string{
+		"tasks.last_wake_at":         `SELECT last_wake_at FROM tasks WHERE 1=0`,
+		"conversations.last_wake_at": `SELECT last_wake_at FROM conversations WHERE 1=0`,
+		"messages.from_display":      `SELECT from_display FROM messages WHERE 1=0`,
+	} {
+		if err := us.db.QueryRow(q).Scan(new(string)); err != nil && err != sql.ErrNoRows {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// The FTS rebuild: a content row AND a delivery row's from_display
+	// are both searchable (the external-content table was dropped,
+	// recreated with the wider column set, and re-populated).
+	c, err := us.CreateConversation("fts conv", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(c.ID, "assistant", "needle xyzzy here", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	srcID := int64(1)
+	row, err := us.AppendAgentMessageRow(c.ID, "agentmsg", "the backfilled delivery", "bevin from conversation legacy", "note", "a", nil, "", &srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	for _, q := range []string{"needle xyzzy", "bevin from conversation legacy"} {
+		if err := us.db.QueryRow(`SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?`, q).Scan(&n); err != nil {
+			t.Fatalf("FTS MATCH %q: %v", q, err)
+		}
+		if n != 1 {
+			t.Fatalf("FTS after rebuild: %d hits for %q, want 1", n, q)
+		}
+	}
+	if row.Role != "agentmsg" {
+		t.Fatalf("delivery row role = %q, want agentmsg", row.Role)
 	}
 }

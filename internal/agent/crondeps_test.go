@@ -480,9 +480,35 @@ func TestCronTaskResultPostsToOriginConversation(t *testing.T) {
 	if len(msgs) == 0 {
 		t.Fatal("the origin conversation has no messages — the completion summary was not posted")
 	}
-	last := msgs[len(msgs)-1]
+	// agent messaging v2: the summary posts as a MARKED agentmsg row,
+	// and the idle origin is woken (the wake's reply is the last row).
+	waitFor(t, func() bool {
+		msgs, err := us.ListMessages(parent)
+		if err != nil {
+			return false
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == roleAssistant {
+				return true
+			}
+		}
+		return false
+	}, "the origin's wake turn")
+	msgs, err = us.ListMessages(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := "Job \"origin task\" is complete:\n\nthe report is filed."
-	if last.Role != roleAssistant || last.Content != want {
-		t.Fatalf("the origin's last message = role %q content %q, want %q", last.Role, last.Content, want)
+	var posted *store.Message
+	for i := range msgs {
+		if msgs[i].Role == roleAgentMsg && msgs[i].Content == want {
+			posted = &msgs[i]
+		}
+	}
+	if posted == nil {
+		t.Fatalf("no agentmsg post-back row: %+v", msgs)
+	}
+	if last := msgs[len(msgs)-1]; last.Role != roleAssistant {
+		t.Fatalf("the origin's last message is not the wake's reply: %+v", last)
 	}
 }

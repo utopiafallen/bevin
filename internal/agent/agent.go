@@ -1099,6 +1099,7 @@ func (a *Agent) Close() {
 		a.browserMgr.Close()
 	}
 	a.closeVaultFlows(flowStatusClosed) // resolve pending vault cards (same rule)
+	a.waitBackground(30 * time.Second)  // let background work (a turn, a wake, a task run) land before the stores close
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, us := range a.users {
@@ -1952,6 +1953,18 @@ type ConversationSummary struct {
 	// watermark — a row shows its dot while its stored watermark is
 	// behind this) — -1 when the conversation has no display rows.
 	MaxDisplaySeq int `json:"max_display_seq"`
+	// PendingAgentIn: the conversation's undelivered INBOUND agent
+	// messages (agent messaging v2, spec §10 — the list row's "N
+	// pending" pill; the faded bubbles when the conversation is open
+	// ride the detail payload's pending queue). 0 = nothing queued.
+	PendingAgentIn int `json:"pending_agent_in,omitempty"`
+	// AwaitingReplyOut: this conversation's sent questions with no
+	// reply yet (spec §10's list marker — the "awaiting reply" chip on
+	// the list row). Resolution is the pair rule (a reply carrying the
+	// id, or the no-id oldest-awaiting fallback); bounced questions
+	// (expired before delivery) don't count — the recipient never saw
+	// them.
+	AwaitingReplyOut int `json:"awaiting_reply_out,omitempty"`
 }
 
 // conversationSummary builds a ConversationSummary from a store conversation,
@@ -1987,6 +2000,10 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The agent-messaging list markers (spec §10): sweep the lazy
+	// expiry once (an expired pending is not the pending the list
+	// shows), then the per-row counts.
+	_, _ = us.SweepExpiredAgentMessages()
 	out := make([]ConversationSummary, 0, len(convos))
 	for _, c := range convos {
 		if c.OwnerTaskID != nil {
@@ -1997,6 +2014,10 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 			s.MessageCount = st.MessageCount
 			s.MaxDisplaySeq = st.MaxDisplaySeq
 		}
+		if n, err := us.CountPendingAgentMessagesTo(c.ID); err == nil {
+			s.PendingAgentIn = n
+		}
+		s.AwaitingReplyOut = awaitingReplyOut(us, c.ID)
 		out = append(out, s)
 	}
 	return out, nil
@@ -2021,6 +2042,14 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 	}
 	s.MessageCount = st.MessageCount
 	s.MaxDisplaySeq = st.MaxDisplaySeq
+	// The agent-messaging list markers (spec §10) — the per-row twin of
+	// the list's fill-in (a single-conversation render shows the same
+	// pills as its list row).
+	_, _ = us.SweepExpiredAgentMessages()
+	if n, err := us.CountPendingAgentMessagesTo(convID); err == nil {
+		s.PendingAgentIn = n
+	}
+	s.AwaitingReplyOut = awaitingReplyOut(us, convID)
 	return &s, nil
 }
 
@@ -2141,6 +2170,14 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 	}
 	s.MessageCount = st.MessageCount
 	s.MaxDisplaySeq = st.MaxDisplaySeq
+	// The agent-messaging list markers (spec §10) — the per-row twin of
+	// the list's fill-in (a single-conversation render shows the same
+	// pills as its list row).
+	_, _ = us.SweepExpiredAgentMessages()
+	if n, err := us.CountPendingAgentMessagesTo(convID); err == nil {
+		s.PendingAgentIn = n
+	}
+	s.AwaitingReplyOut = awaitingReplyOut(us, convID)
 	return &s, nil
 }
 
@@ -2266,6 +2303,25 @@ type ConversationMessage struct {
 	// context (the model-facing summary), shown in a default-collapsed block.
 	CompactedFrom int `json:"compacted_from,omitempty"`
 	CompactedTo   int `json:"compacted_to,omitempty"`
+	// — agentmsg rows (agent messaging v2, spec §7) — the delivery row
+	// fields: the UI renders the .msg-system bubble from these (the
+	// identity line, the kind chip, the reply pointer, the attach
+	// reference, the queue-row id the receipt joins on).
+	// FromDisplay: the FROZEN "bevin from conversation <…>" identity
+	// line (captured at delivery — a later sender rename never changes
+	// a row's provenance).
+	FromDisplay string `json:"from_display,omitempty"`
+	// AMKind: the message's kind (note | question | result | heartbeat).
+	AMKind string `json:"am_kind,omitempty"`
+	// AMFromConversation: the sender conversation's id (the audit
+	// join; the roster title it resolves to is the identity line).
+	AMFromConversation string `json:"am_from_conversation,omitempty"`
+	// AMReplyTo: the id of the message this one answers (reply-to
+	// addressing) — the UI's "re: #N" chip.
+	AMReplyTo *int64 `json:"am_reply_to,omitempty"`
+	// AgentMessageID: the consuming queue row's id (the audit join to
+	// agent_messages — the state the sender's receipt reports).
+	AgentMessageID *int64 `json:"agent_message_id,omitempty"`
 }
 
 // displayMessages converts raw store messages into displayable
@@ -2323,6 +2379,14 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			// relay invariant). The API layer injects the snapshot's served
 			// URL into it (getMessages), the same rule as the attachments.
 			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
+		case roleAgentMsg:
+			// An inter-agent DELIVERY row (agent messaging v2, spec §7):
+			// the row IS the delivery — the UI renders the .msg-system
+			// bubble (identity line + kind chip + "re: #N" + attach)
+			// from the delivery fields, and the wire renderer frames it
+			// self-describing (request.go). The Content is the message
+			// text (the bubble's body — a long one collapses).
+			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, FromDisplay: m.FromDisplay, AMKind: m.AMKind, AMFromConversation: m.AMFromConv, AMReplyTo: m.AMReplyTo, AgentMessageID: m.AgentMessageID})
 		case roleVaultFlow:
 			// A vault card (vault_set — the design log's CREDENTIAL VAULT):
 			// the card's small JSON payload (the prefill — the value never
@@ -2520,36 +2584,65 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// and the geo tools can use the exact coordinates (the CHAT LOCATION
 	// SHARING section); its precise record additionally lands as a P20
 	// location row (no disk file — the store is the record, in the data dir).
-	storedText := userText
-	if strings.TrimSpace(storedText) == "" && len(images) > 0 {
-		storedText = attachedImagesMarker(len(images))
-	}
-	if loc != nil {
-		if strings.TrimSpace(storedText) == "" {
-			storedText = locationMarker(loc)
-		} else {
-			storedText += "\n" + locationMarker(loc)
+	wakeTrigger, isWake := wakeTriggerFromContext(ctx)
+	if isWake {
+		// The WAKE turn (agent messaging v2, spec §5): the turn's content
+		// is the trigger — a harness injection, appended as a
+		// roleCheckin row (user-role on the wire, filtered from the UI;
+		// never a user row — the trigger is not user speech, and a fake
+		// user bubble would lie about who spoke). No user row is
+		// appended, nothing to index or persist: the pending agent
+		// messages announceTurnStart delivers (below) are the cargo.
+		if _, err := us.AppendMessage(convID, roleCheckin, wakeTrigger, "", "", nil); err != nil {
+			return conv.ID, "", err
 		}
+	} else {
+		storedText := userText
+		if strings.TrimSpace(storedText) == "" && len(images) > 0 {
+			storedText = attachedImagesMarker(len(images))
+		}
+		if loc != nil {
+			if strings.TrimSpace(storedText) == "" {
+				storedText = locationMarker(loc)
+			} else {
+				storedText += "\n" + locationMarker(loc)
+			}
+		}
+		userMsg, err := us.AppendMessage(convID, roleUser, storedText, "", "", nil)
+		if err != nil {
+			return conv.ID, "", err
+		}
+		a.indexMessage(ctx, handle, userMsg, conv.Title)
+		// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
+		// persistent store now (the disk file + P20 row per image, the P20
+		// location row for a shared location — best-effort, see
+		// persistTurnAttachments). THE FULL SET: turn-start uploads plus any
+		// device_screen captures that joined mid-turn (the conversation must
+		// be replayable, not just inspectable — a capture is part of the turn).
+		a.persistTurnAttachments(handle, convID, userMsg, turnImagesFromContext(ctx), loc)
 	}
-	userMsg, err := us.AppendMessage(convID, roleUser, storedText, "", "", nil)
-	if err != nil {
-		return conv.ID, "", err
-	}
-	a.indexMessage(ctx, handle, userMsg, conv.Title)
-	// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
-	// persistent store now (the disk file + P20 row per image, the P20
-	// location row for a shared location — best-effort, see
-	// persistTurnAttachments). THE FULL SET: turn-start uploads plus any
-	// device_screen captures that joined mid-turn (the conversation must
-	// be replayable, not just inspectable — a capture is part of the turn).
-	a.persistTurnAttachments(handle, convID, userMsg, turnImagesFromContext(ctx), loc)
 	// Turn-start awareness (concurrent-instances, layers 2+4): this
 	// conversation is in-flight for the turn's duration (its siblings'
-	// rosters show it as running), and the roster delta + queued sibling
-	// messages + purpose nudge are announced as ONE UI-hidden checkin row
-	// when any of them is new (see announceTurnStart).
+	// rosters show it as running), and the roster delta + the queued
+	// sibling messages (as first-class agentmsg rows) + the sender
+	// receipts + purpose nudge are announced when any is new (see
+	// announceTurnStart).
 	a.enterInflight(handle, convID)
-	defer a.leaveInflight(handle, convID)
+	// A turn that STARTS now has everything delivered so far in its
+	// history — a delivered-at-send message's owed wake is paid by this
+	// turn (no redundant wake at its end).
+	a.tasks.clearOwedWake(convID)
+	defer func() {
+		a.leaveInflight(handle, convID)
+		// The turn-END wake trigger (spec §5.2): the conversation's
+		// in-flight status has just cleared — pending inbound that
+		// arrived MID-TURN (a reply to a message delivered at this
+		// turn's start; a send that deferred on the in-flight guard)
+		// gets its wake NOW. No timers: this is the event. A no-op
+		// when nothing is pending or within spacing (maybeWake's
+		// checks).
+		a.wakeAfterTurn(handle, convID)
+	}()
 	if err := a.announceTurnStart(ctx, us, handle, convID, userText, conv); err != nil {
 		return conv.ID, "", err
 	}

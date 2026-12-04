@@ -56,6 +56,11 @@ type taskSystem struct {
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // taskID -> its live run's cancel (StopTask)
 
+	// wakes: the wake runner's in-memory accounting (agent messaging
+	// v2 — spec §5; see wake.go). Ephemeral: a restart drops in-flight
+	// wakes (their messages stay pending — the queue is the state).
+	wakes *wakeState
+
 	// terminal: the model's own outcome report (the advance_task tool),
 	// keyed by the task's owned conversation. Set during the run's turn,
 	// consumed ONCE by the settling run (last call wins — the model's
@@ -66,7 +71,7 @@ type taskSystem struct {
 }
 
 func newTaskSystem(a *Agent) *taskSystem {
-	return &taskSystem{a: a, running: map[string]context.CancelFunc{}, terminal: map[string]terminalIntent{}}
+	return &taskSystem{a: a, running: map[string]context.CancelFunc{}, terminal: map[string]terminalIntent{}, wakes: newWakeState()}
 }
 
 // terminalIntent is what advance_task reports: the state the model picked
@@ -371,6 +376,70 @@ func (ts *taskSystem) run(handle, taskID string) {
 		if hasIntent {
 			state = intent.state
 		}
+		// The completion summary (audit trail + "what the agent learned"):
+		// the task's final reply (its advance_task note, when given, posted
+		// ahead of it), posted to the origin conversation when one was given.
+		// A blocked task posts too — it is exactly the outcome the origin
+		// should see.
+		//
+		// Unified transport (agent messaging v2, spec §10): the post-back is
+		// a RESULT agent message — with state (a deleted/closed origin gets
+		// a BOUNCED row, the audit survives: no more silent loss) and a
+		// marked delivery row (never again an unmarked assistant row — the
+		// 2026-12-04 incident: the sender's own verification search found no
+		// trace of "its" result). The task's own conversation keeps the
+		// full reply either way (the "conversation = full log" design).
+		//
+		// ORDER: the row lands BEFORE the state flips — the audit invariant
+		// is "a task seen done has its summary in the origin". The flip
+		// first, post later (the old order) let an observer of the done
+		// state race the delivery and see no trace at all.
+		if origin := task.OriginConversationID; origin != nil && *origin != "" {
+			summary := reply
+			if intent.note != "" {
+				summary = intent.note + "\n\n" + reply
+			}
+			framing := "Job \"" + jobName + "\" is complete:"
+			if state == "blocked" {
+				framing = "Job \"" + jobName + "\" is blocked:"
+			}
+			text := framing + "\n\n" + summary
+			originConv, gerr := us.GetConversation(*origin)
+			switch {
+			case gerr != nil:
+				// Origin deleted before settle: the send + a bounce
+				// (target_deleted) — the audit row survives in the table.
+				if _, err := us.SendAgentMessage(convID, *origin, text, store.AgentMsgResult, "", nil); err == nil {
+					_, _ = us.BouncePendingAgentMessagesTo(*origin, store.AgentMsgBounceDeleted)
+				}
+			case originConv.ArchivedAt != nil:
+				// Origin closed before settle: the send + a bounce
+				// (target_closed).
+				if _, err := us.SendAgentMessage(convID, *origin, text, store.AgentMsgResult, "", nil); err == nil {
+					_, _ = us.BouncePendingAgentMessagesTo(*origin, store.AgentMsgBounceClosed)
+				}
+			default:
+				// Origin alive: the normal send. An R1 (human-facing) target
+				// delivers IMMEDIATELY — the instant post-back, MARKED as an
+				// agentmsg row — then wakes (the result acts without the user
+				// typing); an R2 target wakes when idle (maybeWake's checks —
+				// a deferral keeps it pending for the next trigger).
+				if msg, err := us.SendAgentMessage(convID, *origin, text, store.AgentMsgResult, "", nil); err == nil {
+					if originConv.OwnerTaskID == nil {
+						if _, derr := a.deliverAgentMessage(us, msg, deliverViaSend); derr == nil {
+							// The result row landed in history at send —
+							// the owed mark carries the wake through the
+							// in-flight guard (spec §12 A2).
+							a.tasks.noteDeliveredWakeable(handle, *origin)
+						}
+					} else {
+						a.tasks.maybeWake(handle, *origin)
+					}
+				}
+				// A send failure is not fatal to the settle (the reply is in
+				// the task's conversation) — same posture as the old path.
+			}
+		}
 		_ = us.TransitionTask(taskID, "in-progress", state)
 		// The doc-curation pass's settlement (the design log's
 		// KNOWLEDGE CLASSES section): a DONE pass inspected every file
@@ -380,25 +449,6 @@ func (ts *taskSystem) run(handle, taskID string) {
 		// retry re-fires the fresh working set).
 		if state == "done" && task.Title == DocCurationTaskTitle {
 			a.settleDocCuration(handle, us)
-		}
-		// The completion summary (audit trail + "what the agent learned"):
-		// the task's final reply (its advance_task note, when given,
-		// posted ahead of it), posted to the origin conversation when one
-		// was given (a deleted origin loses it silently — the task
-		// conversation keeps the reply either way). A blocked task posts
-		// too — it is exactly the outcome the origin should see.
-		if origin := task.OriginConversationID; origin != nil && *origin != "" {
-			if _, err := us.GetConversation(*origin); err == nil {
-				summary := reply
-				if intent.note != "" {
-					summary = intent.note + "\n\n" + reply
-				}
-				framing := "Job \"" + jobName + "\" is complete:"
-				if state == "blocked" {
-					framing = "Job \"" + jobName + "\" is blocked:"
-				}
-				_, _ = us.AppendMessage(*origin, roleAssistant, framing+"\n\n"+summary, "", "", nil)
-			}
 		}
 		// Web push (the PWA stage 2): the "Job 'X' is done / is
 		// blocked" notification (job-framed — the design log's JOBS
@@ -413,6 +463,13 @@ func (ts *taskSystem) run(handle, taskID string) {
 			a.NotifyTaskTerminal(handle, jobID, jobName, task.Title, convID, state, summary)
 		}
 	}
+	// The post-run wake (spec §4 R2): a message that QUEUED to this
+	// conversation while a run was in flight — its send-time wake
+	// deferred on the in-flight guard, and the run's turn-end hook
+	// fired while the task was still in-progress (the state flips in
+	// this settle) — wakes now, for every terminal outcome. A no-op
+	// when nothing is pending or within spacing (maybeWake's checks).
+	a.tasks.maybeWake(handle, convID)
 	// The board's live update (design log: JOBS): the job's run just
 	// settled — the "running" pill goes. (A stopped run settles here
 	// too, so the stop button's effect reaches the board.)
