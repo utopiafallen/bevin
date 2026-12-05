@@ -85,6 +85,9 @@
         <button class="rail-btn" id="taskboardBtn" type="button" title="Jobs" aria-label="Jobs">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 4h4v16H4z M10 4h4v10h-4z M16 4h4v7h-4z"></path></svg>
         </button>
+        <button class="rail-btn" id="devicesBtn" type="button" title="Devices" aria-label="Devices">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>
+        </button>
       </div>
       <div class="rail-bottom">
         <button class="rail-btn theme-toggle" id="themeToggle" type="button" title="Toggle theme" aria-label="Toggle color theme">
@@ -489,6 +492,93 @@
             <span id="jobsMsg" class="muted" style="font-size:.85rem;"></span>
           </section>
 
+          <!-- The devices page (design log: NODE EMBED + DEVICES WIZARD):
+               the setup wizard (desktop-only — the rail icon is hidden on
+               mobile) + the device oversight list. The binary is served by
+               THIS server (the embed — the server is the node's
+               distribution channel); the pairing code is minted by
+               /api/devices/pair-request (10-minute TTL, re-mintable). The
+               launcher (.bat / .sh) is generated HERE (client-side): it
+               bakes in the server URI, the device name, and the code —
+               double-click, done. The page polls /api/devices while open
+               (presence is live data). -->
+          <section class="page-card" id="devicesPage" style="display:none;">
+            <div class="eyebrow">Devices</div>
+            <h3 style="margin:.3rem 0 .2rem;">Devices</h3>
+            <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
+              A node is a small program you run on the computer bevin
+              should reach — bevin then sees its screen, clicks, and runs
+              commands there. The binary comes from this server
+              (version <span id="devInfoVersion" class="mono" style="font-size:.85rem;">&hellip;</span>
+              is this server's copy), so it always matches the server it
+              pairs with.
+            </p>
+
+            <div class="profile-section">
+              <h4>Set up a node</h4>
+              <div id="devWizard" class="dev-wizard">
+                <!-- Step 1: which computer (OS + name) + the download. -->
+                <div id="devStepOs">
+                  <label class="dev-label" for="devOs">This computer runs&hellip;</label>
+                  <select id="devOs" class="dev-input dev-input-narrow"></select>
+                  <label class="dev-label" for="devName">Device name (bevin calls it this)</label>
+                  <input id="devName" class="dev-input dev-input-narrow" type="text" value="my-desktop" maxlength="60" autocomplete="off">
+                  <div class="dev-actions">
+                    <button id="devDownloadBtn" class="btn btn-primary" type="button">Download bevin-node</button>
+                    <span id="devDownloadStatus" class="muted" style="font-size:.85rem;"></span>
+                  </div>
+                  <p id="devOsNote" class="muted" style="font-size:.85rem; margin:.5rem 0 0;"></p>
+                </div>
+
+                <!-- Step 2: pair it (code + launcher). -->
+                <div id="devStepPair" hidden>
+                  <p class="muted" style="font-size:.9rem; margin:0 0 .5rem;">
+                    Put <b>bevin-node</b><span id="devExeExt">.exe</span> in a folder (the launcher
+                    goes in the same folder), then:
+                  </p>
+                  <ol class="dev-steps">
+                    <li>Mint a pairing code below (it expires in 10 minutes).</li>
+                    <li>Download the launcher, put it next to bevin-node, and double-click it (it pairs on first run, then just runs).</li>
+                    <li>Keep this page open — the device appears below as soon as it connects.</li>
+                  </ol>
+                  <div class="dev-actions">
+                    <button id="devPairMintBtn" class="btn" type="button">Mint pairing code</button>
+                    <button id="devLauncherBtn" class="btn" type="button" disabled>Download launcher</button>
+                    <span id="devPairStatus" class="muted" style="font-size:.85rem;"></span>
+                  </div>
+                  <div id="devCodeBox" class="dev-codebox" hidden>
+                    <code id="devPairCode" class="dev-code"></code>
+                    <div class="dev-code-actions">
+                      <button id="devCodeCopyBtn" class="btn btn-ghost" type="button">Copy</button>
+                      <button id="devPairRemintBtn" class="btn btn-ghost" type="button">New code</button>
+                    </div>
+                    <div id="devCodeExpiry" class="muted" style="font-size:.8rem;"></div>
+                  </div>
+                  <details class="dev-manual">
+                    <summary>Do it by hand (terminal)</summary>
+                    <pre id="devManualCmd" class="dev-manual-cmd"></pre>
+                  </details>
+                </div>
+
+                <!-- Step 3: waiting for it to show up / done. -->
+                <div id="devStepWait" hidden>
+                  <div class="dev-wait-line">
+                    <span id="devWaitDot" class="dev-dot dev-dot-wait"></span>
+                    <span id="devWaitText">Waiting for <b id="devWaitName"></b> to connect&hellip;</span>
+                  </div>
+                  <p id="devWaitHint" class="muted" style="font-size:.85rem; margin:.4rem 0 0;"></p>
+                  <button id="devSetupAnotherBtn" class="btn btn-ghost dev-setup-another" type="button" hidden>Set up another node</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="profile-section">
+              <h4>Your devices</h4>
+              <div id="devList" class="dev-list"></div>
+            </div>
+            <span id="devMsg" class="muted" style="font-size:.85rem;"></span>
+          </section>
+
           <!-- The skill view modal (the content, markdown-rendered). The
                visibility is the `hidden` attribute — its display lives in
                brand.css with an explicit [hidden] guard: the UA [hidden]
@@ -706,6 +796,14 @@
       showPage("jobs");
       if (isMobileNav()) closeNav();
     });
+    // Devices is a DESKTOP surface (the node drives a computer; the wizard
+    // is built for a screen) — the rail icon is hidden on mobile by CSS, so
+    // this fires on desktop only.
+    $("devicesBtn").addEventListener("click", function () {
+      if (!me) return;
+      showPage("devices");
+      if (isMobileNav()) closeNav();
+    });
 
     // ---- pages: the chat view, the search page, the workspaces page, the
     // jobs page, and the profile page share the stage; only one shows at a
@@ -730,6 +828,7 @@
         }
       }
       document.body.classList.toggle("page-chat", name === "chat");
+      if (name !== "devices") devClosePage(); // presence polling stops off-page
       mainView.root.style.display = name === "chat" ? "" : "none";
       $("searchPage").style.display = name === "search" ? "" : "none";
       $("workspacePage").style.display = name === "workspace" ? "" : "none";
@@ -737,18 +836,21 @@
       $("vaultPage").style.display = name === "vault" ? "" : "none";
       $("profilePage").style.display = name === "profile" ? "" : "none";
       $("jobsPage").style.display = name === "jobs" ? "" : "none";
+      $("devicesPage").style.display = name === "devices" ? "" : "none";
       $("searchBtn").classList.toggle("active", name === "search");
       $("workspaceBtn").classList.toggle("active", name === "workspace");
       $("skillsBtn").classList.toggle("active", name === "skills");
       $("vaultBtn").classList.toggle("active", name === "vault");
       $("profileBtn").classList.toggle("active", name === "profile");
       $("taskboardBtn").classList.toggle("active", name === "jobs");
+      $("devicesBtn").classList.toggle("active", name === "devices");
       if (name === "search") { loadScopes(); loadConvScopes(); setTimeout(function () { $("searchInput").focus(); }, 120); }
       if (name === "workspace") loadWorkspaceCards();
       if (name === "skills") loadSkillsPage();
       if (name === "vault") loadVaultPage();
       if (name === "profile") loadProfilePage();
       if (name === "jobs") loadJobs();
+      if (name === "devices") openDevicesPage();
       if (name === "chat") mainView.flushSync(); // a nudge arrived while off the page
     }
     $("searchBtn").addEventListener("click", function () {
@@ -6963,6 +7065,441 @@ if (threadPaneEl) {
         wsMsg("⚠ " + err.message, true);
       }
     });
+
+    // ------------------------------------------------------------------
+    // The devices page (design log: NODE EMBED + DEVICES WIZARD) — the
+    // setup wizard (OS pick + binary download from THIS server's embed,
+    // pairing code, launcher) + the device oversight list. Desktop-only:
+    // the rail icon is hidden on mobile (app.css), so this page is
+    // unreachable there. The poller (3s) runs only while the page is
+    // shown (presence is live data; leaving stops it).
+    // ------------------------------------------------------------------
+    var devInfo = null;        // {version, platforms:[{os,arch,file}]} — /api/node/info
+    var devList = [];          // the last /api/devices (DeviceViews)
+    var devTimer = null;       // the 3s poller (null = page closed)
+    var devPairCode = null;    // the minted pairing code (the launcher bakes it in)
+    var devPairExpires = null; // Date (the code's expiry — the countdown)
+    var devExpiryTicker = null;
+    var devWaitingFor = null;  // the device name the wizard is waiting on (null = idle/done)
+
+    function devMsg(text, warn) {
+      $("devMsg").textContent = text || "";
+      $("devMsg").style.color = warn ? "var(--danger)" : "";
+    }
+    function devServerURI() { return location.origin; }
+    function devInsecureFlag() {
+      // The node refuses a plain-HTTP server base unless the user opts in
+      // (the LAN sees commands + screens) — the launcher bakes the flag in
+      // when THIS page is not https, so a same-network dev deploy just works.
+      return location.protocol === "https:" ? "" : " --allow-insecure-local";
+    }
+    function devOsFromUA() {
+      var ua = navigator.userAgent || "";
+      if (/Windows/i.test(ua)) return "windows/amd64";
+      if (/Macintosh|Mac OS X/i.test(ua)) return "macos";
+      if (/Linux/i.test(ua)) return "linux/amd64";
+      return "";
+    }
+    function devMatrixFile(os, arch) {
+      if (!devInfo) return os === "windows" ? "bevin-node.exe" : "bevin-node";
+      for (var i = 0; i < devInfo.platforms.length; i++) {
+        var p = devInfo.platforms[i];
+        if (p.os === os && p.arch === arch) return p.file;
+      }
+      return os === "windows" ? "bevin-node.exe" : "bevin-node";
+    }
+    function devBuildOsSelect() {
+      var sel = $("devOs");
+      sel.innerHTML = "";
+      (devInfo.platforms || []).forEach(function (p) {
+        var o = document.createElement("option");
+        o.value = p.os + "/" + p.arch;
+        o.textContent = (p.os === "windows" ? "Windows" : p.os === "linux" ? "Linux" : p.os) + " (" + p.arch + ")";
+        sel.appendChild(o);
+      });
+      var mac = document.createElement("option");
+      mac.value = "macos";
+      mac.textContent = "macOS (not in this build's matrix — source build)";
+      sel.appendChild(mac);
+      var guess = devOsFromUA();
+      sel.value = guess && sel.querySelector('option[value="' + guess + '"]') ? guess : ((devInfo.platforms[0] || {}).os || "windows") + "/amd64";
+      devApplyOsNote();
+    }
+    function devApplyOsNote() {
+      var sel = $("devOs").value;
+      $("devExeExt").textContent = sel === "windows/amd64" ? ".exe" : "";
+      $("devOsNote").textContent = sel === "macos"
+        ? "macOS is not in this build's embedded matrix (a one-line make target adds it). To run from source on this Mac: clone the bevin repo and run  go run ./cmd/bevin-node --server " + devServerURI() + (devInsecureFlag()) + " --pair <code> --name <name>  once, then without --pair."
+        : "";
+      // macOS: the binary download does not exist — the launcher is the
+      // source-build command, so the download button goes inert.
+      $("devDownloadBtn").disabled = sel === "macos";
+    }
+    function devGoStep(step) {
+      $("devStepOs").hidden = step !== "os";
+      $("devStepPair").hidden = step !== "pair";
+      $("devStepWait").hidden = step !== "wait";
+      if (step === "pair") devUpdateManualCmd();
+    }
+    function devTriggerDownload(blob, filename) {
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 30000);
+    }
+
+    // The wizard's poller (list + wait state) — one fetch, two jobs.
+    async function devRefresh() {
+      try {
+        var r = await fetch("/api/devices");
+        var d = await r.json();
+        if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+        devList = d.devices || d || [];
+      } catch (err) {
+        devMsg("⚠ Could not load the devices: " + err.message, true);
+        return;
+      }
+      devRenderList();
+      devUpdateWaitState();
+    }
+    async function openDevicesPage() {
+      if (devTimer) { clearInterval(devTimer); devTimer = null; }
+      if (!devInfo) {
+        try {
+          var r = await fetch("/api/node/info");
+          var d = await r.json();
+          if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+          devInfo = d;
+          $("devInfoVersion").textContent = devInfo.version;
+          devBuildOsSelect();
+        } catch (err) {
+          devMsg("⚠ Could not load the node info: " + err.message, true);
+          return;
+        }
+      }
+      await devRefresh();
+      devTimer = setInterval(devRefresh, 3000);
+    }
+    // Leaving the page stops the poller (the wizard's wait state keeps its
+    // last stamp; a return restarts everything from the server).
+    function devClosePage() {
+      if (devTimer) { clearInterval(devTimer); devTimer = null; }
+    }
+
+    // Step 1 → the binary (streamed from this server's embed with a
+    // progress line), then on to the pairing step.
+    $("devDownloadBtn").addEventListener("click", async function () {
+      var sel = $("devOs").value;
+      if (sel === "macos") return;
+      var parts = sel.split("/");
+      var btn = $("devDownloadBtn"), status = $("devDownloadStatus");
+      btn.disabled = true;
+      status.textContent = "Downloading…";
+      try {
+        var r = await fetch("/api/node/download?os=" + encodeURIComponent(parts[0]) + "&arch=" + encodeURIComponent(parts[1]));
+        if (!r.ok) throw new Error((await r.json()).error || ("HTTP " + r.status));
+        var total = parseInt(r.headers.get("Content-Length") || "0", 10);
+        var chunks = [], got = 0;
+        if (r.body && total) {
+          var reader = r.body.getReader();
+          for (;;) {
+            var res = await reader.read();
+            if (res.done) break;
+            chunks.push(res.value);
+            got += res.value.length;
+            status.textContent = "Downloading… " + Math.min(100, Math.floor(got * 100 / total)) + "%";
+          }
+        } else {
+          chunks.push(new Uint8Array(await r.arrayBuffer()));
+        }
+        var file = devMatrixFile(parts[0], parts[1]);
+        devTriggerDownload(new Blob(chunks, { type: "application/octet-stream" }), file);
+        status.textContent = "Saved " + file + " — put it in a folder, then mint a code below.";
+        devGoStep("pair");
+      } catch (err) {
+        status.textContent = "⚠ " + err.message;
+      }
+      btn.disabled = false;
+    });
+    $("devOs").addEventListener("change", devApplyOsNote);
+
+    // Step 2 → the pairing code (minted under THIS session's user) + the
+    // launcher (generated here — it bakes in the server URI, the device
+    // name, and the code; first run pairs, every run after just runs).
+    $("devPairMintBtn").addEventListener("click", async function () {
+      var btn = $("devPairMintBtn");
+      btn.disabled = true;
+      try {
+        var r = await fetch("/api/devices/pair-request", { method: "POST" });
+        var d = await r.json();
+        if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+        devPairCode = d.code;
+        devPairExpires = new Date(d.expires);
+        $("devPairCode").textContent = devPairCode;
+        $("devCodeBox").hidden = false;
+        $("devLauncherBtn").disabled = false;
+        devUpdateManualCmd();
+        devMsg("Code minted — it is single-use and expires " + devPairExpires.toLocaleTimeString() + ".");
+        if (devExpiryTicker) clearInterval(devExpiryTicker);
+        devExpiryTicker = setInterval(function () {
+          var ms = devPairExpires - Date.now();
+          $("devCodeExpiry").textContent = ms > 0 ? "Expires in " + Math.floor(ms / 60000) + "m " + Math.floor((ms % 60000) / 1000) + "s — mint a new one if it runs out." : "Expired — mint a new code.";
+          if (ms <= 0) clearInterval(devExpiryTicker);
+        }, 1000);
+      } catch (err) {
+        devMsg("⚠ " + err.message, true);
+      }
+      btn.disabled = false;
+    });
+    $("devPairRemintBtn").addEventListener("click", function () { $("devPairMintBtn").click(); });
+    $("devCodeCopyBtn").addEventListener("click", function () {
+      var code = $("devPairCode").textContent;
+      var done = function () { $("devCodeCopyBtn").textContent = "Copied"; setTimeout(function () { $("devCodeCopyBtn").textContent = "Copy"; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(code).then(done, function () {});
+      else {
+        var ta = document.createElement("textarea");
+        ta.value = code;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (e) {}
+        ta.remove();
+        done();
+      }
+    });
+    function devLauncherText() {
+      var sel = $("devOs").value;
+      var uri = devServerURI();
+      var name = $("devName").value.trim() || "my-desktop";
+      var pair = devPairCode || "<code>";
+      var ins = devInsecureFlag();
+      var stamp = new Date().toISOString().slice(0, 10);
+      if (sel === "macos") {
+        return "# bevin node setup — generated " + stamp + " (source build; no macOS binary in this build's matrix)\n"
+          + 'go run ./cmd/bevin-node --server ' + uri + ins + ' --pair "' + pair + '" --name "' + name + '"\n'
+          + "# then run it (no --pair): \ngo run ./cmd/bevin-node --server " + uri + ins + "\n";
+      }
+      if (sel === "windows/amd64") {
+        return "@echo off\r\n"
+          + "REM bevin node launcher — generated by the bevin Devices page (" + stamp + ")\r\n"
+          + "REM First run pairs this computer with the bevin server; the saved\r\n"
+          + "REM state keeps it paired on every run after (close the window to stop the node).\r\n"
+          + "setlocal\r\n"
+          + "set \"BEVIN_SERVER=" + uri + "\"\r\n"
+          + "set \"BEVIN_NAME=" + name + "\"\r\n"
+          + "set \"BEVIN_PAIR=" + pair + "\"\r\n"
+          + "title bevin node\r\n"
+          + "if not exist \"bevin-node.exe\" (\r\n"
+          + "  echo bevin-node.exe is missing next to this launcher.\r\n"
+          + "  echo Download it from the bevin Devices page and put it in the same folder.\r\n"
+          + "  pause\r\n"
+          + "  exit /b 1\r\n"
+          + ")\r\n"
+          + "if exist \"%LOCALAPPDATA%\\bevin\\state.json\" goto run\r\n"
+          + "echo First run: pairing this computer with the bevin server...\r\n"
+          + "bevin-node.exe --server %BEVIN_SERVER%" + ins + " --pair %BEVIN_PAIR% --name \"%BEVIN_NAME%\"\r\n"
+          + "if errorlevel 1 (\r\n"
+          + "  echo Pairing failed. The code expires in 10 minutes — mint a new one on the\r\n"
+          + "  echo Devices page and download a fresh launcher, then run this file again.\r\n"
+          + "  pause\r\n"
+          + "  exit /b 1\r\n"
+          + ")\r\n"
+          + ":run\r\n"
+          + "bevin-node.exe --server %BEVIN_SERVER%" + ins + "\r\n";
+      }
+      return "#!/bin/sh\n"
+        + "# bevin node launcher — generated by the bevin Devices page (" + stamp + ")\n"
+        + "# First run pairs this computer with the bevin server; the saved state\n"
+        + "# keeps it paired on every run after (ctrl-c in the window stops the node).\n"
+        + "SERVER='" + uri + "'\n"
+        + "NAME='" + name + "'\n"
+        + "PAIR='" + pair + "'\n"
+        + "cd \"$(dirname \"$0\")\" || exit 1\n"
+        + "if [ ! -x bevin-node ]; then\n"
+        + '  echo "bevin-node is missing next to this launcher (or is not executable)."\n'
+        + '  echo "Download it from the bevin Devices page, put it in this folder, then:"\n'
+        + '  echo "  chmod +x bevin-node"\n'
+        + "  exit 1\n"
+        + "fi\n"
+        + "STATE=\"${XDG_CONFIG_HOME:-$HOME/.config}/bevin/state.json\"\n"
+        + "if [ ! -f \"$STATE\" ]; then\n"
+        + '  echo "First run: pairing this computer with the bevin server..."\n'
+        + '  ./bevin-node --server "$SERVER"' + ins + ' --pair "$PAIR" --name "$NAME" || exit 1\n'
+        + "fi\n"
+        + 'exec ./bevin-node --server "$SERVER"' + ins + "\n";
+    }
+    function devUpdateManualCmd() {
+      var sel = $("devOs").value;
+      var uri = devServerURI();
+      var name = $("devName").value.trim() || "my-desktop";
+      var pair = devPairCode || "<code>";
+      var ins = devInsecureFlag();
+      var bin = sel === "windows/amd64" ? "bevin-node.exe" : sel === "macos" ? "go run ./cmd/bevin-node" : "./bevin-node";
+      $("devManualCmd").textContent =
+        "pair once:    " + bin + " --server " + uri + ins + " --pair " + pair + " --name " + name + "\n"
+        + "then run it: " + bin + " --server " + uri + ins + "\n";
+    }
+    $("devName").addEventListener("input", devUpdateManualCmd);
+    $("devLauncherBtn").addEventListener("click", function () {
+      if (!devPairCode) { devMsg("Mint a pairing code first — the launcher bakes it in.", true); return; }
+      var sel = $("devOs").value;
+      var name = $("devName").value.trim() || "my-desktop";
+      var text = devLauncherText();
+      var file = sel === "windows/amd64" ? "bevin-node-setup.bat" : "bevin-node-setup.sh";
+      devTriggerDownload(new Blob([text], { type: "text/plain" }), file);
+      devWaitingFor = name;
+      $("devWaitDot").className = "dev-dot dev-dot-wait";
+      $("devWaitText").innerHTML = "";
+      var b = document.createElement("b");
+      b.textContent = name;
+      $("devWaitText").appendChild(document.createTextNode("Waiting for "));
+      $("devWaitText").appendChild(b);
+      $("devWaitText").appendChild(document.createTextNode(" to connect…"));
+      $("devWaitHint").textContent = "";
+      $("devSetupAnotherBtn").hidden = true;
+      devGoStep("wait");
+      devRefresh();
+    });
+    $("devSetupAnotherBtn").addEventListener("click", function () {
+      devWaitingFor = null;
+      devPairCode = null;
+      devPairExpires = null;
+      if (devExpiryTicker) clearInterval(devExpiryTicker);
+      $("devCodeBox").hidden = true;
+      $("devLauncherBtn").disabled = true;
+      $("devPairCode").textContent = "";
+      devMsg("");
+      devGoStep("os");
+    });
+
+    // Step 3 → the wait: the poller's list decides (the named device
+    // online = done; paired-but-offline = a hint; otherwise still waiting,
+    // with a name-mismatch hint when a DIFFERENT device just appeared).
+    function devUpdateWaitState() {
+      if (!devWaitingFor) return;
+      var found = null;
+      for (var i = 0; i < devList.length; i++) if (devList[i].name === devWaitingFor) found = devList[i];
+      var dot = $("devWaitDot"), hint = $("devWaitHint");
+      if (found && found.online) {
+        devWaitingFor = null;
+        dot.className = "dev-dot dev-dot-on";
+        $("devWaitText").textContent = found.name + " is online — bevin can now see it, click on it, and run things there.";
+        hint.textContent = "It stays paired: start the launcher again any time and it reconnects. You can rename or revoke it in the list below.";
+        $("devSetupAnotherBtn").hidden = false;
+        devMsg("");
+        return;
+      }
+      if (found) {
+        hint.textContent = found.name + " is paired (currently offline) — start the node again (run the launcher) and it will come online.";
+        dot.className = "dev-dot dev-dot-wait";
+        return;
+      }
+      // Not there yet: a mismatch hint if a device online under another name
+      // showed up (a renamed/other computer ran the launcher with a stale
+      // name) — otherwise the plain wait.
+      var others = [];
+      for (var j = 0; j < devList.length; j++) if (devList[j].online) others.push(devList[j].name);
+      hint.textContent = others.length
+        ? "Still waiting. An online device already appears as “" + others.join("”, “") + "” — if that is this computer, its name differs; rename it in the list or re-run the launcher with the intended name."
+        : "Still waiting — run the launcher on " + devWaitingFor + " and this page will update the moment it connects.";
+      dot.className = "dev-dot dev-dot-wait";
+    }
+
+    // The oversight list (one row per paired device: presence, the node's
+    // reported version vs this server's copy, last seen, rename, revoke).
+    function devRenderList() {
+      var box = $("devList");
+      box.innerHTML = "";
+      if (!devList.length) {
+        box.innerHTML = "<div class='muted' style='font-size:.9rem;'>No devices yet — set one up above.</div>";
+        return;
+      }
+      devList.forEach(function (d) { box.appendChild(devRow(d)); });
+    }
+    function devRow(d) {
+      var row = document.createElement("div");
+      row.className = "dev-row";
+      var dot = document.createElement("span");
+      dot.className = "dev-dot " + (d.online ? "dev-dot-on" : "dev-dot-off");
+      dot.title = d.online ? "online" : "offline";
+      row.appendChild(dot);
+      var main = document.createElement("div");
+      main.className = "dev-row-main";
+      var line1 = document.createElement("div");
+      line1.className = "dev-row-name";
+      line1.textContent = d.name;
+      line1.title = d.id;
+      main.appendChild(line1);
+      var meta = document.createElement("div");
+      meta.className = "dev-row-meta";
+      meta.textContent = d.os + (d.caps && d.caps.length ? " · " + d.caps.length + " capabilities" : "");
+      if (d.last_seen) meta.textContent += " · last seen " + new Date(d.last_seen).toLocaleString();
+      main.appendChild(meta);
+      row.appendChild(main);
+      var actions = document.createElement("div");
+      actions.className = "dev-row-actions";
+      // The update prompt: the node's reported version vs the server's
+      // embedded copy (a mismatch = this server can hand it a newer one).
+      if (d.version && devInfo && d.version !== devInfo.version && (d.os === "windows" || d.os === "linux")) {
+        var upd = document.createElement("a");
+        upd.className = "dev-upd";
+        upd.href = "/api/node/download?os=" + encodeURIComponent(d.os) + "&arch=amd64";
+        upd.textContent = "node v" + d.version + " — get v" + devInfo.version;
+        upd.title = "This server's embedded copy is v" + devInfo.version + " — download it, replace the binary, and restart the node.";
+        actions.appendChild(upd);
+      }
+      var ren = document.createElement("button");
+      ren.type = "button";
+      ren.className = "btn btn-ghost dev-mini";
+      ren.textContent = "Rename";
+      ren.addEventListener("click", function () { devRenameRow(row, d, ren); });
+      actions.appendChild(ren);
+      var rev = document.createElement("button");
+      rev.type = "button";
+      rev.className = "btn btn-ghost dev-mini dev-rev";
+      rev.textContent = "Revoke";
+      rev.addEventListener("click", function () {
+        if (!confirm("Revoke " + d.name + "? It will be refused the next time it connects — its saved state becomes useless (re-pair to bring it back).")) return;
+        fetch("/api/devices/" + encodeURIComponent(d.name), { method: "DELETE" }).then(function (r) {
+          if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || ("HTTP " + r.status)); });
+          devRefresh();
+        }).catch(function (err) { devMsg("⚠ " + err.message, true); });
+      });
+      actions.appendChild(rev);
+      row.appendChild(actions);
+      return row;
+    }
+    function devRenameRow(row, d, btn) {
+      var input = document.createElement("input");
+      input.type = "text";
+      input.className = "dev-rename";
+      input.value = d.name;
+      input.maxLength = 32;
+      btn.replaceWith(input);
+      input.focus();
+      input.select();
+      var save = function () {
+        var nn = input.value.trim();
+        if (!nn || nn === d.name) { devRefresh(); return; }
+        fetch("/api/devices/" + encodeURIComponent(d.name), {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: nn })
+        }).then(function (r) {
+          return r.json().then(function (j) {
+            if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+            devRefresh();
+          });
+        }).catch(function (err) { devMsg("⚠ " + err.message, true); devRefresh(); });
+      };
+      input.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") save();
+        if (e.key === "Escape") devRefresh();
+      });
+      input.addEventListener("blur", save);
+    }
   </script>
 </body>
 </html>

@@ -41,7 +41,7 @@ func TestNodeInfo(t *testing.T) {
 		t.Fatalf("code = %d body=%s", w.Code, w.Body.String())
 	}
 	var info struct {
-		Version   string         `json:"version"`
+		Version   string             `json:"version"`
 		Platforms []nodebin.Platform `json:"platforms"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {

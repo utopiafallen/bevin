@@ -821,6 +821,9 @@ body.page-chat .column { max-width: none; }
   /* Search + workspaces moved to the always-visible top bar — hide the rail
      (drawer) copies on mobile. They stay in the rail on desktop. */
   #searchBtn, #workspaceBtn { display: none; }
+  /* Devices is desktop-only (the node wizard drives a computer) — the
+     drawer never shows its icon on mobile either. */
+  #devicesBtn { display: none; }
 
   .rail {
     position: fixed; top: 0; bottom: 0; left: 0;
@@ -1074,3 +1077,34 @@ body.page-chat .column { max-width: none; }
   flex: 1; min-height: 0; display: flex; flex-direction: column;
   padding: 0.7rem 0.9rem 0.9rem;
 }
+
+/* ---- The devices page (design log: NODE EMBED + DEVICES WIZARD) ----
+   The wizard's fields + the pairing code box + the device list rows. */
+.dev-wizard { display: flex; flex-direction: column; gap: .55rem; }
+.dev-label { display: block; font-weight: 700; font-size: .85rem; margin-top: .3rem; }
+.dev-input { display: block; width: 100%; margin-top: .2rem; padding: .45rem .6rem; font-size: .9rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); }
+.dev-input-narrow { max-width: 22rem; }
+.dev-actions { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-top: .6rem; }
+.dev-steps { margin: 0 0 .4rem 1.2rem; padding: 0; font-size: .9rem; color: var(--text); display: flex; flex-direction: column; gap: .25rem; }
+.dev-codebox { margin-top: .5rem; padding: .7rem .9rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2, rgba(0,0,0,.03)); display: flex; flex-direction: column; gap: .4rem; max-width: 26rem; }
+.dev-code { font-family: var(--font-mono, monospace); font-size: 1.25rem; font-weight: 700; letter-spacing: .06em; user-select: all; }
+.dev-code-actions { display: flex; gap: .4rem; }
+.dev-manual { margin-top: .5rem; font-size: .85rem; }
+.dev-manual-cmd { font-size: .8rem; overflow-x: auto; background: var(--surface-2, rgba(0,0,0,.03)); border: 1px solid var(--border); border-radius: var(--radius); padding: .5rem .7rem; margin: .3rem 0 0; }
+.dev-wait-line { display: flex; align-items: center; gap: .5rem; font-size: .95rem; }
+.dev-setup-another { margin-top: .5rem; }
+.dev-dot { width: .65rem; height: .65rem; border-radius: 50%; display: inline-block; flex: none; }
+.dev-dot-on { background: var(--brand-strong, #2e7d32); }
+.dev-dot-off { background: var(--border); }
+.dev-dot-wait { background: var(--brand, #f2c23c); animation: devPulse 1.1s ease-in-out infinite; }
+@keyframes devPulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.dev-list { display: flex; flex-direction: column; gap: .45rem; }
+.dev-row { display: flex; align-items: center; gap: .6rem; padding: .55rem .7rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.dev-row-main { flex: 1; min-width: 0; }
+.dev-row-name { font-weight: 700; font-size: .92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-row-meta { font-size: .78rem; color: var(--text-muted); margin-top: .1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-row-actions { display: flex; align-items: center; gap: .35rem; flex: none; }
+.dev-mini { padding: .12rem .55rem; font-size: .78rem; }
+.dev-rev { color: var(--danger); }
+.dev-upd { font-size: .78rem; color: var(--brand-strong, #8a6d1a); }
+.dev-rename { width: 9rem; padding: .15rem .4rem; font-size: .85rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); }
