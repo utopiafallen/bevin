@@ -39,7 +39,7 @@ const (
 
 	coreWork = `Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
 
-	coreVault = `Credentials never leave the vault: if the user pastes one (a password, token, API key) into chat, do not use, repeat, or write it anywhere — save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes the pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
+	coreVault = `Credentials never leave the vault: if you encounter a credential (a password, token, API key) — pasted into chat or found while working (in a file, in output, in a repo) — do not use, repeat, or write it anywhere: save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
 
 	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Durable domain knowledge (how a project, system, or domain works) is not a memory: save it as plain markdown in the relevant workspace (user_data_search finds workspaces; create one if none matches). Tool results are working data, not user facts: use them in the answer, then let them go.`
 
@@ -78,12 +78,15 @@ const (
 // log 2026-12-01 "Base prompt — the work standard").
 //
 // The credential standard (coreVault) is the same split for the vault
-// (design log's CREDENTIAL VAULT — v3): pasted credentials are never
-// used, repeated, or written — they go through vault_set (the card),
-// are referenced as @vault:NAME in commands, and the harness owns the
-// three guarantees (run-time substitution, result redaction, plaintext
-// removal from history). The vault tools' descriptions carry the
-// mechanics; this is the policy.
+// (design log's CREDENTIAL VAULT — v3; condensed 2026-12-05): any
+// credential ENCOUNTERED — pasted into chat or found while working
+// (a file, output, a repo) — is never used, repeated, or written; it
+// goes through vault_set (the card, which is itself the user prompt)
+// and is referenced as @vault:NAME in commands, and the harness owns
+// the guarantees (run-time substitution, result redaction,
+// pasted-plaintext removal from history). This is the ONLY place the
+// advice lives: the vault tools' descriptions used to repeat the
+// paste-rule (2026-12-05 dedupe) — descriptions carry mechanics only.
 //
 // coreSkills carries the knowledge-class taxonomy (skills = repeatable
 // procedure; user facts → memory; domain knowledge → workspace docs —

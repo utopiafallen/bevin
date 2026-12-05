@@ -539,8 +539,7 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name: "vault_list",
 		Description: "List this user's vault entries: names, labels, allowlists (the targets each secret may reach — one or more per entry). Values are never shown. " +
-			"To use a secret, write @vault:NAME in the command text — the harness substitutes the secret in place at run time (it becomes an env var only if the command itself assigns one, e.g. FOO=@vault:NAME cmd); the command must satisfy at least one of the entry's allowlist targets (any one suffices), or the run is refused. " +
-			"If the user pastes a credential into chat, do not use or repeat it — save it via vault_set; on completion the harness removes the plaintext from the conversation.",
+			"To use a secret, write @vault:NAME in the command text — the harness substitutes the secret in place at run time (it becomes an env var only if the command itself assigns one, e.g. FOO=@vault:NAME cmd); the command must satisfy at least one of the entry's allowlist targets (any one suffices), or the run is refused.",
 		Parameters: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
@@ -552,7 +551,7 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name: "vault_set",
 		Description: "Blocking card: the USER saves a credential to the vault. The form prefills from your args (name, label, allowlist); the user types the value, which goes form → vault and never enters chat or any tool result. " +
-			"Use it when a command needs a user-supplied secret, or when the user pasted one into chat — then do not use or repeat the pasted value; on completion the harness replaces it in the conversation with the @vault:NAME reference. " +
+			"Use it whenever a credential must be saved: a command needs a user-supplied secret, the user pasted one, or you found one while working. For a pasted credential, on completion the harness replaces the pasted plaintext in the conversation with the @vault:NAME reference. " +
 			"Blocks until the card completes (the result names the entry), is cancelled (a graceful failure), or times out at 10 minutes (the user can add it later from the vault section). " +
 			"bindings = the secret's allowlist, one or more entries; the harness enforces them on every use — ANY ONE satisfied lets the secret through: {kind binary, target: the command's program must be the target (e.g. gh)}; {kind domain, target: the command must reach the host (e.g. api.exa.ai)}; {kind service, target + targets: the command reaches the service through one of its surfaces}. " +
 			"Prefill everything you can determine; the user can adjust on the card. Re-saving a name rotates the value.",
