@@ -433,6 +433,10 @@ func (a *App) routes() {
 	mux.HandleFunc("GET /api/devices", a.chatGate(a.deviceList))
 	mux.HandleFunc("PATCH /api/devices/{name}", a.chatGate(a.deviceUpdate))
 	mux.HandleFunc("DELETE /api/devices/{name}", a.chatGate(a.deviceRemove))
+	// The node's distribution channel (the server carries the node
+	// binaries — the wizard's download + version compare).
+	mux.HandleFunc("GET /api/node/info", a.chatGate(a.nodeInfo))
+	mux.HandleFunc("GET /api/node/download", a.chatGate(a.nodeDownload))
 	mux.HandleFunc("GET /api/node/ws", a.nodeWSHandler)
 
 	// Per-user sandbox (environment) API: the user's OWN environment

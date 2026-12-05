@@ -9,6 +9,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/auth"
+	"github.com/utopiafallen/bevin/internal/nodebin"
 	"github.com/utopiafallen/bevin/internal/nodeproto"
 	"github.com/utopiafallen/bevin/internal/nodes"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -180,6 +182,42 @@ func (a *App) deviceRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("node: revoked %q (%s) for %s", n.Name, n.ID, u.Handle)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// nodeInfo is the embedded node matrix + version (the wizard's OS
+// selector is bounded by the matrix, and the page's version compare
+// uses the version — one session-gated read).
+func (a *App) nodeInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":   nodebin.Version(),
+		"platforms": nodebin.Platforms(),
+	})
+}
+
+// nodeDownload serves the EMBEDDED node binary for the requested
+// platform (the wizard's download — the server is the distribution
+// channel, no release pipeline in between). Session-gated: the binary
+// is in the public repo, but anonymous multi-MB downloads buy nothing.
+func (a *App) nodeDownload(w http.ResponseWriter, r *http.Request) {
+	os := r.URL.Query().Get("os")
+	arch := r.URL.Query().Get("arch")
+	b, err := nodebin.Bytes(os, arch)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	var filename string
+	for _, p := range nodebin.Platforms() {
+		if p.OS == os && p.Arch == arch {
+			filename = p.File
+		}
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	// ServeContent: Range support for free (a browser download can
+	// resume) + Content-Length. The embed is immutable per build, so no
+	// modtime is advertised (the version IS the cache key).
+	http.ServeContent(w, r, filename, time.Time{}, bytes.NewReader(b))
 }
 
 // nodeWSHandler is the node session upgrade (GET /api/node/ws — PUBLIC:
