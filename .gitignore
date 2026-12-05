@@ -9,6 +9,8 @@ bin/
 storage/
 sidecars/
 snapshots/
+# the embedded file helper, built by `make embed-fs`
+internal/fsbin/bevin-fs
 .qdrant-initialized
 *.log
 *.part
