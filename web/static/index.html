@@ -610,7 +610,7 @@
             <span class="thread-pane-eyebrow">🧵 thread</span>
             <span class="thread-pane-origin" id="threadPaneOrigin"></span>
             <button type="button" class="thread-pane-close" id="threadPaneClose"
-                    title="Close the thread pane (the thread stays — re-open it from the parent's badge or the list)"
+                    title="Close the thread pane (a draft closes without saving — nothing is committed until you send; a live thread stays — re-open it from the parent's pill or the list)"
                     aria-label="Close the thread pane">×</button>
           </div>
           <div class="thread-pane-body" id="threadPaneBody"></div>
@@ -2502,6 +2502,10 @@
       // in-flight turn (a different conversation streaming doesn't block a
       // send here — the user may have switched to it).
       if (convID && streamingConvs[convID]) return;
+      // A draft commit in flight (the pane's first send is forking the
+      // thread): with threadDraft already cleared, a second send would
+      // fall through to a plain new-chat create — block it.
+      if (isThreadView && threadCommitting) return;
       var input = messageEl;
       var text = input.value.trim();
       var images = pendingImages; // the staged attachments (vision only)
@@ -2560,6 +2564,57 @@
         if (wasAtBottom) scrollChat();
         streamAsst.t0 = 0;
         if (!convID) {
+          if (isThreadView && threadDraft) {
+            // The DRAFT THREAD COMMIT (the design log's THREAD DRAFT
+            // section): the pane opened as a preview off the parent's
+            // pill — no thread exists server-side yet. This send is
+            // the commit: the fork runs now, and the message goes to
+            // the thread right after, on the same path as any other
+            // send. The pane keeps its draft rows (the pinned origin +
+            // separator + the optimistic bubble) — no history reload;
+            // the self-healing sync adopts this turn's rows (and the
+            // copied prefix it appends, which the mask hides).
+            threadCommitting = true;
+            var fd = threadDraft;
+            threadDraft = null;
+            var created = null;
+            var commitErr = null;
+            try {
+              created = await forkThreadCommit(fd.parentId, fd.msgId);
+              convID = created.id;
+              threadOriginSeq = created.origin_seq;
+              // The cloned origin row carries the parent's seq; the
+              // mask pins on the thread's own origin seq — retag the
+              // clone when the copy renumbered it.
+              if (created.origin_seq !== fd.originSeq) {
+                var drow = chatLog.querySelector('[data-seq="' + fd.originSeq + '"]');
+                if (drow) drow.setAttribute("data-seq", String(created.origin_seq));
+              }
+              threadParentConv = fd.parentId;
+              try { localStorage.setItem("bevin-conv", convID); } catch (e) {}
+              rememberThread(fd.parentId, convID); // the thread is real now
+              loadConvMeta();   // the thread's model / effort / context bar
+              refreshHistory(); // the thread shows up in the list
+              applyThreadMask();
+            } catch (err) {
+              // The commit failed (a 409 resolves INSIDE
+              // forkThreadCommit, so this is a real failure): the
+              // draft stands — restore the composer and the draft log.
+              threadDraft = fd;
+              input.value = text;
+              fitMsgInput();
+              pendingImages = sentImages;
+              pendingLocation = sentLocation;
+              renderAttachPreview();
+              var obs = chatLog.querySelectorAll(".msg-user");
+              for (var oi = obs.length - 1; oi >= 0; oi--) {
+                if (!obs[oi].getAttribute("data-seq")) { obs[oi].remove(); break; } // the optimistic bubble (the origin clone carries its seq)
+              }
+              commitErr = err;
+            }
+            threadCommitting = false;
+            if (commitErr) throw commitErr; // the outer catch: the error note + state cleanup
+          } else {
           // The title comes from the FIRST line (a multi-line message
           // would otherwise embed newlines in the conversation list); a
           // location-only send gets a short label (the full marker is too
@@ -2591,6 +2646,7 @@
           try { localStorage.setItem("bevin-conv", convID); } catch (e) {}
           loadConvMeta(); // the conversation exists now: the controls unlock
           refreshHistory(); // the panel list always reflects the open conversation
+          }
         }
         // Track the in-flight stream per conversation (the user may navigate
         // away mid-turn: the turn keeps running server-side and is persisted,
@@ -3827,6 +3883,10 @@
       isThreadView: isThreadView,
       setThreadOrigin: function (s) { threadOriginSeq = typeof s === "number" ? s : -1; },
       threadOrigin: function () { return threadOriginSeq; },
+      // The lazy-load cursors (the draft-thread open resets the pane to
+      // a conversation with no rendered history — the stale cursors of
+      // the view's previous conversation would point at the wrong rows).
+      resetCursors: function () { historyOldestSeq = null; historyNewestSeq = null; historyHasMore = false; historyLoading = false; },
       applyThreadMask: applyThreadMask,
       refreshThreadAffordances: refreshThreadAffordances,
       compactionStart: addCompactionRow,
@@ -3866,7 +3926,8 @@
 var threadPaneEl = $("threadPane");
 var threadView = null;        // view #2 — built lazily on the first thread open
 var threadParentConv = null;  // the conversation the open thread forked from
-var threadCreating = false;   // one fork at a time (the stream is short)
+var threadDraft = null;       // the pane's DRAFT thread (a pill click opened it — no server row yet; the first send commits the fork)
+var threadCommitting = false; // a draft's first send is in flight (the fork is running)
 var threadBootRestoreDone = false; // the session's first list load ran the restore rule
 var threadOriginSnippet = ""; // the pane header's origin excerpt
 
@@ -3949,6 +4010,10 @@ function openThreadPane(threadConvId, parentId, originSeq, originTitle) {
   // row in the pane (pinned, styled) — the thin pane header carries the
   // thread's title + a close. (The design log's "origin snippet + close".)
   $("threadPaneOrigin").textContent = originTitle || "thread";
+  // A draft left the composer's placeholder in preview mode — a live
+  // thread is a normal conversation again.
+  var livePh = threadView.root.querySelector(".msg-input");
+  if (livePh) livePh.placeholder = "Say something…";
   threadPaneEl.classList.add("open");
   $("stage").classList.add("thread-open");
   threadView.open(threadConvId);
@@ -3965,6 +4030,7 @@ function closeThreadPane() {
   threadPaneEl.classList.remove("open");
   $("stage").classList.remove("thread-open");
   if (threadView && threadView.getConvId()) threadView.abortStream(threadView.getConvId());
+  threadDraft = null; // a draft closes without a trace (there was nothing to commit)
   if (threadParentConv) forgetThread(threadParentConv);
   threadParentConv = null;
 }
@@ -4028,104 +4094,136 @@ async function refreshThreadBadges() {
   } catch (e) { /* the nudge is a convenience — the next full load is correct */ }
 }
 
-// Start a thread off a message (the hover affordance): POST the fork,
-// stream its response (created → [compaction… ] → done), open the pane at
-// "created" and animate the fork-time compaction row live. Refusals
-// (non-threadable row, nesting, task conversations) come back as plain
-// JSON before the stream — a friendly alert; an in-stream error closes
-// the half-opened pane (if it opened) and alerts the same.
+// ---- The draft thread (the design log's THREAD DRAFT section): the
+// pill's click opens the pane as a PREVIEW — the origin row pinned +
+// the empty-state separator + a ready composer — and commits NOTHING
+// server-side (no thread row, no list entry, no title). The first send
+// in the pane is the commit: the fork runs there (the server's normal
+// fork stream), and the message goes to the thread right after, on the
+// same path as any other send. Closing the draft closes nothing.
+
+// Start a thread off a message (the pill's ghost click): open the pane
+// on the draft. Instant — no request, no data on the server.
 function startThread(parentConvId, msgId) {
-  if (threadCreating) return;
-  threadCreating = true;
-  var opened = false;
-  var pendingCompaction = [];
-  var streamDone = null;
-  fetch("/api/conversations/" + parentConvId + "/threads", {
+  if (page !== "chat") return;
+  if (threadDraft && threadDraft.parentId === parentConvId && threadDraft.msgId === msgId) {
+    // This draft is already the pane's content — just make sure it's
+    // visible (a re-click).
+    threadPaneEl.classList.add("open");
+    $("stage").classList.add("thread-open");
+    return;
+  }
+  var mainRoot = mainView && mainView.root;
+  var row = mainRoot ? mainRoot.querySelector('.chat-log > .msg-user[data-mid="' + msgId + '"], .chat-log > .msg-assistant[data-mid="' + msgId + '"]') : null;
+  if (!row) return; // the row isn't rendered (an older page) — nothing to preview
+  var originSeq = parseInt(row.getAttribute("data-seq"), 10) || 0;
+  var bubble = row.querySelector(".bubble");
+  var title = "thread";
+  if (bubble) {
+    var firstLine = "";
+    bubble.textContent.split("\n").forEach(function (l) { if (!firstLine && l.trim()) firstLine = l.trim(); });
+    if (firstLine) title = firstLine.length > 40 ? firstLine.slice(0, 40) + "…" : firstLine;
+  }
+  openThreadPaneDraft({ parentId: parentConvId, msgId: msgId, originSeq: originSeq, title: title }, row);
+}
+
+// Open the pane on a DRAFT thread (the preview state): the origin row
+// (a clone of the parent's rendered row — the same content, no
+// re-render) pinned as the thread's root + the empty-state separator
+// (T4: "Replies to this message appear here"). No server row exists
+// yet: the pane's view carries no conversation, and the draft is never
+// remembered (the restore rule only re-opens real threads).
+function openThreadPaneDraft(draft, originRow) {
+  ensureThreadView();
+  if (threadView.getConvId()) threadView.abortStream(threadView.getConvId()); // a live pane's stream goes
+  threadDraft = draft;
+  threadParentConv = draft.parentId;
+  var log = threadView.root.querySelector(".chat-log");
+  log.innerHTML = "";
+  var clone = originRow.cloneNode(true);
+  clone.classList.remove("thread-hidden", "thread-origin");
+  // The row's affordances don't ride into the pane (a ghost pill in
+  // here would just re-offer this same draft; the live pill is the
+  // parent's job).
+  var pills = clone.querySelectorAll(".msg-thread-pill, .msg-thread-hint");
+  for (var pi = 0; pi < pills.length; pi++) pills[pi].remove();
+  log.appendChild(clone);
+  threadView.setConvId(null);
+  threadView.resetCursors();
+  threadView.setThreadOrigin(draft.originSeq);
+  threadView.applyThreadMask(); // pins the clone + inserts the separator
+  var ph = threadView.root.querySelector(".msg-input");
+  if (ph) ph.placeholder = "Start this thread with a message…";
+  $("threadPaneOrigin").textContent = draft.title || "thread";
+  threadPaneEl.classList.add("open");
+  $("stage").classList.add("thread-open");
+}
+
+// The draft's first send, part one: the fork. The server's normal fork
+// stream (created → [fork-time compaction…] → done); the compaction row
+// animates live in the pane like the old instant-fork path did. A 409
+// (the thread now exists — another tab forked it in the meantime)
+// resolves to the EXISTING thread: the send goes there instead.
+async function forkThreadCommit(parentId, msgId) {
+  var r = await fetch("/api/conversations/" + parentId + "/threads", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message_id: msgId }),
-  })
-    .then(function (r) {
-      if (!r.ok) {
-        return r.json().then(function (je) {
-          throw new Error((je && je.error) || "HTTP " + r.status);
-        }, function () { throw new Error("HTTP " + r.status); });
-      }
-      return r;
-    })
-    .then(function (r) {
-      // The SSE stream: event lines are "created" (the new thread's id +
-      // origin seq), "compaction" (the fork-time compaction, budget-gated
-      // — may never come), "error", "done".
-      var reader = r.body.getReader();
-      var decoder = new TextDecoder();
-      var buf = "";
-      var thread = null;
-      function handle(name, p) {
-        if (name === "created" && p) {
-          thread = p;
-          opened = true;
-          openThreadPane(p.id, parentConvId, p.origin_seq, p.title);
-          // The compaction events wait for the pane's history load (the
-          // row must land BELOW the copied prefix) — buffered here,
-          // flushed in order.
-          threadView.whenHistoryLoaded().then(function () {
-            pendingCompaction.forEach(function (c) { flushCompaction(c); });
-            pendingCompaction = [];
-          });
-        } else if (name === "compaction" && p) {
-          if (opened) { flushCompaction(p); } else { pendingCompaction.push(p); }
-        } else if (name === "error") {
-          streamDone = new Error((p && p.error) || "thread creation failed");
-        } else if (name === "done" && p) {
-          // The fork's stream ends: the live compaction row retires (the
-          // persisted summary row renders from the sync pull) and the
-          // pane re-pulls its tail (the summary row, the badge refresh).
-          if (opened) {
-            threadView.dismissLiveCompaction();
-            threadView.applyThreadMask();
-            threadView.flushSync();
-            refreshThreadBadges();
-          }
-        }
-      }
-      function flushCompaction(c) {
-        if (c.phase === "start") threadView.compactionStart();
-        else if (c.phase === "reasoning" && c.reasoning) threadView.compactionReasoning(c.reasoning);
-        else if (c.phase === "done") threadView.compactionSettle(c.from, c.to, c.summary);
-      }
-      return new Promise(function (resolve, reject) {
-        function pump() {
-          reader.read().then(function (res) {
-            if (res.done) { resolve(); return; }
-            buf += decoder.decode(res.value, { stream: true });
-            var idx;
-            while ((idx = buf.indexOf("\n\n")) >= 0) {
-              var chunk = buf.slice(0, idx);
-              buf = buf.slice(idx + 2);
-              var ev = "message", data = "";
-              chunk.split("\n").forEach(function (line) {
-                if (line.indexOf("event: ") === 0) ev = line.slice(7).trim();
-                else if (line.indexOf("data: ") === 0) data += line.slice(6);
-              });
-              if (!data) return; // a keepalive comment
-              var p = null;
-              try { p = JSON.parse(data); } catch (e) { return; }
-              if (ev === "error") reject(new Error((p && p.error) || "thread creation failed"));
-              else handle(ev, p);
-            }
-            pump();
-          }).catch(reject);
-        }
-        pump();
+    body: JSON.stringify({ message_id: msgId })
+  });
+  if (r.status === 413) { // over the disk cap (the send path's redirect)
+    var j13 = {}; try { j13 = await r.json(); } catch (e) {}
+    if (j13.disk_exceeded) { location.href = "/disk"; throw new Error("disk exceeded"); }
+  }
+  if (!r.ok) {
+    var je = {}; try { je = await r.json(); } catch (e) {}
+    var err = new Error(je.error || ("HTTP " + r.status));
+    err.status = r.status;
+    if (r.status === 409) return existingThreadForOrigin(parentId, msgId);
+    throw err;
+  }
+  var reader = r.body.getReader();
+  var decoder = new TextDecoder();
+  var buf = "";
+  var created = null;
+  while (true) {
+    var ch = await reader.read();
+    if (ch.done) break;
+    buf += decoder.decode(ch.value, { stream: true });
+    var idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      var rawEvt = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      var evt = "message", data = "";
+      rawEvt.split("\n").forEach(function (line) {
+        if (line.indexOf("event: ") === 0) evt = line.slice(7).trim();
+        else if (line.indexOf("data: ") === 0) data += line.slice(6);
       });
-    })
-    .catch(function (err) {
-      if (streamDone) err = streamDone;
-      if (opened) closeThreadPane();
-      alert("Couldn't start the thread: " + (err && err.message ? err.message : err));
-    })
-    .then(function () { threadCreating = false; });
+      if (!data) continue; // a keepalive comment
+      var p = null;
+      try { p = JSON.parse(data); } catch (e) { continue; }
+      if (evt === "created" && p) created = p;
+      else if (evt === "compaction" && p) {
+        if (p.phase === "start") threadView.compactionStart();
+        else if (p.phase === "reasoning" && p.reasoning) threadView.compactionReasoning(p.reasoning);
+        else if (p.phase === "done") threadView.compactionSettle(p.from, p.to, p.summary);
+      } else if (evt === "error") throw new Error((p && p.error) || "thread creation failed");
+    }
+  }
+  threadView.dismissLiveCompaction();
+  if (!created) throw new Error("thread creation failed");
+  return created;
+}
+
+// The 409's answer: the thread that now carries this origin (another
+// tab / device forked it while the draft was open).
+async function existingThreadForOrigin(parentId, msgId) {
+  var r = await fetch("/api/conversations/" + parentId + "/messages?limit=50");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  var d = await r.json();
+  var m = null;
+  (d.messages || []).forEach(function (x) { if (x && String(x.id) === String(msgId)) m = x; });
+  if (!m || !m.thread_id) throw new Error("this message already has a thread (open it from its pill)");
+  return { id: m.thread_id, origin_seq: m.seq, title: "" };
 }
 
 if (threadPaneEl) {
