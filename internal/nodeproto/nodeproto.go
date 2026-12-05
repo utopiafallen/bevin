@@ -25,6 +25,14 @@ import (
 // needs a stable contract).
 const Version = 1
 
+// NodeVersion is the node BINARY's version (distinct from the protocol
+// Version above): the daemon reports it in its hello, the server's
+// Devices page compares it against the embedded copy's version (the
+// update prompt), and cmd/bevin-node's --version prints it. ONE constant
+// both binaries share — the embedded copy and the running node can never
+// disagree about what "the server's version" is.
+const NodeVersion = "0.2.0"
+
 // Frame types (the "t" field).
 const (
 	TypeHello    = "hello"
@@ -199,11 +207,12 @@ func VerifyServer(pub ed25519.PublicKey, sig, nonce, sessionID, nodeID string) e
 // Hello is the node's first frame: an identity claim (no proof yet — the
 // proof follows the server's challenge).
 type Hello struct {
-	T      string `json:"t"`
-	V      int    `json:"v"`
-	NodeID string `json:"node_id"`
-	OS     string `json:"os"`
-	Name   string `json:"name"`
+	T       string `json:"t"`
+	V       int    `json:"v"`
+	NodeID  string `json:"node_id"`
+	OS      string `json:"os"`
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"` // the node binary's version (NodeVersion; blank on pre-0.2 nodes)
 }
 
 // Auth is the server's challenge (the FRESH per-session nonce).

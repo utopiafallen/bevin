@@ -21,9 +21,8 @@ import (
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/nodedaemon"
+	"github.com/utopiafallen/bevin/internal/nodeproto"
 )
-
-var version = "0.1.0"
 
 func main() {
 	var (
@@ -38,7 +37,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Printf("bevin-node %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("bevin-node %s (%s/%s)\n", nodeproto.NodeVersion, runtime.GOOS, runtime.GOARCH)
 		return
 	}
 	if *server == "" {
@@ -83,7 +82,7 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	fmt.Printf("bevin-node %s: node %s → %s (ctrl-c to stop)\n", version, d.St().NodeID, d.St().BaseURI)
+	fmt.Printf("bevin-node %s: node %s → %s (ctrl-c to stop)\n", nodeproto.NodeVersion, d.St().NodeID, d.St().BaseURI)
 	fatal(d.Run(ctx))
 }
 

@@ -184,11 +184,14 @@ func wsTest(t *testing.T) (*Service, *store.Node, ed25519.PrivateKey, ed25519.Pu
 }
 
 // nodeHandshake plays the node side of the 4-message handshake against the
-// real WSHandler and returns the verified server session id.
-func nodeHandshake(t *testing.T, c *websocket.Conn, svc *Service, n *store.Node, priv ed25519.PrivateKey, nodeID string) string {
+// real WSHandler and returns the verified server session id. version = the
+// binary version claim in the hello ("" = a pre-0.2 node, no field).
+func nodeHandshake(t *testing.T, c *websocket.Conn, svc *Service, n *store.Node, priv ed25519.PrivateKey, nodeID, version string) string {
 	t.Helper()
 	ctx := context.Background()
-	if err := c.Write(ctx, websocket.MessageText, mustJSON(nodeproto.Hello{T: nodeproto.TypeHello, V: nodeproto.Version, NodeID: nodeID, OS: "windows", Name: "studio"})); err != nil {
+	hello := nodeproto.Hello{T: nodeproto.TypeHello, V: nodeproto.Version, NodeID: nodeID, OS: "windows", Name: "studio"}
+	hello.Version = version
+	if err := c.Write(ctx, websocket.MessageText, mustJSON(hello)); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
 	var auth nodeproto.Auth
@@ -260,7 +263,7 @@ func TestWSHandshakeAndCommand(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer c.Close(websocket.StatusNormalClosure, "test done")
-	nodeHandshake(t, c, svc, n, priv, n.ID)
+	nodeHandshake(t, c, svc, n, priv, n.ID, "")
 
 	// The node's side: answer the incoming command (the test's stand-in for
 	// the daemon's dispatch loop).
@@ -356,12 +359,12 @@ func TestWSDuplicateSupersede(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeHandshake(t, c1, svc, n, priv, n.ID)
+	nodeHandshake(t, c1, svc, n, priv, n.ID, "")
 	c2, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/node/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeHandshake(t, c2, svc, n, priv, n.ID)
+	nodeHandshake(t, c2, svc, n, priv, n.ID, "")
 	// The old session must be dead (the new one wins).
 	_, _, err = c1.Read(ctx)
 	if err == nil {
@@ -385,5 +388,75 @@ func TestWSDuplicateSupersede(t *testing.T) {
 	}()
 	if _, err := svc.Send(n.ID, nodeproto.CapStatus, json.RawMessage(`{}`), 5*time.Second); err != nil {
 		t.Fatalf("Send on the superseding session: %v", err)
+	}
+	// The superseded session's teardown must not stomp the new session's
+	// presence (the stale path exits AFTER the reconnect stamped online —
+	// the node stays online). Poll: the client saw "authed" before the
+	// server's presence stamp (a microsecond window).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		devs, err := svc.Devices("alice")
+		if err == nil && len(devs) == 1 && devs[0].Online {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node not online after supersede (stale teardown stomp?): %+v %v", devs, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestWSHelloVersionInDeviceView: the hello's version claim reaches the
+// device list (the Devices page's update-prompt input) and a pre-0.2 node
+// (no field in the hello) stays blank, not zero-shaped. The client sees
+// "authed" before the server's post-handshake presence stamp runs (a
+// microsecond window), so each read POLLS the list instead of reading
+// once (a single read races the stamp — it is not a server bug, nothing
+// in production reads that fast).
+func TestWSHelloVersionInDeviceView(t *testing.T) {
+	svc, n, priv, _, ts := wsTest(t)
+	ctx := context.Background()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/node/ws", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close(websocket.StatusNormalClosure, "test done")
+	nodeHandshake(t, c, svc, n, priv, n.ID, "9.9.9")
+	if v := waitDeviceVersion(t, svc, "9.9.9"); v != "9.9.9" {
+		t.Fatalf("version = %q, want 9.9.9 (the hello claim)", v)
+	}
+	if devs, _ := svc.Devices("alice"); !devs[0].Online {
+		t.Fatal("the handshake session should be online")
+	}
+	// A pre-0.2 node (no version field) reconnects: the claim clears.
+	c2, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/api/node/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close(websocket.StatusNormalClosure, "test done")
+	nodeHandshake(t, c2, svc, n, priv, n.ID, "")
+	if v := waitDeviceVersion(t, svc, ""); v != "" {
+		t.Fatalf("version = %q, want blank for a pre-0.2 node", v)
+	}
+}
+
+// waitDeviceVersion polls the device list until the single test device's
+// reported version equals want (the post-handshake presence-stamp race,
+// bounded at 2 s).
+func waitDeviceVersion(t *testing.T, svc *Service, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		devs, err := svc.Devices("alice")
+		if err == nil && len(devs) == 1 && devs[0].Version == want {
+			return devs[0].Version
+		}
+		if time.Now().After(deadline) {
+			if err == nil && len(devs) == 1 {
+				return devs[0].Version
+			}
+			t.Fatalf("timed out waiting for device version %q: %v", want, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

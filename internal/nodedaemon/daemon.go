@@ -222,6 +222,7 @@ func (d *Daemon) connect(ctx context.Context) error {
 	if err := d.writeFrame(ctx, c, nodeproto.Hello{
 		T: nodeproto.TypeHello, V: nodeproto.Version,
 		NodeID: d.st.NodeID, OS: runtime.GOOS, Name: hostname,
+		Version: nodeproto.NodeVersion,
 	}); err != nil {
 		return err
 	}

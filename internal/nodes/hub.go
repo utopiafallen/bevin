@@ -48,6 +48,7 @@ type presence struct {
 	Online   bool                `json:"online"`
 	At       *nodeproto.Presence `json:"presence,omitempty"`
 	LastSeen string              `json:"last_seen"`
+	Version  string              `json:"version,omitempty"` // the node binary's reported version (live claim — blank offline)
 }
 
 // conn is one live node session.
@@ -96,7 +97,11 @@ type Hub struct {
 }
 
 // Register installs a session; a stale session for the same node is
-// superseded (closed).
+// superseded (closed). The close runs ASYNC: nhooyr's Close waits for the
+// peer's close frame, and a stale path (a half-dead NAT/CGNAT socket —
+// the classic reconnect case) never answers, so a synchronous close would
+// stall the NEW session's establishment (its presence stamp) behind the
+// old peer's unresponsiveness (the full close-timeout, measured 5 s).
 func (h *Hub) Register(nc *conn) {
 	h.mu.Lock()
 	old := h.conns[nc.nodeID]
@@ -104,17 +109,23 @@ func (h *Hub) Register(nc *conn) {
 	h.mu.Unlock()
 	if old != nil && old != nc {
 		log.Printf("node: %s: superseding a stale session (reconnect)", nc.nodeID)
-		old.close(websocket.StatusPolicyViolation, "superseded")
+		go old.close(websocket.StatusPolicyViolation, "superseded")
 	}
 }
 
-// Unregister removes a session if it is still the registered one.
-func (h *Hub) Unregister(nc *conn) {
+// Unregister removes a session if it is still the registered one. It
+// reports whether it removed it: a superseded session's teardown must NOT
+// stomp the new session's presence (the stale path can outlive the
+// reconnect — its handler exits after the new one is already stamped
+// online).
+func (h *Hub) Unregister(nc *conn) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.conns[nc.nodeID] == nc {
 		delete(h.conns, nc.nodeID)
+		return true
 	}
-	h.mu.Unlock()
+	return false
 }
 
 // Get returns the live session for a node, or nil.
@@ -162,6 +173,20 @@ func (h *Hub) setPresence(nodeID string, p *nodeproto.Presence) {
 	}
 	v.At = p
 	v.LastSeen = nowStamp()
+}
+
+// setVersion records the node binary's reported version (the hello claim;
+// the Devices page's update prompt compares it against the embedded
+// copy's version).
+func (h *Hub) setVersion(nodeID, version string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	v := h.presence[nodeID]
+	if v == nil {
+		v = &presence{}
+		h.presence[nodeID] = v
+	}
+	v.Version = version
 }
 
 // Snapshot returns the hub's view of one node (nil-safe: unknown node =
@@ -328,6 +353,7 @@ func (s *Service) WSHandler(w http.ResponseWriter, r *http.Request) {
 	nc := newConn(s, c, n)
 	s.hub.Register(nc)
 	s.hub.setOnline(n.ID, true)
+	s.hub.setVersion(n.ID, hello.Version)
 	_ = s.srv.SetNodeLastSeen(n.ID, nowStamp())
 
 	// The event pump: node→server events (job → the wake routing; presence
@@ -404,7 +430,12 @@ outer:
 		}
 	}
 
-	s.hub.Unregister(nc)
-	s.hub.setOnline(n.ID, false)
+	// Only a session that was STILL the registered one marks the node
+	// offline (a superseded teardown must not stomp the new session's
+	// presence — the stale path can exit after the reconnect stamped
+	// online).
+	if s.hub.Unregister(nc) {
+		s.hub.setOnline(n.ID, false)
+	}
 	nc.close(websocket.StatusNormalClosure, "bye")
 }

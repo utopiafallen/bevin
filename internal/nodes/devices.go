@@ -21,6 +21,7 @@ type DeviceView struct {
 	Online   bool                `json:"online"`
 	LastSeen string              `json:"last_seen"`
 	Created  string              `json:"created_at"`
+	Version  string              `json:"version,omitempty"` // the node binary's reported version (blank offline / pre-0.2 nodes)
 	Presence *nodeproto.Presence `json:"presence,omitempty"`
 }
 
@@ -46,6 +47,7 @@ func (s *Service) Devices(handle string) ([]DeviceView, error) {
 			Online:   p.Online,
 			LastSeen: p.LastSeen,
 			Created:  n.CreatedAt,
+			Version:  p.Version,
 			Presence: p.At,
 		}
 		if v.LastSeen == "" {
