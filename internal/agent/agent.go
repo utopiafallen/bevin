@@ -1609,34 +1609,6 @@ func (a *Agent) kvBackendFor(modelID string) string {
 	return ""
 }
 
-// kvCacheExcluded reports whether a conversation's model calls must carry
-// NO conversation id — so no provider saves or loads a KV cache under the
-// conversation's key (the KV-CACHE HYGIENE rule, 2026-12-02): the
-// conversation is owned by a SYSTEM task (the v1 substrate — a curation
-// run, a job's task action, an interactive_exec background fold; the wire
-// filter's curation check and the task runner share the owner-task shape).
-// Such a conversation is one-shot background work: a fresh transcript per
-// run whose on-disk KV cache is never loaded again, so saving it is pure
-// disk + slot waste on the llama host. v1 substrate tasks are all
-// system-owned, so in practice every task-owned conversation is excluded —
-// the task OWNER is the rule (a future user-owned task would keep normal
-// KV management) and the task kind is not consulted. A conversation with
-// no owning task is never excluded, and an orphaned owner stamp (its task
-// row gone) is not — the conservative default is normal cache behavior.
-// One store lookup per turn, and only for task-owned conversations (the
-// wire filter's curation check does its own — both are primary-key
-// point lookups on a local DB).
-func (a *Agent) kvCacheExcluded(us *store.UserStore, conv *store.Conversation) bool {
-	if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
-		return false
-	}
-	t, err := us.GetTask(*conv.OwnerTaskID)
-	if err != nil {
-		return false
-	}
-	return t.Owner == "system"
-}
-
 // backendInConfig reports whether any model in the live config points at the
 // base URL (the tracked KV-cache holder's server is still configured —
 // possibly temporarily unavailable, in which case the tracking is kept).
@@ -2021,6 +1993,25 @@ func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string)
 	a.cfgMu.Unlock()
 	for _, s := range servers {
 		provider.DeleteLlamaConversationCache(ctx, s.base, convID, s.key)
+	}
+}
+
+// saveKVBeforeYield persists the conversation's KV cache on its llama
+// backend before the turn yields its scheduler slot to queued work — the
+// YIELD-save rule (2026-12-05): the yield hands the slot to another
+// conversation, whose prefill may clobber this conversation's in-slot KV on
+// the same llama slot (a slot assignment is stable per conversation but not
+// exclusive — a full pool reuses). Saving first makes the restore path
+// (prepareSlotCache) bring the full prefix back on resume, even across a
+// server restart in the gap. It complements the always-save rule
+// (noteTurnCompletion): that keeps the file current through every COMPLETED
+// assistant message; this covers the handoff moment itself, independent of
+// whether the last save already captured it. Llama only (the only provider
+// with explicit cache management) — other providers are no-ops. Best-effort:
+// a save failure never blocks the yield.
+func (a *Agent) saveKVBeforeYield(ctx context.Context, p provider.Provider, convID string) {
+	if ll, ok := p.(*provider.Llama); ok {
+		ll.SaveConversationCache(ctx, convID)
 	}
 }
 
@@ -2766,12 +2757,6 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if !ok {
 		return conv.ID, "", fmt.Errorf("no enabled provider for active model %q", conv.ActiveModelID)
 	}
-	// KV-cache exclusion (the KV-CACHE HYGIENE rule): a conversation owned
-	// by a SYSTEM task carries no conversation id on its model calls, so
-	// no provider saves/loads KV under its key (see kvCacheExcluded).
-	// Computed once per turn — the owning task's owner does not change
-	// mid-turn.
-	kvExcluded := a.kvCacheExcluded(us, conv)
 	// Persist the user message first, so history is always durable/consistent.
 	// An image-only message (no text) persists a marker: the transcript
 	// carries the fact of the attachment. The image BYTES themselves are
@@ -2946,10 +2931,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 		// Call the model (non-streaming or streaming). The wire request carries
 		// the provider-side model name, not the internal ID (they differ
-		// whenever the upstream name slugs to something else).
-		if kvExcluded {
-			req.ConversationID = "" // system-owned: no KV cache under this key
-		}
+		// whenever the upstream name slugs to something else). The wire
+		// request ALWAYS carries the conversation id (the KV-cache key —
+		// every conversation's calls are cache-managed, system-owned
+		// included: their cache is released when the owning task settles —
+		// see the settle-release in tasks.go).
 		if emit == nil {
 			res, err = p.Chat(ctx, apiName, req)
 		} else {
@@ -3009,14 +2995,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// file belongs to that backend (the always-save rule just
 		// wrote/updated it there). Record the holder durably so model
 		// resolution can route the conversation back to it (cache locality
-		// beats least-loaded). Excluded conversations (kvCacheExcluded)
-		// record no holder: no file was written. Best-effort: a tracking
-		// write failure never affects the turn.
-		if !kvExcluded {
-			if kb := a.kvBackendFor(conv.ActiveModelID); kb != "" {
-				if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
-					log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
-				}
+		// beats least-loaded). Every conversation records its holder —
+		// system-owned ones included (the old exclusion is gone; their
+		// cache is released when the owning task settles). Best-effort: a
+		// tracking write failure never affects the turn.
+		if kb := a.kvBackendFor(conv.ActiveModelID); kb != "" {
+			if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
+				log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
 			}
 		}
 		if len(res.ToolCalls) == 0 {
@@ -3124,6 +3109,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// final-answer path breaks out of the loop above: no yield after the
 		// last message.
 		if yield := YieldFromContext(ctx); yield != nil && a.sched.QueueLen(conv.ActiveModelID) > 0 {
+			// The slot is about to go to another conversation — persist this
+			// conversation's KV cache first (the yield-save rule).
+			a.saveKVBeforeYield(ctx, p, convID)
 			if yerr := yield(); yerr != nil {
 				return conv.ID, "", yerr
 			}

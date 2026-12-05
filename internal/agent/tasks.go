@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -310,6 +311,36 @@ func (ts *taskSystem) run(handle, taskID string) {
 		_ = us.TransitionTask(taskID, "in-progress", "blocked")
 	}
 	convID := ""
+	// Settle-release (KV hygiene v2, 2026-12-05 — supersedes the old
+	// system-owned exclusion): a SYSTEM task's owned conversation SAVES its
+	// KV cache like any other (normal management for the run's life — a
+	// re-run after a boot reset can resume from it), but when the task
+	// SETTLES to a terminal state the cache entries are deleted
+	// IMMEDIATELY: the conversation is one-shot (a terminal task is never
+	// re-dispatched, and a future re-run's fresh prefill is cheap compared
+	// to a stale file growing across runs), so a finished conversation's
+	// cache file is pure disk waste on the llama host. The re-read sees the
+	// state THIS run just settled (a run always ends in a terminal state —
+	// the switch below and the fail() paths — or returns early with the
+	// task still todo, where convID is "" and this is a no-op). The release
+	// is the archive/delete mechanism (unconditional, slot-agnostic, every
+	// llama server) — it also clears the pin + holder tracking.
+	defer func() {
+		if convID == "" {
+			return
+		}
+		t2, err := us.GetTask(taskID)
+		if err != nil || t2.Owner != "system" {
+			return
+		}
+		switch t2.State {
+		case "done", "blocked", "canceled":
+			a.deleteLlamaConversationCache(context.Background(), convID)
+			if cerr := us.SetConversationKVBackend(convID, ""); cerr != nil {
+				log.Printf("bevin: clearing kv-cache backend tracking for settled task conversation %s: %v", convID, cerr)
+			}
+		}
+	}()
 	switch {
 	case task.ConversationID != nil && *task.ConversationID != "":
 		convID = *task.ConversationID

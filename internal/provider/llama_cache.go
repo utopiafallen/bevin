@@ -258,6 +258,30 @@ func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) {
 	l.slotAction(ctx, "delete", slot, map[string]any{"filename": filename}, "delete", filename)
 }
 
+// SaveConversationCache saves the conversation's pinned slot's KV cache to
+// disk NOW (POST /slots/{slot}?action=save) — the YIELD-save rule
+// (2026-12-05): when a conversation is about to yield its scheduler slot to
+// queued work, its in-slot KV is persisted BEFORE the handoff, so a clobber
+// by the next conversation on the same llama slot (or a server restart in
+// the gap) loses nothing — the restore path (prepareSlotCache) brings the
+// full prefix back on resume. The conversation must be pinned on THIS
+// server (a never-pinned conversation has no slot to save; the call is a
+// no-op). Best-effort, like every cache op: a failure is logged, never
+// returned (the yield proceeds regardless).
+func (l *Llama) SaveConversationCache(ctx context.Context, convID string) {
+	if convID == "" {
+		return
+	}
+	sc := slotCacheFor(l.BaseURL)
+	sc.mu.Lock()
+	slot, pinned := sc.convSlot[convID]
+	sc.mu.Unlock()
+	if !pinned {
+		return
+	}
+	l.saveSlotCache(ctx, slot, cacheFile(convID))
+}
+
 // DeleteLlamaConversationCache deletes a conversation's on-disk KV cache on
 // the llama server at baseURL — the conversation delete/archive cleanup
 // path. It issues the delete action UNCONDITIONALLY (any llama provider —
