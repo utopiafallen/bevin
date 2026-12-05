@@ -11,6 +11,9 @@ sidecars/
 snapshots/
 # the embedded file helper, built by `make embed-fs`
 internal/fsbin/bevin-fs
+# the embedded node matrix, built by `make embed-node`
+internal/nodebin/bevin-node-windows-amd64.exe
+internal/nodebin/bevin-node-linux-amd64
 .qdrant-initialized
 *.log
 *.part
