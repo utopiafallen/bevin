@@ -211,22 +211,22 @@ function seedAgentMailFrom(a) {
   };
   AGENT_EMAIL_ORIG = deepCopy(S.agent_mail);
 }
-// saveEmail — persist the email + agent_mail areas (a blank password / API
-// key keeps the stored one, server-side). Then re-fetch and re-seed: the
-// saved config is the normalized current state (the server fills blanks —
-// port 587, from_name "bevin", from_address ← username — so the re-fetched
-// values, not the form's, are what "current" and Cancel now mean).
+// saveEmail — persist the SMTP notifier's email area (a blank password
+// keeps the stored one, server-side). The agent-mail card has its own
+// save (saveAgentMail) — each card commits its own area. Then re-fetch
+// and re-seed: the saved config is the normalized current state (the
+// server fills blanks — port 587, from_name "bevin", from_address ←
+// username — so the re-fetched values, not the form's, are what "current"
+// and Cancel now mean).
 async function saveEmail() {
   try {
     const e = Object.assign({}, S.email);
     delete e._hasPassword; delete e._loaded;
-    const am = agentMailPayload();
-    const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: e, agent_mail: am }) });
+    e.smtp_port = parseInt(e.smtp_port, 10) || 0; // the config field is an int (0 = the server's default)
+    const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: e }) });
     const d = await j("/admin/api/config");
     EMAIL = d.email;
-    AGENT_EMAIL = d.agent_mail;
     seedEmailFrom(EMAIL);
-    seedAgentMailFrom(AGENT_EMAIL);
     renderEmail();
     msg(r.reloaded ? "Saved — the email settings apply immediately." : "Saved (the agent reload failed — restart bevin to apply).", r.reloaded ? "ok" : "err");
   } catch (err) {
@@ -248,13 +248,40 @@ function agentMailPayload() {
   a.send_window_seconds = parseInt(a.send_window_seconds, 10) || 0;
   return a;
 }
+// saveAgentMail — persist the agent-mail area (a blank API key keeps the
+// stored one, server-side — the masked pattern). Re-fetch + re-seed (the
+// saved config is the normalized current state) and refresh the provisioned
+// mailbox table (enabling/disabling changes what it says).
+async function saveAgentMail() {
+  try {
+    const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ agent_mail: agentMailPayload() }) });
+    const d = await j("/admin/api/config");
+    AGENT_EMAIL = d.agent_mail;
+    seedAgentMailFrom(AGENT_EMAIL);
+    // Re-fetch the provisioned mailbox table (enabling/disabling changes
+    // what it says) — its await re-renders the page, so it must finish
+    // before the status line is written (a render wipes #msg).
+    await loadAgentMailboxes();
+    msg(r.reloaded ? "Saved — the agent-mail settings apply immediately" + (AGENT_EMAIL.enabled ? "; the next reconcile pass provisions the mailboxes." : ".") : "Saved (the agent reload failed — restart bevin to apply).", r.reloaded ? "ok" : "err");
+  } catch (err) {
+    msg("Save failed: " + err.message, "err");
+  }
+}
 // cancelEmail — the admin panel's addition to the shared form: undo the
 // edits in the form (client-side only — nothing was committed, so there
-// is nothing to roll back server-side) and show the saved settings.
+// is nothing to roll back server-side) and show the saved settings. Each
+// card cancels its own area (the agent-mail card has cancelAgentMail).
 function cancelEmail() {
   if (!EMAIL_ORIG) return;
   S.email = deepCopy(EMAIL_ORIG);
-  if (AGENT_EMAIL_ORIG) S.agent_mail = deepCopy(AGENT_EMAIL_ORIG);
+  renderEmail();
+  msg("Changes discarded — showing the saved settings.", "");
+}
+// cancelAgentMail — the agent-mail card's Cancel: undo this card's edits
+// and show the saved settings (the SMTP card above keeps its own state).
+function cancelAgentMail() {
+  if (!AGENT_EMAIL_ORIG) return;
+  S.agent_mail = deepCopy(AGENT_EMAIL_ORIG);
   renderEmail();
   msg("Changes discarded — showing the saved settings.", "");
 }
@@ -837,8 +864,9 @@ function renderEmail() {
 
 // renderAgentMailCard — the admin Email page's agent-mail card: the shared
 // form (renderAgentMailForm) + the provisioned mailbox list (address, last
-// mail, last error, one-time credential reveal). The Save / Cancel buttons
-// live on the SMTP card above (they save BOTH areas — one page, one save).
+// mail, last error, one-time credential reveal). The card carries its own
+// Save / Cancel row (saveAgentMail / cancelAgentMail — it commits its own
+// config area; the SMTP card above does the same for the notifier).
 function renderAgentMailCard() {
   const c = document.createElement("div");
   c.className = "card";
@@ -851,6 +879,18 @@ function renderAgentMailCard() {
   // stored one, server-side — same pattern as the SMTP password above).
   const key = document.getElementById("am_key");
   if (key && S.agent_mail._hasApiKey) key.placeholder = "saved — leave blank to keep";
+  // The card's own button row (the shared form renders the fields + the
+  // test section — the page provides Save + Cancel, per card).
+  const btns = document.createElement("div");
+  btns.className = "btns";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "ghost"; cancelBtn.textContent = "Cancel";
+  cancelBtn.onclick = cancelAgentMail;
+  const saveBtn = document.createElement("button");
+  saveBtn.className = "primary"; saveBtn.textContent = "Save agent mail settings";
+  saveBtn.onclick = saveAgentMail;
+  btns.append(cancelBtn, saveBtn);
+  c.append(btns);
   c.append(renderAgentMailboxTable());
   return c;
 }

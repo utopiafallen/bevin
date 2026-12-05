@@ -616,6 +616,7 @@ function renderAgentMailForm(){
     el("div",{class:"row"}, field("Send interval (seconds)", sendInt), field("Recipient cooldown (seconds)", cool)),
     el("div",{class:"row"}, field("Send cap (per window)", cap), field("Send window (seconds)", win)),
     el("p",{class:"field-help"},"The domain must already exist in the provider with MX/SPF/DKIM/DMARC set up — bevin never creates domains or touches DNS. bevin creates one mailbox per user in that domain (default {handle} → xinli@yourdomain), tagged bevin, and re-checks them on the interval (a new user's box appears on the next pass)."),
+    el("p",{class:"field-help"},"Ports follow the convention: 465 (the SMTP default) and 993 (the IMAP default) speak TLS from the first byte; any other port dials plain and upgrades to STARTTLS when the server offers it — 587, for example, works as-is."),
     el("p",{class:"field-help"},"Send pacing protects your domain's reputation (all users' agent mail leaves from ONE domain): at most one email is in flight at a time, no closer than the send interval between any two sends, a per-recipient cooldown blocks rapid repeats, and each conversation gets a send cap per window (exhausted sends get a structured stop-and-report result, never a silent failure).")
   );
   // Test connection — verify the provider setup AS TYPED (before saving):
