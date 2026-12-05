@@ -1414,7 +1414,7 @@ func (b *windowsBackend) Remove(ctx context.Context, handle string) error {
 	b.closeKeepalive(handle)
 	// The file helper goes with the machine (drop = kill + bounded
 	// wait + handle close, after the termination above; its binary
-	// copy in the system temp is removed too).
+	// copies in the mapped data dir are removed too).
 	b.fs.drop(handle)
 	_ = os.RemoveAll(b.fsHelperDir(handle))
 	// Release the on-host mounts FIRST — an active UnionFS filter, a

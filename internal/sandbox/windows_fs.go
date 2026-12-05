@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,13 +35,24 @@ import (
 // process dies, its pipe handles close, the helper's stdin read returns
 // EOF, and the helper exits: a bevin restart orphans nothing.
 
-// fsHelperDir is where the helper binary lives in the host's C: (the
-// container sees the same path — process isolation shares the file
-// namespace; the host writes it at helper start, the container runs it).
-// C:\Windows\Temp keeps it OUT of the user's data dir (the disk cap) and
-// out of the container's rootfs.
+// fsHelperDir is where the helper binary lives ON THE HOST: a hidden
+// subdir of the user's data dir, which is the ONLY host↔container
+// bridge on windows (a mapped directory, → C:\data in the container —
+// windows.go's MappedDirectories). Process isolation shares the
+// KERNEL, not the file namespace: the container's C:\ is its own union
+// filesystem (base image + scratch), so the host's C:\Windows\Temp is
+// INVISIBLE in the container — the first deploy shipped the helper
+// there and CreateProcess died with 0x2 (the design log's FILE HELPER
+// section). A few-MB one-time cost against the user's disk cap (swept
+// per dial, removed on Remove).
 func (b *windowsBackend) fsHelperDir(handle string) string {
-	return filepath.Join(`C:\Windows\Temp`, "bevin-fs-"+handle)
+	return filepath.Join(UserDataDir(b.dataDir, handle), ".bevin-fs")
+}
+
+// fsHelperContainerDir is the helper's directory INSIDE the container
+// (the same tree fsHelperDir points at, seen through the mapping).
+func fsHelperContainerDir() string {
+	return dataMount + `\.bevin-fs`
 }
 
 // fsHelperExe returns a fresh unique helper file name in the dir (one per
@@ -68,9 +80,22 @@ func (b *windowsBackend) dialFS(ctx context.Context, handle string, _ bool) (fsC
 	// The helper comes from the SERVER'S EMBED (the design log's FILE
 	// HELPER section — single-binary deploy): the same static bevin-fs
 	// that cmd/bevin-fs builds, carried inside this bevin binary and
-	// written to disk HERE at helper start. Nothing is shipped next to
-	// the server.
+	// written to the MAPPED data dir here at helper start — visible in
+	// the container at C:\data\.bevin-fs (the host's C: is not).
 	data := fsbin.Bytes()
+	// Sweep stale helper exes from earlier dials (a bevin restart
+	// re-dials against the still-running container; the file is unique
+	// per dial so the sweep only ever targets dead helpers).
+	// Best-effort: a still-dying helper locks its own file and the
+	// remove fails harmlessly — the next dial sweeps again.
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			n := e.Name()
+			if n != filepath.Base(exe) && strings.HasPrefix(n, "bevin-fs-") && strings.HasSuffix(n, ".exe") {
+				_ = os.Remove(filepath.Join(dir, n))
+			}
+		}
+	}
 	// A FRESH unique name per start (never overwriting the file a still-
 	// dying previous helper may hold open — Windows locks a running exe,
 	// and the bounded teardown wait can lose that race): the running
@@ -84,9 +109,12 @@ func (b *windowsBackend) dialFS(ctx context.Context, handle string, _ bool) (fsC
 		return nil, fmt.Errorf("%w: %v", ErrNotRunning, err)
 	}
 	defer c.Close()
+	cdir := fsHelperContainerDir()
 	pc := &hcsshim.ProcessConfig{
-		CommandLine:      `"` + exe + `"`,
-		WorkingDirectory: dir,
+		// The CONTAINER-side path (the mapping root is the user's data
+		// dir; the file name is the same on both sides).
+		CommandLine:      `"` + cdir + `\` + filepath.Base(exe) + `"`,
+		WorkingDirectory: cdir,
 		CreateStdInPipe:  true,
 		CreateStdOutPipe: true,
 		CreateStdErrPipe: true,
