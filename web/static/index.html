@@ -1971,6 +1971,41 @@
         get reasoning() { return streamReasoning; },
         set reasoning(v) { streamReasoning = v; }
       };
+      // The inter-agent delivery row (agent messaging v2, spec §7):
+      // the queued message delivered at THIS turn's start. Handled
+      // before the placeholder auto-creation — the row belongs in the
+      // persisted order, ABOVE the turn's reply bubble (user row,
+      // delivery, tool rows, reply): it inserts before the current
+      // untagged bubble when one exists, and the first later event's
+      // bubble lands below it when it doesn't. A viewer that already
+      // has the row (its history pull rendered it) dedupes on the seq.
+      if (evt === "agentmsg") {
+        if (!p.seq || chatLog.querySelector('[data-seq="' + p.seq + '"]')) return false;
+        var amRow = buildAgentMsgRow({
+          seq: p.seq,
+          content: p.content,
+          created_at: p.created_at,
+          from_display: p.from_display,
+          am_kind: p.kind,
+          am_reply_to: p.reply_to,
+          am_attach: p.attach
+        }, false);
+        amRow.setAttribute("data-seq", String(p.seq));
+        if (streamAsst && streamAsst.m && !streamAsst.m.getAttribute("data-seq")) {
+          chatLog.insertBefore(amRow, streamAsst.m); // above the turn's reply bubble
+        } else {
+          chatLog.appendChild(amRow);
+        }
+        if (p.id) {
+          // The faded pending twin (spec §10): the solid delivery row
+          // is the record — retire it now (the sync pull's
+          // reconciliation retires any the pull misses).
+          var amFaded = chatLog.querySelector('[data-pending-am="' + p.id + '"]');
+          if (amFaded) amFaded.remove();
+        }
+        scrollChat();
+        return false;
+      }
       // A re-attach with an empty snapshot (the bubble is fresh — the
       // turn's last event was a tool call) has no bubble yet: the first
       // event that needs a home creates it (the send path always has

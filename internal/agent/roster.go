@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -163,14 +164,18 @@ func rosterLine(c store.Conversation, state string) string {
 // turn), after the turn's triggering row is persisted: it delivers the
 // conversation's queued inbound agent messages as FIRST-CLASS agentmsg
 // rows (the row IS the delivery — the visible bubble + the model's wire
-// framing; spec §7), assembles the turn-start checkin — roster delta,
+// framing; spec §7) and EMITS each delivery as a stream chunk (the
+// streaming tab renders the row LIVE, in the persisted order — a viewer
+// with no live stream — a wake turn's, or a gone client — simply never
+// sees the chunk; the row is already on the record for its next history
+// pull), assembles the turn-start checkin — roster delta,
 // the sender-side receipts (spec §8), the purpose nudge (when due), the
 // relevance nudge (delta-only) — and, if any part is non-empty, appends
 // ONE roleCheckin row (in the model's request, filtered from the UI).
 // The roster snapshot updates when the roster part was announced; each
 // queued message is marked delivered only after ITS delivery row was
 // appended (a failed append leaves it queued for the next trigger).
-func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, handle, convID, userText string, self *store.Conversation) error {
+func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, handle, convID, userText string, self *store.Conversation, emit func(provider.Chunk) error) error {
 	convs, err := us.ListConversations()
 	if err != nil {
 		return err
@@ -195,9 +200,27 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		via = deliverViaWake
 	}
 	for i := range pending {
-		if _, err := a.deliverAgentMessage(us, &pending[i], via); err != nil {
+		row, err := a.deliverAgentMessage(us, &pending[i], via)
+		if err != nil {
 			// best-effort: it stays pending (the UI's faded bubble
 			// stands — the message is on the record, undelivered)
+			continue
+		}
+		// The live view (spec §7): the streaming tab renders the
+		// delivery row as it lands (in the persisted order — between
+		// the user row and the turn's rows), tagged with the row's
+		// seq. Best-effort: a gone client swallows the write (the row
+		// is already persisted; the viewer's next history pull has
+		// it).
+		if emit != nil {
+			ch := provider.Chunk{AMSeq: row.Seq, AMKind: row.AMKind, AMFrom: row.FromDisplay, AMContent: row.Content, AMAttach: row.AMAttach, AMCreatedAt: row.CreatedAt}
+			if row.AgentMessageID != nil {
+				ch.AMMsgID = *row.AgentMessageID
+			}
+			if row.AMReplyTo != nil {
+				ch.AMReplyTo = *row.AMReplyTo
+			}
+			_ = emit(ch)
 		}
 	}
 

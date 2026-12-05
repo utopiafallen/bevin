@@ -388,14 +388,14 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 		return n
 	}
 	// Turn 1: the fresh hit set → ONE checkin with the hint.
-	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv, nil); err != nil {
 		t.Fatalf("announceTurnStart 1: %v", err)
 	}
 	if n := countHints(us); n != 1 {
 		t.Fatalf("after turn 1: %d hint checkins, want 1", n)
 	}
 	// Turn 2: the same hit set → nothing new (the delta tracker).
-	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv, nil); err != nil {
 		t.Fatalf("announceTurnStart 2: %v", err)
 	}
 	if n := countHints(us); n != 1 {
@@ -406,7 +406,7 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 		ID: 44, Score: 0.88,
 		Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "b.md", "name": "b.md", "chunk": float64(0), "content": "the newer answer"},
 	})
-	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv, nil); err != nil {
 		t.Fatalf("announceTurnStart 3: %v", err)
 	}
 	if n := countHints(us); n != 2 {
@@ -432,7 +432,7 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetConversation (restart): %v", err)
 	}
-	if err := a2.announceTurnStart(ctx, us2, "u1", convID, "deployment query about the docs we kept earlier", conv2); err != nil {
+	if err := a2.announceTurnStart(ctx, us2, "u1", convID, "deployment query about the docs we kept earlier", conv2, nil); err != nil {
 		t.Fatalf("announceTurnStart (restart): %v", err)
 	}
 	if n := countHints(us2); n != 2 {
@@ -468,7 +468,7 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 	if len(seen) != 0 {
 		t.Fatalf("tracker after compaction = %v, want reset (empty)", seen)
 	}
-	if err := a2.announceTurnStart(ctx, us2, "u1", convID, "deployment query about the docs we kept earlier", conv2); err != nil {
+	if err := a2.announceTurnStart(ctx, us2, "u1", convID, "deployment query about the docs we kept earlier", conv2, nil); err != nil {
 		t.Fatalf("announceTurnStart (post-compaction): %v", err)
 	}
 	if n := countHints(us2); n != 3 {

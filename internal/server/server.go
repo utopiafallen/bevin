@@ -1609,6 +1609,26 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			})
 			return nil
 		}
+
+		// The inter-agent delivery row (agent messaging v2, spec §7):
+		// the queued message delivered at this turn's start — the
+		// streaming tab renders the row LIVE (in the persisted order,
+		// above the turn's reply bubble), tagged with its seq. The
+		// payload mirrors the history endpoint's message fields (the
+		// same shape renderHistoryMessage consumes).
+		if c.AMSeq != 0 {
+			emitEvent("agentmsg", map[string]any{
+				"seq":          c.AMSeq,
+				"id":           c.AMMsgID,
+				"kind":         c.AMKind,
+				"from_display": c.AMFrom,
+				"content":      c.AMContent,
+				"reply_to":     c.AMReplyTo,
+				"attach":       c.AMAttach,
+				"created_at":   c.AMCreatedAt,
+			})
+			return nil
+		}
 		if c.ToolName != "" {
 			// Harness-level tool-call indicators (not model deltas): the
 			// UI renders one row per issued call — the model's next reply

@@ -2841,7 +2841,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// checks).
 		a.wakeAfterTurn(handle, convID)
 	}()
-	if err := a.announceTurnStart(ctx, us, handle, convID, userText, conv); err != nil {
+	if err := a.announceTurnStart(ctx, us, handle, convID, userText, conv, emit); err != nil {
 		return conv.ID, "", err
 	}
 	// The conversation's active model's profile drives the request builder

@@ -44,7 +44,7 @@ type inflightTurn struct {
 
 // turnEvent is one event on the fan-out (the same name/payload pairs the
 // POST stream has always spoken: message, tool, tool_done, usage,
-// compaction, browser_flow, vault_flow, done, error).
+// compaction, browser_flow, vault_flow, agentmsg, done, error).
 type turnEvent struct {
 	name    string
 	payload any

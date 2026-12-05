@@ -998,13 +998,35 @@ func TestAgentMsgNoteDeliversAtNextUserTurn(t *testing.T) {
 	if !strings.HasPrefix(pending[0].FromDisplay, "bevin from conversation coordinator") {
 		t.Fatalf("pending payload from_display = %q, want the sender identity line", pending[0].FromDisplay)
 	}
-	// The next user turn: the note lands as a delivery row…
-	if _, _, err := a.Turn(context.Background(), "u1", target, "what's on my plate?", nil, nil); err != nil {
-		t.Fatalf("Turn: %v", err)
+	// The next user turn: the note lands as a delivery row — and the
+	// turn's stream speaks it (the live agentmsg event the streaming
+	// tab renders the row with, spec §7)…
+	var emitted []provider.Chunk
+	capture := func(c provider.Chunk) error { emitted = append(emitted, c); return nil }
+	if _, _, err := a.TurnStream(context.Background(), "u1", target, "what's on my plate?", nil, nil, capture); err != nil {
+		t.Fatalf("TurnStream: %v", err)
+	}
+	var am []provider.Chunk
+	for _, c := range emitted {
+		if c.AMSeq != 0 {
+			am = append(am, c)
+		}
+	}
+	if len(am) != 1 {
+		t.Fatalf("turn stream emitted %d agentmsg chunks, want 1 (the queued note)", len(am))
 	}
 	row := findAgentMsgRow(t, us, target, "the deploy is tonight")
 	if row == nil {
 		t.Fatal("the next turn did not deliver the note as an agentmsg row")
+	}
+	if am[0].AMSeq != row.Seq {
+		t.Fatalf("agentmsg chunk seq = %d, want the delivery row's %d", am[0].AMSeq, row.Seq)
+	}
+	if am[0].AMKind != store.AgentMsgNote || am[0].AMContent != "heads up: the deploy is tonight" {
+		t.Fatalf("agentmsg chunk = %+v, want the note's kind + content", am[0])
+	}
+	if am[0].AMMsgID == 0 {
+		t.Fatalf("agentmsg chunk missing the queue row's id (the faded pending twin's dedupe key): %+v", am[0])
 	}
 	// …and in the built request (the self-describing framing)…
 	last := fp.lastCall()

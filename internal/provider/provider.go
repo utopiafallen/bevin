@@ -203,6 +203,24 @@ type Chunk struct {
 	VaultLabel    string
 	VaultBindings []VaultBinding
 	VaultNote     string
+
+	// Harness-level inter-agent delivery indicator (agent messaging
+	// v2, spec §7): announceTurnStart delivers the conversation's
+	// queued inbound agent messages at turn start — one chunk per
+	// delivered message, so the streaming tab renders the delivery row
+	// LIVE (in the persisted order — between the user row and the
+	// turn's rows), tagged with the row's seq from the start (the done
+	// event's seq mapping re-confirms it; a viewer that already has
+	// the row dedupes on it). AMSeq 0 = the chunk is not a delivery
+	// indicator.
+	AMSeq       int
+	AMMsgID     int64
+	AMKind      string
+	AMFrom      string
+	AMContent   string
+	AMReplyTo   int64
+	AMAttach    string
+	AMCreatedAt string
 }
 
 // VaultBinding is a vault card's allowlist entry (the CREDENTIAL
