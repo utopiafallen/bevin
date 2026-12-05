@@ -352,8 +352,11 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 .thread-pane-close:hover { background: var(--hover, rgba(127,127,127,.08)); }
 
 /* The pane's body: the cloned chat card fills it (the card's own
-   display:none is stripped by the JS clone step). */
-.thread-pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+   display:none is stripped by the JS clone step). The body's padding
+   keeps the log + composer off the pane's border (the main chat gets
+   the equivalent from the stage's padding; the pane has none) — the
+   sides match the head's 0.7rem so the composer lines up under it. */
+.thread-pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0.25rem 0.7rem 0.7rem; }
 .thread-pane-body > .chat-card { flex: 1; width: 100%; max-width: none; }
 
 /* ---- The thread mask (the pane's view-scoped rendering) ----
@@ -395,17 +398,20 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 }
 .msg-thread-badge:hover { background: var(--hover, rgba(127,127,127,.08)); }
 .msg-thread-badge.has-replies { border-color: var(--accent, #4a7); opacity: 0.9; }
-/* The threadable rows are FULL-WIDTH positioning contexts: the hover
-   thread icon has a stable home — the row's top-right corner — and,
-   being absolute, its appearance on hover reflows NOTHING (the log
-   never shifts when it shows). The content blocks keep the old 82%
-   wrap width the row cap used to give them. */
-.msg-user, .msg-assistant { align-self: stretch; max-width: none; position: relative; }
-.msg-user .bubble, .msg-user .msg-attach, .msg-user details.reasoning,
-.msg-assistant .bubble, .msg-assistant .msg-attach, .msg-assistant details.reasoning { max-width: 82%; }
-.msg-user .msg-head { padding-right: 2.4rem; } /* the icon's corner */
+/* The threadable rows keep their CONTENT width (the .msg cap in
+   brand.css) and become positioning contexts: the hover thread icon
+   anchors to the BUBBLE's own top-right corner (straddling its top
+   edge — always right by the message, whatever else widens the row),
+   and, being absolute, its appearance on hover reflows NOTHING (the
+   log never shifts when it shows). A row without a bubble (an
+   attachment-only send) falls back to the row's top-right corner; the
+   head reserves that corner (both roles — when the head is the
+   widest child, its where-text must not slide under it). */
+.msg-user, .msg-assistant { position: relative; }
+.msg-user .msg-head, .msg-assistant .msg-head { padding-right: 2.4rem; }
+.msg-user .bubble, .msg-assistant .bubble { position: relative; }
 .msg-thread-btn {
-  position: absolute; top: -0.15rem; right: 0;
+  position: absolute; top: -0.55rem; right: 0.25rem;
   display: none;
   border: 1px solid var(--border); border-radius: 999px;
   background: var(--surface); color: var(--text-muted);
@@ -413,8 +419,10 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   cursor: pointer; opacity: 0.75;
 }
 .msg-thread-btn:hover { opacity: 1; color: var(--text); background: var(--hover, rgba(127,127,127,.08)); }
-.msg-user:hover > .msg-thread-btn,
-.msg-assistant:hover > .msg-thread-btn { display: inline-block; }
+/* The button rides in the bubble (the row when the row has none), so
+   the hover match is a descendant, not a direct child. */
+.msg-user:hover .msg-thread-btn,
+.msg-assistant:hover .msg-thread-btn { display: inline-block; }
 
 /* ---- The history panel's thread rows ----
    A thread conversation's list row: the 🧵 prefix (the JS adds it to

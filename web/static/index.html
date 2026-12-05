@@ -1212,11 +1212,13 @@
     // is context plumbing, not a message to reply to). A row that
     // already carries a thread (its badge, data-tid) never shows the
     // icon — one thread per message (the server refuses a second fork
-    // too). The icon is absolute-positioned in the row's top-right
-    // corner: it appears and disappears on hover WITHOUT shifting the
-    // log (no in-flow element ever toggles). Runs after every render
-    // pass (history, older-page prepend, a finished turn, a sync) so
-    // live rows pick the icon up the moment their turn completes.
+    // too). The icon is absolute-positioned at the message bubble's
+    // own top-right corner (straddling its top edge — a row without a
+    // bubble falls back to the row's corner): it appears and
+    // disappears on hover WITHOUT shifting the log (no in-flow element
+    // ever toggles). Runs after every render pass (history,
+    // older-page prepend, a finished turn, a sync) so live rows pick
+    // the icon up the moment their turn completes.
     function refreshThreadAffordances() {
       if (isThreadView || isThreadConvOf(convID)) return; // no nesting; a thread carries no thread data
       var rows = chatLog.children;
@@ -1240,7 +1242,7 @@
         } else if (ok && isAsst && !row.getAttribute("data-content")) {
           ok = false; // thinking / tool-call-only carrier
         }
-        var btn = row.querySelector(":scope > .msg-thread-btn");
+        var btn = row.querySelector(".msg-thread-btn");
         if (ok) {
           if (!btn) {
             btn = document.createElement("button");
@@ -1258,7 +1260,10 @@
                 }
               });
             })(convID, mid);
-            row.appendChild(btn);
+            // Anchor to the bubble's top-right corner (right by the
+            // message, whatever else widens the row); a bubble-less
+            // row (an attachment-only send) uses the row's corner.
+            (row.querySelector(":scope > .bubble") || row).appendChild(btn);
           }
         } else if (btn) {
           btn.remove();
