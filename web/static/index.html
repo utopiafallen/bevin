@@ -2256,28 +2256,50 @@
     // story). Skipped when a LOCAL stream already owns this conversation's
     // tail (a send in flight in this tab). Must run AFTER loadHistory
     // resolved: the in-flight bubble appends below the persisted tail.
-    async function attachInflightTurn(id) {
-      if (!id || streamingConvs[id]) return; // a local stream owns this tail
+    //
+    // Returns TRUE when a live view now owns the tail (a fresh attach
+    // confirmed — the caller must not clean up or mark interrupted),
+    // FALSE when there is nothing to attach to (a 409 / a blip / the view
+    // moved — the caller falls back to the interrupted-mark, and the sync
+    // pull reconciles). It is also the AUTO-RETRY: when a stream dies
+    // mid-turn (the QUIC drop that motivated it — the network killed the
+    // connection, not the turn), the caller re-enters here, and a
+    // re-attached stream that dies AGAIN gets one bounded re-attach before
+    // the fallback.
+    async function attachInflightTurn(id, depth) {
+      if (!id) return false;
+      if (streamingConvs[id]) return true; // a local stream already owns this tail
       var ac = new AbortController();
       var resp;
       try {
         resp = await fetch("/api/conversations/" + encodeURIComponent(id) + "/stream", { signal: ac.signal });
       } catch (err) {
-        return; // a blip / the view moved while the request ran — the nudge channel reconciles
+        return false; // a blip / the view moved while the request ran — the caller's fallback reconciles
       }
       // The view may have moved while the request was in flight — an
       // attach would render into the WRONG conversation's log.
-      if (convID !== id) { try { ac.abort(); } catch (e) {} return; }
-      if (!resp.ok) return; // 409: no in-flight turn
+      if (convID !== id) { try { ac.abort(); } catch (e) {} return false; }
+      if (!resp.ok) return false; // 409: no in-flight turn
       streamAborts[id] = ac;
       streamingConvs[id] = true;
       if (convID === id) sendBtn.disabled = true; // a turn owns this conversation (no interleaved send)
       streamAsst = null;
       streamReasoning = "";
+      pumpInflightTurn(id, ac, resp, depth || 0); // detached — the caller does not wait out the turn
+      return true;
+    }
+
+    // The attach's stream loop (a detached continuation of
+    // attachInflightTurn — the attach returns once the attach is CONFIRMED,
+    // so its caller can decide its fallback without waiting out the turn):
+    // snapshot first, then the live events until the turn ends. The bounded
+    // re-attach on a dead stream lives here: the stream died, not the turn
+    // (a QUIC drop, a proxy restart, a dead Wi-Fi hop) — re-attach ONCE
+    // (the depth), then fall back to the interrupted-mark.
+    async function pumpInflightTurn(id, ac, resp, depth) {
       var reader = resp.body.getReader();
       var dec = new TextDecoder();
       var buf = "";
-      var gotDone = false;
       try {
         while (true) {
           var ch = await reader.read();
@@ -2295,14 +2317,20 @@
             if (!data) continue;
             var p; try { p = JSON.parse(data); } catch (e) { continue; }
             if (evt === "snapshot") { applyTurnSnapshot(p); continue; }
-            if (handleStreamEvent(evt, p)) gotDone = true;
+            handleStreamEvent(evt, p);
           }
         }
       } catch (err) {
         // The send path's contract: an abort (the user left) is silent —
-        // the turn continues server-side; anything else shows.
+        // the turn continues server-side; anything else: the bounded
+        // RE-ATTACH, then the interrupted fallback.
         var wasAborted = !!(err && (err.name === "AbortError" || /abort/i.test(String(err.message || ""))));
         if (!wasAborted) {
+          if (depth < 1 && convID === id) {
+            delete streamingConvs[id];
+            delete streamAborts[id];
+            if (await attachInflightTurn(id, depth + 1)) return; // the new attach's pump owns the tail
+          }
           settleAllToolRows();
           if (streamAsst) {
             if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
@@ -2323,8 +2351,10 @@
         // attach — the user may have navigated since). Ownership
         // check: a fast A→B→A can abort this attach AFTER a fresh
         // attach for the same conversation already owns the flags —
-        // clean up only when this stream is still the recorded one.
-        if (streamAborts[id] === ac) {
+        // clean up only when this stream is still the recorded one, or
+        // when NO stream owns the tail (the re-attach fallback above
+        // cleared this attach's records before the 409/blip answer).
+        if (streamAborts[id] === ac || !streamAborts[id]) {
           delete streamingConvs[id];
           delete streamAborts[id];
           sendBtn.disabled = !!(convID && streamingConvs[convID]);
@@ -2502,10 +2532,24 @@
             if (handleStreamEvent(evt, p)) gotDone = true;
           }
         }
-        if (!gotDone && !streamAsst.buf && !streamReasoning) {
-          streamAsst.m.remove();
-          settleAllToolRows();
-          addErrorMsg("⚠ The stream ended before the reply completed.");
+        // The stream closed WITHOUT a terminal event: the turn may still
+        // be RUNNING (the connection died at the proxy / server-side) —
+        // re-attach first (a 409 settles the turn-over question); only
+        // then call it a premature end.
+        if (!gotDone) {
+          var reopened = false;
+          var sid = streamConvID;
+          if (convID === sid) {
+            delete streamingConvs[sid];
+            delete streamAborts[sid];
+            reopened = await attachInflightTurn(sid);
+            if (reopened) streamConvID = null; // the re-attach owns the tail — the finally skips its clear
+          }
+          if (!reopened) {
+            if (streamAsst && !streamAsst.buf && !streamReasoning) streamAsst.m.remove();
+            settleAllToolRows();
+            addErrorMsg("⚠ The stream ended before the reply completed.");
+          }
         }
       } catch (err) {
         // An intentional abort (the user navigated away mid-turn) is NOT an
@@ -2515,22 +2559,38 @@
         // other) view.
         var wasAborted = !!(err && (err.name === "AbortError" || /abort/i.test(String(err.message || ""))));
         if (!wasAborted) {
-          settleAllToolRows(); // the stream died — no row may keep pulsing
-          if (streamAsst) {
-            if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
-            else if (streamAsst.t0) {
-              streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted · ≈ " + streamAsst.lastEst + " tokens";
-              // The raw partial, on the row: the sync pull's self-heal
-              // adopts it when the turn's full reply lands (a prefix
-              // match — the rendered text can't be compared, markdown
-              // rewrites it; the raw buf is the exact prefix).
-              streamAsst.m.dataset.interrupted = streamAsst.buf;
-            }
-          }
           // 401 = the session died mid-session (server restarted, cookie
           // lost): re-auth instead of stranding the user on a dead page.
           if (err && err.status === 401) { me = null; showLogin(); return; }
-          try { addErrorMsg("⚠ " + err.message); } catch (e) {}
+          // A dead STREAM is not a dead TURN: the turn keeps running
+          // server-side (its context is detached). Re-attach the live
+          // view (snapshot + live tail) when the user is still viewing
+          // this conversation — a 409 (the turn ended meanwhile) or a
+          // blip falls through to the interrupted-mark below; the sync
+          // pull adopts the persisted reply either way.
+          var reopened2 = false;
+          var sid2 = streamConvID;
+          if (convID === sid2) {
+            delete streamingConvs[sid2];
+            delete streamAborts[sid2];
+            reopened2 = await attachInflightTurn(sid2);
+            if (reopened2) streamConvID = null; // the re-attach owns the tail — the finally skips its clear
+          }
+          if (!reopened2) {
+            settleAllToolRows(); // the stream died — no row may keep pulsing
+            if (streamAsst) {
+              if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
+              else if (streamAsst.t0) {
+                streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted · ≈ " + streamAsst.lastEst + " tokens";
+                // The raw partial, on the row: the sync pull's self-heal
+                // adopts it when the turn's full reply lands (a prefix
+                // match — the rendered text can't be compared, markdown
+                // rewrites it; the raw buf is the exact prefix).
+                streamAsst.m.dataset.interrupted = streamAsst.buf;
+              }
+            }
+            try { addErrorMsg("⚠ " + err.message); } catch (e) {}
+          }
         }
       } finally {
         // Per-conversation cleanup: clear THIS send's in-flight state (the

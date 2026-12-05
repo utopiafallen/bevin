@@ -160,6 +160,46 @@ func TestAdminInlineJSValid(t *testing.T) {
 	checkInlineJSValid(t, "admin.html")
 }
 
+// TestStreamRetryWiring pins the auto-retry for a DEAD turn stream (the
+// ERR_QUIC_PROTOCOL_ERROR class — the network kills the connection, not
+// the turn; the turn keeps running server-side and is persisted): when a
+// stream dies mid-turn and the user is still viewing the conversation, the
+// send path (both the read-error and the clean-EOF-without-done shapes)
+// re-enters attachInflightTurn (snapshot + live tail), and the re-attach
+// pump itself retries once (the depth) before the interrupted-mark
+// fallback. The fallbacks stay: a 409 (the turn ended meanwhile) or a
+// blip falls through to the interrupted-mark + the sync pull's self-heal.
+func TestStreamRetryWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := b.Bytes()
+	for _, want := range []string{
+		// The attach is now awaitable-with-a-verdict + bounded-retry:
+		`async function attachInflightTurn(id, depth) {`,
+		`async function pumpInflightTurn(id, ac, resp, depth) {`,
+		// The pump's bounded re-attach (once — depth < 1):
+		`if (depth < 1 && convID === id) {`,
+		`if (await attachInflightTurn(id, depth + 1)) return;`,
+		// The send path's retry on BOTH dead-stream shapes (the read
+		// error and the clean EOF without a terminal event):
+		`reopened = await attachInflightTurn(sid);`,
+		`reopened2 = await attachInflightTurn(sid2);`,
+		// The fallback-path cleanup: no recorded owner → clean + re-enable.
+		`if (streamAborts[id] === ac || !streamAborts[id]) {`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the stream retry wiring: %s", want)
+		}
+	}
+}
+
 // TestMarkdownNodeTests runs the parser suite (markdown_test.js — block
 // cut points, settle-then-render consistency, and the inline marker
 // branches against a minimal fake DOM) under node, so the streaming
