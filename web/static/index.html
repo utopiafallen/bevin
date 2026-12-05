@@ -2957,29 +2957,40 @@
           if (log.querySelector('[data-seq="' + m.seq + '"]')) return; // already on screen
           if (m.role === "user") {
             // The optimistic copy of this row may still be on screen (an
-            // errored turn: the user row is persisted, but the done event
-            // that would tag it never came): adopt it instead of
-            // duplicating (persisted user rows are verbatim).
+            // errored turn, or a done-seq tag that bailed): adopt it
+            // instead of duplicating. No text match: the last untagged
+            // user row is this turn's optimistic row (one in-flight turn
+            // per conversation — a second send 409s), and a rendered
+            // bubble is not verbatim (markdown rewrites the text).
             var lastUser = lastUserRow();
             if (lastUser && !lastUser.getAttribute("data-seq")) {
-              var bubble = lastUser.querySelector(".bubble");
-              if (bubble && bubble.textContent === m.content) {
-                lastUser.setAttribute("data-seq", String(m.seq));
-                return;
-              }
+              lastUser.setAttribute("data-seq", String(m.seq));
+              return;
             }
           } else if (m.role === "assistant" && m.content) {
             // The same self-heal for the streamed reply: its bubble may
-            // still be untagged (a tool-call turn's done-seq tag bailed
-            // when the live row count didn't 1:1 map to the persisted
-            // seqs): adopt the matching untagged bubble instead of
-            // rendering the reply a second time.
+            // still be untagged (a done-seq tag that bailed — e.g. queued
+            // agent-message deliveries sat in the turn's seqs without a
+            // screen row, so the counts didn't 1:1 map): adopt the live
+            // bubble instead of rendering the reply a second time. The
+            // LAST untagged bubble below the last user row IS this turn's
+            // reply (one in-flight turn per conversation), and no text
+            // match is needed: a rendered bubble is not verbatim
+            // (markdown rewrites the text), and the done event already
+            // re-rendered it from the authoritative reply when the two
+            // differed.
             var adopted = false;
+            var lastUserIdx = -1;
+            var lu = lastUserRow();
+            if (lu) lastUserIdx = Array.prototype.indexOf.call(log.children, lu);
+            var lastUntagged = null; // the turn's own reply bubble (the fallback adoptee)
             for (var ai = log.children.length - 1; ai >= 0; ai--) {
               var ael = log.children[ai];
               if (ael.className !== "msg msg-assistant" || ael.getAttribute("data-seq")) continue;
+              if (ael.querySelector(".error-text")) continue; // an error note is not a reply
               var ab = ael.querySelector(".bubble");
               if (!ab) continue;
+              if (!lastUntagged && ai > lastUserIdx) lastUntagged = ael;
               if (ab.textContent === m.content) {
                 ael.setAttribute("data-seq", String(m.seq));
                 adopted = true;
@@ -3016,6 +3027,10 @@
                 break;
               }
             }
+            if (!adopted && lastUntagged) {
+              lastUntagged.setAttribute("data-seq", String(m.seq));
+              adopted = true;
+            }
             if (adopted) return;
           }
           renderHistoryMessage(m);
@@ -3046,11 +3061,16 @@
     // Tags this turn's optimistically rendered rows with their persisted
     // seqs (the done event's seqs — the user row first, then the
     // assistant / compaction rows in the order they rendered), so a later
-    // sync pull recognizes them instead of rendering them twice. When the
-    // row count doesn't line up (a sibling tab's turn interleaved rows in
-    // the same conversation) the mapping can't be trusted: leave the rows
-    // untagged — the post-turn sync pull appends whatever is genuinely
-    // missing, and the optimistic rows stay as-is.
+    // sync pull recognizes them instead of rendering them twice. The turn's
+    // own rows are a contiguous SUFFIX of the seqs: queued agent-message
+    // deliveries land BETWEEN the user row and the turn's rows (persisted
+    // at turn start, in the seqs, but off-screen — the stream carries no
+    // agentmsg event), so when the counts differ the user row still maps to
+    // seqs[0] and the rest align from the tail (the deliveries are the
+    // offset). When the counts are off the other way — or the offset is
+    // implausibly big (a failed pre-turn snapshot hands back the WHOLE
+    // conversation's seqs) — the mapping can't be trusted: leave the rows
+    // untagged; the post-turn sync pull's adoption reconciles them.
     function syncTagOwnTurn(seqs) {
       if (!seqs || !seqs.length) return;
       var log = chatLog;
@@ -3074,8 +3094,10 @@
         // msg-tool candidate above).
         if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault" || c.className.indexOf("msg msg-system") !== -1) cands.push(c);
       }
-      if (cands.length !== seqs.length) return; // can't map — the sync pull reconciles
-      cands.forEach(function (el, k) { el.setAttribute("data-seq", String(seqs[k])); });
+      if (cands.length > seqs.length) return; // can't map — the sync pull reconciles
+      var off = seqs.length - cands.length; // the unrendered turn-start deliveries
+      if (off >= cands.length) return; // implausible gap (snapshot failure) — the sync pull reconciles
+      cands.forEach(function (el, k) { el.setAttribute("data-seq", String(k === 0 ? seqs[0] : seqs[off + k])) });
       var mx = historyNewestSeq || 0;
       seqs.forEach(function (s) { if (s > mx) mx = s; });
       historyNewestSeq = mx;
