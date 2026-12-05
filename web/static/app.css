@@ -384,45 +384,73 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 }
 
 /* ---- The thread affordances on the parent's rows ----
-   The badge: a chip on the row a thread forked from (the live reply
-   count — the "thread" nudge refreshes it in place). The hover button:
-   "reply in thread", visible when the row is hovered (never in the
-   pane — threads can't nest — and never on card/compaction rows). */
-.msg-thread-badge {
-  display: inline-flex; align-items: center; gap: 0.3rem;
-  margin-top: 0.35rem;
-  border: 1px solid var(--border); border-radius: 999px;
-  background: transparent; color: inherit;
-  font-size: 0.74rem; padding: 0.12rem 0.6rem;
-  cursor: pointer;
-}
-.msg-thread-badge:hover { background: var(--hover, rgba(127,127,127,.08)); }
-.msg-thread-badge.has-replies { border-color: var(--accent, #4a7); opacity: 0.9; }
-/* The threadable rows keep their CONTENT width (the .msg cap in
-   brand.css) and become positioning contexts: the hover thread icon
-   anchors to the BUBBLE's own top-right corner (straddling its top
-   edge — always right by the message, whatever else widens the row),
-   and, being absolute, its appearance on hover reflows NOTHING (the
-   log never shifts when it shows). A row without a bubble (an
-   attachment-only send) falls back to the row's top-right corner; the
-   head reserves that corner (both roles — when the head is the
-   widest child, its where-text must not slide under it). */
+   ONE component, two states (the design log's THREAD AFFORDANCE
+   section): every threadable row — a user row that was actually
+   answered, an assistant row with content — renders a pill in the
+   badge slot (below the bubble, aligned to the row's edge). It
+   renders from first paint and is NEVER toggled, so the log can't
+   shift:
+     ghost — just the spool, muted: "you can thread a reply here"
+             (click forks).
+     live  — spool + the live reply count (the old badge): "a thread
+             is here" (click opens).
+   The ghost-to-live upgrade morphs IN PLACE (same slot, same
+   height). The hover label (T2) sits absolutely positioned beside
+   the ghost pill and fades in on row hover — opacity only, no
+   reflow; the live pill already has words. One thread per message —
+   the pass swaps the states, and the server refuses a second fork. */
 .msg-user, .msg-assistant { position: relative; }
-.msg-user .msg-head, .msg-assistant .msg-head { padding-right: 2.4rem; }
-.msg-user .bubble, .msg-assistant .bubble { position: relative; }
-.msg-thread-btn {
-  position: absolute; top: -0.55rem; right: 0.25rem;
-  display: none;
+.msg-thread-pill {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 0.3rem;
+  margin-top: 0.35rem;
+  min-height: 2rem;
   border: 1px solid var(--border); border-radius: 999px;
-  background: var(--surface); color: var(--text-muted);
-  font-size: 0.75rem; line-height: 1.3; padding: 0.05rem 0.45rem;
-  cursor: pointer; opacity: 0.75;
+  background: transparent; color: var(--text-muted);
+  font-size: 0.85rem; line-height: 1.2; padding: 0.18rem 0.65rem;
+  cursor: pointer;
+  transition: opacity .12s, background .12s, border-color .12s;
 }
-.msg-thread-btn:hover { opacity: 1; color: var(--text); background: var(--hover, rgba(127,127,127,.08)); }
-/* The button rides in the bubble (the row when the row has none), so
-   the hover match is a descendant, not a direct child. */
-.msg-user:hover .msg-thread-btn,
-.msg-assistant:hover .msg-thread-btn { display: inline-block; }
+/* Ghost: icon only, a FIXED width (the hover label anchors off it),
+   quiet until its row is hovered. */
+.msg-thread-pill.is-ghost { width: 2.5rem; padding-left: 0; padding-right: 0; opacity: 0.45; }
+.msg-user:hover .msg-thread-pill.is-ghost,
+.msg-assistant:hover .msg-thread-pill.is-ghost { opacity: 1; background: var(--hover, rgba(127,127,127,.08)); }
+/* Live: spool + count (the old badge, same shape). */
+.msg-thread-pill.is-live { color: inherit; opacity: 0.8; }
+.msg-thread-pill.is-live:hover { opacity: 1; background: var(--hover, rgba(127,127,127,.08)); }
+.msg-thread-pill.is-live.has-replies { border-color: var(--accent, #4a7); }
+/* T2 — the "reply in thread" label beside the ghost pill. Absolute
+   (the row is the positioning context), so it appears without moving
+   anything. Ghost only. */
+.msg-thread-hint {
+  position: absolute; bottom: 0.5rem;
+  font-size: 0.68rem; color: var(--text-muted);
+  opacity: 0; transition: opacity .12s;
+  pointer-events: none; white-space: nowrap;
+}
+.msg-assistant .msg-thread-hint { left: 2.95rem; }
+.msg-user .msg-thread-hint { right: 2.95rem; }
+.msg-user:hover .msg-thread-hint,
+.msg-assistant:hover .msg-thread-hint { opacity: 1; }
+/* T3 — the one-time coach toast (position: fixed, offered once per
+   page load, gone in 10s or on tap — the layout never sees it). */
+.thread-coach-toast {
+  position: fixed; z-index: 40;
+  max-width: 27rem;
+  display: flex; align-items: center; gap: 0.6rem;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 0.8rem;
+  box-shadow: 0 4px 14px rgba(0,0,0,.14);
+  padding: 0.5rem 0.6rem 0.5rem 0.8rem;
+  font-size: 0.78rem; color: var(--text);
+}
+.thread-coach-toast button {
+  border: 1px solid var(--border); border-radius: 999px;
+  background: transparent; color: var(--text-muted);
+  font-size: 0.72rem; padding: 0.2rem 0.6rem; cursor: pointer;
+  flex: none;
+}
+.thread-coach-toast button:hover { color: var(--text); background: var(--hover, rgba(127,127,127,.08)); }
 
 /* ---- The history panel's thread rows ----
    A thread conversation's list row: the 🧵 prefix (the JS adds it to

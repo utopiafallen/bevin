@@ -1197,28 +1197,106 @@
           sep.className = "thread-sep";
           originLast.insertAdjacentElement("afterend", sep);
         }
-        sep.textContent = replies + (replies === 1 ? " reply" : " replies");
+        sep.textContent = replies === 0
+          ? "Replies to this message appear here" // T4 — the empty state teaches what the pane is
+          : replies + (replies === 1 ? " reply" : " replies");
       } else if (sep) {
         sep.remove();
       }
     }
 
-    // The thread affordance pass (the design log's CHAT THREADS section):
-    // a row gets the hover "reply in thread" icon when — and only when —
-    // it is threadable: a USER row that an assistant actually answered
-    // (a content row follows before the next user row — a thread forked
-    // off an unanswered question would copy a half-turn), or an
-    // ASSISTANT row that has content (a thinking/tool-call-only carrier
-    // is context plumbing, not a message to reply to). A row that
-    // already carries a thread (its badge, data-tid) never shows the
-    // icon — one thread per message (the server refuses a second fork
-    // too). The icon is absolute-positioned at the message bubble's
-    // own top-right corner (straddling its top edge — a row without a
-    // bubble falls back to the row's corner): it appears and
-    // disappears on hover WITHOUT shifting the log (no in-flow element
-    // ever toggles). Runs after every render pass (history,
-    // older-page prepend, a finished turn, a sync) so live rows pick
-    // the icon up the moment their turn completes.
+    // The thread affordance pass (the design log's THREAD AFFORDANCE
+    // section): EVERY threadable row renders its pill in the badge
+    // slot — below the bubble, aligned to the row's edge — from first
+    // paint, and the pill is never toggled afterwards, so the log
+    // can't shift. Threadable means: a USER row the assistant actually
+    // answered (a content row follows before the next user row — a
+    // thread forked off an unanswered question would copy a
+    // half-turn), or an ASSISTANT row with content (a thinking /
+    // tool-call-only carrier is context plumbing, not a message to
+    // reply to). Two states, one component:
+    //   ghost — spool only, muted: "you can thread a reply here"
+    //           (the click forks).
+    //   live  — spool + the live reply count (the old badge): "a
+    //           thread is here" (the click opens it).
+    // A row already carries a thread (data-tid) shows live — one
+    // thread per message (the server refuses a second fork too), so
+    // the pass swaps ghost<->live IN PLACE (same slot, same height)
+    // when the "thread" nudge updates data-tid/data-replies. The T2
+    // hover label rides beside the ghost pill (absolute, opacity-only).
+    // Runs after every render pass (history, older-page prepend, a
+    // finished turn, a sync, a nudge) so live rows pick it up the
+    // moment their turn completes.
+    function makeThreadPill(mid, cid, live, tid, replies) {
+      var pill = document.createElement("button");
+      pill.type = "button";
+      if (live) {
+        pill.className = "msg-thread-pill is-live" + (replies > 0 ? " has-replies" : "");
+        pill.setAttribute("data-thread-id", tid);
+        pill.textContent = "\u{1F9F5} " + (replies > 0 ? replies + (replies === 1 ? " reply" : " replies") : "thread");
+        pill.title = "Open the thread" + (replies > 0 ? " (" + replies + (replies === 1 ? " reply" : " replies") + ")" : " (no replies yet)");
+        (function (t2) {
+          pill.addEventListener("click", function (e) {
+            e.stopPropagation();
+            openThreadById(t2);
+          });
+        })(tid);
+      } else {
+        pill.className = "msg-thread-pill is-ghost";
+        pill.textContent = "\u{1F9F5}"; // the spool — the thread's marker everywhere
+        pill.title = "Reply in thread";
+        (function (c2, m2) {
+          pill.addEventListener("click", function (e) {
+            e.stopPropagation();
+            if (typeof startThread === "function") {
+              // data-mid is an attribute (a string) — the fork API
+              // wants the message id as a NUMBER (an int64 field).
+              startThread(c2, parseInt(m2, 10));
+            }
+          });
+        })(cid, mid);
+      }
+      return pill;
+    }
+    function syncThreadPill(row, ok) {
+      var pill = row.querySelector(":scope > .msg-thread-pill");
+      var hint = row.querySelector(":scope > .msg-thread-hint");
+      if (!ok) {
+        if (pill) pill.remove();
+        if (hint) hint.remove();
+        return;
+      }
+      var tid = row.getAttribute("data-tid") || "";
+      var mid = row.getAttribute("data-mid") || "";
+      if (tid) {
+        if (hint) hint.remove();
+        var replies = parseInt(row.getAttribute("data-replies"), 10) || 0;
+        if (!pill || pill.classList.contains("is-ghost")) {
+          if (pill) pill.remove();
+          row.appendChild(makeThreadPill(mid, convID, true, tid, replies));
+        } else {
+          // In place: only the count/identity can change (the nudge).
+          pill.classList.toggle("has-replies", replies > 0);
+          if (pill.getAttribute("data-thread-id") !== tid) pill.setAttribute("data-thread-id", tid);
+          var txt = "\u{1F9F5} " + (replies > 0 ? replies + (replies === 1 ? " reply" : " replies") : "thread");
+          if (pill.textContent !== txt) {
+            pill.textContent = txt;
+            pill.title = "Open the thread" + (replies > 0 ? " (" + replies + (replies === 1 ? " reply" : " replies") + ")" : " (no replies yet)");
+          }
+        }
+      } else {
+        if (!pill || pill.classList.contains("is-live")) {
+          if (pill) pill.remove();
+          row.appendChild(makeThreadPill(mid, convID, false, "", 0));
+        }
+        if (!hint) {
+          var h = document.createElement("span");
+          h.className = "msg-thread-hint";
+          h.textContent = "reply in thread";
+          row.appendChild(h);
+        }
+      }
+    }
     function refreshThreadAffordances() {
       if (isThreadView || isThreadConvOf(convID)) return; // no nesting; a thread carries no thread data
       var rows = chatLog.children;
@@ -1230,45 +1308,72 @@
         var isAsst = cls.indexOf("msg-assistant") !== -1;
         if (!isUser && !isAsst) continue;
         var mid = row.getAttribute("data-mid") || "";
-        var ok = !!mid && !(row.getAttribute("data-tid") || "");
-        if (ok && isUser) {
-          // The answer: an assistant row with content before the next user row.
-          ok = false;
-          for (var j = i + 1; j < n; j++) {
-            var cc = rows[j].className || "";
-            if (cc.indexOf("msg-user") !== -1) break;
-            if (cc.indexOf("msg-assistant") !== -1 && rows[j].getAttribute("data-content")) { ok = true; break; }
+        var tid = row.getAttribute("data-tid") || "";
+        // A row that carries a thread ALWAYS shows its live pill (the
+        // entry point to an existing thread — even on a row that
+        // couldn't fork a new one, e.g. a legacy thread off a
+        // thinking-only carrier). Eligibility only gates the ghost.
+        var ok = !!(mid && tid);
+        if (!ok && mid) {
+          if (isUser) {
+            // The answer: an assistant row with content before the next user row.
+            ok = false;
+            for (var j = i + 1; j < n; j++) {
+              var cc = rows[j].className || "";
+              if (cc.indexOf("msg-user") !== -1) break;
+              if (cc.indexOf("msg-assistant") !== -1 && rows[j].getAttribute("data-content")) { ok = true; break; }
+            }
+          } else if (isAsst && !row.getAttribute("data-content")) {
+            ok = false; // thinking / tool-call-only carrier
+          } else {
+            ok = true; // an assistant row with content
           }
-        } else if (ok && isAsst && !row.getAttribute("data-content")) {
-          ok = false; // thinking / tool-call-only carrier
         }
-        var btn = row.querySelector(".msg-thread-btn");
-        if (ok) {
-          if (!btn) {
-            btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "msg-thread-btn";
-            btn.textContent = "\u{1F9F5}"; // 🧵 — the thread's marker everywhere
-            btn.title = "reply in thread";
-            (function (cid, m2) {
-              btn.addEventListener("click", function (e) {
-                e.stopPropagation();
-                if (typeof startThread === "function") {
-                  // data-mid is an attribute (a string) — the fork API
-                  // wants the message id as a NUMBER (an int64 field).
-                  startThread(cid, parseInt(m2, 10));
-                }
-              });
-            })(convID, mid);
-            // Anchor to the bubble's top-right corner (right by the
-            // message, whatever else widens the row); a bubble-less
-            // row (an attachment-only send) uses the row's corner.
-            (row.querySelector(":scope > .bubble") || row).appendChild(btn);
-          }
-        } else if (btn) {
-          btn.remove();
-        }
+        syncThreadPill(row, ok);
       }
+    }
+
+    // T3 — the one-time coach toast: when a conversation first renders
+    // a ghost pill on screen, a small note explains the affordance
+    // (the T2 hover label is desktop-only, so this is the mobile
+    // teaching path too). Offered once per page load, dismissed by
+    // tap or 10s, and never shown again (localStorage).
+    function maybeShowThreadCoach() {
+      if (isThreadView || window.__threadCoachOffered) return;
+      try { if (localStorage.getItem("bevin.threadCoachV1")) return; } catch (e) { return; }
+      var sr = chatScroll.getBoundingClientRect();
+      var pill = null;
+      for (var i = 0; i < chatLog.children.length; i++) {
+        var p = chatLog.children[i].querySelector(":scope > .msg-thread-pill.is-ghost");
+        if (!p) continue;
+        var pr = p.getBoundingClientRect();
+        if (pr.top > sr.bottom || pr.bottom < sr.top) continue; // this one's off-screen: try the next
+        pill = p;
+        break;
+      }
+      if (!pill) return; // none on screen: offer next load
+      window.__threadCoachOffered = true;
+      var toast = document.createElement("div");
+      toast.className = "thread-coach-toast";
+      var span = document.createElement("span");
+      span.textContent = "Tap the spool below a message to reply in a thread — side conversations stay out of the main line.";
+      var got = document.createElement("button");
+      got.type = "button";
+      got.textContent = "Got it";
+      toast.appendChild(span);
+      toast.appendChild(got);
+      var dismissed = false;
+      var dismiss = function () {
+        if (dismissed) return;
+        dismissed = true;
+        try { localStorage.setItem("bevin.threadCoachV1", "1"); } catch (e) { /* private mode */ }
+        toast.remove();
+      };
+      got.addEventListener("click", dismiss);
+      document.body.appendChild(toast);
+      toast.style.top = Math.round(sr.top + 12) + "px";
+      toast.style.left = Math.round(sr.left + sr.width / 2 - toast.offsetWidth / 2) + "px";
+      setTimeout(dismiss, 10000);
     }
 
     // ---- The browser flow: the card + the streaming popup (the design
@@ -2197,6 +2302,7 @@
             ).forEach(function (row) {
               row.setAttribute("data-mid", m.id || "");
               row.setAttribute("data-tid", m.thread_id || "");
+              row.setAttribute("data-replies", m.thread_replies || 0);
               row.setAttribute("data-content", m.content ? "1" : "");
             });
           });
@@ -2884,16 +2990,15 @@
           // The affordance pass's data (refreshThreadAffordances reads
           // these): the row's message id (the fork target), whether the
           // row already carries a thread (one thread per message — the
-          // badge is the entry point), and whether the row has real
-          // content (a thinking/tool-call-only carrier is not
-          // threadable). The icon itself is pass-managed so it can
-          // appear and disappear without reflowing the log.
+          // live pill is the entry point), the thread's reply count,
+          // and whether the row has real content (a thinking /
+          // tool-call-only carrier is not threadable). The pill itself
+          // is pass-managed (ghost or live, in the badge slot) so the
+          // log never shifts.
           rowEl.setAttribute("data-mid", m.id || "");
           rowEl.setAttribute("data-tid", m.thread_id || "");
+          rowEl.setAttribute("data-replies", m.thread_replies || 0);
           rowEl.setAttribute("data-content", m.content ? "1" : "");
-          if (typeof buildThreadBadge === "function" && m.thread_id) {
-            rowEl.appendChild(buildThreadBadge(m, convID));
-          }
         }
       }
     }
@@ -2916,12 +3021,13 @@
         // appears with the delivery row; the reconciliation retires a
         // faded row the moment its message is delivered).
         renderPendingAgentQueue(d.pending_agent_messages);
-        refreshThreadAffordances(); // the hover icons (a user row looks AHEAD at its answer)
+        refreshThreadAffordances(); // the pills (a user row looks AHEAD at its answer)
         historyOldestSeq = (d.messages && d.messages.length) ? d.messages[0].seq : null;
         historyNewestSeq = (d.messages && d.messages.length) ? d.messages[d.messages.length - 1].seq : null;
         historyHasMore = !!d.has_more;
         markConvSeen(); // opening the conversation reads its history (the unread dot clears)
         scrollChat();
+        maybeShowThreadCoach(); // T3 — after the scroll settles, offer the one-time hint
       } catch (e) { /* history is a convenience — never block the chat */ }
     }
 
@@ -3744,29 +3850,6 @@ function isThreadConvOf(convId) {
   return (convSummaries || []).some(function (c) { return c.id === convId && c.parent_conversation_id; });
 }
 
-// The parent row's thread badge (the live reply count — the "thread"
-// nudge refreshes it in place). A row a thread forked from carries
-// m.thread_id + m.thread_replies on its message row (the agent's
-// by-origin thread query). 0 replies: the badge reads "thread" (the
-// thread exists, nothing in it yet).
-function buildThreadBadge(m, parentConvId) {
-  var badge = document.createElement("button");
-  badge.type = "button";
-  badge.className = "msg-thread-badge" + (m.thread_replies > 0 ? " has-replies" : "");
-  badge.setAttribute("data-thread-id", m.thread_id);
-  badge.textContent = m.thread_replies > 0
-    ? "💬 " + m.thread_replies + (m.thread_replies === 1 ? " reply" : " replies")
-    : "💬 thread";
-  badge.title = "Open the thread" + (m.thread_replies > 0 ? " (" + m.thread_replies + (m.thread_replies === 1 ? " reply" : " replies") + ")" : " (no replies yet)");
-  (function (tid) {
-    badge.addEventListener("click", function (e) {
-      e.stopPropagation();
-      openThreadById(tid);
-    });
-  })(m.thread_id);
-  return badge;
-}
-
 // Build the pane's view #2 once (a clone of the chat card, ids stripped —
 // the factory binds by class; the transcript modal already proved the
 // clone-the-card pattern, this just keeps the clone resident).
@@ -3823,13 +3906,17 @@ function openThreadPane(threadConvId, parentId, originSeq, originTitle) {
   rememberThread(parentId, threadConvId);
 }
 
-// Close the pane (the thread stays — its data is on the server; the pane
-// keeps its conv so a restore is a pure re-show).
+// Close the pane (the thread stays — its data is on the server). Close
+// also FORGETS the per-parent "last opened thread" memory: closing is a
+// deliberate dismissal, so the pane never re-opens itself on the next
+// visit (the live pill on the origin row is the entry point now). The
+// memory survives only across a reload the user didn't close on.
 function closeThreadPane() {
   if (!threadPaneEl.classList.contains("open")) return;
   threadPaneEl.classList.remove("open");
   $("stage").classList.remove("thread-open");
   if (threadView && threadView.getConvId()) threadView.abortStream(threadView.getConvId());
+  if (threadParentConv) forgetThread(threadParentConv);
   threadParentConv = null;
 }
 
@@ -3837,10 +3924,10 @@ function closeThreadPane() {
 // main view re-shapes itself into the deep-link shape (the parent in the
 // main view, the thread in the pane — a thread is only meaningful beside
 // its parent; a ?conv= deep link or a search hit can land here); (b) a
-// PARENT re-opens its last-opened thread in the pane (the design log's
-// restore rule — the per-parent memory lives in localStorage). A no-op
-// when nothing is remembered, or the remembered thread is gone (deleted /
-// stale list).
+// PARENT re-opens its remembered thread in the pane — only one a reload
+// left open (closeThreadPane forgets the memory, so a dismissed pane
+// never comes back on its own). A no-op when nothing is remembered, or
+// the remembered thread is gone (deleted / stale list).
 function onMainConvOpened(convId) {
   if (!threadPaneEl) return;
   if (!convId) { closeThreadPane(); return; } // new chat: the pane's thread
@@ -3878,25 +3965,16 @@ async function refreshThreadBadges() {
       var rows = mainView.root.querySelectorAll(
         '.chat-log > .msg-user[data-seq="' + m.seq + '"], .chat-log > .msg-assistant[data-seq="' + m.seq + '"]');
       for (var i = 0; i < rows.length; i++) {
-        var badge = rows[i].querySelector(":scope > .msg-thread-badge");
-        rows[i].setAttribute("data-tid", m.thread_id || ""); // the affordance pass re-reads it
-        if (m.thread_id) {
-          if (badge) {
-            badge.setAttribute("data-thread-id", m.thread_id);
-            badge.classList.toggle("has-replies", m.thread_replies > 0);
-            badge.textContent = m.thread_replies > 0
-              ? "💬 " + m.thread_replies + (m.thread_replies === 1 ? " reply" : " replies")
-              : "💬 thread";
-          } else {
-            rows[i].appendChild(buildThreadBadge(m, cid));
-          }
-        } else if (badge) {
-          badge.remove();
-        }
+        // The pass renders the pill from these (one component, two
+        // states — the ghost morphs to live in place when data-tid
+        // appears).
+        rows[i].setAttribute("data-tid", m.thread_id || "");
+        rows[i].setAttribute("data-replies", m.thread_replies || 0);
       }
     });
-    // A newly forked row loses its icon (one thread per message — the
-    // badge is its entry point now); rows that lost a thread get it back.
+    // A newly forked row morphs its ghost pill to live in place (one
+    // thread per message — the pill is its entry point now); rows that
+    // lost a thread get their ghost back.
     if (typeof mainView.refreshThreadAffordances === "function") mainView.refreshThreadAffordances();
   } catch (e) { /* the nudge is a convenience — the next full load is correct */ }
 }
