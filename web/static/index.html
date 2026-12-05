@@ -1149,12 +1149,29 @@
       details.querySelector("pre").textContent = reasoning;
       if (atBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
     }
-    function settleCompactionRow(from, to, contextText) {
-      // Settle the most recent live "Compacting…" marker into the persistent
-      // marker. If none is pending (e.g. the event arrived out of order or
-      // after a reload), append a fresh settled marker.
+    function settleCompactionRow(from, to, contextText, seq) {
+      // Settle the most recent live "Compacting…" marker into the
+      // persistent marker. If none is pending (e.g. the event arrived out
+      // of order or after a reload), append a fresh settled marker.
+      // seq (the summary row's seq, phase "done") tags the settled marker
+      // at EVENT TIME (the flow/vault pattern) — a later sync pull
+      // recognizes the tagged marker instead of rendering the summary
+      // row a second time (the duplicate marker around compactions).
+      var existing = null;
+      if (seq) {
+        var ex = chatLog.querySelector('[data-seq="' + seq + '"]');
+        if (ex && ex.classList.contains("msg-compaction") && !ex.classList.contains("compacting")) existing = ex;
+      }
       var rows = chatLog.querySelectorAll(".msg-compaction.compacting");
       var row = rows.length ? rows[rows.length - 1] : null;
+      if (existing && row) {
+        // BOTH a live row and a settled marker for this compaction are on
+        // screen (the history rendered the summary row while the
+        // compaction ran) — retire the live row; the settled marker is
+        // the record (settling the live one would be a second marker).
+        row.remove();
+        row = null;
+      }
       if (row) {
         row.classList.remove("compacting");
         row.querySelector(".cp-label").textContent = compactionLabel(from, to);
@@ -1164,8 +1181,18 @@
           var ctx = compactionContextBlock(contextText);
           if (ctx) row.appendChild(ctx);
         }
+        if (seq && !row.getAttribute("data-seq")) row.setAttribute("data-seq", String(seq));
+      } else if (existing) {
+        // No live row — the settled marker came from history; refresh its
+        // numbers + context in place (idempotent when the event matches).
+        existing.querySelector(".cp-label").textContent = compactionLabel(from, to);
+        if (!existing.querySelector("details.cp-context")) {
+          var ctx0 = compactionContextBlock(contextText);
+          if (ctx0) existing.appendChild(ctx0);
+        }
       } else {
-        compactionMarkerRow(true, from, to, contextText);
+        row = compactionMarkerRow(true, from, to, contextText);
+        if (seq) row.setAttribute("data-seq", String(seq));
       }
     }
 
@@ -2205,7 +2232,7 @@
         } else if (p.phase === "reasoning") {
           if (p.reasoning) appendCompactionReasoning(p.reasoning);
         } else if (p.phase === "done") {
-          settleCompactionRow(p.from, p.to, p.summary);
+          settleCompactionRow(p.from, p.to, p.summary, p.seq);
         }
       } else if (evt === "browser_flow") {
         // The browser-flow card (request_user_browser — the design
@@ -3161,6 +3188,27 @@
             return;
           }
           if (log.querySelector('[data-seq="' + m.seq + '"]')) return; // already on screen
+          if (m.role === "summary") {
+            // A context-compaction row: the compaction event's marker may
+            // still be UNTAGGED (the done-seq mapping bailed — tool rows
+            // and the marker shift its candidate count) — adopting it
+            // (tagging it) instead of rendering a SECOND marker is the
+            // dedupe for the "duplicate message around compaction" case.
+            // Match the label's from/to first (two compactions in one
+            // pull are rare but possible), else the last untagged marker.
+            var marks = log.querySelectorAll(".msg-compaction");
+            var hit = null;
+            for (var mi = marks.length - 1; mi >= 0; mi--) {
+              if (marks[mi].getAttribute("data-seq")) continue;
+              if (!hit) hit = marks[mi];
+              var lab = marks[mi].querySelector(".cp-label");
+              if ((m.compacted_from || m.compacted_to) && lab && lab.textContent === compactionLabel(m.compacted_from, m.compacted_to)) { hit = marks[mi]; break; }
+            }
+            if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }
+            renderHistoryMessage(m); // no live marker on screen — this tab was away
+            appended++;
+            return;
+          }
           if (m.role === "user") {
             // The optimistic copy of this row may still be on screen (an
             // errored turn, or a done-seq tag that bailed): adopt it
@@ -3286,6 +3334,7 @@
       var cands = [userRow];
       for (var j = Array.prototype.indexOf.call(kids, userRow) + 1; j < kids.length; j++) {
         var c = kids[j];
+        if (c.getAttribute("data-seq")) continue; // event-time tagged (flow/vault/compaction cards) — its seq is authoritative, no re-mapping
         if (c.querySelector(".error-text")) continue; // an error note is not a turn row
         // The live tool indicator rows count too: each maps to the
         // persisted (empty) assistant row of its tool call — a tool-call
@@ -3298,7 +3347,7 @@
         // (agent messaging v2 — delivered at this turn's start, between
         // the user row and the reply; the heartbeat's pill row rides the
         // msg-tool candidate above).
-        if (c.className === "msg msg-assistant" || c.className === "msg msg-compaction" || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault" || c.className.indexOf("msg msg-system") !== -1) cands.push(c);
+        if (c.className === "msg msg-assistant" || c.className.indexOf("msg-compaction") !== -1 || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault" || c.className.indexOf("msg msg-system") !== -1) cands.push(c);
       }
       if (cands.length > seqs.length) return; // can't map — the sync pull reconciles
       var off = seqs.length - cands.length; // the unrendered turn-start deliveries

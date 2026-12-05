@@ -200,6 +200,50 @@ func TestStreamRetryWiring(t *testing.T) {
 	}
 }
 
+// TestCompactionDedupeWiring pins the duplicate-compaction-marker fix: the
+// done event carries the summary row's seq, the client tags the settled
+// marker with it at event time, and the sync pull adopts an untagged marker
+// instead of rendering the summary row a second time (the "duplicate
+// message around compaction" report — the marker had no data-seq, so the
+// post-turn sync re-rendered the stored summary row beside the live one).
+func TestCompactionDedupeWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := b.Bytes()
+	for _, want := range []string{
+		// The done handler passes the seq through (event-time tagging).
+		`settleCompactionRow(p.from, p.to, p.summary, p.seq);`,
+		// settleCompactionRow takes the seq and tags the settled marker
+		// (the flow/vault pattern: seq at event time).
+		`function settleCompactionRow(from, to, contextText, seq) {`,
+		`if (seq && !row.getAttribute("data-seq")) row.setAttribute("data-seq", String(seq));`,
+		// A settled marker already on screen (history rendered the summary
+		// row mid-compaction) is settled IN PLACE, not duplicated.
+		`if (ex && ex.classList.contains("msg-compaction") && !ex.classList.contains("compacting")) existing = ex;`,
+		// The sync pull's adoption branch: an untagged marker is TAGGED,
+		// not re-rendered.
+		`if (m.role === "summary") {`,
+		`if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }`,
+		// The done-seq tagger skips already-tagged candidates (their
+		// event-time seq is authoritative) and matches the marker's real
+		// class (msg-compaction — the old "msg msg-compaction" check never
+		// matched, so the marker never entered the mapping).
+		`if (c.getAttribute("data-seq")) continue; // event-time tagged (flow/vault/compaction cards) — its seq is authoritative, no re-mapping`,
+		`c.className.indexOf("msg-compaction") !== -1`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the compaction dedupe wiring: %s", want)
+		}
+	}
+}
+
 // TestMarkdownNodeTests runs the parser suite (markdown_test.js — block
 // cut points, settle-then-render consistency, and the inline marker
 // branches against a minimal fake DOM) under node, so the streaming

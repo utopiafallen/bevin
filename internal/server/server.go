@@ -1559,6 +1559,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 				"phase":     c.CompactionPhase,
 				"from":      c.CompactedFrom,
 				"to":        c.CompactedTo,
+				"seq":       c.CompactedSeq,     // phase "done" — the summary row's seq (the UI tags the marker with it)
 				"reasoning": c.ReasoningDelta,   // non-empty only for phase "reasoning"
 				"summary":   c.CompactedSummary, // non-empty only for phase "done"
 			})
@@ -1876,6 +1877,7 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 			"phase":     c.CompactionPhase,
 			"from":      c.CompactedFrom,
 			"to":        c.CompactedTo,
+			"seq":       c.CompactedSeq,     // phase "done" — the summary row's seq (the UI tags the marker with it)
 			"reasoning": c.ReasoningDelta,   // non-empty only for phase "reasoning"
 			"summary":   c.CompactedSummary, // non-empty only for phase "done"
 		})

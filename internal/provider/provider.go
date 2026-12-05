@@ -167,6 +167,12 @@ type Chunk struct {
 	CompactedFrom    int
 	CompactedTo      int
 	CompactedSummary string
+	// CompactedSeq: the persisted summary row's seq (phase "done") — the
+	// UI tags the settled marker with it (the flow/vault pattern: seq at
+	// event time) so a later sync pull recognizes the live marker instead
+	// of rendering the summary row a second time (the duplicate marker
+	// around compactions). 0 = unknown.
+	CompactedSeq int
 
 	// Harness-level browser-flow indicator (the backends never set these;
 	// the agent's flow coordinator emits them so the UI can render the

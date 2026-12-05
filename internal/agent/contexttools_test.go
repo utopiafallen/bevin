@@ -445,6 +445,29 @@ func TestCompactContextEmitsCompactionIndicator(t *testing.T) {
 	if done.CompactedSummary != "the folded summary" {
 		t.Fatalf("done chunk CompactedSummary = %q, want the stored summary", done.CompactedSummary)
 	}
+	// The done chunk carries the summary row's seq (the UI tags the
+	// settled marker with it at EVENT TIME — the sync dedupe for the
+	// duplicate marker around compactions). Cross-check against the stored
+	// row.
+	if done.CompactedSeq <= 0 {
+		t.Fatalf("done chunk CompactedSeq = %d, want > 0 (the summary row's seq)", done.CompactedSeq)
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var found bool
+	for _, m := range msgs {
+		if m.Role == roleSummary {
+			found = true
+			if m.Seq != done.CompactedSeq {
+				t.Fatalf("summary row seq = %d, want %d (the done chunk's CompactedSeq)", m.Seq, done.CompactedSeq)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no summary row stored (the compaction must persist it)")
+	}
 	// Ordering: the indicator runs INSIDE the tool execution — after the
 	// call was issued, before it settled (the UI sees the compaction while
 	// the compact_context chip is still pending).
@@ -478,8 +501,184 @@ func TestCompactContextEmitsCompactionIndicator(t *testing.T) {
 	}
 }
 
-// TestCompactContextToolNoConversation pins the defensive path: a call
-// with no running conversation in the ctx gets a result (never an error)
+// TestCompactContextToolFromUsesReportedUsage verifies the "from"
+// measurement basis: the compact_context tool reports from = the LARGER of
+// the fresh estimate and the conversation's last API-reported usage — the
+// SAME basis as context_usage (the model reads both tools' numbers in the
+// same turn; a "from" from a different rule than the reading seconds earlier
+// looked like a bug: 71,894 estimate vs 87,980 reported, same turn).
+func TestCompactContextToolFromUsesReportedUsage(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	// Big enough max context that the reported usage stays under the budget
+	// (the pre-turn compaction must stay quiet — only the tool's forced
+	// compaction fires in this turn).
+	cfg.Models[0].MaxContext = 100000
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	seedTurns(t, us, convID, conv.ActiveModelID, 6)
+	// A reported usage from a PRIOR turn, LARGER than the estimate (the
+	// char/4 estimate undercounts dense content): the "from" must carry
+	// this number, not the estimate.
+	if err := us.SetConversationLastUsage(convID, 5000); err != nil {
+		t.Fatal(err)
+	}
+	fp := &fakeProvider{
+		toolCalls:      []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},
+		summarizeReply: "the folded summary",
+		replies:        []string{"narration", "final"},
+	}
+	a.providers["m1"] = fp
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if reply != "final" {
+		t.Fatalf("reply = %q, want %q", reply, "final")
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var from, to int
+	var toolRow int64
+	for _, m := range msgs {
+		if m.Role == roleSummary {
+			from, to = m.CompactedFrom, m.CompactedTo
+		}
+		if m.Role == roleAssistant && m.Content == "narration" {
+			toolRow = m.ID
+		}
+	}
+	if from != 5000 {
+		t.Fatalf("CompactedFrom = %d, want 5000 (the reported usage over the estimate — the context_usage basis)", from)
+	}
+	if to <= 0 {
+		t.Fatalf("CompactedTo = %d, want > 0 (the post-compaction estimate)", to)
+	}
+	// The result message says the "to" is an estimate (the model must not
+	// re-derive the from/to asymmetry as a bug).
+	if toolRow == 0 {
+		t.Fatal("the narration row (carrying the tool call) was not persisted")
+	}
+	rows, err := us.ToolCallsForMessage(toolRow)
+	if err != nil {
+		t.Fatalf("ToolCallsForMessage: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("P7 rows = %+v, want the compact_context row", rows)
+	}
+	if !strings.Contains(rows[0].Result, "an estimate") {
+		t.Fatalf("P7 result = %q, want the estimate disclosure for the 'to' number", rows[0].Result)
+	}
+	if !strings.Contains(rows[0].Result, "from 5000 to ~") {
+		t.Fatalf("P7 result = %q, want 'from 5000 to ~N tokens' (the reported usage as from)", rows[0].Result)
+	}
+}
+
+// TestSummarizePromptEndsWithInstruction pins the summarizer prompt's shape
+// (the fix for the compaction that "sent the whole transcript without a
+// summarization query" — the model answered an old question because the
+// only instruction was in the system prompt and the transcript ended in a
+// user question): the transcript is framed as INPUT DATA in the system
+// prompt, and the LAST message of the prompt is the explicit summarization
+// request (the position a model attends to most).
+func TestSummarizePromptEndsWithInstruction(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	cfg.Models[0].MaxContext = 1500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
+		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	}
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	// The folded transcript ENDS in a user question (the exact incident
+	// shape): Q, then exactly KeepLastMessages (5) model-facing messages —
+	// x1, x2, x3 + this turn's own go + narration — so the summarization
+	// prompt's transcript ends with Q and the model's temptation is to
+	// answer it.
+	seedTurns(t, us, convID, conv.ActiveModelID, 5)
+	if _, err := us.AppendMessage(convID, roleUser, "what is your take on the recall tool?", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(convID, roleAssistant, "taking a quick look", "", "", &conv.ActiveModelID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(convID, roleUser, "ok, meanwhile test compact_context", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(convID, roleAssistant, "will do", "", "", &conv.ActiveModelID); err != nil {
+		t.Fatal(err)
+	}
+	fp := &fakeProvider{
+		toolCalls:      []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},
+		summarizeReply: "the folded summary",
+		replies:        []string{"narration", "final"},
+	}
+	a.providers["m1"] = fp
+	if _, _, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	var sumReq *provider.ChatRequest
+	for i := range fp.allCalls() {
+		c := fp.allCalls()[i]
+		if isSummarizeRequest(c) {
+			sumReq = &c
+		}
+	}
+	if sumReq == nil {
+		t.Fatal("no summarization call recorded")
+	}
+	// The transcript is framed as input data (never a conversation to
+	// continue).
+	if !strings.Contains(sumReq.System[0].Text, "INPUT DATA") {
+		t.Fatalf("summarization system prompt = %q, want the input-data framing", sumReq.System[0].Text)
+	}
+	if len(sumReq.Messages) == 0 {
+		t.Fatal("the summarization prompt has no messages")
+	}
+	// The trailing instruction: the LAST message is the summarization
+	// request — after the transcript, in the position the model attends to
+	// (a transcript ending in a user question must not be answered).
+	last := sumReq.Messages[len(sumReq.Messages)-1]
+	if string(last.Role) != "user" || last.Text != summarizeTrailingInstruction {
+		t.Fatalf("last message = role %q text %q, want the trailing instruction (user: %q)", last.Role, last.Text, summarizeTrailingInstruction)
+	}
+	// The trailing user question is still in the prompt (before the
+	// instruction) — the fix is the instruction, not dropping the tail.
+	var sawQuestion bool
+	for _, m := range sumReq.Messages {
+		if strings.Contains(m.Text, "what is your take on the recall tool?") { // the user turn is timestamp-stamped on the wire
+			sawQuestion = true
+		}
+	}
+	if !sawQuestion {
+		t.Fatal("the trailing user question is missing from the summarization prompt (the tail must be folded, not dropped)")
+	}
+}
+
+// TestCompactContextToolNoConversation pins the defensive path: a call with
+// no running conversation in the ctx gets a result (never an error)
 // and must not touch any store.
 func TestCompactContextToolNoConversation(t *testing.T) {
 	a, _, _ := newTestAgent(t)

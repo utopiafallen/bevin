@@ -124,12 +124,25 @@ func (a *Agent) execCompactContext(ctx context.Context, handle string, args json
 	if _, messages := latestSummaryAndMessages(hist); len(messages) <= prof.KeepLastMessages {
 		return fmt.Sprintf("nothing to compact: %d message(s) sit outside the current summary (a compaction keeps the most recent %d verbatim — there is no older turn to fold).", len(messages), prof.KeepLastMessages), nil
 	}
-	from, to, compacted, err := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, emitFromContext(ctx))
+	// The SAME measurement basis as the context_usage tool (max of the
+	// fresh estimate and the last API-reported usage — the context bar's
+	// rule): the model reads BOTH tools' numbers in the same turn, and a
+	// "from" measured by a different rule than context_usage's reading
+	// seconds earlier looked like a bug (observed live: 71,894 from the
+	// char/4 estimate vs 87,980 from the reported usage, same turn).
+	tokens, _, _, uerr := a.contextUsageStats(handle, convID)
+	if uerr != nil {
+		return "could not compact the context (internal error) — try again once.", nil
+	}
+	from, to, compacted, err := a.compactIfNeeded(ctx, us, handle, conv, p, tokens, prof, true, emitFromContext(ctx))
 	if err != nil {
 		return "compaction failed — the context is unchanged; continue or retry once.", nil
 	}
 	if !compacted {
 		return "the compaction produced no summary (empty reply) — the context is unchanged; try again once.", nil
 	}
-	return fmt.Sprintf("context compacted from %d to %d tokens (the most recent %d messages kept verbatim).", from, to, prof.KeepLastMessages), nil
+	// The "to" is a fresh ESTIMATE (no API usage exists yet for the
+	// shrunken context — the next turn's usage reports the actual size);
+	// say so, or the model re-derives the from/to mismatch as a bug.
+	return fmt.Sprintf("context compacted from %d to ~%d tokens (from = the larger of the estimate and the last API-reported usage, same basis as context_usage; to is an estimate until the next call reports usage; the most recent %d messages kept verbatim).", from, to, prof.KeepLastMessages), nil
 }
