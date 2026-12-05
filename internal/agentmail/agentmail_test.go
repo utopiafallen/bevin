@@ -1,9 +1,11 @@
 package agentmail
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,6 +33,7 @@ type fakeMailcow struct {
 	adds       []map[string]any // recorded add/mailbox bodies
 	resetAddrs []string         // edit/mailbox password resets
 	deletes    []string
+	wrappedDelete []string // delete/mailbox bodies sent as a {"items":[...]} wrapper object (the misparsed shape)
 	lists      int             // get/mailbox/all calls (the per-pass snapshot cost)
 	refuse     map[string]bool // addresses whose add/mailbox the provider refuses (a per-user failure)
 	failAdd    bool            // one-shot: the next add/mailbox answers object_exists
@@ -75,9 +78,11 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/get/domain/"):
 		name := strings.TrimPrefix(r.URL.Path, "/api/v1/get/domain/")
 		if name == f.domain {
-			fmt.Fprintf(w, `{"address":%q,"active":1}`, f.domain)
+			// The real domain object: the name lives in "domain_name"
+			// (NOT "address") — the live instance's actual shape.
+			fmt.Fprintf(w, `{"domain_name":%q,"active":1}`, f.domain)
 		} else {
-			fmt.Fprint(w, `{}`)
+			fmt.Fprint(w, `{}`) // unknown domain: HTTP 200, empty object
 		}
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/add/mailbox":
@@ -93,14 +98,16 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Unlock()
 		if exists || fail {
-			fmt.Fprint(w, `{"type":"error","msg":"object_exists"}`)
+			// The real answer is a VERDICT LIST (one object per
+			// addressed item), not a bare object.
+			fmt.Fprint(w, `[{"type":"error","msg":"object_exists"}]`)
 			return
 		}
 		f.mu.Lock()
 		_, refused := f.refuse[addr]
 		f.mu.Unlock()
 		if refused {
-			fmt.Fprint(w, `{"type":"error","msg":"quota_exceeded"}`)
+			fmt.Fprint(w, `[{"type":"error","msg":"quota_exceeded"}]`)
 			return
 		}
 		f.mu.Lock()
@@ -112,7 +119,7 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 			active:   mustInt(body["active"]),
 		}
 		f.mu.Unlock()
-		fmt.Fprint(w, `{"type":"success","msg":"mailbox_added"}`)
+		fmt.Fprintf(w, `[{"type":"success","msg":["mailbox_added",%q]}]`, addr)
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/edit/mailbox":
 		var body struct {
@@ -128,7 +135,10 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 		b, exists := f.boxes[addr]
 		if !exists {
 			f.mu.Unlock()
-			fmt.Fprint(w, `{"type":"error","msg":"object_not_found"}`)
+			// The real handler trips the object-access check on a
+			// non-existent address: one danger verdict, no not_found
+			// key anywhere.
+			fmt.Fprint(w, `[{"type":"danger","msg":"access_denied"}]`)
 			return
 		}
 		if pw, ok := body.Attr["password"].(string); ok && pw != "" {
@@ -136,31 +146,41 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 			f.resetAddrs = append(f.resetAddrs, addr)
 		}
 		f.mu.Unlock()
-		fmt.Fprint(w, `{"type":"success","msg":"mailbox_edited"}`)
+		fmt.Fprintf(w, `[{"type":"success","msg":["mailbox_modified",%q]}]`, addr)
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/delete/mailbox":
-		var body struct {
-			Items []string `json:"items"`
-		}
-		json.NewDecoder(r.Body).Decode(&body)
-		f.mu.Lock()
-		addr := ""
-		if len(body.Items) > 0 {
-			addr = body.Items[0]
-		}
-		_, exists := f.boxes[addr]
-		if exists {
-			delete(f.boxes, addr)
-		}
-		if exists {
-			f.deletes = append(f.deletes, addr)
-		}
-		f.mu.Unlock()
-		if !exists {
-			fmt.Fprint(w, `{"type":"error","msg":"object_not_found"}`)
+		// The real API json-decodes the WHOLE body into the username
+		// list: a bare JSON array of addresses. A {"items":[...]}
+		// wrapper object misparses — each "address" becomes an array,
+		// fails the email validation, and answers access_denied.
+		raw := mustReadBody(r)
+		var addrs []string
+		if err := json.Unmarshal([]byte(raw), &addrs); err != nil {
+			f.mu.Lock()
+			f.wrappedDelete = append(f.wrappedDelete, raw)
+			f.mu.Unlock()
+			fmt.Fprint(w, `[{"type":"danger","msg":"access_denied"}]`)
 			return
 		}
-		fmt.Fprint(w, `{"type":"success","msg":"mailbox_deleted"}`)
+		f.mu.Lock()
+		deleted := ""
+		if len(addrs) > 0 {
+			addr := addrs[0]
+			if _, exists := f.boxes[addr]; exists {
+				delete(f.boxes, addr)
+				f.deletes = append(f.deletes, addr)
+				deleted = addr
+			}
+		}
+		f.mu.Unlock()
+		if deleted == "" {
+			// Deleting a MISSING mailbox: the object-access check
+			// fails — danger access_denied, exactly like a real
+			// permission denial.
+			fmt.Fprint(w, `[{"type":"danger","msg":"access_denied"}]`)
+			return
+		}
+		fmt.Fprintf(w, `[{"type":"success","msg":["mailbox_removed",%q]}]`, deleted)
 
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -181,6 +201,12 @@ func mustInt(v any) int {
 		return n
 	}
 	return 0
+}
+
+func mustReadBody(r *http.Request) string {
+	b, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	return string(b)
 }
 
 // ---- config + provider helpers ----
@@ -444,9 +470,60 @@ func TestRevoke(t *testing.T) {
 	if len(f.deletes) != 1 || f.deletes[0] != "xinli@bevin.test" {
 		t.Errorf("deletes = %v", f.deletes)
 	}
-	// Idempotent: a second revoke of the gone mailbox is a no-op.
+	if len(f.wrappedDelete) != 0 {
+		t.Errorf("delete body was a wrapper object %v — the real API misparses it; want a bare address array", f.wrappedDelete)
+	}
+	// Idempotent: a second revoke of the gone mailbox is a no-op — the
+	// list says it is gone, so no delete is even attempted (the real
+	// API answers a missing delete with access_denied, indistinguishable
+	// from a permission denial).
 	if err := p.Revoke(ctx, UserRef{Handle: "xinli"}); err != nil {
 		t.Fatalf("Revoke (already gone): %v", err)
+	}
+	if len(f.deletes) != 1 {
+		t.Errorf("second revoke issued a delete anyway: %v", f.deletes)
+	}
+}
+
+// ---- the live API contract (verdict list, verdict object) ----
+
+// TestWriteVerdictShapes pins the response contract the client was
+// originally written against the WRONG shape for: the live API wraps every
+// write answer in an array (one verdict per addressed object), while some
+// builds answer a single object. Both must decode; a missing verdict is a
+// loud failure, not a silent success.
+func TestWriteVerdictShapes(t *testing.T) {
+	ctx := context.Background()
+
+	shapes := map[string]struct {
+		body    string
+		wantErr bool
+	}{
+		"array success":        {`[{"type":"success","msg":["mailbox_added","a@x"]}]`, false},
+		"array danger exists":  {`[{"type":"error","msg":"object_exists"}]`, true},
+		"array danger other":   {`[{"type":"danger","msg":"access_denied"}]`, true},
+		"bare object success":  {`{"type":"success","msg":"mailbox_added"}`, false},
+		"empty array":          {`[]`, true},
+		"non-verdict array":    {`["stray"]`, true},
+		"bare string":          {`"hi"`, true},
+	}
+	for name, tc := range shapes {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, tc.body)
+		}))
+		cfg := testCfg(srv.URL)
+		p, err := NewMailcow(cfg)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("%s: NewMailcow: %v", name, err)
+		}
+		err = p.callWrite(ctx, http.MethodPost, "/probe", map[string]any{})
+		got := err != nil
+		if got != tc.wantErr {
+			t.Errorf("%s: error = %v, want error=%v", name, err, tc.wantErr)
+		}
+		srv.Close()
 	}
 }
 

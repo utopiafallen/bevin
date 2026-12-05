@@ -62,7 +62,9 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			json.NewEncoder(w).Encode(list)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/get/domain/"):
 			if strings.TrimPrefix(r.URL.Path, "/api/v1/get/domain/") == f.domain {
-				fmt.Fprintf(w, `{"address":%q,"status":1}`, f.domain)
+				// The real domain object: the name lives in
+				// "domain_name" (NOT "address").
+				fmt.Fprintf(w, `{"domain_name":%q,"active":1}`, f.domain)
 			} else {
 				fmt.Fprint(w, `{}`)
 			}
@@ -74,8 +76,9 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			addr := fmt.Sprintf("%v@%s", body["local_part"], dom)
 			if _, exists := f.boxes[addr]; exists {
 				f.mu.Unlock()
-				w.WriteHeader(http.StatusConflict)
-				fmt.Fprint(w, `{"type":"danger","msg":"object_exists"}`)
+				// The real API answers 200 even on logical failure:
+				// one verdict per addressed object, in an array.
+				fmt.Fprint(w, `[{"type":"danger","msg":"object_exists"}]`)
 				return
 			}
 			f.boxes[addr] = fmt.Sprintf("%v", body["password"])
@@ -83,7 +86,7 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			f.names[addr] = fmt.Sprintf("%v", body["name"])
 			f.adds++
 			f.mu.Unlock()
-			fmt.Fprint(w, `{"type":"success"}`)
+			fmt.Fprintf(w, `[{"type":"success","msg":["mailbox_added",%q]}]`, addr)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/edit/mailbox":
 			var body struct {
 				Items []string       `json:"items"`
@@ -103,10 +106,12 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			}
 			f.mu.Unlock()
 			if !ok {
-				fmt.Fprint(w, `{"type":"danger","msg":"object_not_found"}`)
+				// The real handler trips the object-access check on a
+				// non-existent address: danger access_denied.
+				fmt.Fprint(w, `[{"type":"danger","msg":"access_denied"}]`)
 				return
 			}
-			fmt.Fprint(w, `{"type":"success"}`)
+			fmt.Fprintf(w, `[{"type":"success","msg":["mailbox_modified",%q]}]`, body.Items[0])
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"type":"danger","msg":"unknown"}`)

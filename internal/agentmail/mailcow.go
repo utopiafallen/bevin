@@ -16,23 +16,38 @@ import (
 
 // Mailcow is the v1 agent-mail provider: mailcow: dockerized's REST API
 // (X-API-Key auth). Only the CONTROL PLANE lives here — mailbox lifecycle.
-// The API facts this client is written against (mailcow's openapi.yaml):
+// The API facts this client is written against, VERIFIED against a live
+// instance (and the current master's json_api.php / route tests):
 //
-//   - auth: the X-API-Key header; 401 = key rejected, 403 = insufficient.
-//   - write calls return HTTP 200 even on logical failure — the body's
-//     "type" field is the verdict ("success" vs "error"/"danger"), and
-//     "msg" is a language key, alone or with its placeholder values.
-//   - add/mailbox takes client-supplied passwords (password + password2,
-//     policy-checked) and the response NEVER returns a generated password —
-//     bevin generates and owns the credentials.
-//   - edit/mailbox takes {items: [address], attr: {...}} and attr supports
-//     password/password2 (the credential-regeneration path).
-//   - delete/mailbox takes {items: [address]} (or a bare address).
-//   - get/mailbox/all lists mailboxes as [{username, domain, ...}] — or
-//     "{}" when the caller manages none (decode accordingly).
-//     get/mailbox/all/{domains} with an UNKNOWN domain returns ALL of the
-//     caller's mailboxes, so a pass lists once and diffs client-side.
-//   - get/domain/{name} returns the domain object for an existing domain.
+//   - auth: the X-API-Key header; 401 = key rejected, 403 = read-only
+//     key on a write route (or insufficient access).
+//   - write answers are a JSON ARRAY with one VERDICT OBJECT per
+//     addressed object: {"type": success|error|danger, "msg": <key or
+//     [key, ...placeholders]>, "log": [...]}. The handlers echo the
+//     session's return list, so even a single-item add/edit/delete is
+//     wrapped in an array (some older builds answer a bare object —
+//     callWrite accepts both).
+//   - add/mailbox takes a FLAT object (local_part, domain, name,
+//     password, password2, quota, active, tags, ...); the response never
+//     returns a password — bevin generates and owns the credentials.
+//   - edit/mailbox takes {"items": [address], "attr": {...}}; attr
+//     supports password/password2 (the credential-regeneration path).
+//   - delete/mailbox takes a BARE JSON ARRAY of addresses: the API
+//     json-decodes the WHOLE body into the username list (a
+//     {"items": [...]} wrapper object is misparsed — each "address"
+//     becomes an array, fails the email validation, and answers
+//     access_denied).
+//   - a delete of a MISSING mailbox has NO not_found verdict: the
+//     handler's object-access check fails on the non-existent address
+//     and answers ONE danger verdict "access_denied". Idempotency is
+//     therefore established from the list, not the delete's msg.
+//   - get/mailbox/all lists mailboxes as [{username, domain, ...}] —
+//     or "{}" when nothing is listed. The bundled openapi documents
+//     only /all/{domain}, but the bare /all is the route the API's own
+//     route test covers ("walks all domains") and the live API serves.
+//   - get/domain/{name} for an EXISTING domain answers the single domain
+//     object — the name lives in "domain_name" (NOT "address"); an
+//     UNKNOWN domain answers "{}" (HTTP 200).
 type Mailcow struct {
 	cfg  config.AgentMail
 	http *http.Client
@@ -58,8 +73,9 @@ func (m *Mailcow) Verify(ctx context.Context) error {
 	if err := m.call(ctx, http.MethodGet, "/api/v1/get/domain/"+url.PathEscape(m.cfg.Domain), nil, &payload); err != nil {
 		return err
 	}
-	// An existing domain decodes to its object; a missing one does not carry
-	// the domain's fields (an error-shaped message or an empty body).
+	// An existing domain decodes to its object (the name in
+	// "domain_name"); a missing one decodes to an empty object
+	// ("{}" — HTTP 200, no domain fields).
 	obj, ok := payload.(map[string]any)
 	if !ok {
 		return fmt.Errorf("mailcow: domain %s not found (create it in the provider first — bevin never manages domains)", m.cfg.Domain)
@@ -67,7 +83,7 @@ func (m *Mailcow) Verify(ctx context.Context) error {
 	if t, _ := obj["type"].(string); t == "error" || t == "danger" {
 		return fmt.Errorf("mailcow: domain %s: %s", m.cfg.Domain, flattenMsg(obj["msg"]))
 	}
-	if _, hasAddress := obj["address"]; !hasAddress {
+	if _, hasName := obj["domain_name"]; !hasName {
 		return fmt.Errorf("mailcow: domain %s not found (create it in the provider first — bevin never manages domains)", m.cfg.Domain)
 	}
 	return nil
@@ -167,13 +183,30 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 }
 
 // Revoke deletes the user's mailbox (all data, provider-side).
+// Idempotency comes from the list, not the delete's verdict: mailcow has
+// no not_found answer — a delete of a missing mailbox trips the handler's
+// object-access check and answers a single danger "access_denied"
+// verdict, indistinguishable from a permission denial.
 func (m *Mailcow) Revoke(ctx context.Context, ref UserRef) error {
 	address := localPart(m.cfg.LocalPartTemplate, ref.Handle) + "@" + m.cfg.Domain
-	err := m.callWrite(ctx, http.MethodPost, "/api/v1/delete/mailbox", map[string]any{
-		"items": []string{address},
-	})
-	if err != nil && strings.Contains(err.Error(), "not_found") {
-		return nil // already gone — revoke is idempotent
+	snapshot, err := m.ListMailboxes(ctx)
+	if err != nil {
+		return err
+	}
+	if !snapshot[address] {
+		return nil // already gone
+	}
+	// The body is a BARE array of addresses (the API json-decodes the
+	// whole body into the username list — see the package's API facts).
+	err = m.callWrite(ctx, http.MethodPost, "/api/v1/delete/mailbox", []string{address})
+	if err == nil {
+		return nil
+	}
+	// A concurrent or out-of-band delete can land between the list and
+	// the write (the access_denied for a missing mailbox looks just
+	// like a real one): confirm with a fresh list.
+	if again, err2 := m.ListMailboxes(ctx); err2 == nil && !again[address] {
+		return nil
 	}
 	return err
 }
@@ -287,27 +320,51 @@ func (m *Mailcow) call(ctx context.Context, method, path string, body any, out a
 }
 
 // callWrite is call + the write-call verdict: mailcow answers 200 even on
-// logical failure, so the body's "type" field decides (and "msg" carries a
-// language key, alone or with its placeholders).
+// logical failure, and the answer is a VERDICT LIST — a JSON array with
+// one verdict object per addressed object ({type, msg, log}; older builds
+// answer a single object, which is normalized the same way). "msg" is a
+// language key, alone or with its placeholder values.
 func (m *Mailcow) callWrite(ctx context.Context, method, path string, body any) error {
-	var payload map[string]any
+	var payload any
 	if err := m.call(ctx, method, path, body, &payload); err != nil {
 		return err
 	}
-	switch payload["type"] {
-	case "success":
-		return nil
-	case "error", "danger":
-		msg := flattenMsg(payload["msg"])
-		if strings.Contains(msg, "object_exists") || strings.Contains(msg, "already") {
-			return fmt.Errorf("mailcow: %s: %w", msg, errMailcowExists)
+	var verdicts []map[string]any
+	switch v := payload.(type) {
+	case []any:
+		for _, e := range v {
+			if o, ok := e.(map[string]any); ok {
+				verdicts = append(verdicts, o)
+			}
 		}
-		return fmt.Errorf("mailcow: %s", msg)
-	default:
-		// A write answer without a verdict is malformed — treat as failure
-		// (a create silently unverified is worse than a loud retry).
-		return fmt.Errorf("mailcow: unexpected response to %s %s: %s", method, path, snippetFromMap(payload))
+	case map[string]any:
+		verdicts = []map[string]any{v}
 	}
+	if len(verdicts) == 0 {
+		// A write answer without a verdict is malformed — treat as
+		// failure (a create silently unverified is worse than a loud
+		// retry).
+		return fmt.Errorf("mailcow: unexpected response to %s %s: %s", method, path, snippetFromAny(payload))
+	}
+	// Any error/danger verdict is a failure; the object_exists refusal
+	// is surfaced (to the concurrent-create recovery) and wins over a
+	// later plain failure.
+	var existsErr error
+	for _, verdict := range verdicts {
+		switch verdict["type"] {
+		case "success":
+		case "error", "danger":
+			msg := flattenMsg(verdict["msg"])
+			if strings.Contains(msg, "object_exists") || strings.Contains(msg, "already") {
+				existsErr = fmt.Errorf("mailcow: %s: %w", msg, errMailcowExists)
+			} else {
+				return fmt.Errorf("mailcow: %s", msg)
+			}
+		default:
+			return fmt.Errorf("mailcow: unexpected verdict in %s %s: %s", method, path, snippetFromMap(verdict))
+		}
+	}
+	return existsErr
 }
 
 // flattenMsg renders mailcow's msg field (a language key alone, or a list
@@ -344,5 +401,10 @@ func snippet(b []byte) string {
 
 func snippetFromMap(m map[string]any) string {
 	b, _ := json.Marshal(m)
+	return snippet(b)
+}
+
+func snippetFromAny(v any) string {
+	b, _ := json.Marshal(v)
 	return snippet(b)
 }
