@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -111,6 +112,21 @@ func (i *Instance) netCounterFor(session string) *netCounter {
 	return c
 }
 
+// EgressEvent is one OBSERVED outbound request from the user's dedicated
+// browser (the audit trail's browser lane — design log AUDIT): the CDP
+// Network.requestWillBeSent event, as this package's flat CDP client
+// already reads it (the settle counter is the same stream's first
+// consumer; the egress sink is the second — the AUDIT spec's "the CDP
+// pump is already consuming requestWillBeSent" seam).
+type EgressEvent struct {
+	// ConvID is the conversation that owns the working tab the request
+	// came from ("" when the tab is no working tab of any conversation —
+	// a tab the user drove directly, or a test tab).
+	ConvID string
+	URL    string
+	Method string
+}
+
 // handleNetEvent is the instance's CDP event sink (the flat client's
 // first event consumer — see the cdp.go note): it routes the
 // Network-domain events to the per-session counters. Events for unknown
@@ -128,6 +144,13 @@ func (i *Instance) handleNetEvent(sessionID, method string, params json.RawMessa
 	if sessionID == "" {
 		return
 	}
+	// The egress report (the audit trail's browser lane): BEFORE the
+	// counter gate — a session may have requests before any counter
+	// exists for it (the counter is created on the first settle), and
+	// the trail must not depend on the settle machinery.
+	if method == "Network.requestWillBeSent" {
+		i.emitEgress(sessionID, params)
+	}
 	i.mu.Lock()
 	c, ok := i.netState[sessionID]
 	i.mu.Unlock()
@@ -140,6 +163,55 @@ func (i *Instance) handleNetEvent(sessionID, method string, params json.RawMessa
 	case "Network.loadingFinished", "Network.loadingFailed":
 		c.dec()
 	}
+}
+
+// emitEgress reports one observed request to the egress sink (the audit
+// trail's browser lane). Only http(s) requests are reported (data: URIs,
+// chrome: pages, and devtools traffic are not egress); parse failures are
+// silent (the audit must never disturb the settle logic). The sink runs
+// on the CDP read loop — it must stay fast (the lane's append is a single
+// local insert, best-effort by contract).
+func (i *Instance) emitEgress(sessionID string, params json.RawMessage) {
+	i.mu.Lock()
+	sink := i.egress
+	conv := i.convForSessionLocked(sessionID)
+	i.mu.Unlock()
+	if sink == nil {
+		return
+	}
+	var p struct {
+		Request struct {
+			URL    string `json:"url"`
+			Method string `json:"method"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return
+	}
+	u := p.Request.URL
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return
+	}
+	sink(EgressEvent{ConvID: conv, URL: u, Method: p.Request.Method})
+}
+
+// convForSessionLocked resolves a CDP session id to the conversation that
+// owns the tab behind it ("" when none — see EgressEvent.ConvID). Callers
+// hold i.mu (sessions: target → session; convTab: conversation → working
+// target; a tab is at most one conversation's working tab).
+func (i *Instance) convForSessionLocked(sessionID string) string {
+	for target, sess := range i.sessions {
+		if sess != sessionID {
+			continue
+		}
+		for conv, tab := range i.convTab {
+			if tab == target {
+				return conv
+			}
+		}
+		return ""
+	}
+	return ""
 }
 
 // settleDecision is the pure ready-indicator rule (unit-tested): stable

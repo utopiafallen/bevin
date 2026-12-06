@@ -280,6 +280,14 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// web_browser call (lazy, per user); a host without a desktop browser
 	// simply gets the tool's "unavailable" result at use time.
 	a.browserMgr = browser.NewManager(dataDir)
+	// Egress audit trail (the design log's AUDIT step 2, browser lane):
+	// the user's dedicated browser is the only browser they browse
+	// through here, so every requestWillBeSent the instance's CDP pump
+	// observes is OBSERVED egress for that user (conversation-resolved
+	// from the tab's ownership inside the browser package).
+	a.browserMgr.SetEgressSink(func(handle string, ev browser.EgressEvent) {
+		a.recordEgressConv(handle, ev.ConvID, "browser", store.KindObserved, egressHostFor(ev.URL), ev.Method+" "+ev.URL)
+	})
 	a.flows = map[string]*browserFlow{}
 	a.flowByUser = map[string]string{}
 	a.vaultFlows = map[string]*vaultFlow{}

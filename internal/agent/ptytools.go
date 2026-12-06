@@ -438,6 +438,10 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	// session record keeps the ORIGINAL command (references in place —
 	// the substituted values are never stored) as the input-time
 	// binding context.
+	// Egress audit (the design log's AUDIT step 2, pty lane): the
+	// DECLARED hosts of the launch command (same pre-substitution
+	// contract as the exec seam — pa.Command is the original text).
+	a.recordDeclaredEgressConv(handle, convID, "pty", pa.Command)
 	cmd := pa.Command
 	var audit string
 	if a.vaultSvc != nil && strings.Contains(cmd, vault.RefToken) {
@@ -445,6 +449,9 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 		if err != nil {
 			return "vault substitution refused — the session was NOT started: " + err.Error() + ". Check vault_list for the entry's allowlist.", nil
 		}
+		// Egress audit (vault lane): entry NAMES + the launch command's
+		// first word, pre-substitution (see the exec seam).
+		a.recordVaultEgressConv(handle, convID, cmd, used)
 		cmd = sub
 		audit = vaultAuditLine(used)
 	}

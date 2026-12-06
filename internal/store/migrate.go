@@ -557,6 +557,26 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			CREATE INDEX IF NOT EXISTS idx_conv_parent ON conversations(parent_conversation_id);
 			`,
 	},
+	{
+		// v27: the egress audit trail (the design log's AUDIT step 2) —
+		// one append-only row per observed/declared outbound action
+		// (internal/store/egress.go). The audit page (steps 3-5) reads
+		// it; the lane hooks write it.
+		version: 27,
+		up: `
+			CREATE TABLE IF NOT EXISTS egress_events (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				conv_id TEXT NOT NULL DEFAULT '',
+				lane TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK (kind IN ('observed', 'declared')),
+				host TEXT NOT NULL DEFAULT '',
+				detail TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_egress_events_created ON egress_events (created_at);
+			CREATE INDEX IF NOT EXISTS idx_egress_events_conv ON egress_events (conv_id);
+			`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

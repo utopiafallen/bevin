@@ -42,6 +42,11 @@ type Manager struct {
 
 	mu        sync.Mutex
 	instances map[string]*Instance // by user handle
+	// egressSink reports each user's OBSERVED browser requests to the
+	// audit trail (the design log's AUDIT browser lane) — the agent wires
+	// it once at construction, before the first ForUser (see
+	// SetEgressSink). Guarded by mu.
+	egressSink func(handle string, ev EgressEvent)
 }
 
 // NewManager creates the per-user browser manager rooted at the bevin data
@@ -49,6 +54,18 @@ type Manager struct {
 // launches nothing — ForUser does, on the user's first use.
 func NewManager(dataDir string) *Manager {
 	return &Manager{dataDir: dataDir, instances: map[string]*Instance{}}
+}
+
+// SetEgressSink installs the manager's egress sink (the audit trail's
+// browser lane): every user's observed outbound requests are reported to
+// the sink with the user's handle. The agent sets it once at construction
+// (before any ForUser can launch an instance). The sink runs on the CDP
+// event goroutine — it must stay fast (the lane's append is a single
+// local insert and best-effort by contract).
+func (m *Manager) SetEgressSink(sink func(handle string, ev EgressEvent)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.egressSink = sink
 }
 
 // detectBrowser is the host browser probe (a variable so tests can stub a
@@ -83,7 +100,14 @@ func (m *Manager) ForUser(ctx context.Context, handle string) (*Instance, error)
 	if err := os.MkdirAll(profileDir, 0o755); err != nil {
 		return nil, err
 	}
-	inst, err := launchInstance(ctx, det, profileDir)
+	inst, err := launchInstance(ctx, det, profileDir, func(ev EgressEvent) {
+		// The handle is captured per instance (the manager knows it);
+		// a sink installed or replaced after launch is picked up too
+		// (read under m.mu — held by ForUser here).
+		if m.egressSink != nil {
+			m.egressSink(handle, ev)
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +201,11 @@ type Instance struct {
 	sessions map[string]string             // tab target id → CDP session id
 	netState map[string]*netCounter        // session id → in-flight request counter (the settle signal)
 
+	// The egress sink (the audit trail's browser lane — see
+	// EgressEvent): it MUST be set before the event sink below starts
+	// delivering events, so the first requestWillBeSent is never raced.
+	egress func(EgressEvent)
+
 	// The single active screencast (the browser-flow relay's live half —
 	// see flow.go). castMu guards cast (Start/Stop race each other and
 	// the event sink).
@@ -188,7 +217,10 @@ type Instance struct {
 
 // launchInstance starts the browser child, discovers its CDP port from the
 // DevToolsActivePort file, and connects the browser-level CDP endpoint.
-func launchInstance(ctx context.Context, det Detection, profileDir string) (*Instance, error) {
+// egress (the audit trail's browser lane, see EgressEvent) is set BEFORE
+// the event sink is installed, so the first Network event the connection
+// delivers is already attributed — no launch race.
+func launchInstance(ctx context.Context, det Detection, profileDir string, egress func(EgressEvent)) (*Instance, error) {
 	// The previous instance's DevToolsActivePort (if any) must go before
 	// launch — a stale port would be read as this instance's.
 	_ = os.Remove(filepath.Join(profileDir, "DevToolsActivePort"))
@@ -234,6 +266,7 @@ func launchInstance(ctx context.Context, det Detection, profileDir string) (*Ins
 		convRead:   map[string]map[int]elementRef{},
 		sessions:   map[string]string{},
 		netState:   map[string]*netCounter{},
+		egress:     egress,
 	}
 	// The connection's event sink: the Network-domain counter the settle
 	// wait consumes (the flat CDP client's first event consumer).

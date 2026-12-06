@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/utopiafallen/bevin/internal/store"
 	"github.com/utopiafallen/bevin/internal/websearch"
 )
 
@@ -98,6 +99,11 @@ func executeWebSearch(a *Agent) func(ctx context.Context, handle string, args js
 		if err != nil {
 			return fmt.Sprintf("web search failed: %v — retry once, or search via web_browser.", err), nil
 		}
+		// Egress audit (the design log's AUDIT step 2, web lane): the
+		// query LEAVES the server via the search provider's API — an
+		// OBSERVED row (the call is made here; the provider name is the
+		// destination's identity in v1).
+		a.recordEgress(ctx, handle, "web", store.KindObserved, ws.Provider, "search: "+p.Query)
 		return formatSearchResults(p.Query, results), nil
 	}
 }

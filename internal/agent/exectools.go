@@ -104,6 +104,13 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		return "the user's environment could not be started: " + err.Error(), nil
 	}
+	// Egress audit (the design log's AUDIT step 2, exec lane): the
+	// DECLARED hosts of the command text — the environment's socket
+	// layer is not observable in v1, so the trail records what the
+	// command names, labeled declared. PRE-substitution by construction
+	// (this runs before the vault block rewrites ea.Command; after that
+	// the text holds secret VALUES, which the trail must never see).
+	a.recordDeclaredEgress(ctx, handle, "exec", ea.Command)
 	// Harness-driven vault substitution (the CREDENTIAL VAULT design):
 	// the @vault:NAME references in the command text are resolved HERE,
 	// by the server's vault service — not by the model (the model
@@ -119,6 +126,10 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 		if err != nil {
 			return "vault substitution refused — the command was NOT run: " + err.Error() + ". Check vault_list for the entry's binding.", nil
 		}
+		// Egress audit (vault lane): which entries resolved into which
+		// target — entry NAMES + the target's first word, never the
+		// command body (the original text, pre-substitution).
+		a.recordVaultEgress(ctx, handle, ea.Command, used)
 		ea.Command = sub
 		audit = vaultAuditLine(used)
 	}
