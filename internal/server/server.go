@@ -1534,6 +1534,9 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	// The emit callback is called synchronously (same goroutine as TurnStream),
 	// so capturing the final chunk's usage here is race-free.
 	var lastUsage *provider.Usage
+	// The final reply row's persisted seq (the ReplySeq chunk — captured
+	// like usage, not an event): the done payload's reply_seq.
+	var replySeq int
 	// Turn timing for the perf stats the UI prints under the reply: total
 	// elapsed (start → stream end) + the time to the FIRST content delta
 	// (reasoning or text — the "thinking" phase counts; a model that thinks
@@ -1562,6 +1565,20 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, loc, func(c provider.Chunk) error {
 		if c.Usage != nil {
 			lastUsage = c.Usage
+		}
+		// Row identity (the multi-device sync's dedupe contract): the
+		// user row's seq is known the moment it is persisted (before the
+		// model loop) — the "user" event lets the UI tag its optimistic
+		// row at render time instead of waiting for the done event's
+		// positional mapping. Re-attaching views already have the row
+		// from history (tagged) — the event is a no-op for them. The
+		// reply row's seq is captured (the done payload's reply_seq).
+		if c.UserSeq != nil {
+			emitEvent("user", map[string]any{"seq": *c.UserSeq})
+			return nil
+		}
+		if c.ReplySeq != nil {
+			replySeq = *c.ReplySeq
 		}
 		// (No up-front "client gone" skip: emitEvent publishes to the
 		// re-attach fan-out unconditionally — the live view must survive
@@ -1667,13 +1684,21 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		if c.ToolName != "" {
 			// Harness-level tool-call indicators (not model deltas): the
 			// UI renders one row per issued call — the model's next reply
-			// (processing the results) lands below the rows. A write
-			// failure (the client just disconnected) is swallowed — it must
-			// never abort the in-flight turn.
+			// (processing the results) lands below the rows. The "seq"
+			// (issue events) is the carrier row's persisted seq — the UI
+			// tags the live row with it at render time, the sync pull's
+			// dedupe identity (a row rendered live is never re-rendered
+			// from the store — the duplicate-tool-row class dies here). A
+			// write failure (the client just disconnected) is swallowed —
+			// it must never abort the in-flight turn.
 			if c.ToolDone {
 				emitEvent("tool_done", map[string]any{"name": c.ToolName, "success": c.ToolSuccess})
 			} else {
-				emitEvent("tool", map[string]any{"name": c.ToolName})
+				payload := map[string]any{"name": c.ToolName}
+				if c.ToolSeq != nil {
+					payload["seq"] = *c.ToolSeq
+				}
+				emitEvent("tool", payload)
 			}
 			return nil
 		}
@@ -1724,6 +1749,10 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	if seqs == nil {
 		seqs = []int{}
 	}
+	newestSeq := 0
+	if len(seqs) > 0 {
+		newestSeq = seqs[len(seqs)-1]
+	}
 	donePayload := map[string]any{
 		"conversation_id": convID,
 		"reply":           reply,
@@ -1731,6 +1760,13 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		"elapsed_ms":      elapsed.Milliseconds(),
 		"ttft_ms":         ttft.Milliseconds(),
 		"seqs":            seqs,
+		// Row identity: the final reply row's seq — the UI tags the
+		// bubble it was streaming with it (the view knows that element;
+		// no positional mapping). The turn's newest persisted seq — the
+		// rendered-watermark advance (post-turn compaction can land
+		// AFTER the reply row, so it is not always reply_seq).
+		"reply_seq":  replySeq,
+		"newest_seq": newestSeq,
 	}
 	// The terminal for the re-attach fan-out (turnstream.go): every
 	// attached viewer — the tabs that re-attached mid-turn — sees done

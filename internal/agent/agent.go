@@ -2843,6 +2843,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if err != nil {
 			return conv.ID, "", err
 		}
+		// Row identity (the sync dedupe): the UI's optimistic user row
+		// tags itself with the persisted seq the moment it is known —
+		// no late/positional mapping, no adoption guesswork.
+		if emit != nil {
+			if err := emit(provider.Chunk{UserSeq: &userMsg.Seq}); err != nil {
+				return conv.ID, "", err
+			}
+		}
 		a.indexMessage(ctx, handle, userMsg, conv.Title)
 		// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
 		// persistent store now (the disk file + P20 row per image, the P20
@@ -3075,9 +3083,16 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if err != nil {
 				return conv.ID, "", err
 			}
+			// Row identity: this row IS the turn's reply (the runaway
+			// stop ends the turn here) — the done payload's reply_seq.
+			if emit != nil {
+				if err := emit(provider.Chunk{ReplySeq: &assistantMsg.Seq}); err != nil {
+					return conv.ID, "", err
+				}
+			}
 			for _, tc := range res.ToolCalls {
 				if emit != nil {
-					if err := emit(provider.Chunk{ToolName: tc.Name}); err != nil {
+					if err := emit(provider.Chunk{ToolName: tc.Name, ToolSeq: &assistantMsg.Seq}); err != nil {
 						return conv.ID, "", err
 					}
 				}
@@ -3111,9 +3126,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// The UI sees each issued call as an indicator row in the
 			// chat flow (one row per call; the next assistant reply
 			// renders below the rows). The cap-excess calls get a row
-			// too — the model DID issue them.
+			// too — the model DID issue them. ToolSeq: the carrier row
+			// was persisted just above — the UI tags the live row with
+			// it at render time (the sync dedupe identity).
 			if emit != nil {
-				if err := emit(provider.Chunk{ToolName: tc.Name}); err != nil {
+				if err := emit(provider.Chunk{ToolName: tc.Name, ToolSeq: &assistantMsg.Seq}); err != nil {
 					return conv.ID, "", err
 				}
 			}
@@ -3201,6 +3218,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	assistantMsg, err := us.AppendMessage(convID, replyRole, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
 	if err != nil {
 		return conv.ID, "", err
+	}
+	// Row identity: the final reply row's seq — the server's done
+	// payload carries it (reply_seq) and the UI tags the bubble it was
+	// streaming (the view knows that element — no positional mapping).
+	if emit != nil {
+		if err := emit(provider.Chunk{ReplySeq: &assistantMsg.Seq}); err != nil {
+			return conv.ID, "", err
+		}
 	}
 	a.indexMessage(ctx, handle, assistantMsg, conv.Title)
 	// Post-compact: if the prompt (now including the reply) exceeds the

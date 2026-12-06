@@ -1607,9 +1607,18 @@
       p.textContent = text;
       chatLog.appendChild(p);
     }
-    function addToolRow(name, done, success) {
+    function addToolRow(name, done, success, seq) {
       var row = document.createElement("div");
       row.className = "msg-tool";
+      // The row's identity is the CARRIER row's persisted seq (the
+      // server persisted it before issuing this indicator — the "tool"
+      // event's seq). Tag it at RENDER TIME: a row rendered live is
+      // recognized by the sync pull and never re-rendered (the
+      // duplicate-tool-row class was untagged live rows being re-rendered
+      // below the final reply). All parallel calls of one model reply
+      // share the carrier's seq — the history render tags the bubble +
+      // all its tool rows the same way.
+      if (typeof seq === "number") row.setAttribute("data-seq", String(seq));
       var chip = document.createElement("span");
       chip.className = "tool-chip" + (done ? "" : " pending");
       chip.title = "tool call: " + name;
@@ -2735,6 +2744,14 @@
           ss.asst.buf += p.delta;
           schedulePaint(ss.asst);
         }
+      } else if (evt === "user") {
+        // Row identity (the sync dedupe): the server persisted the user's
+        // row the moment the turn started (before the model loop) — tag
+        // the optimistic row with its seq now, at render time, instead of
+        // waiting for the done event. A re-attaching view already has the
+        // row from history (tagged) — the event is a no-op for it.
+        var uRow = lastUserRow();
+        if (uRow && !uRow.getAttribute("data-seq")) uRow.setAttribute("data-seq", String(p.seq));
       } else if (evt === "tool") {
         // The model issued a tool call: one indicator row per call
         // (parallel calls stack). The model's next reply —
@@ -2759,7 +2776,7 @@
             ss.asst.m.remove();
           }
         }
-        addToolRow(p.name, false, false);
+        addToolRow(p.name, false, false, p.seq);
         ss.asst = startAssistantMsg();
         ss.reasoning = ""; // the new bubble owns a fresh thinking block
         if (tBelow) chatScroll.scrollTop = chatScroll.scrollHeight;
@@ -2824,11 +2841,26 @@
         }
       } else if (evt === "done") {
         settleAllToolRows(); // nothing may still be pulsing at stream end
-        // Multi-device sync: tag this turn's optimistically rendered
-        // rows with their persisted seqs (a later sync pull
-        // recognizes them — no duplicate render), and advance the
-        // rendered-seq watermark past the turn's rows.
-        if (p.seqs) syncTagOwnTurn(p.seqs);
+        // Multi-device sync: row identity. Every row this view rendered
+        // live carries its persisted seq — the user row (the "user"
+        // event), the tool rows (their "tool" events), the flow/vault/
+        // compaction cards (their events) — and the reply row is the
+        // one whose seq only existed when the server persisted it: the
+        // done payload's reply_seq. Tag the bubble THIS view was
+        // streaming with it (the view knows that element — no positional
+        // mapping, no adoption guesswork); a re-attaching view got its
+        // rows from history instead. A later sync pull then recognizes
+        // every row of this turn by data-seq — no re-render, no
+        // duplicates. Then advance the rendered-seq watermark past the
+        // turn's rows (newest_seq — post-turn compaction can land AFTER
+        // the reply row, so it is not always reply_seq).
+        if (typeof p.reply_seq === "number" && ss.asst && ss.asst.m) {
+          ss.asst.m.setAttribute("data-seq", String(p.reply_seq));
+        }
+        if (typeof p.newest_seq === "number") {
+          if (p.newest_seq > (historyNewestSeq || 0)) historyNewestSeq = p.newest_seq;
+          markConvSeen(); // the turn's rows are on screen: the watermark advances
+        }
         // The "done" reply is the authoritative final text — the
         // server sanitizes it (an echoed transcript timestamp marker
         // is stripped). If it differs from what streamed, re-render
@@ -3797,13 +3829,15 @@
           }
           if (log.querySelector('[data-seq="' + m.seq + '"]')) return; // already on screen
           if (m.role === "summary") {
-            // A context-compaction row: the compaction event's marker may
-            // still be UNTAGGED (the done-seq mapping bailed — tool rows
-            // and the marker shift its candidate count) — adopting it
-            // (tagging it) instead of rendering a SECOND marker is the
-            // dedupe for the "duplicate message around compaction" case.
-            // Match the label's from/to first (two compactions in one
-            // pull are rare but possible), else the last untagged marker.
+            // A context-compaction row: the compaction event's marker is
+            // tagged at event time (its done phase carries the seq) — this
+            // adoption is the SAFETY NET for the case where the marker was
+            // rendered from a re-attach snapshot or the event was missed
+            // (a stream drop mid-compaction): adopting it (tagging it)
+            // instead of rendering a SECOND marker is the dedupe for the
+            // "duplicate message around compaction" case. Match the
+            // label's from/to first (two compactions in one pull are rare
+            // but possible), else the last untagged marker.
             var marks = log.querySelectorAll(".msg-compaction");
             var hit = null;
             for (var mi = marks.length - 1; mi >= 0; mi--) {
@@ -3818,29 +3852,31 @@
             return;
           }
           if (m.role === "user") {
-            // The optimistic copy of this row may still be on screen (an
-            // errored turn, or a done-seq tag that bailed): adopt it
-            // instead of duplicating. No text match: the last untagged
-            // user row is this turn's optimistic row (one in-flight turn
-            // per conversation — a second send 409s), and a rendered
-            // bubble is not verbatim (markdown rewrites the text).
+            // SAFETY NET: the user row is normally tagged by the "user"
+            // stream event (at turn start). An untagged optimistic row
+            // here means that event was missed (a stream drop in the
+            // millisecond window before it) — adopt it instead of
+            // duplicating. No text match: the last untagged user row is
+            // this turn's optimistic row (one in-flight turn per
+            // conversation — a second send 409s), and a rendered bubble
+            // is not verbatim (markdown rewrites the text).
             var lastUser = lastUserRow();
             if (lastUser && !lastUser.getAttribute("data-seq")) {
               lastUser.setAttribute("data-seq", String(m.seq));
               return;
             }
           } else if (m.role === "assistant" && m.content) {
-            // The same self-heal for the streamed reply: its bubble may
-            // still be untagged (a done-seq tag that bailed — e.g. queued
-            // agent-message deliveries sat in the turn's seqs without a
-            // screen row, so the counts didn't 1:1 map): adopt the live
-            // bubble instead of rendering the reply a second time. The
-            // LAST untagged bubble below the last user row IS this turn's
-            // reply (one in-flight turn per conversation), and no text
-            // match is needed: a rendered bubble is not verbatim
-            // (markdown rewrites the text), and the done event already
-            // re-rendered it from the authoritative reply when the two
-            // differed.
+            // The same self-heal for the streamed reply: its bubble is
+            // normally tagged by the done payload's reply_seq; an
+            // untagged bubble here means "done" never arrived (a stream
+            // drop — the turn continued server-side and its full reply
+            // is this row). Adopt the live bubble instead of rendering
+            // the reply a second time. The LAST untagged bubble below
+            // the last user row IS this turn's reply (one in-flight turn
+            // per conversation), and no text match is needed: a rendered
+            // bubble is not verbatim (markdown rewrites the text), and
+            // the done event already re-rendered it from the
+            // authoritative reply when the two differed.
             var adopted = false;
             var lastUserIdx = -1;
             var lu = lastUserRow();
@@ -3918,53 +3954,6 @@
           scrollChat(); // wasAtBottom — keep pinned (re-measured after the append)
         }
       } catch (e) { /* a sync is a convenience — never break the view */ }
-    }
-
-    // Tags this turn's optimistically rendered rows with their persisted
-    // seqs (the done event's seqs — the user row first, then the
-    // assistant / compaction rows in the order they rendered), so a later
-    // sync pull recognizes them instead of rendering them twice. The turn's
-    // own rows are a contiguous SUFFIX of the seqs: queued agent-message
-    // deliveries land BETWEEN the user row and the turn's rows (persisted
-    // at turn start, in the seqs, but off-screen — the stream carries no
-    // agentmsg event), so when the counts differ the user row still maps to
-    // seqs[0] and the rest align from the tail (the deliveries are the
-    // offset). When the counts are off the other way — or the offset is
-    // implausibly big (a failed pre-turn snapshot hands back the WHOLE
-    // conversation's seqs) — the mapping can't be trusted: leave the rows
-    // untagged; the post-turn sync pull's adoption reconciles them.
-    function syncTagOwnTurn(seqs) {
-      if (!seqs || !seqs.length) return;
-      var log = chatLog;
-      var kids = log.children;
-      var userRow = lastUserRow();
-      if (!userRow) return;
-      var cands = [userRow];
-      for (var j = Array.prototype.indexOf.call(kids, userRow) + 1; j < kids.length; j++) {
-        var c = kids[j];
-        if (c.getAttribute("data-seq")) continue; // event-time tagged (flow/vault/compaction cards) — its seq is authoritative, no re-mapping
-        if (c.querySelector(".error-text")) continue; // an error note is not a turn row
-        // The live tool indicator rows count too: each maps to the
-        // persisted (empty) assistant row of its tool call — a tool-call
-        // turn's display rows are [user, tool…, reply] in both worlds, so
-        // the seqs map 1:1 only when the indicators are in the mapping.
-        // The browser-flow card counts too: it is one of the turn's
-        // persisted display rows (its live copy already carries its
-        // data-seq from the browser_flow event — the mapping re-confirms
-        // it). The .msg-system inter-agent delivery rows count too
-        // (agent messaging v2 — delivered at this turn's start, between
-        // the user row and the reply; the heartbeat's pill row rides the
-        // msg-tool candidate above).
-        if (c.className === "msg msg-assistant" || c.className.indexOf("msg-compaction") !== -1 || c.className === "msg-tool" || c.className === "msg msg-flow" || c.className === "msg msg-vault" || c.className.indexOf("msg msg-system") !== -1) cands.push(c);
-      }
-      if (cands.length > seqs.length) return; // can't map — the sync pull reconciles
-      var off = seqs.length - cands.length; // the unrendered turn-start deliveries
-      if (off >= cands.length) return; // implausible gap (snapshot failure) — the sync pull reconciles
-      cands.forEach(function (el, k) { el.setAttribute("data-seq", String(k === 0 ? seqs[0] : seqs[off + k])) });
-      var mx = historyNewestSeq || 0;
-      seqs.forEach(function (s) { if (s > mx) mx = s; });
-      historyNewestSeq = mx;
-      markConvSeen(); // the turn's rows are on screen: the watermark advances
     }
 
     // First-time onboarding ("Meet Bevin"): a regular user who has not

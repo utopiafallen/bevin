@@ -147,9 +147,36 @@ type Chunk struct {
 	// issued tool call — the model's next reply lands below the rows).
 	// ToolName non-empty = an indicator: ToolDone false = the call was
 	// issued, true = it finished (ToolSuccess carries the outcome).
+	// ToolSeq (issue events only) = the seq of the PERSISTED assistant
+	// row that carries this call's sidecar entry — the row is appended
+	// before the indicator is emitted, so the UI tags its live row at
+	// RENDER TIME. Every parallel call of one model reply shares the
+	// message's seq (the history render tags the bubble + all its tool
+	// rows the same way): the tag is the sync pull's dedupe identity,
+	// so a row rendered live can never be re-rendered from the store.
+	//
+	// *int = PRESENCE (the store's seq starts at 0, so a plain int's
+	// zero value would read "absent" for a valid first row): nil = the
+	// indicator carries no identity (tool-done, backends never set
+	// these).
 	ToolName    string
 	ToolDone    bool
 	ToolSuccess bool
+	ToolSeq     *int
+
+	// Harness-level ROW IDENTITY (the multi-device sync's dedupe
+	// contract, 2026-12-06): a row's persisted seq is known the moment
+	// it is PERSISTED — the UI tags its live row at render time, and a
+	// row rendered live is never re-rendered by the sync pull (the
+	// duplicate-message class died on late/positional tagging). UserSeq:
+	// the turn's user row (persisted before the model loop — the
+	// conversation's first user row is seq 0, hence *int). ReplySeq: the
+	// turn's final reply row (persisted when the final answer lands —
+	// the one row whose identity can only exist at the end). The
+	// server's stream maps them to the "user" event and the done
+	// payload's reply_seq.
+	UserSeq  *int
+	ReplySeq *int
 
 	// Harness-level context-compaction indicator (the backends never set
 	// these; the agent's compaction emits them so the UI can show a live
