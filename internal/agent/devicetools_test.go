@@ -231,3 +231,62 @@ func TestDeviceScreenOutsideATurn(t *testing.T) {
 		t.Fatal("a capture outside a turn must be a structured failure")
 	}
 }
+
+// TestDeviceAppJobRegistration pins the job protocol's binding half
+// (the design log's job protocol; the server half — event → wake — is
+// pinned by nodes.TestJobWake): a device_app result carrying {job} is
+// bound to the RUNNING conversation, so the connector's job-done push
+// wakes it. Best-effort by contract: no binder, no conversation in the
+// ctx, or no {job} in the result — none of these fails the call, none
+// panics, none binds.
+func TestDeviceAppJobRegistration(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	var calls []struct{ handle, device, job, convID string }
+	b := deviceBridge(true, func(string, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{"job":"job-1"}`), nil
+	})
+	b.RegisterJob = func(ctx context.Context, handle, device, job, convID string) error {
+		calls = append(calls, struct{ handle, device, job, convID string }{handle, device, job, convID})
+		return nil
+	}
+	a.Node = b
+	ctx := context.WithValue(context.Background(), ctxConversationKey, "conv-9")
+	appArgs := json.RawMessage(`{"device":"studio","connector":"blender","capability":"render","args":{}}`)
+
+	// In a turn: the (node, job) → conversation binding happens.
+	if _, err := a.toolDeviceApp(ctx, "u1", appArgs); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0].handle != "u1" || calls[0].device != "studio" ||
+		calls[0].job != "job-1" || calls[0].convID != "conv-9" {
+		t.Fatalf("bindings = %+v, want exactly the (u1, studio, job-1, conv-9) binding", calls)
+	}
+
+	// No conversation in the ctx (a stray executor call): no binding,
+	// no failure.
+	if _, err := a.toolDeviceApp(context.Background(), "u1", appArgs); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("bindings = %+v, want the stray call unbound", calls)
+	}
+
+	// No {job} in the result: nothing to bind.
+	a.Node.Call = func(ctx context.Context, handle, device, cap string, args json.RawMessage, timeout time.Duration) (json.RawMessage, error) {
+		return json.RawMessage(`{"pid":4242}`), nil
+	}
+	if _, err := a.toolDeviceApp(ctx, "u1", appArgs); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("bindings = %+v, want a job-less result unbound", calls)
+	}
+
+	// No binder installed (the pre-fix bridge shape): no panic, no failure.
+	a.Node.RegisterJob = nil
+	if _, err := a.toolDeviceApp(ctx, "u1", appArgs); err != nil {
+		t.Fatal(err)
+	}
+}

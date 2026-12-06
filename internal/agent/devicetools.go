@@ -42,6 +42,12 @@ type NodeBridge struct {
 	// result JSON (raw — the tool formats it; device_screen parses the
 	// image fields itself).
 	Call func(ctx context.Context, handle, device, cap string, args json.RawMessage, timeout time.Duration) (json.RawMessage, error)
+	// RegisterJob binds a connector job to the conversation that issued
+	// it (a device_app result carrying {job} — the design log's job
+	// protocol: the connector pushes job-done to the node, and the
+	// server wakes this conversation by (node, job)). Optional: nil =
+	// no wake, the job stays pollable.
+	RegisterJob func(ctx context.Context, handle, device, job, convID string) error
 }
 
 // deviceToolNames are the six device tools (the wire filter + the
@@ -266,7 +272,33 @@ func (a *Agent) toolDeviceApp(ctx context.Context, handle string, args json.RawM
 	if err != nil {
 		return "", err
 	}
+	a.registerDeviceJob(ctx, handle, v.Device, raw)
 	return deviceResultText(raw), nil
+}
+
+// registerDeviceJob binds a connector job to the running conversation
+// (the design log's job protocol): the connector pushes job-done to the
+// node's event port, and the server wakes this conversation by (node,
+// job). Best-effort by contract — no bridge binder, no conversation in
+// the ctx, no {job} in the result, or a registration failure: the job
+// stays pollable (job_status/job_result), and the call never fails on
+// it.
+func (a *Agent) registerDeviceJob(ctx context.Context, handle, device string, raw json.RawMessage) {
+	b := a.nodeBridge()
+	if b == nil || b.RegisterJob == nil {
+		return
+	}
+	convID := conversationFromContext(ctx)
+	if convID == "" {
+		return
+	}
+	var r struct {
+		Job string `json:"job"`
+	}
+	if json.Unmarshal(raw, &r) != nil || r.Job == "" {
+		return
+	}
+	_ = b.RegisterJob(ctx, handle, device, r.Job, convID)
 }
 
 func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.RawMessage) (string, error) {

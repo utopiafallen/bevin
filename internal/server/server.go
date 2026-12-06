@@ -305,9 +305,10 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.nodeSrv = nodes.NewService(a.dataDir, srv)
 	a.nodeSrv.SetJobWake(a.wakeDeviceJobTurn)
 	a.ag.Node = &agent.NodeBridge{
-		Has:  a.nodeSrv.HasNodes,
-		List: a.nodeDeviceList,
-		Call: a.nodeDeviceCall,
+		Has:         a.nodeSrv.HasNodes,
+		List:        a.nodeDeviceList,
+		Call:        a.nodeDeviceCall,
+		RegisterJob: a.nodeRegisterJob,
 	}
 	// Start the base-image re-provisioner: the normal-mode counterpart of
 	// the setup's base provisioning. It keeps the base container image

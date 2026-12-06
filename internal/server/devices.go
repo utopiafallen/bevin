@@ -294,6 +294,26 @@ func (a *App) nodeDeviceCall(ctx context.Context, handle, device, cap string, ar
 	return res.Result, nil
 }
 
+// nodeRegisterJob is the agent bridge's job binding (the design log's
+// job protocol): a device_app result carrying {job} binds (node, job)
+// to the conversation that issued it — the connector's job-done push
+// (the node's event port → WS → the hub's routeJob) wakes that
+// conversation later. Best-effort by contract: an unresolvable device
+// is logged and swallowed (the job stays pollable either way), never a
+// call failure.
+func (a *App) nodeRegisterJob(ctx context.Context, handle, device, job, convID string) error {
+	n, err := a.nodeSrv.ResolveDevice(handle, device)
+	if err != nil || n == nil {
+		if err == nil {
+			err = fmt.Errorf("no device named %q", device)
+		}
+		log.Printf("node: job %s for %s/%s: %v (the registration is best-effort — the job stays pollable)", job, handle, device, err)
+		return err
+	}
+	a.nodeSrv.RegisterJob(n.ID, job, convID)
+	return nil
+}
+
 // wakeDeviceJobTurn is the node-service job wake (the agent-mail detached
 // turn pattern): a device job the user's conversation issued finished —
 // the conversation wakes to report it (the poll/session pass must never
