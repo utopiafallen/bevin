@@ -1,0 +1,233 @@
+// devicetools_test.go — pins the agent-side contract of the six device
+// tools (the design log's BEVIN NODE section): the wire gate (offered
+// only while the user has a paired device — the web_search live-state
+// pattern), the stray-call contract (a structured result, never a panic
+// or a turn error), the argument pass-through (the node receives the
+// tool's arguments), and device_screen (the capture joins the turn's
+// image set and the result hands the model the image number). The
+// NodeBridge is the seam — the server side (pairing, the hub, routing)
+// is tested in internal/nodes.
+package agent
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// deviceBridge builds a NodeBridge over in-memory fakes (the seam
+// contract: the agent only ever sees Has/List/Call). The fake's Call
+// resolves device names the way the server does — an unknown device is
+// an error (the structured-failure path the tools must pass through).
+func deviceBridge(has bool, call func(device, cap string, args json.RawMessage) (json.RawMessage, error)) *NodeBridge {
+	return &NodeBridge{
+		Has: func(string) bool { return has },
+		List: func(context.Context, string) (string, error) {
+			return "1. studio (online, linux)\n   capabilities: status, launch, app, screen, file, shortcuts", nil
+		},
+		Call: func(ctx context.Context, handle, device, cap string, args json.RawMessage, timeout time.Duration) (json.RawMessage, error) {
+			if device != "studio" {
+				return nil, fmt.Errorf("no device named %q (see the devices tool)", device)
+			}
+			if call == nil {
+				return json.RawMessage(`{}`), nil
+			}
+			return call(device, cap, args)
+		},
+	}
+}
+
+// deviceWireNames returns the turn's offered tool names for a fixture
+// user (the wireTools filter the gate lives in).
+func deviceWireNames(t *testing.T, a *Agent) map[string]bool {
+	t.Helper()
+	names, _ := wireToolNames(a.wireTools(nil, nil, "u1"))
+	return names
+}
+
+// TestDeviceToolsWireOffer pins the gate: the six tools are registered
+// ALWAYS (a slipped-through call must not 404) but offered ONLY while
+// the user has a paired device — unpairing hides them from the next
+// turn (no restart), and a server with no node service (the bridge is
+// never installed) offers none.
+func TestDeviceToolsWireOffer(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	for n := range deviceToolNames {
+		if _, ok := a.tools.Get(n); !ok {
+			t.Fatalf("%s must be registered by default", n)
+		}
+	}
+
+	// A paired user: all six offered.
+	a.Node = deviceBridge(true, nil)
+	names := deviceWireNames(t, a)
+	for n := range deviceToolNames {
+		if !names[n] {
+			t.Fatalf("%s must be offered for a paired user", n)
+		}
+	}
+
+	// Unpaired (the live state flipped — unpair/removal applies from the
+	// next turn): none offered.
+	a.Node = deviceBridge(false, nil)
+	names = deviceWireNames(t, a)
+	for n := range deviceToolNames {
+		if names[n] {
+			t.Fatalf("%s must not be offered for a user with no paired devices", n)
+		}
+	}
+
+	// No node service at all (the bridge was never installed): none offered.
+	a.Node = nil
+	names = deviceWireNames(t, a)
+	for n := range deviceToolNames {
+		if names[n] {
+			t.Fatalf("%s must not be offered with no node bridge installed", n)
+		}
+	}
+}
+
+// TestDeviceToolsStrayCallStructured pins the failure contract: with no
+// bridge, a missing device name, or an unknown device, the executors
+// answer with a STRUCTURED failure (the tool loop turns it into a result
+// row for the model) — never a panic, never a turn error. devices is the
+// one executor that reports a bridge-less server as an informational
+// result (it has no device argument to fail on).
+func TestDeviceToolsStrayCallStructured(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	ctx := context.Background()
+
+	a.Node = nil
+	out, err := a.toolDevices(ctx, "u1", nil)
+	if err != nil {
+		t.Fatalf("toolDevices with no bridge: err = %v, want the informational result", err)
+	}
+	if !strings.Contains(out, "not available") {
+		t.Fatalf("toolDevices = %q, want the not-available note", out)
+	}
+
+	a.Node = deviceBridge(true, nil)
+	if _, err := a.toolDeviceLaunch(ctx, "u1", json.RawMessage(`{}`)); err == nil {
+		t.Fatal("device_launch without a device name must be a structured failure")
+	}
+	if _, err := a.toolDeviceLaunch(ctx, "u1", json.RawMessage(`{"device":"ghost","shortcut":"blender"}`)); err == nil {
+		t.Fatal("device_launch to an unknown device must be a structured failure")
+	}
+	if _, err := a.toolDeviceApp(ctx, "u1", json.RawMessage(`{"device":"ghost","connector":"c","capability":"x"}`)); err == nil {
+		t.Fatal("device_app to an unknown device must be a structured failure")
+	}
+	if _, err := a.toolDeviceScreen(ctx, "u1", json.RawMessage(`{"device":"ghost"}`)); err == nil {
+		t.Fatal("device_screen to an unknown device must be a structured failure")
+	}
+	if _, err := a.toolDeviceFile(ctx, "u1", json.RawMessage(`{"device":"ghost","op":"list","path":"/"}`)); err == nil {
+		t.Fatal("device_file to an unknown device must be a structured failure")
+	}
+	if _, err := a.toolDeviceShortcuts(ctx, "u1", json.RawMessage(`{"device":"ghost","op":"list"}`)); err == nil {
+		t.Fatal("device_shortcuts to an unknown device must be a structured failure")
+	}
+}
+
+// TestDeviceLaunchPassThrough pins the envelope: the tool's arguments
+// reach the node's launch capability with the shortcut intact, and the
+// node's result JSON is the model-facing text (compact, as-is).
+func TestDeviceLaunchPassThrough(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	var gotArgs json.RawMessage
+	var gotCap string
+	a.Node = deviceBridge(true, func(device, cap string, args json.RawMessage) (json.RawMessage, error) {
+		gotCap = cap
+		gotArgs = args
+		return json.RawMessage(`{"pid":4242,"shortcut":"blender"}`), nil
+	})
+
+	out, err := a.toolDeviceLaunch(context.Background(), "u1", json.RawMessage(`{"device":"studio","shortcut":"blender","args":"C:\\proj.blend"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCap != "launch" {
+		t.Fatalf("cap = %q, want launch", gotCap)
+	}
+	var sent struct {
+		Shortcut string `json:"shortcut"`
+		Args     string `json:"args"`
+	}
+	if err := json.Unmarshal(gotArgs, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Shortcut != "blender" || sent.Args != `C:\proj.blend` {
+		t.Fatalf("node args = %+v, want the shortcut + args intact", sent)
+	}
+	if !strings.Contains(out, "4242") || !strings.Contains(out, "blender") {
+		t.Fatalf("result = %q, want the node's result data", out)
+	}
+}
+
+// TestDeviceScreenJoinsTheTurn pins the capture path: the node's PNG
+// joins the turn's image set (source "device", named for the device) and
+// the result hands the model the image number so image_analyze can reach
+// the pixels. The P20 persistence of a device-sourced capture is pinned
+// separately (TestPersistTurnAttachmentsDeviceCapture).
+func TestDeviceScreenJoinsTheTurn(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	png := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4}
+	capture, _ := json.Marshal(map[string]any{
+		"mime": "image/png", "w": 100, "h": 50,
+		"b64": base64.StdEncoding.EncodeToString(png),
+	})
+	a.Node = deviceBridge(true, func(device, cap string, args json.RawMessage) (json.RawMessage, error) {
+		if cap != "screen" {
+			return nil, fmt.Errorf("unexpected cap %q", cap)
+		}
+		return capture, nil
+	})
+
+	// The turn's image set the way runTurn builds it (no uploads this
+	// turn — a zero-image turn can still take a capture).
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet(nil))
+	out, err := a.toolDeviceScreen(ctx, "u1", json.RawMessage(`{"device":"studio"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "image 1") || !strings.Contains(out, "studio") {
+		t.Fatalf("result = %q, want the image number + the device name", out)
+	}
+	images := turnImagesFromContext(ctx)
+	if len(images) != 1 || images[0].Source != "device" || images[0].Name != "screenshot-studio" {
+		t.Fatalf("turn set = %+v, want one device-sourced capture named screenshot-studio", images)
+	}
+	if len(images[0].Data) != len(png) {
+		t.Fatalf("capture bytes = %d, want %d (the node's PNG intact)", len(images[0].Data), len(png))
+	}
+}
+
+// TestDeviceScreenOutsideATurn pins the no-turn-context path: a capture
+// that cannot join a turn (the executor reached outside a runTurn ctx)
+// is a structured failure — the bytes are dropped, never persisted as
+// an orphan.
+func TestDeviceScreenOutsideATurn(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	capture, _ := json.Marshal(map[string]any{
+		"mime": "image/png", "w": 1, "h": 1,
+		"b64": base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G'}),
+	})
+	a.Node = deviceBridge(true, func(string, string, json.RawMessage) (json.RawMessage, error) {
+		return capture, nil
+	})
+
+	if _, err := a.toolDeviceScreen(context.Background(), "u1", json.RawMessage(`{"device":"studio"}`)); err == nil {
+		t.Fatal("a capture outside a turn must be a structured failure")
+	}
+}

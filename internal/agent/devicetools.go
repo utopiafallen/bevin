@@ -187,8 +187,22 @@ func deviceCallArgs(v any) json.RawMessage {
 	return b
 }
 
-// requireNode validates the bridge wiring + device name resolution BEFORE
-// a capability call (a structured failure for the model, never a panic).
+// bridgeOnly validates the NodeBridge installation BEFORE argument
+// parsing (the per-executor pre-check). The device name is validated
+// AFTER the parse — via requireNode — because the name only exists in
+// the parsed args (the old pre-parse requireNode("", ...) failed every
+// call with "device name is required" before the args were ever read).
+func (a *Agent) bridgeOnly() (*NodeBridge, error) {
+	b := a.nodeBridge()
+	if b == nil || b.Call == nil {
+		return nil, fmt.Errorf("device tools are not available on this server (no node service installed)")
+	}
+	return b, nil
+}
+
+// requireNode validates the bridge wiring + device name resolution AFTER
+// a capability tool's args are parsed (a structured failure for the
+// model, never a panic).
 func (a *Agent) requireNode(handle, device string) (*NodeBridge, error) {
 	b := a.nodeBridge()
 	if b == nil || b.Call == nil {
@@ -209,7 +223,7 @@ func (a *Agent) toolDevices(ctx context.Context, handle string, args json.RawMes
 }
 
 func (a *Agent) toolDeviceLaunch(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	b, err := a.requireNode(handle, "")
+	b, err := a.bridgeOnly()
 	if err != nil {
 		return "", err
 	}
@@ -232,7 +246,7 @@ func (a *Agent) toolDeviceLaunch(ctx context.Context, handle string, args json.R
 }
 
 func (a *Agent) toolDeviceApp(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	b, err := a.requireNode(handle, "")
+	b, err := a.bridgeOnly()
 	if err != nil {
 		return "", err
 	}
@@ -256,7 +270,7 @@ func (a *Agent) toolDeviceApp(ctx context.Context, handle string, args json.RawM
 }
 
 func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	b, err := a.requireNode(handle, "")
+	b, err := a.bridgeOnly()
 	if err != nil {
 		return "", err
 	}
@@ -302,7 +316,7 @@ func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.R
 }
 
 func (a *Agent) toolDeviceFile(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	b, err := a.requireNode(handle, "")
+	b, err := a.bridgeOnly()
 	if err != nil {
 		return "", err
 	}
@@ -328,7 +342,7 @@ func (a *Agent) toolDeviceFile(ctx context.Context, handle string, args json.Raw
 }
 
 func (a *Agent) toolDeviceShortcuts(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	b, err := a.requireNode(handle, "")
+	b, err := a.bridgeOnly()
 	if err != nil {
 		return "", err
 	}
