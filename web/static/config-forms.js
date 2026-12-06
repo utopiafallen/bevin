@@ -558,7 +558,7 @@ function renderEmailForm(){
 // on save keeps the stored one — the form shows it as a placeholder).
 function renderAgentMailForm(){
   if(!S.agent_mail){
-    S.agent_mail = { enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024, send_interval_seconds:5, recipient_cooldown_seconds:60, send_cap_per_window:5, send_window_seconds:600 };
+    S.agent_mail = { enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", smtp_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024, send_interval_seconds:5, recipient_cooldown_seconds:60, send_cap_per_window:5, send_window_seconds:600 };
   }
   const a = S.agent_mail;
   const d = el("div",{});
@@ -587,10 +587,12 @@ function renderAgentMailForm(){
   const keyWrap = el("div",{class:"pw-wrap"}, key, keyToggle);
   const domain = el("input",{id:"am_domain", value:a.domain||"", placeholder:"bevin.example.com"});
   domain.addEventListener("input",()=>{ a.domain=domain.value; });
-  const tpl = el("input",{id:"am_tpl", value:a.local_part_template||"", placeholder:"{handle}"});
+  const tpl = el("input",{id:"am_tpl", value:a.local_part_template||"", placeholder:"blank = bevin-{handle}"});
   tpl.addEventListener("input",()=>{ a.local_part_template=tpl.value; });
   const imapHost = el("input",{id:"am_imaphost", value:a.imap_host||"", placeholder:"blank = the base URL's host"});
   imapHost.addEventListener("input",()=>{ a.imap_host=imapHost.value; });
+  const smtpHost = el("input",{id:"am_smtphost", value:a.smtp_host||"", placeholder:"blank = the base URL's host"});
+  smtpHost.addEventListener("input",()=>{ a.smtp_host=smtpHost.value; });
   const imapPort = el("input",{id:"am_imapport", type:"number", min:"1", max:"65535", value:a.imap_port||993});
   imapPort.addEventListener("input",()=>{ a.imap_port=imapPort.value; });
   const smtpPort = el("input",{id:"am_smtpport", type:"number", min:"1", max:"65535", value:a.smtp_port||465});
@@ -611,11 +613,12 @@ function renderAgentMailForm(){
     el("div",{class:"row"}, field("Provider", prov), field("Base URL", base)),
     el("div",{}, el("label",{}, "API key"), keyWrap),
     el("div",{class:"row"}, field("Domain", domain), field("Local-part template", tpl)),
-    el("div",{class:"row"}, field("IMAP host", imapHost), field("IMAP port", imapPort), field("SMTP port", smtpPort)),
+    el("div",{class:"row"}, field("IMAP host", imapHost), field("IMAP port", imapPort)),
+    el("div",{class:"row"}, field("SMTP host", smtpHost), field("SMTP port", smtpPort)),
     el("div",{class:"row"}, field("Reconcile interval (seconds)", poll), field("Mailbox quota (MiB)", quota)),
     el("div",{class:"row"}, field("Send interval (seconds)", sendInt), field("Recipient cooldown (seconds)", cool)),
     el("div",{class:"row"}, field("Send cap (per window)", cap), field("Send window (seconds)", win)),
-    el("p",{class:"field-help"},"The domain must already exist in the provider with MX/SPF/DKIM/DMARC set up — bevin never creates domains or touches DNS. bevin creates one mailbox per user in that domain (default {handle} → xinli@yourdomain), tagged bevin, and re-checks them on the interval (a new user's box appears on the next pass)."),
+    el("p",{class:"field-help"},"The domain must already exist in the provider with MX/SPF/DKIM/DMARC set up — bevin never creates domains or touches DNS. bevin creates one mailbox per user in that domain (default bevin-{handle} → bevin-xinli@yourdomain), tagged bevin, and re-checks them on the interval (a new user's box appears on the next pass)."),
     el("p",{class:"field-help"},"Ports follow the convention: 465 (the SMTP default) and 993 (the IMAP default) speak TLS from the first byte; any other port dials plain and upgrades to STARTTLS when the server offers it — 587, for example, works as-is."),
     el("p",{class:"field-help"},"Send pacing protects your domain's reputation (all users' agent mail leaves from ONE domain): at most one email is in flight at a time, no closer than the send interval between any two sends, a per-recipient cooldown blocks rapid repeats, and each conversation gets a send cap per window (exhausted sends get a structured stop-and-report result, never a silent failure).")
   );
@@ -627,7 +630,7 @@ function renderAgentMailForm(){
   const testMsg = el("p",{class:"testmsg"});
   testBtn.onclick = async () => {
     testBtn.setAttribute("disabled",""); testBtn.style.opacity = ".6"; testMsg.textContent = "Checking…"; testMsg.className = "testmsg";
-    const draft = { enabled:true, provider:a.provider, base_url:a.base_url, api_key:a.api_key, domain:a.domain, local_part_template:a.local_part_template, imap_host:a.imap_host, imap_port:parseInt(a.imap_port,10)||0, smtp_port:parseInt(a.smtp_port,10)||0, poll_interval_seconds:parseInt(a.poll_interval_seconds,10)||0, mailbox_quota_mib:parseInt(a.mailbox_quota_mib,10)||0 };
+    const draft = { enabled:true, provider:a.provider, base_url:a.base_url, api_key:a.api_key, domain:a.domain, local_part_template:a.local_part_template, imap_host:a.imap_host, smtp_host:a.smtp_host, imap_port:parseInt(a.imap_port,10)||0, smtp_port:parseInt(a.smtp_port,10)||0, poll_interval_seconds:parseInt(a.poll_interval_seconds,10)||0, mailbox_quota_mib:parseInt(a.mailbox_quota_mib,10)||0 };
     try{
       const r = await api("POST", AGENT_MAIL_TEST_URL, draft);
       testMsg.textContent = "Connection OK — " + r.provider + " answers and the domain " + r.domain + " exists."; testMsg.className = "testmsg ok";

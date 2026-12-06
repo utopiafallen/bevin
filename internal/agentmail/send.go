@@ -84,8 +84,12 @@ func SmtpPortFor(c config.AgentMail) int {
 }
 
 func baseURLHost(baseURL string) string {
-	if u, err := url.Parse(baseURL); err == nil && u.Host != "" {
-		return u.Host
+	if u, err := url.Parse(baseURL); err == nil && u.Hostname() != "" {
+		// Hostname(), not Host: the fallback must yield the host ALONE —
+		// Host carries the base URL's port (a mailcow behind a reverse
+		// proxy on a non-standard port would leak "host:8080" into the
+		// IMAP/SMTP dial).
+		return u.Hostname()
 	}
 	return baseURL
 }

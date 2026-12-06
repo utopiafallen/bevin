@@ -206,6 +206,7 @@ function seedAgentMailFrom(a) {
     domain: a.domain || "",
     local_part_template: a.local_part_template || "bevin-{handle}",
     imap_host: a.imap_host || "",
+    smtp_host: a.smtp_host || "",
     imap_port: a.imap_port ? String(a.imap_port) : "993",
     smtp_port: a.smtp_port ? String(a.smtp_port) : "465",
     poll_interval_seconds: a.poll_interval_seconds ? String(a.poll_interval_seconds) : "120",
@@ -400,7 +401,7 @@ const PROBE_URL = "/admin/api/probe-model";
 const EMAIL_TEST_URL = "/admin/api/email/test"; // the Email page's shared form tests the draft against it
 const AGENT_MAIL_TEST_URL = "/admin/api/agent-mail/test"; // the Email page's agent-mail form tests the draft against it
 const PROFILES_URL = "/admin/api/profiles"; // the build's model profile registry (the profile selects' options)
-let S = { models: [], modelDraft: freshModel(), editingIndex: -1, editOriginal: null, formError: null, aux: [], showForm: false, loaded: false, auxDraft: freshAux(), auxEditingIndex: -1, auxEditOriginal: null, auxFormError: null, auxShowForm: false, email: { enabled: false, smtp_host: "", smtp_port: "", username: "", password: "", from_address: "", from_name: "", use_starttls: true }, agent_mail: { enabled: false, provider: "mailcow", base_url: "", api_key: "", has_api_key: false, domain: "", local_part_template: "bevin-{handle}", imap_host: "", imap_port: "993", smtp_port: "465", poll_interval_seconds: "120", mailbox_quota_mib: "1024", _loaded: false } };
+let S = { models: [], modelDraft: freshModel(), editingIndex: -1, editOriginal: null, formError: null, aux: [], showForm: false, loaded: false, auxDraft: freshAux(), auxEditingIndex: -1, auxEditOriginal: null, auxFormError: null, auxShowForm: false, email: { enabled: false, smtp_host: "", smtp_port: "", username: "", password: "", from_address: "", from_name: "", use_starttls: true }, agent_mail: { enabled: false, provider: "mailcow", base_url: "", api_key: "", has_api_key: false, domain: "", local_part_template: "bevin-{handle}", imap_host: "", smtp_host: "", imap_port: "993", smtp_port: "465", poll_interval_seconds: "120", mailbox_quota_mib: "1024", _loaded: false } };
 
 // api — the fetch helper the shared components expect (parsed JSON; throws
 // with the server's error message on a non-2xx).

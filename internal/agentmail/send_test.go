@@ -527,4 +527,15 @@ func TestHostResolution(t *testing.T) {
 	if got := SmtpPortFor(config.AgentMail{BaseURL: "https://x", SmtpPort: 587}); got != 587 {
 		t.Errorf("SmtpPortFor(587) = %d", got)
 	}
+	// A base URL with an explicit port must NOT leak the port into the
+	// fallback host (mailcow behind a reverse proxy on a non-standard
+	// port): the dial target is host:IMAP-port, not "host:proxy-port".
+	c.BaseURL = "http://mail.example.com:8080"
+	c.SmtpHost = "" // unset again: this case exercises the FALLBACK, not the explicit field
+	if got := SmtpHostFor(c); got != "mail.example.com" {
+		t.Errorf("SmtpHostFor(ported base URL) = %q, want the host without the port", got)
+	}
+	if got := ImapHostFor(c); got != "mail.example.com" {
+		t.Errorf("ImapHostFor(ported base URL) = %q, want the host without the port", got)
+	}
 }

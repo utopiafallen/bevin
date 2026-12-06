@@ -200,6 +200,7 @@ func (a *App) adminConfig(w http.ResponseWriter, r *http.Request) {
 			"domain":                cfg.AgentMail.Domain,
 			"local_part_template":   cfg.AgentMail.LocalPartTemplate,
 			"imap_host":             cfg.AgentMail.ImapHost,
+			"smtp_host":             cfg.AgentMail.SmtpHost,
 			"imap_port":             cfg.AgentMail.ImapPort,
 			"smtp_port":             cfg.AgentMail.SmtpPort,
 			"poll_interval_seconds": cfg.AgentMail.PollIntervalSeconds,
