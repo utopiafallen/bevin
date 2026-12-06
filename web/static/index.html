@@ -5503,6 +5503,7 @@ if (threadPaneEl) {
         + (c.id === mainView.getConvId() ? " open" : "")
         + (isThreadRow ? " conv-row-thread" : "")
         + (opts && opts.indent ? " conv-row-indented" : "");
+      row.dataset.conv = c.id; // the archive/restore flash finds the moved row by this after the re-render
       // The open THREAD (the pane shows it — view #2): the row reads open
       // too, even when the main view holds its parent instead.
       if (isThreadRow && typeof threadView !== "undefined" && threadView && c.id === threadView.getConvId()) {
@@ -5537,7 +5538,7 @@ if (threadPaneEl) {
         restore.title = "Restore to the active list";
         restore.addEventListener("click", function (e) {
           e.stopPropagation();
-          patchConv(c.id, { archived: false });
+          patchConv(c.id, { archived: false }).then(function (ok) { if (ok) flashConvRow(c.id); });
         });
         line1.appendChild(restore);
         var del = document.createElement("button");
@@ -5557,7 +5558,12 @@ if (threadPaneEl) {
         arch.title = "Close (archive) this conversation — it moves to Archived; its history stays";
         arch.addEventListener("click", function (e) {
           e.stopPropagation();
-          patchConv(c.id, { archived: true });
+          // The move is the point — make it visible: the row lands in the
+          // archived section, so open that section and flash the row in its
+          // new place (otherwise the list looks unchanged and the chat
+          // appears to have vanished).
+          archivedOpen = true;
+          patchConv(c.id, { archived: true }).then(function (ok) { if (ok) flashConvRow(c.id); });
         });
         line1.appendChild(arch);
       }
@@ -5742,16 +5748,20 @@ if (threadPaneEl) {
     }
 
     // One PATCH against a conversation (archive / restore). Both are
-    // reversible and non-destructive — no confirm.
+    // reversible and non-destructive — no confirm. Resolves true when the
+    // patch landed (the caller can then react to the re-render), false on
+    // failure (the alert above is the user-facing part).
     function patchConv(id, body) {
-      fetch("/api/conversations/" + id, {
+      return fetch("/api/conversations/" + id, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
       }).then(function (rr) {
         if (rr.ok) {
-          refreshHistory();
-          return;
+          // Await the re-render (not just its start): the caller's flash
+          // must find the row AFTER renderConvLists rebuilt it — a flash
+          // on the pre-render row dies with innerHTML = "".
+          return refreshHistory().then(function () { return true; });
         }
         return rr.json().then(function (je) {
           throw new Error((je && je.error) || ("HTTP " + rr.status));
@@ -5759,17 +5769,30 @@ if (threadPaneEl) {
           if (e instanceof SyntaxError) throw new Error("HTTP " + rr.status);
           throw e;
         });
-      }).catch(function (err) { alert("Could not update the conversation: " + err.message); });
+      }).catch(function (err) {
+        alert("Could not update the conversation: " + err.message);
+        return false;
+      });
     }
 
-    // The delete (the archived rows' × — the history-destroying path;
-    // the confirm before it goes).
+    // The delete (the archived rows' × — the history-destroying path).
+    // The confirm is the app's OWN dialog (confirmDialog), not the
+    // browser's native confirm() — same modal language as the job modals.
     function deleteConvRow(e, c) {
       e.stopPropagation();
       // A conversation with an in-flight turn can't be deleted (its
       // turn is writing to it); any other conversation can.
       if (streamingConvs[c.id]) return;
-      if (!confirm("Delete this conversation? Its messages cannot be recovered.")) return;
+      confirmDialog({
+        title: "Delete this conversation?",
+        message: "Its messages cannot be recovered.",
+        confirmLabel: "Delete"
+      }).then(function (ok) {
+        if (ok) doDeleteConv(c);
+      });
+    }
+
+    function doDeleteConv(c) {
       fetch("/api/conversations/" + c.id, { method: "DELETE" }).then(function (rr) {
         if (rr.ok) {
           if (c.id === mainView.getConvId()) { // it was the open one: start fresh
@@ -5786,6 +5809,77 @@ if (threadPaneEl) {
           throw e;
         });
       }).catch(function (err) { alert("Could not delete: " + err.message); });
+    }
+
+    // Flash a row briefly after it MOVES sections (archive/restore): the
+    // re-render rebuilt the row, so this runs after refreshHistory's
+    // render and finds the new row by its data-conv id. The pulse is the
+    // "where did my chat go" feedback — without it the move looks like a
+    // disappearance.
+    function flashConvRow(id) {
+      var row = document.querySelector('.conv-row[data-conv="' + id + '"]');
+      if (!row) return;
+      row.classList.add("conv-row-flash");
+      row.addEventListener("animationend", function () { row.classList.remove("conv-row-flash"); }, { once: true });
+      row.scrollIntoView({ block: "nearest" });
+    }
+
+    // confirmDialog — the app's confirmation surface (destructive
+    // actions): a centered card on a scrim, the app's modal language
+    // (the job modals) instead of the browser's native confirm().
+    // Resolves true on confirm, false on cancel / scrim click / Escape.
+    // CANCEL is focused (a stray Enter is the safe outcome), and only the
+    // buttons + Escape + the scrim resolve it.
+    function confirmDialog(opts) {
+      return new Promise(function (resolve) {
+        var overlay = document.createElement("div");
+        overlay.className = "confirm-overlay";
+        var card = document.createElement("div");
+        card.className = "confirm-card";
+        card.setAttribute("role", "alertdialog");
+        card.setAttribute("aria-modal", "true");
+        var t = document.createElement("div");
+        t.className = "confirm-title";
+        t.textContent = opts.title || "Are you sure?";
+        card.appendChild(t);
+        if (opts.message) {
+          var m = document.createElement("div");
+          m.className = "confirm-msg";
+          m.textContent = opts.message;
+          card.appendChild(m);
+        }
+        var btns = document.createElement("div");
+        btns.className = "confirm-btns";
+        var cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "btn";
+        cancel.textContent = "Cancel";
+        var ok = document.createElement("button");
+        ok.type = "button";
+        ok.className = "btn btn-danger";
+        ok.textContent = opts.confirmLabel || "Confirm";
+        var closed = false;
+        function close(result) {
+          if (closed) return;
+          closed = true;
+          document.removeEventListener("keydown", onKey);
+          overlay.remove();
+          resolve(result);
+        }
+        function onKey(e) {
+          if (e.key === "Escape") close(false);
+        }
+        cancel.addEventListener("click", function () { close(false); });
+        ok.addEventListener("click", function () { close(true); });
+        btns.appendChild(cancel);
+        btns.appendChild(ok);
+        card.appendChild(btns);
+        overlay.appendChild(card);
+        overlay.addEventListener("click", function (e) { if (e.target === overlay) close(false); });
+        document.addEventListener("keydown", onKey);
+        document.body.appendChild(overlay);
+        cancel.focus();
+      });
     }
 
     // Re-fetches the list (the event channel's list nudge, after a send,

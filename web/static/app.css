@@ -200,6 +200,45 @@ body.panel-chats .panel { display: flex; }
 .conv-act { border: none; background: none; color: var(--text-muted); cursor: pointer; font-size: 0.85rem; padding: 0 0.3rem; line-height: 1.5; border-radius: 5px; flex: none; }
 .conv-act:hover { background: var(--surface-2); color: var(--text); }
 .conv-act-danger:hover { color: var(--danger); }
+
+/* The in-app confirm dialog (destructive actions — the conversation
+   delete): a centered card on a scrim, the app's modal language (the
+   job modals) instead of the browser's native confirm(). z 90: above
+   everything the app paints (the mobile drawer's top layer is 80). */
+.confirm-overlay {
+  position: fixed; inset: 0; z-index: 90;
+  background: rgba(40, 30, 10, 0.45);
+  display: flex; align-items: center; justify-content: center;
+}
+.confirm-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  max-width: 24rem;
+  width: calc(100% - 2.5rem);
+  padding: 1.1rem 1.2rem 1rem;
+}
+.confirm-title { font-weight: 800; font-size: 1rem; margin-bottom: 0.35rem; }
+.confirm-msg { font-size: 0.88rem; color: var(--text-muted); margin-bottom: 1rem; }
+.confirm-btns { display: flex; justify-content: flex-end; gap: 0.5rem; }
+/* The destructive confirm button (the dialog's Delete): the danger fill,
+   matching .btn's box so it reads as a sibling of Cancel. */
+.btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.btn-danger:hover { filter: brightness(1.12); background: var(--danger); }
+
+/* The archive/restore flash: after a row MOVES sections, the re-render
+   rebuilds it — this pulse marks the row in its new place so the move is
+   visible (without it the list looks unchanged and the chat vanished). */
+@keyframes convrowflash {
+  0% { background: var(--brand-soft); }
+  100% { background: transparent; }
+}
+.conv-row-flash { animation: convrowflash 1.2s ease-out; }
 .conv-meta {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 0.4rem;
   font-size: 0.72rem; color: var(--text-muted);
