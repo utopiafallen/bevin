@@ -1,6 +1,9 @@
 package store
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // EGRESS EVENTS (the audit trail's capture seam — design log AUDIT,
 // step 2): one row per observed-or-declared outbound action. Two kinds,
@@ -50,8 +53,24 @@ func (s *UserStore) AppendEgressEvent(ev EgressEvent) error {
 
 // ListEgressEvents returns the trail rows created at or after since
 // (zero = all), newest first, bounded by limit (0 → 500, capped at 2000).
-// The audit page (steps 3-5) reads through this.
 func (s *UserStore) ListEgressEvents(since time.Time, limit int) ([]EgressEvent, error) {
+	return s.ListEgressEventsFiltered(EgressFilter{Since: since, Limit: limit})
+}
+
+// EgressFilter is the audit page's trail query (the design log's AUDIT
+// step 4): every axis optional (empty/zero = no filter on it).
+type EgressFilter struct {
+	Lane   string // browser | web | mail | vault | exec | pty
+	Kind   string // observed | declared
+	ConvID string
+	Since  time.Time
+	Limit  int
+}
+
+// ListEgressEventsFiltered returns the trail rows matching the filter,
+// newest first, bounded by limit (0 → 500, capped at 2000).
+func (s *UserStore) ListEgressEventsFiltered(f EgressFilter) ([]EgressEvent, error) {
+	limit := f.Limit
 	if limit <= 0 {
 		limit = 500
 	}
@@ -59,12 +78,28 @@ func (s *UserStore) ListEgressEvents(since time.Time, limit int) ([]EgressEvent,
 		limit = 2000
 	}
 	q := `SELECT id, conv_id, lane, kind, host, detail, created_at FROM egress_events`
+	var conds []string
 	var args []any
-	if !since.IsZero() {
-		q += ` WHERE created_at >= ?`
-		args = append(args, since.Format(time.RFC3339Nano))
+	if f.Lane != "" {
+		conds = append(conds, "lane = ?")
+		args = append(args, f.Lane)
 	}
-	q += ` ORDER BY id DESC LIMIT ?`
+	if f.Kind != "" {
+		conds = append(conds, "kind = ?")
+		args = append(args, f.Kind)
+	}
+	if f.ConvID != "" {
+		conds = append(conds, "conv_id = ?")
+		args = append(args, f.ConvID)
+	}
+	if !f.Since.IsZero() {
+		conds = append(conds, "created_at >= ?")
+		args = append(args, f.Since.Format(time.RFC3339Nano))
+	}
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit)
 	rows, err := s.db.Query(q, args...)
 	if err != nil {

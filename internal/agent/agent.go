@@ -2616,6 +2616,24 @@ func (a *Agent) ConversationMessages(handle, convID string) ([]ConversationMessa
 	return out, nil
 }
 
+// RawConversationMessages returns EVERY row of the conversation in seq
+// order — the display filter bypassed (the audit forensics view, the
+// design log's AUDIT step 3): checkin, system, tool rows included. The
+// chat's ConversationMessages keeps its filter (the client's dedupe/seq
+// machinery assumes it — the two-filter drift is the vault-card
+// history-hole lesson, so the raw view is a NEW seam, not a loosened
+// one). The rows already persist; this only displays them.
+func (a *Agent) RawConversationMessages(handle, convID string) ([]store.Message, error) {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := us.GetConversation(convID); err != nil {
+		return nil, err
+	}
+	return us.ListMessages(convID)
+}
+
 // ConversationMessagesPaged returns one page of the displayable history (the
 // lazy-loading path): the most recent limit messages in seq order, optionally
 // restricted to seq < beforeSeq (the scroll-up cursor). hasMore reports

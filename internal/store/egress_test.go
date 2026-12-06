@@ -65,3 +65,46 @@ func TestEgressEventsCoversAppendAndList(t *testing.T) {
 		t.Fatal("created_at must be populated")
 	}
 }
+
+// TestEgressEventsFilters exercises the audit page's filter axes (the
+// design log's AUDIT step 4): lane, kind, conversation — each alone and
+// combined — over the same rows as the list test.
+func TestEgressEventsFilters(t *testing.T) {
+	us, err := OpenUser(filepath.Join(t.TempDir(), "u"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer us.Close()
+	rows := []EgressEvent{
+		{ConvID: "c1", Lane: "exec", Kind: KindDeclared, Host: "git.example.com"},
+		{ConvID: "c1", Lane: "browser", Kind: KindObserved, Host: "api.example.com"},
+		{ConvID: "c2", Lane: "mail", Kind: KindObserved, Host: "example.org"},
+		{ConvID: "c2", Lane: "pty", Kind: KindDeclared, Host: "10.0.0.5"},
+	}
+	for _, ev := range rows {
+		if err := us.AppendEgressEvent(ev); err != nil {
+			t.Fatalf("append %s/%s: %v", ev.Lane, ev.Host, err)
+		}
+	}
+	check := func(name string, f EgressFilter, wantLanes []string) {
+		t.Helper()
+		evs, err := us.ListEgressEventsFiltered(f)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(evs) != len(wantLanes) {
+			t.Fatalf("%s: got %d rows, want %d: %+v", name, len(evs), len(wantLanes), evs)
+		}
+		for i, want := range wantLanes {
+			if evs[i].Lane != want {
+				t.Fatalf("%s: row %d lane = %q, want %q (newest first)", name, i, evs[i].Lane, want)
+			}
+		}
+	}
+	check("lane=exec", EgressFilter{Lane: "exec"}, []string{"exec"})
+	check("kind=declared", EgressFilter{Kind: KindDeclared}, []string{"pty", "exec"})
+	check("conv=c2", EgressFilter{ConvID: "c2"}, []string{"pty", "mail"})
+	check("lane+kind", EgressFilter{Lane: "exec", Kind: KindDeclared}, []string{"exec"})
+	check("conv+kind", EgressFilter{ConvID: "c1", Kind: KindObserved}, []string{"browser"})
+	check("limit over filter", EgressFilter{Kind: KindObserved, Limit: 1}, []string{"mail"})
+}

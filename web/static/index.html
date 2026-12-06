@@ -88,6 +88,9 @@
         <button class="rail-btn" id="devicesBtn" type="button" title="Devices" aria-label="Devices">
           <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>
         </button>
+        <button class="rail-btn" id="auditBtn" type="button" title="Security — the egress trail + the security review" aria-label="Security">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3z"></path><path d="M9 12l2 2 4-4"></path></svg>
+        </button>
       </div>
       <div class="rail-bottom">
         <button class="rail-btn theme-toggle" id="themeToggle" type="button" title="Toggle theme" aria-label="Toggle color theme">
@@ -235,6 +238,14 @@
                    tool's default file scope). Same chip + inline card
                    pattern as the model picker. -->
               <button id="workspaceChip" class="model-chip workspace-chip" type="button" disabled aria-haspopup="true" aria-expanded="false" title="The workspace this conversation works in — its skills are available and it's the default file scope for search."></button>
+              <!-- The forensics button (the design log's AUDIT — zone 3):
+                   opens the RAW conversation view — every row, the hidden
+                   ones included. Read-only (a security property: no
+                   inputs in the view). Disabled until a conversation is
+                   open (the makeChatView wiring mirrors the chip). -->
+              <button class="icon-btn forensics-btn" type="button" disabled aria-label="Forensics" title="Forensics — every row of this conversation, including the hidden ones (check-ins, system context, tool results). Read-only.">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.3-4.3"></path></svg>
+              </button>
               <select id="effortSelect" class="effort-select" hidden title="Reasoning effort — how hard the model thinks (this model's supported levels)"></select>
               <div class="ctx-viz" id="ctxViz" hidden title="Context window usage for this conversation">
                 <div class="ctx-bar"><div class="ctx-fill" id="ctxFill"></div></div>
@@ -579,6 +590,84 @@
             <span id="devMsg" class="muted" style="font-size:.85rem;"></span>
           </section>
 
+          <!-- The forensics view (the design log's AUDIT — zone 3): the
+               RAW conversation. Every row in seq order — including the
+               roles the chat view hides (harness check-ins, system
+               context, tool results). NON-INTERACTIVE by design (a
+               security property, not a UX preference): no inputs, no
+               action affordances, no streaming — back navigation only.
+               Opened per conversation (the chat's forensics button) or
+               the ?forensics=<conv>[&seq=<n>] deep link (the audit
+               page's evidence links, step 5). -->
+          <section class="page-card" id="forensicsPage" style="display:none;">
+            <div class="eyebrow">Forensics</div>
+            <div style="display:flex; align-items:baseline; gap:.6rem; flex-wrap:wrap;">
+              <h3 style="margin:.3rem 0 0;" id="forensicsTitle">Raw conversation</h3>
+              <span id="forensicsConvId" class="muted" style="font-size:.8rem; font-family:var(--font-mono);"></span>
+              <button class="btn btn-ghost" id="forensicsBackBtn" type="button" style="margin-left:auto; padding:.15rem .8rem;">Back to chat</button>
+            </div>
+            <p class="muted" style="margin:.4rem 0 .8rem; font-size:.9rem;">
+              Every row of this conversation, in seq order — including the rows the chat view hides
+              (harness check-ins, system context, tool results). This is a read-only record:
+              there is nothing to act on here.
+            </p>
+            <div id="forensicsLog" class="forensics-log"></div>
+            <span id="forensicsMsg" class="muted" style="font-size:.85rem;"></span>
+          </section>
+
+          <!-- The audit page (the design log's AUDIT): the egress trail
+               (zone 1 — step 4), the security review's recommendations
+               (zone 2 — step 5). Zone 3 (the forensics view) is its own
+               page, opened from the row/conversation links. -->
+          <section class="page-card" id="auditPage" style="display:none;">
+            <div class="eyebrow">Security</div>
+            <h3 style="margin:.3rem 0 0;">Audit</h3>
+            <p class="muted" style="margin:.4rem 0 .8rem; font-size:.9rem;">
+              What left the machine. Observed where the harness saw the request go out;
+              declared where it parsed the intent from command text (labeled).
+              The trail is append-only — a record, not a control surface.
+            </p>
+            <div class="audit-zone">
+              <h4 class="audit-zone-title">Egress</h4>
+              <div class="audit-filters">
+                <label class="audit-filter">Lane
+                  <select id="auditLaneSel">
+                    <option value="">all</option>
+                    <option value="browser">browser</option>
+                    <option value="web">web</option>
+                    <option value="mail">mail</option>
+                    <option value="vault">vault</option>
+                    <option value="exec">exec</option>
+                    <option value="pty">pty</option>
+                  </select>
+                </label>
+                <label class="audit-filter">Kind
+                  <select id="auditKindSel">
+                    <option value="">all</option>
+                    <option value="observed">observed</option>
+                    <option value="declared">declared</option>
+                  </select>
+                </label>
+                <label class="audit-filter">Window
+                  <select id="auditWindowSel">
+                    <option value="24h">24h</option>
+                    <option value="7d">7d</option>
+                    <option value="30d">30d</option>
+                    <option value="" selected>all</option>
+                  </select>
+                </label>
+                <button id="auditRefreshBtn" class="btn btn-ghost audit-refresh" type="button">Refresh</button>
+                <span id="auditEgressCount" class="muted" style="font-size:.8rem;"></span>
+              </div>
+              <div id="auditEgressLog" class="audit-egress-log"></div>
+              <span id="auditEgressMsg" class="muted" style="font-size:.85rem;"></span>
+            </div>
+            <div class="audit-zone" id="auditReviewZone" hidden>
+              <h4 class="audit-zone-title">Security review</h4>
+              <div id="auditReviewBody"></div>
+            </div>
+          </section>
+
           <!-- The skill view modal (the content, markdown-rendered). The
                visibility is the `hidden` attribute — its display lives in
                brand.css with an explicit [hidden] guard: the UA [hidden]
@@ -804,6 +893,11 @@
       showPage("devices");
       if (isMobileNav()) closeNav();
     });
+    $("auditBtn").addEventListener("click", function () {
+      if (!me) return;
+      showPage("audit");
+      if (isMobileNav()) closeNav();
+    });
 
     // ---- pages: the chat view, the search page, the workspaces page, the
     // jobs page, and the profile page share the stage; only one shows at a
@@ -837,6 +931,8 @@
       $("profilePage").style.display = name === "profile" ? "" : "none";
       $("jobsPage").style.display = name === "jobs" ? "" : "none";
       $("devicesPage").style.display = name === "devices" ? "" : "none";
+      $("forensicsPage").style.display = name === "forensics" ? "" : "none";
+      $("auditPage").style.display = name === "audit" ? "" : "none";
       $("searchBtn").classList.toggle("active", name === "search");
       $("workspaceBtn").classList.toggle("active", name === "workspace");
       $("skillsBtn").classList.toggle("active", name === "skills");
@@ -844,6 +940,7 @@
       $("profileBtn").classList.toggle("active", name === "profile");
       $("taskboardBtn").classList.toggle("active", name === "jobs");
       $("devicesBtn").classList.toggle("active", name === "devices");
+      $("auditBtn").classList.toggle("active", name === "audit");
       if (name === "search") { loadScopes(); loadConvScopes(); setTimeout(function () { $("searchInput").focus(); }, 120); }
       if (name === "workspace") loadWorkspaceCards();
       if (name === "skills") loadSkillsPage();
@@ -851,6 +948,9 @@
       if (name === "profile") loadProfilePage();
       if (name === "jobs") loadJobs();
       if (name === "devices") openDevicesPage();
+      if (name === "audit") loadAuditPage();
+      if (name === "forensics" && forensicsConvId) loadForensics(forensicsConvId, forensicsFocusSeq);
+      if (name === "forensics") forensicsFocusSeq = null;
       if (name === "chat") mainView.flushSync(); // a nudge arrived while off the page
     }
     $("searchBtn").addEventListener("click", function () {
@@ -858,6 +958,240 @@
       showPage("search");
       if (isMobileNav()) closeNav();
     });
+
+    // ---- Forensics (the design log's AUDIT — the raw conversation): the
+    // NON-INTERACTIVE transcript of EVERY row (zone 3). The data is
+    // /api/conversations/<id>/raw — every row, no display filter, seq
+    // order (the "what the model was actually told" gap, closed by
+    // display: the rows already persist, this only shows them). No inputs
+    // in the view (a security property); the only actions are back
+    // navigation and the deep link's optional focus row (?seq=<n> — the
+    // audit page's evidence links, step 5).
+    var forensicsConvId = null;
+    var forensicsFocusSeq = null;
+    function openForensics(convId, seq) {
+      if (!me || !convId) return;
+      forensicsConvId = convId;
+      forensicsFocusSeq = (seq && seq > 0) ? seq : null;
+      showPage("forensics");
+      if (isMobileNav()) closeNav();
+    }
+    function closeForensics() {
+      forensicsConvId = null;
+      forensicsFocusSeq = null;
+      showPage("chat");
+    }
+    $("forensicsBackBtn").addEventListener("click", closeForensics);
+    function loadForensics(convId, focusSeq) {
+      var log = $("forensicsLog");
+      var msg = $("forensicsMsg");
+      log.innerHTML = "";
+      $("forensicsTitle").textContent = "Raw conversation";
+      $("forensicsConvId").textContent = convId;
+      msg.textContent = "Loading\u2026";
+      // Two reads: the raw rows + the conversation's title (the /raw
+      // payload is rows only — the meta is one cheap round-trip away).
+      Promise.all([
+        fetch("/api/conversations/" + convId + "/raw").then(function (r) {
+          if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || "HTTP " + r.status); });
+          return r.json();
+        }),
+        fetch("/api/conversations/" + convId).then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        }).catch(function () { return null; })
+      ]).then(function (res) {
+        var data = res[0] || {};
+        var conv = res[1] || {};
+        if (conv.title) $("forensicsTitle").textContent = conv.title;
+        msg.textContent = "";
+        (data.messages || []).forEach(function (m) {
+          var row = document.createElement("div");
+          row.className = "forensics-row fr-" + m.role;
+          row.setAttribute("data-seq", String(m.seq));
+          row.setAttribute("data-role", m.role);
+          var head = document.createElement("div");
+          head.className = "fr-head";
+          var chip = document.createElement("span");
+          chip.className = "fr-chip";
+          chip.textContent = m.role;
+          head.appendChild(chip);
+          var seqEl = document.createElement("span");
+          seqEl.className = "fr-seq";
+          seqEl.textContent = "seq " + m.seq;
+          head.appendChild(seqEl);
+          if (m.model_id) {
+            var mm = document.createElement("span");
+            mm.className = "fr-model";
+            mm.textContent = m.model_id;
+            head.appendChild(mm);
+          }
+          var when = document.createElement("span");
+          when.className = "fr-when";
+          var d = parseUtc(m.created_at);
+          if (d && !isNaN(d.getTime())) {
+            when.textContent = fmtWhen(d);
+            when.title = d.toUTCString();
+          }
+          head.appendChild(when);
+          row.appendChild(head);
+          if (m.role === "agentmsg" && (m.from_display || m.am_kind)) {
+            var fd = document.createElement("div");
+            fd.className = "fr-meta";
+            fd.textContent = [m.from_display, m.am_kind].filter(Boolean).join(" \u00b7 ");
+            row.appendChild(fd);
+          }
+          if (m.reasoning) {
+            var det = document.createElement("details");
+            det.className = "fr-reasoning";
+            var sum = document.createElement("summary");
+            sum.textContent = "reasoning";
+            var rpre = document.createElement("pre");
+            rpre.textContent = m.reasoning;
+            det.appendChild(sum);
+            det.appendChild(rpre);
+            row.appendChild(det);
+          }
+          var body = document.createElement("div");
+          body.className = "fr-body";
+          var content = m.content || "";
+          if (m.role === "user" || m.role === "assistant" || m.role === "summary") {
+            // The display roles render as markdown (the chat's own
+            // renderer); the hidden roles are the HARNESS's text —
+            // verbatim in a pre block is the honest rendering.
+            BevinMD.render(content, body);
+          } else {
+            var pre = document.createElement("pre");
+            pre.className = "fr-pre";
+            if (m.role === "browser_flow" || m.role === "vault_flow") {
+              // The card payloads are JSON — pretty-print when valid.
+              try { pre.textContent = JSON.stringify(JSON.parse(content), null, 2); }
+              catch (e) { pre.textContent = content; }
+            } else {
+              pre.textContent = content;
+            }
+            body.appendChild(pre);
+          }
+          row.appendChild(body);
+          log.appendChild(row);
+        });
+        if (focusSeq != null) {
+          // The evidence link's target row: scroll + highlight (no
+          // selection, no copy affordance — just the record).
+          var target = log.querySelector('[data-seq="' + String(focusSeq) + '"]');
+          if (target) {
+            target.classList.add("fr-focus");
+            target.scrollIntoView({ block: "center" });
+          }
+        }
+      }).catch(function (e) {
+        msg.textContent = e && e.message ? e.message : String(e);
+      });
+    }
+
+    // ---- Audit page (the design log's AUDIT — zone 1: the egress
+    // trail). Data: GET /api/audit/egress (the user's egress_events,
+    // newest first; the lane/kind/window filters run server-side). A
+    // row with a conversation is click-through to the forensics view.
+    // DECLARED rows carry a visible label (the kind is load-bearing —
+    // the trail never overstates what it actually saw).
+    function auditWindowSince() {
+      var w = $("auditWindowSel").value;
+      if (!w) return null;
+      var ms = w === "24h" ? 86400000 : w === "7d" ? 604800000 : 2592000000;
+      return new Date(Date.now() - ms).toISOString();
+    }
+    function loadAuditPage() {
+      // The filter controls bind once (the elements are static HTML).
+      if (!loadAuditPage.bound) {
+        loadAuditPage.bound = true;
+        ["auditLaneSel", "auditKindSel", "auditWindowSel"].forEach(function (id) {
+          $(id).addEventListener("change", loadAuditEgress);
+        });
+        $("auditRefreshBtn").addEventListener("click", loadAuditEgress);
+      }
+      loadAuditEgress();
+      loadAuditReview(); // zone 2 (step 5) — a stub until the review lands
+    }
+    function loadAuditEgress() {
+      var log = $("auditEgressLog");
+      var msg = $("auditEgressMsg");
+      log.innerHTML = "";
+      msg.textContent = "Loading\u2026";
+      var qs = "/api/audit/egress?limit=2000";
+      if ($("auditLaneSel").value) qs += "&lane=" + encodeURIComponent($("auditLaneSel").value);
+      if ($("auditKindSel").value) qs += "&kind=" + encodeURIComponent($("auditKindSel").value);
+      var since = auditWindowSince();
+      if (since) qs += "&since=" + encodeURIComponent(since);
+      fetch(qs).then(function (r) {
+        if (!r.ok) return r.json().then(function (j) { throw new Error(j.error || "HTTP " + r.status); });
+        return r.json();
+      }).then(function (data) {
+        var events = data.events || [];
+        msg.textContent = "";
+        $("auditEgressCount").textContent = events.length + " event" + (events.length === 1 ? "" : "s");
+        if (!events.length) {
+          var empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "No egress in this window — nothing observed, nothing declared.";
+          log.appendChild(empty);
+          return;
+        }
+        events.forEach(function (ev) {
+          var row = document.createElement("div");
+          row.className = "audit-egress-row" + (ev.conv_id ? " audit-egress-link" : "");
+          row.setAttribute("data-lane", ev.lane);
+          row.setAttribute("data-kind", ev.kind);
+          var head = document.createElement("div");
+          head.className = "aer-head";
+          var lane = document.createElement("span");
+          lane.className = "aer-chip aer-lane";
+          lane.textContent = ev.lane;
+          head.appendChild(lane);
+          var kind = document.createElement("span");
+          kind.className = "aer-chip aer-kind-" + ev.kind;
+          kind.textContent = ev.kind === "declared" ? "DECLARED" : "observed";
+          head.appendChild(kind);
+          var host = document.createElement("span");
+          host.className = "aer-host";
+          host.textContent = ev.host || "\u2014";
+          head.appendChild(host);
+          var when = document.createElement("span");
+          when.className = "aer-when";
+          var d = new Date(ev.created_at);
+          if (!isNaN(d.getTime())) {
+            when.textContent = fmtWhen(d);
+            when.title = d.toUTCString();
+          }
+          head.appendChild(when);
+          row.appendChild(head);
+          if (ev.detail) {
+            var det = document.createElement("div");
+            det.className = "aer-detail";
+            det.textContent = ev.detail;
+            row.appendChild(det);
+          }
+          var foot = document.createElement("div");
+          foot.className = "aer-foot";
+          if (ev.conv_id) {
+            foot.textContent = "conversation " + ev.conv_id + " \u2192 forensics";
+            row.addEventListener("click", function () { openForensics(ev.conv_id, null); });
+          } else {
+            foot.textContent = "no conversation";
+          }
+          row.appendChild(foot);
+          log.appendChild(row);
+        });
+      }).catch(function (e) {
+        msg.textContent = e && e.message ? e.message : String(e);
+      });
+    }
+    // Zone 2 (the security review) lands in step 5 — the stub keeps the
+    // page shell honest until it does (the hidden zone renders nothing).
+    function loadAuditReview() {
+      $("auditReviewZone").hidden = true;
+      $("auditReviewBody").innerHTML = "";
+    }
     $("skillsBtn").addEventListener("click", function () {
       if (!me) return;
       showPage("skills");
@@ -951,6 +1285,7 @@
     var modelListEl = modelCardEl.querySelector(".model-list");
     var effortSelectEl = root.querySelector(".effort-select");
     var workspaceChipEl = root.querySelector(".workspace-chip");
+    var forensicsBtnEl = root.querySelector(".forensics-btn");
     var workspaceCardEl = root.querySelector(".workspace-card");
     var workspaceListEl = workspaceCardEl.querySelector(".model-list");
     var ctxVizEl = root.querySelector(".ctx-viz");
@@ -3526,6 +3861,7 @@
       // view (the turn continues server-side and is persisted).
       abortStream(convID);
       convID = null;
+      if (forensicsBtnEl) forensicsBtnEl.disabled = true;
       sendBtn.disabled = false; // a new conversation is not streaming
       try { localStorage.removeItem("bevin-conv"); } catch (e) {}
       chatLog.innerHTML = "";
@@ -3599,6 +3935,7 @@
       var old = convID;
       if (old && old !== id) abortStream(old);
       convID = id;
+      if (forensicsBtnEl) forensicsBtnEl.disabled = false; // the forensics view is per-conversation
       pendingModelID = "";
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
       sendBtn.disabled = !!(convID && streamingConvs[convID]);
@@ -3804,6 +4141,13 @@
       if (this.disabled) return;
       if (workspaceCardOpen) closeWorkspaceCard();
       else openWorkspaceCard();
+    });
+    // The forensics button (the design log's AUDIT — zone 3): the raw
+    // conversation view for the OPEN conversation. The button mirrors the
+    // workspace chip's enabled state (openConversation / startNewChat).
+    forensicsBtnEl.addEventListener("click", function () {
+      if (forensicsBtnEl.disabled) return;
+      openForensics(convID, null);
     });
     document.addEventListener("click", function (e) {
       if (!workspaceCardOpen) return;
@@ -5167,6 +5511,16 @@ if (threadPaneEl) {
         history.replaceState(null, "", location.pathname);
         showPage("jobs");
         openJobDetail(_dlJob);
+      }
+      // ?forensics=<conv>[&seq=<n>] deep link (the audit page's evidence
+      // links, the design log's AUDIT step 5): one-shot — open that
+      // conversation's forensics view (scrolling to the row when seq is
+      // given), strip the params.
+      var _dlF = new URLSearchParams(location.search).get("forensics");
+      if (_dlF) {
+        var _dlFSeq = new URLSearchParams(location.search).get("seq");
+        history.replaceState(null, "", location.pathname);
+        openForensics(_dlF, _dlFSeq ? parseInt(_dlFSeq, 10) : null);
       }
       var savedConv = null;
       try { savedConv = localStorage.getItem("bevin-conv"); } catch (e) { savedConv = null; }

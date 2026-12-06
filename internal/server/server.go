@@ -387,6 +387,14 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/jobs/{id}/stop-run", a.chatGate(a.stopJobRun))
 	mux.HandleFunc("DELETE /api/jobs/{id}", a.chatGate(a.deleteJob))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", a.chatGate(a.getMessages))
+	// The audit forensics view (the design log's AUDIT): EVERY row of the
+	// conversation in seq order — the display filter bypassed. A NEW
+	// endpoint: the chat's messages endpoint above keeps its filter (the
+	// client's dedupe/seq machinery assumes it).
+	mux.HandleFunc("GET /api/conversations/{id}/raw", a.chatGate(a.getRawMessages))
+	// The audit page (the design log's AUDIT): the egress trail (zone
+	// 1, step 4) + the security review's report (zone 2, step 5).
+	mux.HandleFunc("GET /api/audit/egress", a.chatGate(a.getAuditEgress))
 	// The re-attach point for an in-flight turn (the streaming connection
 	// a viewer that left mid-turn loses — see turnstream.go): 409 when no
 	// turn is running.
@@ -1100,6 +1108,26 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 		pending = nil
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore, "pending_agent_messages": pending})
+}
+
+// getRawMessages is the audit forensics view's data source (the design
+// log's AUDIT step 3): every row of the conversation in seq order, the
+// display filter bypassed — the checkin/system/tool rows included (the
+// "what the model was actually told" gap, closed by display: the rows
+// already persist, this only shows them). Read-only by contract: nothing
+// here mutates, and the forensics view itself has no write path.
+func (a *App) getRawMessages(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	msgs, err := a.ag.RawConversationMessages(u.Handle, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversation_id": r.PathValue("id"), "messages": msgs})
 }
 
 // getAttachment serves one stored attachment's bytes (the disk half of P20 —

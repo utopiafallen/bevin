@@ -364,3 +364,98 @@ func TestPwaPushWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestForensicsWiring pins the audit forensics view's wiring (the
+// design log's AUDIT step 3): the page section, the showPage case, the
+// raw endpoint fetch, the deep link, the chat affordance, and the
+// NON-INTERACTIVITY pin (the view's section carries no inputs — a
+// security property: a view of the record, not a control surface).
+func TestForensicsWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return b.Bytes()
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		`id="forensicsPage"`,
+		`id="forensicsLog"`,
+		`class="icon-btn forensics-btn"`,
+		`$("forensicsPage").style.display = name === "forensics"`,
+		`function openForensics(convId, seq)`,
+		`function loadForensics(convId, focusSeq)`,
+		`fetch("/api/conversations/" + convId + "/raw")`,
+		`.get("forensics")`,
+		`forensicsBtnEl.addEventListener("click"`,
+		`if (forensicsBtnEl) forensicsBtnEl.disabled = false`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the forensics wiring: %s", want)
+		}
+	}
+	// The non-interactivity pin: the forensics PAGE SECTION carries no
+	// inputs. The back button is navigation (allowed) — inputs are not.
+	start := bytes.Index(page, []byte(`id="forensicsPage"`))
+	if start < 0 {
+		t.Fatal("index.html missing the forensicsPage section")
+	}
+	rest := page[start:]
+	end := bytes.Index(rest, []byte("</section>"))
+	if end < 0 {
+		t.Fatal("the forensicsPage section has no closing tag")
+	}
+	section := rest[:end]
+	for _, forbidden := range []string{"<input", "<textarea", "<select"} {
+		if bytes.Contains(section, []byte(forbidden)) {
+			t.Errorf("the forensics page section contains %s (the non-interactivity pin)", forbidden)
+		}
+	}
+	css := read("app.css")
+	for _, want := range []string{".forensics-row", ".fr-chip", ".fr-pre", ".fr-focus"} {
+		if !bytes.Contains(css, []byte(want)) {
+			t.Errorf("app.css missing the forensics style: %s", want)
+		}
+	}
+}
+
+// TestAuditPageWiring pins the audit page's wiring (the design log's
+// AUDIT step 4): the rail entry, the page section, the zone 1 filters,
+// the egress endpoint fetch, the DECLARED label (the kind is
+// load-bearing), and the row-to-forensics click-through.
+func TestAuditPageWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := b.Bytes()
+	for _, want := range []string{
+		`id="auditBtn"`,
+		`id="auditPage"`,
+		`id="auditLaneSel"`,
+		`id="auditKindSel"`,
+		`id="auditWindowSel"`,
+		`function loadAuditPage()`,
+		`function loadAuditEgress()`,
+		`/api/audit/egress`,
+		`"DECLARED"`,
+		`openForensics(ev.conv_id, null)`,
+		`$("auditPage").style.display = name === "audit"`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the audit page wiring: %s", want)
+		}
+	}
+}
