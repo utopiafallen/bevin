@@ -395,6 +395,7 @@ func (a *App) routes() {
 	// The audit page (the design log's AUDIT): the egress trail (zone
 	// 1, step 4) + the security review's report (zone 2, step 5).
 	mux.HandleFunc("GET /api/audit/egress", a.chatGate(a.getAuditEgress))
+	mux.HandleFunc("GET /api/audit/review", a.chatGate(a.getAuditReview))
 	// The re-attach point for an in-flight turn (the streaming connection
 	// a viewer that left mid-turn loses — see turnstream.go): 409 when no
 	// turn is running.

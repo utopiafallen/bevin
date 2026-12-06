@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agent"
 	"github.com/utopiafallen/bevin/internal/auth"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -52,4 +53,34 @@ func (a *App) getAuditEgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+// getAuditReview is the audit page's zone 2 data (step 5): the newest
+// security review's report — a MARKED OPINION (the page renders it as
+// advisory, never a verdict), its findings count (the report's
+// machine-readable line), and its conversation (the evidence: the
+// forensics view). No review yet = 200 with an empty body (the page
+// shows its placeholder).
+func (a *App) getAuditReview(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	rep, err := us.LatestSecurityReviewReport()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if rep == nil {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ts":       rep.CreatedAt,
+		"conv_id":  rep.ConversationID,
+		"report":   rep.Content,
+		"findings": agent.ParseFindingsCount(rep.Content),
+	})
 }

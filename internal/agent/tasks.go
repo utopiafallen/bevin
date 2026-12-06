@@ -361,6 +361,18 @@ func (ts *taskSystem) run(handle, taskID string) {
 		}
 		convID = id
 	}
+	// The security review's clean context (the design log's AUDIT
+	// step 5): the conversation's frozen system prompt is OVERWRITTEN
+	// with the review prompt before the first turn — no user profile,
+	// no steering (the steering channels are exactly what is under
+	// audit; a reviewer steered by them audits with the suspect's
+	// eyes). No prefix-cache dependency: nothing has called the model
+	// in this conversation yet.
+	if task.Title == SecurityReviewTaskTitle {
+		if err := a.freezeSecurityReviewPrompt(us, convID); err != nil {
+			log.Printf("bevin: security review: freezing the review prompt for %s: %v", convID, err)
+		}
+	}
 	_, reply, terr := a.Turn(ctx, handle, convID, taskWorkMessage(task), nil, nil)
 	// The model's own outcome report (advance_task) — consumed once here
 	// (even on the error/cancel paths, so a failed run's report never
@@ -406,6 +418,14 @@ func (ts *taskSystem) run(handle, taskID string) {
 		state := "done"
 		if hasIntent {
 			state = intent.state
+		}
+		// The security review's findings push (the design log's AUDIT
+		// step 5 — user-confirmed): the report already persists as the
+		// conversation's security_review row; when it flagged findings,
+		// push the signal line (no findings → no push — the page is
+		// the surface, the push is the signal).
+		if task.Title == SecurityReviewTaskTitle && state == "done" {
+			a.settleSecurityReview(handle, jobID, reply)
 		}
 		// The completion summary (audit trail + "what the agent learned"):
 		// the task's final reply (its advance_task note, when given, posted

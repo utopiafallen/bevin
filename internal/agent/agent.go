@@ -537,19 +537,36 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 	list := a.tools.Wire()
 	var ownerTaskID *string
 	curationConv := false
+	reviewConv := false
 	if conv != nil {
 		ownerTaskID = conv.OwnerTaskID
 		// set_profile is the curation task's sole-writer surface: offered
 		// ONLY in the curation task's own conversation (one store lookup,
 		// and only in task conversations — the common case is one nil).
+		// The security review's conversation keys off the SAME lookup
+		// (the design log's AUDIT step 5): its tool surface is the
+		// read-only whitelist below — the hijack-worst-case property
+		// (a hijacked reviewer cannot act, cannot exfiltrate).
 		if ownerTaskID != nil && us != nil {
-			if t, err := us.GetTask(*ownerTaskID); err == nil && t.Title == CurationTaskTitle {
-				curationConv = true
+			if t, err := us.GetTask(*ownerTaskID); err == nil {
+				if t.Title == CurationTaskTitle {
+					curationConv = true
+				}
+				if t.Title == SecurityReviewTaskTitle {
+					reviewConv = true
+				}
 			}
 		}
 	}
 	filtered := make([]provider.Tool, 0, len(list))
 	for _, t := range list {
+		// The security review (the design log's AUDIT step 5): the
+		// WHITELIST runs first and is absolute — everything else in
+		// the surface is out (the default for a security control is
+		// OUT, unlike the one-tool curation addition below).
+		if reviewConv && !reviewToolWhitelist[t.Name] {
+			continue
+		}
 		if !wsOn && t.Name == "web_search" {
 			continue
 		}
@@ -595,7 +612,12 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 		// schedule (no nesting, the same principle that keeps
 		// interactive_exec out of task conversations). Job
 		// create/update/run/pause/delete happen in the user's chat.
-		if ownerTaskID != nil && isCronTool(t.Name) {
+		// The security review's conversation (the design log's AUDIT
+		// step 5) is the exception for the READ-ONLY cron tools:
+		// listing the jobs + their hook sources is audit MATERIAL
+		// (the checklist's job review) — and the whitelist carries
+		// no cron write tool, so the no-nesting principle holds.
+		if ownerTaskID != nil && isCronTool(t.Name) && !(reviewConv && reviewToolWhitelist[t.Name]) {
 			continue
 		}
 		filtered = append(filtered, t)
@@ -2877,6 +2899,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// non-task conversations, and web_browser carries the matching search
 	// note (see wireTools).
 	wireTools := a.wireTools(us, conv, handle)
+	// The security-review conversation (the design log's AUDIT step 5):
+	// its turn suppresses the no-progress check-in (the reviewer's
+	// surface has no report_progress — a check-in demanding it would be
+	// a demand the reviewer cannot satisfy) and persists the final
+	// reply under the report role (invisible to the model's context and
+	// the chat display — zone 2 reads it).
+	reviewConv := a.isSecurityReviewConversation(us, conv)
 	var res *provider.Result
 	// lastUsage: the API-reported TotalTokens of the most recent model
 	// call (0 until the backend reports usage) — SEEDED with the
@@ -3120,7 +3149,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// tail-appended, UI-hidden roleCheckin row) is issued when a layer fired
 		// and the rate-limit allows — UNLESS the turn is already stopping (then
 		// the next call is text-only and a check-in is moot).
-		if stop, checkin := np.settle(iter); checkin && !stop {
+		if stop, checkin := np.settle(iter); checkin && !stop && !reviewConv {
 			if _, err := us.AppendMessage(convID, roleCheckin, checkinText, "", "", nil); err != nil {
 				return conv.ID, "", err
 			}
@@ -3161,7 +3190,15 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// before the reply is persisted (and before it is sent to the client on
 	// the streaming "done" event / returned from Turn).
 	res.Text = stripLeadingTranscriptTimestamp(res.Text)
-	assistantMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+	// The security review's report role (the design log's AUDIT step 5):
+	// the reply persists as role security_review — invisible to the
+	// model's context and the chat display, surfaced by the audit
+	// page's zone 2 (the reviewer never reads its own prior reports).
+	replyRole := roleAssistant
+	if reviewConv {
+		replyRole = roleSecurityReview
+	}
+	assistantMsg, err := us.AppendMessage(convID, replyRole, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
 	if err != nil {
 		return conv.ID, "", err
 	}

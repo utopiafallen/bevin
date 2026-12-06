@@ -1039,6 +1039,7 @@ func (cs *cronSystem) syncBuiltinsFor(handle string, us *store.UserStore) {
 		_ = us.UpsertCronJob(curationCronJobDef())
 		_ = us.UpsertCronJob(skillCurationCronJobDef())
 		_ = us.UpsertCronJob(docCurationCronJobDef())
+		_ = us.UpsertCronJob(securityReviewCronJobDef())
 	}
 	cs.a.syncToolSurface(us)
 }

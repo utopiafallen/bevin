@@ -299,3 +299,78 @@ func TestAuditEgressEndpoint(t *testing.T) {
 		t.Fatalf("unauthenticated code = %d, want 401", w.Code)
 	}
 }
+
+// TestAuditReviewEndpoint is the audit page's zone 2 data (the design
+// log's AUDIT step 5): no report yet = an empty body (the page's
+// placeholder); a report row = its text + the parsed findings count +
+// its conversation (the evidence link); per-user isolation (a report
+// is that user's row); no session = 401.
+func TestAuditReviewEndpoint(t *testing.T) {
+	a := forensicsApp(t)
+	bob, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Bob's review conversation + report (a finding and the machine
+	// line — the count is parsed, not counted by the endpoint).
+	conv, err := bob.CreateConversation("task: security review", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.AppendMessage(conv.ID, "security_review", "One concern: a job posts to a new host.\nFINDINGS: 1", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	get := func(token, target string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodGet, target, token, nil))
+		return w
+	}
+
+	// 1. Bob: the report + the findings count + the conversation.
+	w := get("tok-bob", "/api/audit/review")
+	if w.Code != http.StatusOK {
+		t.Fatalf("code = %d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		TS       string `json:"ts"`
+		ConvID   string `json:"conv_id"`
+		Report   string `json:"report"`
+		Findings int    `json:"findings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.ConvID != conv.ID {
+		t.Fatalf("conv_id = %q, want %q", resp.ConvID, conv.ID)
+	}
+	if resp.Findings != 1 {
+		t.Fatalf("findings = %d, want 1 (the machine line)", resp.Findings)
+	}
+	if resp.Report == "" || resp.TS == "" {
+		t.Fatalf("incomplete report: %+v", resp)
+	}
+
+	// 2. Carol: her own (empty) store — no leak of bob's report.
+	w = get("tok-carol", "/api/audit/review")
+	if w.Code != http.StatusOK {
+		t.Fatalf("carol code = %d", w.Code)
+	}
+	var empty struct {
+		Report string `json:"report"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &empty); err != nil {
+		t.Fatal(err)
+	}
+	if empty.Report != "" {
+		t.Fatalf("carol sees bob's report: %q", empty.Report)
+	}
+
+	// 3. No session: 401.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/audit/review", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated code = %d, want 401", w.Code)
+	}
+}

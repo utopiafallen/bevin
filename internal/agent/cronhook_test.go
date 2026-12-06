@@ -32,6 +32,8 @@ type stubHookEnv struct {
 	maxDocMtime           int64
 	docWorkSet            []map[string]any
 	docWorkSetErr         error
+	lastReviewTS          int64
+	egressRows            []map[string]any
 }
 
 func (s *stubHookEnv) Now() int64 {
@@ -44,7 +46,22 @@ func (s *stubHookEnv) MaxMemoryID() (int64, error)             { return s.maxMem
 func (s *stubHookEnv) CurationWatermark(string) (int64, error) { return s.watermark, s.watermarkErr }
 func (s *stubHookEnv) CurationActive(string) (bool, error)     { return s.curationActive, nil }
 func (s *stubHookEnv) TaskCount(state string) (int, error)     { return s.taskCounts[state], nil }
-func (s *stubHookEnv) MaxSkillUpdatedAt() (int64, error)       { return s.maxSkillUpdated, nil }
+
+// LastReviewTS — fixed at 0 (no review yet — due) unless the test sets
+// lastReviewTS.
+func (s *stubHookEnv) LastReviewTS() (int64, error) { return s.lastReviewTS, nil }
+
+// EgressSince — the stub's rows, capped (the hook's view contract —
+// the real env's oldest-first sort is the store seam's, tested in the
+// store package).
+func (s *stubHookEnv) EgressSince(sinceUnix, limit int64) ([]map[string]any, error) {
+	out := s.egressRows
+	if limit > 0 && int64(len(out)) > limit {
+		out = out[len(out)-int(limit):]
+	}
+	return out, nil
+}
+func (s *stubHookEnv) MaxSkillUpdatedAt() (int64, error) { return s.maxSkillUpdated, nil }
 func (s *stubHookEnv) SkillCurationState() (map[string]any, error) {
 	return s.skillCurationState, s.skillCurationStateErr
 }

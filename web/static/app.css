@@ -1253,3 +1253,11 @@ body.page-chat .column { max-width: none; }
 .aer-when { font-size: .74rem; color: var(--text-muted); margin-left: auto; }
 .aer-detail { margin-top: .3rem; font-size: .8rem; color: var(--text-muted); font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .aer-foot { margin-top: .3rem; font-size: .76rem; color: var(--text-muted); }
+.audit-review-meta { margin: 0 0 .5rem; font-size: .85rem; }
+.audit-review-md { border: 1px solid var(--border); border-radius: var(--radius); padding: .75rem 1rem; margin-bottom: .75rem; font-size: .9rem; max-height: 60vh; overflow-y: auto; }
+.audit-review-md p, .audit-review-md li { line-height: 1.45; }
+.audit-review-md code, .audit-review-md pre { font-family: var(--font-mono); font-size: .85em; }
+.audit-review-link { padding: .18rem .7rem; font-size: .82rem; }
+.audit-review-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .25rem; }
+.audit-review-action { font-size: .8rem; padding: .18rem .6rem; }
+.audit-review-action:disabled { opacity: .7; }

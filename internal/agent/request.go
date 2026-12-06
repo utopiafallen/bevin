@@ -31,6 +31,16 @@ const (
 	// CHANGE). It is filtered from the UI (like summary/tool rows) — it is a
 	// harness instruction, not user content.
 	roleCheckin = "checkin"
+	// roleSecurityReview is the security review's REPORT ROW (the
+	// design log's AUDIT step 5): the reviewer's final reply,
+	// persisted under its own role so (a) the model's context never
+	// sees it (modelFacingRole below EXCLUDES it — a review that read
+	// its own prior reports would audit with the suspect's eyes) and
+	// (b) the chat's display filter hides it (the audit page's zone 2
+	// reads it directly — the store's report seam). The
+	// card/flow/checkin role convention: a new role is out of the
+	// wire by default (the modelFacingRole whitelist above).
+	roleSecurityReview = "security_review"
 	// roleAgentMsg is the DELIVERY ROW of an agent message (agent
 	// messaging v2): every delivered message from a sibling conversation
 	// becomes a first-class row in the TARGET conversation — the row IS

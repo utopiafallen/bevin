@@ -427,9 +427,11 @@ func TestForensicsWiring(t *testing.T) {
 }
 
 // TestAuditPageWiring pins the audit page's wiring (the design log's
-// AUDIT step 4): the rail entry, the page section, the zone 1 filters,
-// the egress endpoint fetch, the DECLARED label (the kind is
-// load-bearing), and the row-to-forensics click-through.
+// AUDIT steps 4-5): the rail entry, the page section, the zone 1
+// filters, the egress endpoint fetch, the DECLARED label (the kind is
+// load-bearing), the row-to-forensics click-through, and the zone 2
+// review rendering (the marked-opinion meta line + the report
+// endpoint + the evidence link).
 func TestAuditPageWiring(t *testing.T) {
 	f, err := FS.Open("static/index.html")
 	if err != nil {
@@ -453,6 +455,23 @@ func TestAuditPageWiring(t *testing.T) {
 		`"DECLARED"`,
 		`openForensics(ev.conv_id, null)`,
 		`$("auditPage").style.display = name === "audit"`,
+		// Zone 2 (step 5): the review's report + its marked-opinion
+		// framing (advisory, never a verdict) + the evidence link.
+		`id="auditReviewZone"`,
+		`function loadAuditReview()`,
+		`/api/audit/review`,
+		"AI review — advisory, verify before acting",
+		`openForensics(rev.conv_id, null)`,
+		// Zone 2 actions (step 6): the findings' target tags → the
+		// EXISTING endpoints (no new write API), destructive ones
+		// through the confirm dialog.
+		`/\[(skill|job|vault|conv):([^\]]+)\]/g`,
+		`/api/skills?name=`,
+		`/pause", { method: "POST" }`,
+		`/api/vault/`,
+		`JSON.stringify({ archived: true })`,
+		`confirmDialog({ title: label`,
+		`audit-review-action`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the audit page wiring: %s", want)

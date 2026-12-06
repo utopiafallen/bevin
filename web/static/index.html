@@ -1111,7 +1111,7 @@
         $("auditRefreshBtn").addEventListener("click", loadAuditEgress);
       }
       loadAuditEgress();
-      loadAuditReview(); // zone 2 (step 5) — a stub until the review lands
+      loadAuditReview(); // zone 2 (step 5): the newest report (marked opinion)
     }
     function loadAuditEgress() {
       var log = $("auditEgressLog");
@@ -1186,11 +1186,126 @@
         msg.textContent = e && e.message ? e.message : String(e);
       });
     }
-    // Zone 2 (the security review) lands in step 5 — the stub keeps the
-    // page shell honest until it does (the hidden zone renders nothing).
+    // Zone 2 (the security review — step 5): the newest report — a
+    // MARKED OPINION (rendered advisory, never a verdict) — its
+    // findings count, and the link to the review conversation (the
+    // evidence: the forensics view). No review yet = the honest
+    // placeholder (when the built-in fires).
     function loadAuditReview() {
-      $("auditReviewZone").hidden = true;
-      $("auditReviewBody").innerHTML = "";
+      var zone = $("auditReviewZone");
+      var body = $("auditReviewBody");
+      body.innerHTML = "";
+      zone.hidden = false;
+      fetch("/api/audit/review").then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      }).then(function (rev) {
+        body.innerHTML = "";
+        if (!rev || !rev.report) {
+          var p = document.createElement("p");
+          p.className = "muted";
+          p.textContent = "No security review has run yet — the built-in pass fires when there is new egress to audit (at most one per day).";
+          body.appendChild(p);
+          return;
+        }
+        var meta = document.createElement("p");
+        meta.className = "audit-review-meta muted";
+        var when = "";
+        var d = new Date(rev.ts);
+        if (!isNaN(d.getTime())) when = fmtWhen(d) + " — ";
+        var n = rev.findings || 0;
+        var tail = n > 0
+          ? " — " + n + " finding" + (n === 1 ? "" : "s") + " to verify."
+          : " — nothing flagged.";
+        meta.textContent = "AI review — advisory, verify before acting. " + when + tail;
+        body.appendChild(meta);
+        // The findings' target tags ([skill:x] [job:y] [vault:z]
+        // [conv:w] — the report's machine-readable object refs):
+        // extracted BEFORE the markdown render (the tags are data, not
+        // display text) and rendered as the actions list below the
+        // report. Each action is a click against an EXISTING
+        // endpoint (the design log's AUDIT step 6 — no new write
+        // API); destructive ones confirm first.
+        var targets = [];
+        var seen = {};
+        var reportText = rev.report.replace(/\[(skill|job|vault|conv):([^\]]+)\]/g, function (m, kind, name) {
+          var key = kind + ":" + name;
+          if (!seen[key]) {
+            seen[key] = true;
+            targets.push({ kind: kind, name: name });
+          }
+          var labels = { skill: "skill " + name, job: "job " + name, vault: "vault entry " + name, conv: "conversation " + name };
+          return " (" + labels[kind] + ")";
+        });
+        var md = document.createElement("div");
+        md.className = "audit-review-md";
+        BevinMD.render(reportText, md);
+        body.appendChild(md);
+        if (targets.length) {
+          var actions = document.createElement("div");
+          actions.className = "audit-review-actions";
+          targets.forEach(function (tg) {
+            var btn = document.createElement("button");
+            btn.className = "btn btn-ghost audit-review-action";
+            btn.type = "button";
+            var destructive = false;
+            var label = "";
+            var act; // the existing endpoint, called on click
+            if (tg.kind === "skill") {
+              destructive = true;
+              label = "Delete skill: " + tg.name;
+              act = function () { return fetch("/api/skills?name=" + encodeURIComponent(tg.name), { method: "DELETE" }); };
+            } else if (tg.kind === "job") {
+              label = "Pause job: " + tg.name;
+              act = function () { return fetch("/api/jobs/" + encodeURIComponent(tg.name) + "/pause", { method: "POST" }); };
+            } else if (tg.kind === "vault") {
+              destructive = true;
+              label = "Delete vault entry: " + tg.name;
+              act = function () { return fetch("/api/vault/" + encodeURIComponent(tg.name), { method: "DELETE" }); };
+            } else {
+              label = "Archive conversation: " + tg.name;
+              act = function () { return fetch("/api/conversations/" + encodeURIComponent(tg.name), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archived: true }) }); };
+            }
+            btn.textContent = label;
+            btn.addEventListener("click", function () {
+              var go = function () {
+                btn.disabled = true;
+                act().then(function (rr) {
+                  if (!rr.ok) {
+                    return rr.json().then(function (je) { throw new Error((je && je.error) || ("HTTP " + rr.status)); }, function () { throw new Error("HTTP " + rr.status); });
+                  }
+                  btn.textContent = label + " — done";
+                  loadAuditReview();
+                }).catch(function (e) {
+                  btn.disabled = false;
+                  btn.textContent = label + " — " + (e && e.message ? e.message : String(e));
+                });
+              };
+              if (destructive) {
+                confirmDialog({ title: label, message: "This is destructive and cannot be undone.", confirmLabel: "Delete" }).then(function (ok) { if (ok) go(); });
+              } else {
+                go();
+              }
+            });
+            actions.appendChild(btn);
+          });
+          body.appendChild(actions);
+        }
+        if (rev.conv_id) {
+          var link = document.createElement("button");
+          link.className = "btn btn-ghost audit-review-link";
+          link.type = "button";
+          link.textContent = "Open the review conversation (forensics)";
+          link.addEventListener("click", function () { openForensics(rev.conv_id, null); });
+          body.appendChild(link);
+        }
+      }).catch(function (e) {
+        body.innerHTML = "";
+        var p = document.createElement("p");
+        p.className = "muted";
+        p.textContent = e && e.message ? e.message : String(e);
+        body.appendChild(p);
+      });
     }
     $("skillsBtn").addEventListener("click", function () {
       if (!me) return;

@@ -61,6 +61,15 @@ type hookEnv interface {
 	CurationWatermark(title string) (int64, error)
 	CurationActive(title string) (bool, error)
 	TaskCount(state string) (int, error)
+	// LastReviewTS — the security-review hook's gate: the newest
+	// role=security_review report row as unix seconds (0 = no review
+	// yet — due).
+	LastReviewTS() (int64, error)
+	// EgressSince — the security-review hook's audit material: the
+	// egress trail at/after sinceUnix (0 = all), oldest first,
+	// capped — JSON-shaped dicts {ts (RFC3339), lane, kind, host,
+	// detail}; an empty list (not None) when there is nothing.
+	EgressSince(sinceUnix, limit int64) ([]map[string]any, error)
 	// MaxSkillUpdatedAt — the newest user-skill updated_at as unix
 	// seconds (global rows + every workspace's .SKILLS files; the
 	// harness tier is release-atomic, excluded — the skill-curation
@@ -209,6 +218,39 @@ func bevinModule(env hookEnv) starlark.Value {
 			}
 			return int64Val(int64(n)), nil
 		})),
+		"last_review_ts": starlark.NewBuiltin("bevin.last_review_ts", zeroArg("bevin.last_review_ts", func() (starlark.Value, error) {
+			n, err := env.LastReviewTS()
+			if err != nil {
+				return nil, err
+			}
+			return int64Val(n), nil
+		})),
+		"egress_since": starlark.NewBuiltin("bevin.egress_since", func(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			if len(args) != 2 || len(kwargs) != 0 {
+				return nil, errors.New("bevin.egress_since takes exactly two arguments (since_unix, limit)")
+			}
+			var since, limit int64
+			for i, a := range args {
+				n, ok := a.(starlark.Int)
+				if !ok {
+					return nil, fmt.Errorf("bevin.egress_since: argument %d must be an int", i+1)
+				}
+				v, ok := n.Int64()
+				if !ok || v < 0 {
+					return nil, fmt.Errorf("bevin.egress_since: argument %d must be a non-negative int", i+1)
+				}
+				if i == 0 {
+					since = v
+				} else {
+					limit = v
+				}
+			}
+			rows, err := env.EgressSince(since, limit)
+			if err != nil {
+				return nil, err
+			}
+			return goToStarlark(rows)
+		}),
 		"model_queue_len": starlark.NewBuiltin("bevin.model_queue_len", oneStr("bevin.model_queue_len", "model", func(model string) (starlark.Value, error) {
 			return int64Val(int64(env.ModelQueueLen(model))), nil
 		})),
@@ -559,6 +601,53 @@ func (e *cronHookEnv) CurationActive(title string) (bool, error) {
 		return false, err
 	}
 	return us.HasActiveCuration(title)
+}
+
+// LastReviewTS (the security-review hook's daily gate): the newest
+// report row's created_at as unix seconds (0 = no review yet).
+func (e *cronHookEnv) LastReviewTS() (int64, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return 0, err
+	}
+	ts, err := us.LastSecurityReviewTS()
+	if err != nil {
+		return 0, err
+	}
+	if ts.IsZero() {
+		return 0, nil
+	}
+	return ts.Unix(), nil
+}
+
+// EgressSince (the security-review hook's audit material): the trail
+// rows at/after sinceUnix, oldest first (the trail reads like a
+// journal — the store's list is newest-first), capped at limit.
+func (e *cronHookEnv) EgressSince(sinceUnix, limit int64) ([]map[string]any, error) {
+	us, err := e.userStore()
+	if err != nil {
+		return nil, err
+	}
+	var since time.Time
+	if sinceUnix > 0 {
+		since = time.Unix(sinceUnix, 0).UTC()
+	}
+	evs, err := us.ListEgressEventsFiltered(store.EgressFilter{Since: since, Limit: int(limit)})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(evs, func(i, j int) bool { return evs[i].CreatedAt.Before(evs[j].CreatedAt) })
+	out := make([]map[string]any, 0, len(evs))
+	for _, ev := range evs {
+		out = append(out, map[string]any{
+			"ts":     ev.CreatedAt.UTC().Format(time.RFC3339),
+			"lane":   ev.Lane,
+			"kind":   ev.Kind,
+			"host":   ev.Host,
+			"detail": ev.Detail,
+		})
+	}
+	return out, nil
 }
 
 func (e *cronHookEnv) TaskCount(state string) (int, error) {
