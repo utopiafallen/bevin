@@ -73,6 +73,14 @@
   .sub { display:block; font-size:.72rem; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px; }
   .row-actions .row-btn { font:inherit; font-size:.75rem; font-weight:700; padding:.22rem .55rem; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); cursor:pointer; }
   .row-actions .row-btn:hover { background:var(--surface-2); }
+  /* Agent-mail card (inlined): the provisioned-mailbox table's per-row
+     button (same scoping note as the users table above) + the
+     provisioning-error block under the table. */
+  .am-table .row-btn { font:inherit; font-size:.75rem; font-weight:700; padding:.22rem .55rem; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); cursor:pointer; }
+  .am-table .row-btn:hover { background:var(--surface-2); }
+  .am-table .row-btn:disabled { opacity:.4; cursor:not-allowed; }
+  .am-errors { margin-top:.5rem; }
+  .am-errors p { color:var(--danger); font-size:.82rem; margin:.25rem 0; }
   .users-frow { display:flex; gap:.6rem; flex-wrap:wrap; }
   .users-frow > div { flex:1; min-width:160px; }
 </style>
@@ -196,7 +204,7 @@ function seedAgentMailFrom(a) {
     base_url: a.base_url || "",
     api_key: "",
     domain: a.domain || "",
-    local_part_template: a.local_part_template || "{handle}",
+    local_part_template: a.local_part_template || "bevin-{handle}",
     imap_host: a.imap_host || "",
     imap_port: a.imap_port ? String(a.imap_port) : "993",
     smtp_port: a.smtp_port ? String(a.smtp_port) : "465",
@@ -303,7 +311,7 @@ function render() {
     case "models": renderModels(); loadModelEditor(); break;
     case "tools": renderTools(); loadTools(); break;
     case "sidecars": renderSidecars(); startPoll(loadSide, 5000); break;
-    case "email": renderEmail(); loadMail(); loadSide(); break;
+    case "email": renderEmail(); loadMail(); loadSide(); startPoll(loadAgentMailboxes, 10000); break;
     case "users": renderUsers(); loadUsers(); break;
     case "containers": renderContainers(); startPoll(loadContainers, 10000); break;
     case "server": renderServer(); loadStatus(); break;
@@ -392,7 +400,7 @@ const PROBE_URL = "/admin/api/probe-model";
 const EMAIL_TEST_URL = "/admin/api/email/test"; // the Email page's shared form tests the draft against it
 const AGENT_MAIL_TEST_URL = "/admin/api/agent-mail/test"; // the Email page's agent-mail form tests the draft against it
 const PROFILES_URL = "/admin/api/profiles"; // the build's model profile registry (the profile selects' options)
-let S = { models: [], modelDraft: freshModel(), editingIndex: -1, editOriginal: null, formError: null, aux: [], showForm: false, loaded: false, auxDraft: freshAux(), auxEditingIndex: -1, auxEditOriginal: null, auxFormError: null, auxShowForm: false, email: { enabled: false, smtp_host: "", smtp_port: "", username: "", password: "", from_address: "", from_name: "", use_starttls: true }, agent_mail: { enabled: false, provider: "mailcow", base_url: "", api_key: "", has_api_key: false, domain: "", local_part_template: "{handle}", imap_host: "", imap_port: "993", smtp_port: "465", poll_interval_seconds: "120", mailbox_quota_mib: "1024", _loaded: false } };
+let S = { models: [], modelDraft: freshModel(), editingIndex: -1, editOriginal: null, formError: null, aux: [], showForm: false, loaded: false, auxDraft: freshAux(), auxEditingIndex: -1, auxEditOriginal: null, auxFormError: null, auxShowForm: false, email: { enabled: false, smtp_host: "", smtp_port: "", username: "", password: "", from_address: "", from_name: "", use_starttls: true }, agent_mail: { enabled: false, provider: "mailcow", base_url: "", api_key: "", has_api_key: false, domain: "", local_part_template: "bevin-{handle}", imap_host: "", imap_port: "993", smtp_port: "465", poll_interval_seconds: "120", mailbox_quota_mib: "1024", _loaded: false } };
 
 // api — the fetch helper the shared components expect (parsed JSON; throws
 // with the server's error message on a non-2xx).
@@ -899,6 +907,7 @@ function renderAgentMailCard() {
 // credential reveal (the provider API cannot read passwords back).
 function renderAgentMailboxTable() {
   const wrap = document.createElement("div");
+  wrap.id = "am-mailboxes";
   if (!AGENT_MAILBOXES) { wrap.append(elP("Loading…")); return wrap; }
   if (AGENT_MAILBOXES.error) { wrap.append(elP(AGENT_MAILBOXES.error)); return wrap; }
   if (!AGENT_MAILBOXES.configured) {
@@ -909,27 +918,57 @@ function renderAgentMailboxTable() {
     wrap.append(elP("No mailboxes provisioned yet — the first reconcile pass creates one per user (within one interval of enabling)."));
     return wrap;
   }
-  const t = document.createElement("table"); t.className = "q";
+  const t = document.createElement("table"); t.className = "q am-table";
   t.innerHTML = "<tr><th>User</th><th>Address</th><th>Last mail</th><th>State</th><th></th></tr>";
   for (const id of AGENT_MAILBOXES.identities) {
     const tr = document.createElement("tr");
+    // An error-only row (provisioning failing, no credentials yet)
+    // carries the @unprovisioned placeholder — render it as pending.
+    const addr = id.address && id.address !== id.handle + "@unprovisioned" ? esc(id.address) : "—";
     const state = id.last_error
       ? "<span class='badge bad' title='" + esc(id.last_error) + "'>error</span>"
       : "<span class='badge ok'>provisioned</span>";
-    tr.innerHTML = "<td class='kv'>" + esc(id.handle) + "</td><td class='kv'>" + esc(id.address) + "</td><td>" + (id.last_mail_at ? esc(locTime(id.last_mail_at)) : "—") + "</td><td>" + state + "</td><td></td>";
+    tr.innerHTML = "<td class='kv'>" + esc(id.handle) + "</td><td class='kv'>" + addr + "</td><td>" + (id.last_mail_at ? esc(locTime(id.last_mail_at)) : "—") + "</td><td>" + state + "</td><td></td>";
     const td = tr.lastElementChild;
     const b = document.createElement("button"); b.className = "row-btn"; b.textContent = "Reveal password";
+    b.disabled = !id.has_password;
     b.onclick = () => revealMailboxPassword(b, id.handle);
     td.append(b);
     t.append(tr);
   }
   wrap.append(t);
+  // Provisioning failures, readable: the State badge's tooltip is the
+  // short hint, this block is where the actionable detail lives (a
+  // foreign-mailbox refusal or a provider auth error the admin must
+  // act on — the reconciler retries every pass).
+  const errs = AGENT_MAILBOXES.identities.filter(id => id.last_error);
+  if (errs.length) {
+    const e = document.createElement("div");
+    e.className = "am-errors";
+    e.append(elP("Provisioning is failing for these users:"));
+    for (const id of errs) e.append(elP(id.handle + " — " + id.last_error));
+    wrap.append(e);
+  }
   wrap.append(elP("The mailcow API cannot read mailbox passwords back — bevin's store is the only copy. “Reveal password” shows one to the admin, once; copy it before the next render. The password works for both IMAP and SMTP."));
   return wrap;
 }
+// AM_SNAP guards the mailbox list's refresh: the poll re-fetches every
+// 10s, but only a CHANGED payload re-renders (a full re-render would
+// yank focus from an in-flight form edit on the same page).
+let AM_SNAP = "";
 async function loadAgentMailboxes() {
-  try { AGENT_MAILBOXES = await j("/admin/api/agent-mail"); } catch (e) { AGENT_MAILBOXES = { error: e.message }; }
-  if (page() === "email") renderEmail();
+  let next;
+  try { next = await j("/admin/api/agent-mail"); } catch (e) { next = { error: e.message }; }
+  const snap = JSON.stringify(next);
+  if (snap === AM_SNAP) return;
+  AM_SNAP = snap;
+  AGENT_MAILBOXES = next;
+  if (page() !== "email") return;
+  // Swap the table block in place (the form above keeps its state and
+  // focus); renderEmail is the fallback before the first block exists.
+  const old = document.getElementById("am-mailboxes");
+  if (old) old.replaceWith(renderAgentMailboxTable());
+  else renderEmail();
 }
 async function revealMailboxPassword(btn, handle) {
   btn.disabled = true; btn.textContent = "…";

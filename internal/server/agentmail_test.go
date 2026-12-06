@@ -27,15 +27,16 @@ type fakeProviderMailcow struct {
 	mu      sync.Mutex
 	key     string
 	domain  string
-	boxes   map[string]string // address -> password
-	domains map[string]string // address -> domain (the mailbox can sit in ANY domain the key manages — a domain reconfiguration means new mailboxes in a new domain while the old ones persist)
-	names   map[string]string // address -> registered display name
+	boxes   map[string]string   // address -> password
+	domains map[string]string   // address -> domain (the mailbox can sit in ANY domain the key manages — a domain reconfiguration means new mailboxes in a new domain while the old ones persist)
+	names   map[string]string   // address -> registered display name
+	tags    map[string][]string // address -> tags_mailbox rows (the ownership mark)
 	adds    int
 	lists   int
 }
 
 func newFakeProviderMailcow() *fakeProviderMailcow {
-	return &fakeProviderMailcow{key: "k1", domain: "agentmail.test", boxes: map[string]string{}, domains: map[string]string{}, names: map[string]string{}}
+	return &fakeProviderMailcow{key: "k1", domain: "agentmail.test", boxes: map[string]string{}, domains: map[string]string{}, names: map[string]string{}, tags: map[string][]string{}}
 }
 
 func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
@@ -52,7 +53,15 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			list := make([]map[string]any, 0, len(f.boxes))
 			for addr, pass := range f.boxes {
 				_ = pass
-				list = append(list, map[string]any{"username": addr, "domain": f.domains[addr], "name": f.names[addr]})
+				entry := map[string]any{"username": addr, "domain": f.domains[addr], "name": f.names[addr]}
+				if tg := f.tags[addr]; len(tg) > 0 {
+					tags := make([]any, len(tg))
+					for i, s := range tg {
+						tags[i] = s
+					}
+					entry["tags"] = tags
+				}
+				list = append(list, entry)
 			}
 			f.mu.Unlock()
 			if len(list) == 0 {
@@ -60,6 +69,26 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 				return
 			}
 			json.NewEncoder(w).Encode(list)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/get/mailbox/"):
+			// The single-mailbox endpoint (the create-race tags read):
+			// the FULL address is the route argument.
+			addr := strings.TrimPrefix(r.URL.Path, "/api/v1/get/mailbox/")
+			f.mu.Lock()
+			if _, exists := f.boxes[addr]; !exists {
+				f.mu.Unlock()
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			entry := map[string]any{"username": addr, "domain": f.domains[addr], "name": f.names[addr]}
+			if tg := f.tags[addr]; len(tg) > 0 {
+				tags := make([]any, len(tg))
+				for i, s := range tg {
+					tags[i] = s
+				}
+				entry["tags"] = tags
+			}
+			f.mu.Unlock()
+			json.NewEncoder(w).Encode(entry)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/get/domain/"):
 			if strings.TrimPrefix(r.URL.Path, "/api/v1/get/domain/") == f.domain {
 				// The real domain object: the name lives in
@@ -84,6 +113,17 @@ func (f *fakeProviderMailcow) serve(t *testing.T) *httptest.Server {
 			f.boxes[addr] = fmt.Sprintf("%v", body["password"])
 			f.domains[addr] = dom
 			f.names[addr] = fmt.Sprintf("%v", body["name"])
+			// bevin's create carries the ownership mark (tags array) —
+			// the fake records it (the list + single GET hand it back).
+			if tg, ok := body["tags"].([]any); ok {
+				tags := make([]string, 0, len(tg))
+				for _, e := range tg {
+					if s, ok := e.(string); ok {
+						tags = append(tags, s)
+					}
+				}
+				f.tags[addr] = tags
+			}
 			f.adds++
 			f.mu.Unlock()
 			fmt.Fprintf(w, `[{"type":"success","msg":["mailbox_added",%q]}]`, addr)

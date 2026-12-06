@@ -42,9 +42,20 @@ import (
 //     and answers ONE danger verdict "access_denied". Idempotency is
 //     therefore established from the list, not the delete's msg.
 //   - get/mailbox/all lists mailboxes as [{username, domain, ...}] —
-//     or "{}" when nothing is listed. The bundled openapi documents
+//     each entry is a FULL mailbox-details object (the API loops
+//     mailbox_details per box), so the box's `tags` ride along (a
+//     string array; the key is absent when the box has no tags) — or
+//     "​{}" when nothing is listed. The bundled openapi documents
 //     only /all/{domain}, but the bare /all is the route the API's own
 //     route test covers ("walks all domains") and the live API serves.
+//   - get/mailbox/{address} (the FULL local@domain as the route
+//     argument) answers the single mailbox-details object (tags
+//     included); a missing box answers without a tags field. Used for
+//     the tags read the create-race recovery needs (the box is not in
+//     the pass's list snapshot).
+//   - tags live in a SEPARATE table (tags_mailbox, one row per
+//     tag_name); add/mailbox's `tags` array is written there. The
+//     bevin tag is bevin's ownership mark (see bevinTag).
 //   - get/domain/{name} for an EXISTING domain answers the single domain
 //     object — the name lives in "domain_name" (NOT "address"); an
 //     UNKNOWN domain answers "{}" (HTTP 200).
@@ -111,9 +122,13 @@ func (m *Mailcow) Reconcile(ctx context.Context, desired []Desired) ([]Outcome, 
 	return outcomes, nil
 }
 
-// ensureOne is the per-user reconcile step (create / reset / no-churn).
-// Its failure lives on the Outcome, never as a pass error.
-func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]bool) Outcome {
+// ensureOne is the per-user reconcile step (create / adopt / no-churn /
+// refuse). Its failure lives on the Outcome, never as a pass error.
+// "Adopt" is the credential regeneration of an EXISTING mailbox bevin
+// owns (the bevin tag) — the only provider modification this function
+// makes beyond a create; a foreign existing mailbox is refused, never
+// touched.
+func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string][]string) Outcome {
 	ref := d.Ref
 	local := localPart(m.cfg.LocalPartTemplate, ref.Handle)
 	address := local + "@" + m.cfg.Domain
@@ -129,7 +144,7 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 	base := m.identityBase(address)
 	base.Handle = ref.Handle
 	if stored := d.Stored; stored != nil && stored.Address == address && stored.SmtpPass != "" && stored.ImapPass != "" {
-		if snapshot[address] {
+		if _, exists := snapshot[address]; exists {
 			return Outcome{Ref: ref, Identity: mergeStored(base, stored)} // no churn
 		}
 		// The provider copy is gone (deleted out of band): fall through
@@ -140,15 +155,19 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 	if err != nil {
 		return Outcome{Ref: ref, Err: err}
 	}
-	if snapshot[address] {
-		// Exists on the provider side but bevin has no usable credentials:
-		// regenerate (the API cannot read a password back). The reset is
-		// the only way to re-capture the credential.
-		if err := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
-			"items": []string{address},
-			"attr":  map[string]any{"password": pass, "password2": pass},
-		}); err != nil {
-			return Outcome{Ref: ref, Err: fmt.Errorf("regenerate %s's credentials: %w", address, err)}
+	if _, exists := snapshot[address]; exists {
+		// Exists on the provider side but bevin has no usable
+		// credentials. The regeneration below MODIFIES the mailbox
+		// (its password changes) — allowed only for a mailbox bevin
+		// owns (the bevin tag, set on every create). A foreign box is
+		// refused and left untouched (bevin never modifies an
+		// existing mailbox it doesn't own — the API cannot read a
+		// password back, so there is no read-only way to use it).
+		if !hasBevinTag(snapshot[address]) {
+			return Outcome{Ref: ref, Err: m.foreignErr(address)}
+		}
+		if err := m.resetPassword(ctx, address, pass); err != nil {
+			return Outcome{Ref: ref, Err: fmt.Errorf("recover %s's credentials: %w", address, err)}
 		}
 	} else {
 		err = m.callWrite(ctx, http.MethodPost, "/api/v1/add/mailbox", map[string]any{
@@ -159,16 +178,19 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 			"password2":  pass,
 			"quota":      m.cfg.MailboxQuotaMiB,
 			"active":     1,
-			"tags":       []string{"bevin"},
+			"tags":       []string{bevinTag},
 		})
 		if err != nil {
-			// object_exists can land between the list and the create (a
-			// concurrent pass): recover as a reset.
+			// object_exists can land between the list and the create:
+			// the box is not in the snapshot, so its tags come from a
+			// fresh single read. Ours (a concurrent bevin pass) → the
+			// reset is the recovery; not ours (an out-of-band create at
+			// the same moment) → refuse, never modify.
 			if errors.Is(err, errMailcowExists) {
-				if err2 := m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
-					"items": []string{address},
-					"attr":  map[string]any{"password": pass, "password2": pass},
-				}); err2 != nil {
+				if !hasBevinTag(m.mailboxTags(ctx, address)) {
+					return Outcome{Ref: ref, Err: m.foreignErr(address)}
+				}
+				if err2 := m.resetPassword(ctx, address, pass); err2 != nil {
 					return Outcome{Ref: ref, Err: fmt.Errorf("create %s: %w (recovery reset: %v)", address, err, err2)}
 				}
 			} else {
@@ -193,7 +215,7 @@ func (m *Mailcow) Revoke(ctx context.Context, ref UserRef) error {
 	if err != nil {
 		return err
 	}
-	if !snapshot[address] {
+	if _, exists := snapshot[address]; !exists {
 		return nil // already gone
 	}
 	// The body is a BARE array of addresses (the API json-decodes the
@@ -205,8 +227,10 @@ func (m *Mailcow) Revoke(ctx context.Context, ref UserRef) error {
 	// A concurrent or out-of-band delete can land between the list and
 	// the write (the access_denied for a missing mailbox looks just
 	// like a real one): confirm with a fresh list.
-	if again, err2 := m.ListMailboxes(ctx); err2 == nil && !again[address] {
-		return nil
+	if again, err2 := m.ListMailboxes(ctx); err2 == nil {
+		if _, exists := again[address]; !exists {
+			return nil
+		}
 	}
 	return err
 }
@@ -250,15 +274,94 @@ func mergeStored(base Identity, s *Stored) Identity {
 // concurrent-create recovery in EnsureIdentity).
 var errMailcowExists = errors.New("object exists")
 
-// ListMailboxes lists the caller's mailboxes once and returns the address
-// set — mailcow's Reconcile diff source (an implementation detail, not on
-// the Provider interface).
-func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]bool, error) {
+// bevinTag is the ownership mark: every mailbox bevin creates carries
+// it (add/mailbox's tags), and it is the ONLY ground on which bevin may
+// modify an existing mailbox (the credential regeneration). An existing
+// mailbox without the tag is foreign — bevin never touches it.
+const bevinTag = "bevin"
+
+// foreignErr is the refusal for an existing mailbox bevin does not own:
+// the mailbox is left untouched, and the error tells the admin how to
+// resolve the collision.
+func (m *Mailcow) foreignErr(address string) error {
+	return fmt.Errorf("%s already exists in the provider, but bevin has no credentials for it and it is not bevin's (no %q tag) — bevin never modifies existing mailboxes: delete it, add the %q tag if bevin should take it over, or point local_part_template at an address bevin created", address, bevinTag, bevinTag)
+}
+
+// resetPassword regenerates the mailbox's password through edit/mailbox
+// (the API cannot read a password back — a reset is the only credential
+// capture).
+func (m *Mailcow) resetPassword(ctx context.Context, address, pass string) error {
+	return m.callWrite(ctx, http.MethodPost, "/api/v1/edit/mailbox", map[string]any{
+		"items": []string{address},
+		"attr":  map[string]any{"password": pass, "password2": pass},
+	})
+}
+
+// mailboxTags reads ONE mailbox's tags from the single-mailbox endpoint
+// (get/mailbox/{address} — the full local@domain is the route argument):
+// the create-race recovery's box is not in the pass's list snapshot. Any
+// failure answers an empty tag set — without proof of ownership bevin
+// refuses rather than modify (fail closed).
+func (m *Mailcow) mailboxTags(ctx context.Context, address string) []string {
+	var payload any
+	if err := m.call(ctx, http.MethodGet, "/api/v1/get/mailbox/"+url.PathEscape(address), nil, &payload); err != nil {
+		return nil
+	}
+	obj, ok := payload.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return nil
+	}
+	if t, _ := obj["type"].(string); t == "error" || t == "danger" {
+		return nil
+	}
+	return parseTags(obj["tags"])
+}
+
+// parseTags normalizes the tags field of a mailbox object (the API hands
+// back a decoded string array — the key is absent when the box has no
+// tags; tolerate an inline JSON string or a bare tag name).
+func parseTags(v any) []string {
+	switch t := v.(type) {
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, e := range t {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		var arr []string
+		if err := json.Unmarshal([]byte(t), &arr); err == nil {
+			return arr
+		}
+		if s := strings.TrimSpace(t); s != "" {
+			return []string{s}
+		}
+	}
+	return nil
+}
+
+// hasBevinTag answers whether a tag set carries the ownership mark.
+func hasBevinTag(tags []string) bool {
+	for _, s := range tags {
+		if s == bevinTag {
+			return true
+		}
+	}
+	return false
+}
+
+// ListMailboxes lists the caller's mailboxes once and returns the
+// address → tags map — mailcow's Reconcile diff source AND the ownership
+// read (the list entries are full mailbox-details objects, tags included).
+// An implementation detail, not on the Provider interface.
+func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string][]string, error) {
 	var payload any
 	if err := m.call(ctx, http.MethodGet, "/api/v1/get/mailbox/all", nil, &payload); err != nil {
 		return nil, err
 	}
-	set := map[string]bool{}
+	set := map[string][]string{}
 	list, ok := payload.([]any)
 	if !ok {
 		return set, nil // "{}" — the caller manages no mailboxes
@@ -269,7 +372,7 @@ func (m *Mailcow) ListMailboxes(ctx context.Context) (map[string]bool, error) {
 			continue
 		}
 		if addr, ok := mb["username"].(string); ok {
-			set[addr] = true
+			set[addr] = parseTags(mb["tags"])
 		}
 	}
 	return set, nil

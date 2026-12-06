@@ -54,8 +54,10 @@ type UserRef struct {
 // exists on the provider side and the stored copy is present and matching,
 // it is returned as-is (no password churn — a reset would invalidate every
 // in-flight session for no reason). When it is missing or mismatched, the
-// provider regenerates the credentials (the provider API can never read a
-// password back, so regeneration is the only recovery).
+// provider can only recover a credential by REGENERATING it (the provider
+// API can never read a password back) — and it does so only for a mailbox
+// it owns (the bevin tag): an existing mailbox bevin does not own is never
+// modified; the user's Outcome carries an error instead.
 type Stored struct {
 	Address  string
 	SmtpPass string
@@ -135,11 +137,12 @@ func New(cfg config.AgentMail) (Provider, error) {
 }
 
 // localPart renders the mailbox's local part from the template (the only
-// substitution is {handle}).
+// substitution is {handle}). A blank template renders the default
+// (the config layer supplies it — the runtime's defensive read).
 func localPart(template, handle string) string {
 	t := template
 	if t == "" {
-		t = "{handle}"
+		t = "bevin-{handle}"
 	}
 	return strings.ReplaceAll(t, "{handle}", handle)
 }

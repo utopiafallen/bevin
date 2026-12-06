@@ -136,6 +136,16 @@ func (a *App) reconcileAgentMail() {
 			continue
 		}
 		if !o.Changed {
+			// The stored copy was returned as-is — the store row already
+			// matches. A STALE provisioning error from a previous pass
+			// is cleared here (a no-churn pass never goes through
+			// saveAgentMailIdentity): a provider that recovered
+			// shouldn't keep showing as broken in the admin's list.
+			if prev := storedRows[o.Ref.Handle]; prev != nil && prev.LastError != "" {
+				if perr := a.srv.SetAgentMailIdentityError(o.Ref.Handle, ""); perr != nil {
+					log.Printf("agent mail: %s: clear error: %v", o.Ref.Handle, perr)
+				}
+			}
 			continue // stored copy returned as-is — the store row already matches
 		}
 		a.saveAgentMailIdentity(o, storedRows[o.Ref.Handle])
@@ -485,7 +495,10 @@ func (a *App) adminAgentMailReveal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if id == nil {
+	if id == nil || id.SmtpPass == "" {
+		// An error-only row (provisioning failing, no credentials yet)
+		// is not a provisioned mailbox — revealing an empty password
+		// would be worse than the refusal.
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no agent mailbox provisioned for that user"})
 		return
 	}

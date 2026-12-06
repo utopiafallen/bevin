@@ -436,9 +436,12 @@ type AgentMail struct {
 	HasAPIKey bool   `toml:"-" json:"has_api_key"`
 	// Domain is the admin's bevin domain (already in the provider + DNS).
 	Domain string `toml:"domain" json:"domain"`
-	// LocalPartTemplate renders the mailbox's local part (before the @) from
-	// the user's handle; the only substitution is {handle}. Default
-	// "{handle}" → xinli@bevin.example.com.
+	// LocalPartTemplate renders the mailbox's local part (before the @)
+	// from the user's handle; the only substitution is {handle}. Default
+	// "bevin-{handle}" → bevin-xinli@bevin.example.com. The prefix keeps
+	// the agent mailboxes in their own local-part namespace on a shared
+	// domain (a mailbox bevin provisions can never collide with a
+	// mailbox the admin made by hand).
 	LocalPartTemplate string `toml:"local_part_template" json:"local_part_template"`
 	// ImapHost/SmtpHost: blank = the base URL's host. ImapPort default 993,
 	// SmtpPort default 465 (implicit TLS).
@@ -516,7 +519,7 @@ func (m *AgentMail) Normalize() error {
 		return fmt.Errorf("agent_mail: enabled requires the admin's bevin domain (an already DNS-configured domain in the provider, e.g. bevin.example.com)")
 	}
 	if m.LocalPartTemplate == "" {
-		m.LocalPartTemplate = "{handle}"
+		m.LocalPartTemplate = "bevin-{handle}"
 	}
 	if !strings.Contains(m.LocalPartTemplate, "{handle}") {
 		return fmt.Errorf("agent_mail: local_part_template must contain {handle} (got %q)", m.LocalPartTemplate)

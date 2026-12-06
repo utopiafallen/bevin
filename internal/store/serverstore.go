@@ -301,11 +301,27 @@ func (s *ServerStore) ListAgentMailIdentities() ([]*AgentMailIdentity, error) {
 	return out, rows.Err()
 }
 
+// UnprovisionedAddress is the placeholder address an error-only identity
+// row carries (a provisioning failure with no credentials yet): it makes
+// the UNIQUE(address) constraint hold for a row whose real address is
+// still unknown, and it is recognizable enough for the admin UI to
+// render it as "pending" rather than as a real address.
+func UnprovisionedAddress(handle string) string { return handle + "@unprovisioned" }
+
 // SetAgentMailIdentityError records (or clears) the reconciler's per-user
 // failure note. It never touches the credentials — a failed pass must not
-// clobber a working identity.
+// clobber a working identity. The write UPSERTS: a user whose very first
+// pass failed has no row yet, and a failure recorded nowhere is invisible
+// (the admin's mailbox list is the provisioning dashboard — a silent
+// failure there is the worst of both worlds). The row carries the
+// UnprovisionedAddress placeholder (a real address is unknown until
+// provisioning succeeds); PutAgentMailIdentity replaces it.
 func (s *ServerStore) SetAgentMailIdentityError(handle, errMsg string) error {
-	_, err := s.db.Exec(`UPDATE agent_mail_identities SET last_error = ? WHERE handle = ?`, errMsg, handle)
+	_, err := s.db.Exec(
+		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_error)
+		 VALUES (?, ?, '', '', '', '', ?)
+		 ON CONFLICT(handle) DO UPDATE SET last_error = excluded.last_error`,
+		handle, UnprovisionedAddress(handle), errMsg)
 	return err
 }
 

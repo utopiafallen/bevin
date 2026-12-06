@@ -22,21 +22,22 @@ type fakeBox struct {
 	name     string
 	quota    int
 	active   int
+	tags     []string // the tags_mailbox rows (the ownership-mark source)
 }
 
 type fakeMailcow struct {
-	mu         sync.Mutex
-	key        string
-	domain     string
-	boxes      map[string]*fakeBox
-	hidden     map[string]bool  // boxes that EXIST (edit/delete succeed) but are absent from get/mailbox/all — the create-race state
-	adds       []map[string]any // recorded add/mailbox bodies
-	resetAddrs []string         // edit/mailbox password resets
-	deletes    []string
-	wrappedDelete []string // delete/mailbox bodies sent as a {"items":[...]} wrapper object (the misparsed shape)
-	lists      int             // get/mailbox/all calls (the per-pass snapshot cost)
-	refuse     map[string]bool // addresses whose add/mailbox the provider refuses (a per-user failure)
-	failAdd    bool            // one-shot: the next add/mailbox answers object_exists
+	mu            sync.Mutex
+	key           string
+	domain        string
+	boxes         map[string]*fakeBox
+	hidden        map[string]bool  // boxes that EXIST (edit/delete succeed) but are absent from get/mailbox/all — the create-race state
+	adds          []map[string]any // recorded add/mailbox bodies
+	resetAddrs    []string         // edit/mailbox password resets
+	deletes       []string
+	wrappedDelete []string        // delete/mailbox bodies sent as a {"items":[...]} wrapper object (the misparsed shape)
+	lists         int             // get/mailbox/all calls (the per-pass snapshot cost)
+	refuse        map[string]bool // addresses whose add/mailbox the provider refuses (a per-user failure)
+	failAdd       bool            // one-shot: the next add/mailbox answers object_exists
 }
 
 func newFakeMailcow() *fakeMailcow {
@@ -66,7 +67,18 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 			if f.hidden[addr] {
 				continue // hidden boxes are absent from the list (the race state)
 			}
-			list = append(list, map[string]any{"username": addr, "domain": f.domain, "name": b.name, "quota": b.quota, "active": b.active})
+			// The real list entries are FULL mailbox-details objects
+			// (the API loops mailbox_details per box): the tags array
+			// rides along — the key is ABSENT when the box has none.
+			entry := map[string]any{"username": addr, "domain": f.domain, "name": b.name, "quota": b.quota, "active": b.active}
+			if len(b.tags) > 0 {
+				tags := make([]any, 0, len(b.tags))
+				for _, tg := range b.tags {
+					tags = append(tags, tg)
+				}
+				entry["tags"] = tags
+			}
+			list = append(list, entry)
 		}
 		f.mu.Unlock()
 		if len(list) == 0 {
@@ -74,6 +86,28 @@ func (f *fakeMailcow) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(list)
+
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/get/mailbox/"):
+		// get/mailbox/{address}: the FULL local@domain is the route
+		// argument; the answer is the single mailbox-details object.
+		// A missing box answers an object WITHOUT a tags field.
+		addr := strings.TrimPrefix(r.URL.Path, "/api/v1/get/mailbox/")
+		f.mu.Lock()
+		b, exists := f.boxes[addr]
+		f.mu.Unlock()
+		if !exists {
+			fmt.Fprint(w, `{"type":"error","msg":"not_found"}`)
+			return
+		}
+		obj := map[string]any{"username": addr, "domain": f.domain, "name": b.name, "active": b.active}
+		if len(b.tags) > 0 {
+			tags := make([]any, 0, len(b.tags))
+			for _, tg := range b.tags {
+				tags = append(tags, tg)
+			}
+			obj["tags"] = tags
+		}
+		json.NewEncoder(w).Encode(obj)
 
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/get/domain/"):
 		name := strings.TrimPrefix(r.URL.Path, "/api/v1/get/domain/")
@@ -360,7 +394,10 @@ func TestReconcileCreate(t *testing.T) {
 
 func TestReconcileReset(t *testing.T) {
 	f := newFakeMailcow()
-	f.boxes["xinli@bevin.test"] = &fakeBox{password: "old", name: "Bevin", quota: 1024, active: 1}
+	// The pre-existing box carries the bevin tag (bevin created it in a
+	// previous life — the identity row was wiped, the mailbox survived):
+	// the adoption (credential regeneration) is allowed.
+	f.boxes["xinli@bevin.test"] = &fakeBox{password: "old", name: "Bevin", quota: 1024, active: 1, tags: []string{"bevin"}}
 	p := testProvider(t, f)
 	ctx := context.Background()
 
@@ -389,8 +426,10 @@ func TestReconcileReset(t *testing.T) {
 func TestReconcileCreateRace(t *testing.T) {
 	f := newFakeMailcow()
 	// The race state: the box EXISTS (so edit/mailbox can reset it) but is
-	// absent from the list (so the diff says "create").
-	f.boxes["ghost@bevin.test"] = &fakeBox{password: "racer", name: "Bevin"}
+	// absent from the list (so the diff says "create"). It carries the
+	// bevin tag — the racer was a concurrent bevin pass, so the recovery
+	// reset is allowed.
+	f.boxes["ghost@bevin.test"] = &fakeBox{password: "racer", name: "Bevin", tags: []string{"bevin"}}
 	f.hidden["ghost@bevin.test"] = true
 	f.failAdd = true // force the add/mailbox object_exists answer
 	p := testProvider(t, f)
@@ -412,6 +451,116 @@ func TestReconcileCreateRace(t *testing.T) {
 	}
 	if f.boxes["ghost@bevin.test"].password != o.Identity.SmtpPass {
 		t.Error("the reset did not land on the provider side")
+	}
+}
+
+// TestReconcileForeignMailbox — an EXISTING mailbox bevin does not own
+// (no bevin tag) and no stored credentials: bevin REFUSES — the Outcome
+// carries an error, the mailbox is never modified (no reset, no add, the
+// foreign password stays), and the rest of the pass is unaffected.
+func TestReconcileForeignMailbox(t *testing.T) {
+	f := newFakeMailcow()
+	// A mailbox the admin made by hand: it exists on the provider, no
+	// bevin tag, and bevin has no stored copy.
+	f.boxes["xinli@bevin.test"] = &fakeBox{password: "foreign", name: "Hand-made", quota: 1024, active: 1}
+	p := testProvider(t, f)
+	ctx := context.Background()
+
+	outcomes, err := p.Reconcile(ctx, []Desired{
+		{Ref: UserRef{Handle: "xinli"}},
+		{Ref: UserRef{Handle: "fine"}},
+	})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	o := outcomes[0]
+	if o.Err == nil {
+		t.Fatalf("foreign mailbox must be refused, got success: %+v", o.Identity)
+	}
+	if o.Changed {
+		t.Error("a refusal must not be marked Changed")
+	}
+	if !strings.Contains(o.Err.Error(), "never modifies existing mailboxes") {
+		t.Errorf("the refusal must say why: %v", o.Err)
+	}
+	// The foreign mailbox is untouched: no reset, its password stands.
+	if len(f.resetAddrs) != 0 {
+		t.Errorf("refusal must not reset the foreign mailbox: %v", f.resetAddrs)
+	}
+	if f.boxes["xinli@bevin.test"].password != "foreign" {
+		t.Errorf("the foreign mailbox's password was modified: %q", f.boxes["xinli@bevin.test"].password)
+	}
+	// The rest of the pass is unaffected (one create for "fine").
+	if outcomes[1].Err != nil || outcomes[1].Identity.Address != "fine@bevin.test" {
+		t.Errorf("the other user must be unaffected: %+v", outcomes[1])
+	}
+	if len(f.adds) != 1 || f.adds[0]["local_part"] != "fine" {
+		t.Errorf("adds = %v, want exactly the foreign user's sibling", f.adds)
+	}
+}
+
+// TestReconcileForeignMailboxRace — the object_exists race where the
+// racing box is FOREIGN (an out-of-band create at the same moment, no
+// bevin tag): the recovery reads the box's tags from the single
+// endpoint, finds no mark, and refuses — never a blind reset.
+func TestReconcileForeignMailboxRace(t *testing.T) {
+	f := newFakeMailcow()
+	// The race state: the box EXISTS but is absent from the list (the
+	// diff says "create"), and it has NO bevin tag (out-of-band).
+	f.boxes["ghost@bevin.test"] = &fakeBox{password: "foreign", name: "Hand-made"}
+	f.hidden["ghost@bevin.test"] = true
+	f.failAdd = true // force the add/mailbox object_exists answer
+	p := testProvider(t, f)
+	ctx := context.Background()
+
+	outcomes, err := p.Reconcile(ctx, []Desired{{Ref: UserRef{Handle: "ghost"}}})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	o := outcomes[0]
+	if o.Err == nil {
+		t.Fatalf("a foreign racing box must be refused, got success: %+v", o.Identity)
+	}
+	if !strings.Contains(o.Err.Error(), "never modifies existing mailboxes") {
+		t.Errorf("the refusal must say why: %v", o.Err)
+	}
+	if len(f.resetAddrs) != 0 {
+		t.Errorf("the race recovery must not reset a foreign box: %v", f.resetAddrs)
+	}
+	if f.boxes["ghost@bevin.test"].password != "foreign" {
+		t.Errorf("the foreign mailbox's password was modified: %q", f.boxes["ghost@bevin.test"].password)
+	}
+}
+
+// TestReconcileForeignMailboxStored — a usable stored copy still wins
+// over the tag check: the no-churn contract trusts bevin's own
+// credentials (the box may have been re-tagged or the list read may be
+// stale) — no provider write of any kind.
+func TestReconcileForeignMailboxStored(t *testing.T) {
+	f := newFakeMailcow()
+	f.boxes["xinli@bevin.test"] = &fakeBox{password: "secret", name: "Hand-made", quota: 1024, active: 1}
+	p := testProvider(t, f)
+	ctx := context.Background()
+
+	outcomes, err := p.Reconcile(ctx, []Desired{{
+		Ref:    UserRef{Handle: "xinli"},
+		Stored: &Stored{Address: "xinli@bevin.test", SmtpPass: "secret", ImapPass: "secret"},
+	}})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	o := outcomes[0]
+	if o.Err != nil {
+		t.Fatalf("a usable stored copy must not be refused: %v", o.Err)
+	}
+	if o.Changed {
+		t.Error("the stored path must be churn-free")
+	}
+	if o.Identity.SmtpPass != "secret" {
+		t.Errorf("the stored password must come back as-is: %q", o.Identity.SmtpPass)
+	}
+	if len(f.resetAddrs) != 0 || len(f.adds) != 0 {
+		t.Errorf("the stored path must not write: resets=%v adds=%v", f.resetAddrs, f.adds)
 	}
 }
 
@@ -499,13 +648,13 @@ func TestWriteVerdictShapes(t *testing.T) {
 		body    string
 		wantErr bool
 	}{
-		"array success":        {`[{"type":"success","msg":["mailbox_added","a@x"]}]`, false},
-		"array danger exists":  {`[{"type":"error","msg":"object_exists"}]`, true},
-		"array danger other":   {`[{"type":"danger","msg":"access_denied"}]`, true},
-		"bare object success":  {`{"type":"success","msg":"mailbox_added"}`, false},
-		"empty array":          {`[]`, true},
-		"non-verdict array":    {`["stray"]`, true},
-		"bare string":          {`"hi"`, true},
+		"array success":       {`[{"type":"success","msg":["mailbox_added","a@x"]}]`, false},
+		"array danger exists": {`[{"type":"error","msg":"object_exists"}]`, true},
+		"array danger other":  {`[{"type":"danger","msg":"access_denied"}]`, true},
+		"bare object success": {`{"type":"success","msg":"mailbox_added"}`, false},
+		"empty array":         {`[]`, true},
+		"non-verdict array":   {`["stray"]`, true},
+		"bare string":         {`"hi"`, true},
 	}
 	for name, tc := range shapes {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -564,11 +713,65 @@ func TestLocalPart(t *testing.T) {
 	cases := []struct{ template, handle, want string }{
 		{"{handle}", "xinli", "xinli"},
 		{"bevin-{handle}", "xinli", "bevin-xinli"},
-		{"", "xinli", "xinli"},
+		// A blank template renders the default (the config layer supplies
+		// it; the runtime's defensive read agrees).
+		{"", "xinli", "bevin-xinli"},
 	}
 	for _, c := range cases {
 		if got := localPart(c.template, c.handle); got != c.want {
 			t.Errorf("localPart(%q, %q) = %q, want %q", c.template, c.handle, got, c.want)
 		}
+	}
+}
+
+// TestParseTags — the tags field's shapes (the API's decoded string
+// array — the key absent when the box has none; the tolerated inline
+// JSON string and bare name).
+func TestParseTags(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want []string
+	}{
+		{"decoded array", []any{"bevin", "ops"}, []string{"bevin", "ops"}},
+		{"decoded array without mark", []any{"ops"}, []string{"ops"}},
+		{"empty array", []any{}, []string{}},
+		{"inline json string", `["bevin","ops"]`, []string{"bevin", "ops"}},
+		{"inline json string without mark", `["ops"]`, []string{"ops"}},
+		{"bare tag name", "bevin", []string{"bevin"}},
+		{"bare other name", "  ops ", []string{"ops"}},
+		{"absent (nil)", nil, nil},
+		{"wrong element type", []any{42}, []string{}},
+		{"blank string", "   ", nil},
+	}
+	for _, c := range cases {
+		if got := parseTags(c.in); !equalTags(got, c.want) {
+			t.Errorf("parseTags(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func equalTags(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestHasBevinTag — the ownership-mark check.
+func TestHasBevinTag(t *testing.T) {
+	if !hasBevinTag([]string{"ops", "bevin", "x"}) {
+		t.Error("the mark mid-list must be found")
+	}
+	if hasBevinTag([]string{"ops", "x"}) {
+		t.Error("a foreign tag set must not match")
+	}
+	if hasBevinTag(nil) {
+		t.Error("an absent tag set must not match (fail closed)")
 	}
 }
