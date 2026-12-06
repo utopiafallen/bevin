@@ -6387,33 +6387,70 @@ if (threadPaneEl) {
     //      independent) + WORKSPACE-LOCAL (with the workspace column) +
     //      HARNESS (with the per-user hide). ----
     var skillsData = { global: [], harness: [], local: [] };
+    // The skills page's fixed-column table (app.css): each section's list
+    // is a bordered .skills-table holding a .skills-grid column-header row
+    // + one .skills-grid row per skill — name (fixed, ellipsized) |
+    // description (the flexible remainder, stable across rows) | scope
+    // pill (fixed) | actions (auto).
+    function skillsTable(box) {
+      var t = document.createElement("div");
+      t.className = "skills-table";
+      box.appendChild(t);
+      return t;
+    }
+    function skillsHead(table, pillLabel) {
+      var h = document.createElement("div");
+      h.className = "skills-grid skills-grid-head";
+      var name = document.createElement("span");
+      name.className = "skills-name";
+      name.textContent = "Name";
+      var desc = document.createElement("span");
+      desc.className = "skills-desc";
+      desc.textContent = "Description";
+      var pill = document.createElement("span");
+      pill.className = "skills-pill";
+      pill.textContent = pillLabel || "";
+      var act = document.createElement("span");
+      act.className = "skills-actions";
+      h.appendChild(name);
+      h.appendChild(desc);
+      h.appendChild(pill);
+      h.appendChild(act);
+      table.appendChild(h);
+    }
     function skillsRow(scope, s) {
       var row = document.createElement("div");
-      row.style.cssText = "display:flex; gap:.6rem; align-items:baseline; padding:.45rem .2rem; border-bottom:1px solid var(--border);";
+      row.className = "skills-grid";
       var name = document.createElement("span");
+      name.className = "skills-name";
       name.textContent = s.name;
-      name.style.cssText = "font-family:var(--font-mono); font-size:.88rem; font-weight:700; white-space:nowrap;";
+      name.title = s.name; // the column is fixed width: the tooltip keeps
+      // the full name when it ellipsizes
       var desc = document.createElement("span");
+      desc.className = "skills-desc";
       desc.textContent = s.description || "";
-      desc.className = "muted";
-      desc.style.cssText = "font-size:.85rem; flex:1;";
+      desc.title = s.description || "";
       row.appendChild(name);
       row.appendChild(desc);
       if (scope === "workspace") {
-        // The workspace column: which workspace the skill belongs to.
+        // The workspace column: which workspace the skill belongs to
+        // (fixed-width pill, ellipsized; the tooltip keeps the full title).
         var wcol = document.createElement("span");
+        wcol.className = "skills-pill workspace";
         wcol.textContent = s.workspace_title || s.workspace_id;
-        wcol.style.cssText = "font-size:.78rem; white-space:nowrap; padding:.12rem .55rem; border-radius:999px; background:var(--brand-softer); color:var(--brand-strong);";
+        wcol.title = s.workspace_title || s.workspace_id;
         row.appendChild(wcol);
       }
       if (scope === "harness") {
         // The harness column: the build this skill ships in (the design's
         // build-version decision — no per-skill version string).
         var hcol = document.createElement("span");
+        hcol.className = "skills-pill harness";
         hcol.textContent = "ships with bevin";
-        hcol.style.cssText = "font-size:.78rem; white-space:nowrap; padding:.12rem .55rem; border-radius:999px; background:var(--surface-2); color:var(--text-muted);";
         row.appendChild(hcol);
       }
+      var actions = document.createElement("div");
+      actions.className = "skills-actions";
       var view = document.createElement("button");
       view.type = "button";
       view.className = "btn";
@@ -6435,51 +6472,56 @@ if (threadPaneEl) {
         act.style.cssText += " color:var(--danger);";
         act.addEventListener("click", function () { deleteSkill(scope, s); });
       }
-      row.appendChild(view);
-      row.appendChild(act);
+      actions.appendChild(view);
+      actions.appendChild(act);
+      row.appendChild(actions);
       return row;
     }
 
-    function skillsEmpty(box, text) {
+    function skillsEmpty(table, text) {
       var d = document.createElement("div");
-      d.className = "muted";
-      d.style.cssText = "font-size:.84rem; padding:.4rem .2rem;";
+      d.className = "skills-grid muted";
+      d.style.cssText = "grid-column: 1 / -1; font-size:.84rem;";
       d.textContent = text;
-      box.appendChild(d);
+      table.appendChild(d);
     }
     async function loadSkillsPage() {
       var gbox = $("skillsGlobalPage"), hbox = $("skillsHarnessPage"), lbox = $("skillsLocalPage");
       gbox.innerHTML = "";
       hbox.innerHTML = "";
       lbox.innerHTML = "";
+      var gt = skillsTable(gbox), ht = skillsTable(hbox), lt = skillsTable(lbox);
+      skillsHead(gt, "");
+      skillsHead(ht, "");
+      skillsHead(lt, "Workspace");
       try {
         var d = await (await fetch("/api/skills")).json();
         skillsData.global = d.skills || [];
         if (skillsData.global.length === 0) {
-          skillsEmpty(gbox, "None yet — bevin writes one whenever it learns a how-to worth keeping.");
+          skillsEmpty(gt, "None yet — bevin writes one whenever it learns a how-to worth keeping.");
         } else {
-          skillsData.global.forEach(function (s) { gbox.appendChild(skillsRow("global", s)); });
+          skillsData.global.forEach(function (s) { gt.appendChild(skillsRow("global", s)); });
         }
         skillsData.harness = d.harness || [];
         if (skillsData.harness.length === 0) {
-          skillsEmpty(hbox, "This build ships no harness skills.");
+          skillsEmpty(ht, "This build ships no harness skills.");
         } else {
-          skillsData.harness.forEach(function (s) { hbox.appendChild(skillsRow("harness", s)); });
+          skillsData.harness.forEach(function (s) { ht.appendChild(skillsRow("harness", s)); });
         }
       } catch (err) {
-        skillsEmpty(gbox, "\u26a0 Could not load the global skills: " + err.message);
-        skillsEmpty(hbox, "\u26a0 Could not load the harness skills: " + err.message);
+        skillsEmpty(gt, "\u26a0 Could not load the global skills: " + err.message);
+        skillsEmpty(ht, "\u26a0 Could not load the harness skills: " + err.message);
       }
       try {
         var d2 = await (await fetch("/api/workspaces/skills")).json();
         skillsData.local = d2.skills || [];
         if (skillsData.local.length === 0) {
-          skillsEmpty(lbox, "None yet — a workspace-local skill is written into the workspace's .SKILLS/ folder.");
+          skillsEmpty(lt, "None yet — a workspace-local skill is written into the workspace's .SKILLS/ folder.");
         } else {
-          skillsData.local.forEach(function (s) { lbox.appendChild(skillsRow("workspace", s)); });
+          skillsData.local.forEach(function (s) { lt.appendChild(skillsRow("workspace", s)); });
         }
       } catch (err) {
-        skillsEmpty(lbox, "\u26a0 Could not load the workspace skills: " + err.message);
+        skillsEmpty(lt, "\u26a0 Could not load the workspace skills: " + err.message);
       }
     }
 
