@@ -53,7 +53,7 @@ func registerWorkspaceTools(r *ToolRegistry, a *Agent) error {
 	tools := []Tool{
 		{
 			Name:        "workspace_list",
-			Description: "List the user's workspaces (id, title, description). A workspace is a persistent folder in the user's environment (workspaces/<id> under the mapped data dir) where their files for a body of work live.",
+			Description: "List the user's workspaces (id, title, description).",
 			Parameters: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},

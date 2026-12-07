@@ -639,7 +639,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "skill_delete",
-		Description: "Delete a skill (hard delete). Typically at the user's request — they may view and delete skills; this is the tool that does it.",
+		Description: "Delete a skill (hard delete), typically at the user's request.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

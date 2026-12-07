@@ -44,7 +44,7 @@ type editArgs struct {
 func registerEditTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "edit_file",
-		Description: "Replace an exact string in a text file anywhere in the user's container (absolute path; workspaces live under workspaces/<id>/ in the mapped data dir). The match is verified against the file's CURRENT content — if it changed since you last looked, you get the closest current region back instead of a silent overwrite.",
+		Description: "Replace an exact string in a text file anywhere in the user's container (absolute path; workspaces live under workspaces/<id>/ in the mapped data dir). The match is verified against the file's CURRENT content — if it changed since you last read it, you get the closest current region back instead of a silent overwrite.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

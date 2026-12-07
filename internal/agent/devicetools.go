@@ -100,7 +100,7 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 	tools := []Tool{
 		{
 			Name:        "devices",
-			Description: "List the user's paired devices: the machines bevin can reach (their names, online state, OS, granted capabilities, and the machine's current picture — running apps, installed app connectors, launch shortcuts). Call this FIRST to see what is reachable before using the device_* tools.",
+			Description: "List the user's paired devices: the machines bevin can reach.",
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
 			Execute:     a.toolDevices,
 		},
