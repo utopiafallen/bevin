@@ -1041,13 +1041,29 @@ func (f *fakeReceiveIMAP) serveConn(c net.Conn) {
 			} else {
 				fmt.Fprint(c, tag+" NO [AUTHENTICATIONFAILED] invalid credentials\r\n")
 			}
+		case strings.HasPrefix(strings.ToUpper(rest), "EXAMINE"):
+			fmt.Fprint(c, tag+" OK [READ-ONLY] examined\r\n")
 		case strings.HasPrefix(strings.ToUpper(rest), "SELECT"):
-			fmt.Fprint(c, tag+" OK [READ-ONLY] selected\r\n")
+			// Dovecot 2.3 faithfulness: SELECT mailbox flags (the RFC
+			// 3501 "(READONLY)") are refused with its exact error;
+			// plain SELECT is accepted.
+			if strings.Contains(strings.ToUpper(rest), "(") {
+				fmt.Fprint(c, tag+" BAD Error in IMAP command SELECT: Unknown FETCH modifier\r\n")
+				continue
+			}
+			fmt.Fprint(c, tag+" OK [READ-WRITE] selected\r\n")
 		case strings.HasPrefix(strings.ToUpper(rest), "UID SEARCH UNSEEN"):
-			// Honor the watermark range ("UNSEEN lo:*").
+			// Honor the watermark range ("UNSEEN UID lo:*" — the range
+			// must ride the UID criterion; the bare sequence-set form
+			// is refused, like the agentmail package's fake).
 			lo := uint32(0)
 			if len(fields) >= 5 {
-				fmt.Sscanf(strings.TrimSuffix(fields[4], ":*"), "%d", &lo)
+				if strings.EqualFold(fields[4], "UID") && len(fields) >= 6 {
+					fmt.Sscanf(strings.TrimSuffix(fields[5], ":*"), "%d", &lo)
+				} else {
+					fmt.Fprint(c, tag+" BAD the watermark range must ride the UID criterion\r\n")
+					continue
+				}
 			}
 			var uids []string
 			f.mu.Lock()
@@ -1060,15 +1076,22 @@ func (f *fakeReceiveIMAP) serveConn(c net.Conn) {
 			sort.Strings(uids)
 			fmt.Fprintf(c, "* SEARCH %s\r\n", strings.Join(uids, " "))
 			fmt.Fprint(c, tag+" OK\r\n")
-		case strings.HasPrefix(strings.ToUpper(rest), "UID") && strings.Contains(strings.ToUpper(rest), "FETCH"):
-			uid, perr := strconv.ParseUint(fields[2], 10, 32)
-			if perr != nil {
-				fmt.Fprint(c, tag+" BAD uid\r\n")
+		case strings.HasPrefix(strings.ToUpper(rest), "UID FETCH"):
+			// "UID FETCH <n> (...)" — the UID prefix applies to the
+			// COMMAND (RFC 3501 §7); the other order ("UID 1 FETCH")
+			// is an unknown command to a conforming parser — the
+			// fake refuses it with Dovecot's exact error, like the
+			// agentmail package's fake.
+			fields := strings.Fields(rest)
+			var uid uint32
+			n, perr := fmt.Sscanf(fields[2], "%d", &uid)
+			if len(fields) < 3 || perr != nil || n != 1 {
+				fmt.Fprint(c, tag+" BAD Error in IMAP command UID FETCH: Unknown command\r\n")
 				continue
 			}
 			f.mu.Lock()
-			raw := f.msgs[uint32(uid)]
-			f.fetches = append(f.fetches, uint32(uid))
+			raw := f.msgs[uid]
+			f.fetches = append(f.fetches, uid)
 			f.mu.Unlock()
 			fmt.Fprintf(c, "* 1 FETCH (BODY[] {%d}\r\n%s)\r\n", len(raw), raw)
 			fmt.Fprint(c, tag+" OK\r\n")

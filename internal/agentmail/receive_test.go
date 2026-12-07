@@ -17,9 +17,14 @@ import (
 )
 
 // fakeIMAP is a minimal IMAP4rev1 server: greeting, [STARTTLS], LOGIN,
-// SELECT (READONLY), UID SEARCH UNSEEN, UID N FETCH (BODY.PEEK[]), LOGOUT.
-// It never implements STORE/EXPUNGE — the client must not need them
-// (asserted by the command log).
+// EXAMINE, UID SEARCH UNSEEN, UID FETCH <n> (BODY.PEEK[]), LOGOUT. It is
+// DOVECOT-FAITHFUL where it matters: SELECT (READONLY) is refused with
+// Dovecot 2.3's exact error (its option parser accepts only
+// CONDSTORE/QRESYNC — mailcow's IMAP backend rejects the RFC 3501 SELECT
+// mailbox flags), and the watermark SEARCH requires the UID criterion
+// ("UID n:*", not the bare sequence-set form). It never implements
+// STORE/EXPUNGE — the client must not need them (asserted by the
+// command log).
 type fakeIMAP struct {
 	mu        sync.Mutex
 	ln        net.Listener
@@ -111,17 +116,40 @@ func (f *fakeIMAP) serveConn(c net.Conn) {
 			} else {
 				fmt.Fprint(c, tag+" NO [AUTHENTICATIONFAILED] invalid credentials\r\n")
 			}
-		case strings.HasPrefix(strings.ToUpper(rest), "SELECT"):
+		case strings.HasPrefix(strings.ToUpper(rest), "EXAMINE"):
 			f.mu.Lock()
 			n := len(f.msgs)
 			f.mu.Unlock()
 			fmt.Fprintf(c, "* %d EXISTS\r\n", n)
-			fmt.Fprint(c, tag+" OK [READ-ONLY] selected\r\n")
+			fmt.Fprint(c, tag+" OK [READ-ONLY] examined\r\n")
+		case strings.HasPrefix(strings.ToUpper(rest), "SELECT"):
+			// Dovecot 2.3 faithfulness: the RFC 3501 SELECT mailbox
+			// flags are NOT implemented — its option parser accepts
+			// only CONDSTORE/QRESYNC and rejects anything else (with
+			// the copy-paste "Unknown FETCH modifier" message).
+			// Plain SELECT (read-write) is accepted.
+			if strings.Contains(strings.ToUpper(rest), "(") {
+				fmt.Fprint(c, tag+" BAD Error in IMAP command SELECT: Unknown FETCH modifier\r\n")
+				continue
+			}
+			f.mu.Lock()
+			n := len(f.msgs)
+			f.mu.Unlock()
+			fmt.Fprintf(c, "* %d EXISTS\r\n", n)
+			fmt.Fprint(c, tag+" OK [READ-WRITE] selected\r\n")
 		case strings.HasPrefix(strings.ToUpper(rest), "UID SEARCH UNSEEN"):
-			// "UID SEARCH UNSEEN [lo:*]" — honor the watermark range.
+			// "UID SEARCH UNSEEN [UID lo:*]" — the range must ride the
+			// UID criterion (Dovecot faithfulness + the interop pin:
+			// a bare "lo:*" is a sequence-set criterion, and the
+			// fake refuses it so the wrong form cannot ship).
 			lo := uint32(0)
 			if len(fields) >= 5 {
-				fmt.Sscanf(strings.TrimSuffix(fields[4], ":*"), "%d", &lo)
+				if strings.EqualFold(fields[4], "UID") && len(fields) >= 6 {
+					fmt.Sscanf(strings.TrimSuffix(fields[5], ":*"), "%d", &lo)
+				} else {
+					fmt.Fprint(c, tag+" BAD the watermark range must ride the UID criterion\r\n")
+					continue
+				}
 			}
 			var uids []string
 			f.mu.Lock()
@@ -134,12 +162,18 @@ func (f *fakeIMAP) serveConn(c net.Conn) {
 			sort.Strings(uids)
 			fmt.Fprintf(c, "* SEARCH %s\r\n", strings.Join(uids, " "))
 			fmt.Fprint(c, tag+" OK\r\n")
-		case strings.HasPrefix(strings.ToUpper(rest), "UID") && strings.Contains(strings.ToUpper(rest), "FETCH"):
-			// "UID <n> FETCH (BODY.PEEK[...])" — the UID is the second argument.
-			uidStr := fields[2]
-			uid, perr := strconv.ParseUint(uidStr, 10, 32)
-			if perr != nil {
-				fmt.Fprint(c, tag+" BAD uid\r\n")
+		case strings.HasPrefix(strings.ToUpper(rest), "UID FETCH"):
+			// "UID FETCH <n> (BODY.PEEK[...])" — the UID prefix
+			// applies to the COMMAND (RFC 3501 §7); the sequence set
+			// is an argument of FETCH. The other order ("UID 1 FETCH")
+			// is an unknown command to a conforming parser — the
+			// fake refuses it with Dovecot's exact error so the wrong
+			// form cannot ship.
+			fields := strings.Fields(rest)
+			var uid uint32
+			n, perr := fmt.Sscanf(fields[2], "%d", &uid)
+			if len(fields) < 3 || perr != nil || n != 1 {
+				fmt.Fprint(c, tag+" BAD Error in IMAP command UID FETCH: Unknown command\r\n")
 				continue
 			}
 			f.mu.Lock()
@@ -327,13 +361,20 @@ func TestFetchInboxSinceUID(t *testing.T) {
 		t.Errorf("the watermark fetch must FETCH exactly the new UID (fetches=%d)", f.fetches)
 	}
 	gotRange := false
+	gotExamine := false
 	for _, c := range f.cmds {
-		if strings.Contains(strings.ToUpper(c), "UID SEARCH UNSEEN 2:*") {
+		if strings.Contains(strings.ToUpper(c), "UID SEARCH UNSEEN UID 2:*") {
 			gotRange = true
+		}
+		if strings.Contains(strings.ToUpper(c), "EXAMINE INBOX") {
+			gotExamine = true
 		}
 	}
 	if !gotRange {
-		t.Errorf("the SEARCH must carry the watermark range (cmds=%v)", f.cmds)
+		t.Errorf("the SEARCH must carry the watermark range in the UID criterion (cmds=%v)", f.cmds)
+	}
+	if !gotExamine {
+		t.Errorf("the pass must EXAMINE the inbox (the read-only SELECT — SELECT (READONLY) is refused by Dovecot) (cmds=%v)", f.cmds)
 	}
 }
 

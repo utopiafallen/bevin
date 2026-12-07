@@ -30,7 +30,8 @@ import (
 // discipline as send.go's manual SMTP session — net/smtp's dial ignores
 // context; there is no stdlib IMAP client at all). The protocol surface is
 // exactly the commands one read-only pass needs: greeting, [STARTTLS],
-// LOGIN, SELECT (READONLY — bevin never sets flags; the server-side UNSEEN
+// LOGIN, EXAMINE (the read-only SELECT — bevin never sets flags; the
+// server-side UNSEEN
 // set is the untouched set, and the caller's UID watermark is what keeps a
 // restart from reprocessing), UID SEARCH UNSEEN, UID FETCH (BODY.PEEK[] —
 // PEEK so the fetch itself sets no flags), LOGOUT. Everything above this
@@ -156,11 +157,17 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, e
 		return nil, fmt.Errorf("agent mail: the IMAP server %s rejected the credentials for %s (%v)", addr, user, aerr)
 	}
 
-	// SELECT the inbox read-only (bevin never mutates mailbox state: no
-	// SEEN flags, no expunges — the watermark in bevin's own store is the
-	// processing record).
+	// EXAMINE the inbox — the read-only SELECT (bevin never mutates
+	// mailbox state: no SEEN flags, no expunges — the watermark in
+	// bevin's own store is the processing record). EXAMINE, not
+	// "SELECT (READONLY)": Dovecot (mailcow's IMAP backend, and the
+	// dominant IMAP server in the wild) never implemented RFC 3501's
+	// SELECT mailbox flags — its option parser accepts only
+	// CONDSTORE/QRESYNC and rejects READONLY with the copy-paste error
+	// "Error in IMAP command SELECT: Unknown FETCH modifier" — while
+	// EXAMINE is the read-only SELECT every IMAP server implements.
 	tag = c.tag()
-	if err := c.send(tag, "SELECT INBOX (READONLY)"); err != nil {
+	if err := c.send(tag, "EXAMINE INBOX"); err != nil {
 		return nil, err
 	}
 	if _, _, ok, err := c.await(tag); err != nil {
@@ -176,7 +183,13 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, e
 	tag = c.tag()
 	search := "UID SEARCH UNSEEN"
 	if sinceUID > 0 {
-		search = fmt.Sprintf("UID SEARCH UNSEEN %d:*", sinceUID+1)
+		// The UID CRITERION: a bare "n:*" is legal SEARCH syntax but
+		// parses as a sequence-SET criterion (message sequence
+		// numbers), which tracks UIDs only until the mailbox is
+		// modified — a deletion renumbers sequences, not UIDs — and
+		// would silently drop or re-serve mail relative to the
+		// watermark.
+		search = fmt.Sprintf("UID SEARCH UNSEEN UID %d:*", sinceUID+1)
 	}
 	if err := c.send(tag, search); err != nil {
 		return nil, err
@@ -204,7 +217,12 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, e
 	var out []Inbound
 	for _, uid := range uids {
 		tag = c.tag()
-		if err := c.send(tag, fmt.Sprintf("UID %d FETCH (BODY.PEEK[])", uid)); err != nil {
+		// The UID PREFIX applies to the command (RFC 3501 §7: "UID
+		// <command> <args>") — the sequence set is an argument of
+		// FETCH, not a token between the prefix and the command
+		// ("UID 1 FETCH" is an unknown command to a conforming
+		// parser).
+		if err := c.send(tag, fmt.Sprintf("UID FETCH %d (BODY.PEEK[])", uid)); err != nil {
 			return nil, err
 		}
 		lines, literal, ok, err := c.await(tag)
