@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"nhooyr.io/websocket"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -91,10 +92,18 @@ func TestCollectStopOnScrollErr(t *testing.T) {
 // plumbing everything else it needs (attach → a session id, the rest →
 // {}). Unlike fakeCDP it emits NO per-response events: the settle
 // counter stays at 0 (a quiet page), and every page read is the
-// test's to control.
-func scriptedCDP(t *testing.T, script [][2]string) *httptest.Server {
+// test's to control. It RECORDS every method it receives (dispatch
+// events carry their key) so a test can assert which protocol path ran.
+func scriptedCDP(t *testing.T, script [][2]string) (*httptest.Server, *[]string) {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var calls []string
+	var mu sync.Mutex
+	record := func(s string) {
+		mu.Lock()
+		calls = append(calls, s)
+		mu.Unlock()
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Errorf("accept: %v", err)
@@ -115,6 +124,11 @@ func scriptedCDP(t *testing.T, script [][2]string) *httptest.Server {
 				t.Errorf("decode request: %v", err)
 				return
 			}
+			rec := req.Method
+			if k, ok := req.Params["key"].(string); ok {
+				rec += "=" + k
+			}
+			record(rec)
 			var resp string
 			switch req.Method {
 			case "Target.attachToTarget":
@@ -141,6 +155,7 @@ func scriptedCDP(t *testing.T, script [][2]string) *httptest.Server {
 			}
 		}
 	}))
+	return srv, &calls
 }
 
 // newScriptedInstance is an Instance over the scripted endpoint with one
@@ -148,7 +163,7 @@ func scriptedCDP(t *testing.T, script [][2]string) *httptest.Server {
 // the page is fake.
 func newScriptedInstance(t *testing.T, script [][2]string) (*Instance, *httptest.Server) {
 	t.Helper()
-	srv := scriptedCDP(t, script)
+	srv, _ := scriptedCDP(t, script)
 	c, err := Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/")
 	if err != nil {
 		srv.Close()
@@ -233,6 +248,73 @@ func TestFillVerifiesFieldValues(t *testing.T) {
 		out := run(t, `{"gone":true}`)
 		if !strings.HasPrefix(out, "filled 1 field(s)") || !strings.Contains(out, "1 not read back: d11") {
 			t.Errorf("gone report = %q, want the filled wording + the unverified note naming d11", out)
+		}
+	})
+}
+
+// TestTypeAtSpecialInputs — the observed time-input gap at the protocol
+// level: the date/time family edits through segment editors that reject
+// synthetic text insertion (Input.insertText "succeeds", the field keeps
+// ""). TypeAt must set the value DIRECTLY when its click focused one of
+// those (the page's answer comes from the focused element), fall through
+// to insertText for everything else, and FAIL — not report "typed N
+// characters" — when the editor rejects the value.
+func TestTypeAtSpecialInputs(t *testing.T) {
+	run := func(t *testing.T, specialResp, text string) (calls []string, err error) {
+		script := [][2]string{{`__bevinSpecial`, specialResp}}
+		srv, callsp := scriptedCDP(t, script)
+		defer srv.Close()
+		c, err := Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http")+"/")
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		t.Cleanup(func() { c.Close() })
+		inst := NewTestInstance(c, 0, t.TempDir(), map[string]string{})
+		err = inst.TypeAt(context.Background(), "SESSX", 10, 20, text)
+		return *callsp, err
+	}
+	has := func(calls []string, m string) bool {
+		for _, c := range calls {
+			if c == m {
+				return true
+			}
+		}
+		return false
+	}
+	t.Run("special input accepted — no text insertion", func(t *testing.T) {
+		calls, err := run(t, `{"special":true,"value":"19:00","type":"time"}`, "19:00")
+		if err != nil {
+			t.Fatalf("TypeAt: %v", err)
+		}
+		if has(calls, "Input.insertText") {
+			t.Error("Input.insertText ran on a special input — the value must be set directly (insertion does not land)")
+		}
+	})
+	t.Run("special input accepted with submit — enter sent", func(t *testing.T) {
+		calls, err := run(t, `{"special":true,"value":"19:00","type":"time"}`, "19:00\n")
+		if err != nil {
+			t.Fatalf("TypeAt: %v", err)
+		}
+		if !has(calls, "Input.dispatchKeyEvent=Enter") {
+			t.Error("the trailing newline (the submit contract) must send a real Enter after the value is set")
+		}
+	})
+	t.Run("not special — the text-insertion path stands", func(t *testing.T) {
+		calls, err := run(t, `{"special":false}`, "hello")
+		if err != nil {
+			t.Fatalf("TypeAt: %v", err)
+		}
+		if !has(calls, "Input.insertText") {
+			t.Error("a normal input must still take the text-insertion path")
+		}
+	})
+	t.Run("rejected value — a failure, not 'typed N characters'", func(t *testing.T) {
+		_, err := run(t, `{"special":true,"value":"","type":"time"}`, "9am")
+		if err == nil {
+			t.Fatal("TypeAt on a rejected value succeeded — the field silently holds nothing")
+		}
+		if !strings.Contains(err.Error(), "time") || !strings.Contains(err.Error(), "9am") {
+			t.Errorf("the error must name the type and the rejected value: %v", err)
 		}
 	})
 }

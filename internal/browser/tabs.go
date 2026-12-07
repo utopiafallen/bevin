@@ -471,11 +471,19 @@ var elementCenterRefJS = `(() => {
     }
     return String(n).slice(0, 80);
   }
-  function pathOf(el) {
+  function pathOf(el, exact) {
+    // No depth cap (a capped path stops below body and matches nothing —
+    // the observed deep-select failure) and the id shortcut only for a
+    // UNIQUE id (a duplicate id at an ancestor resolves the path into the
+    // wrong subtree). exact (the verified fallback) skips the id
+    // shortcut entirely: every part nth-of-type — resolvable by
+    // construction.
     const parts = [];
     let n = el;
-    while (n && n.nodeType === 1 && n.tagName.toLowerCase() !== "body" && parts.length < 8) {
-      if (n.id) { parts.unshift("#" + CSS.escape(n.id)); break; }
+    while (n && n.nodeType === 1 && n.tagName.toLowerCase() !== "body") {
+      if (n.id && !exact) {
+        try { if (document.querySelectorAll("#" + CSS.escape(n.id)).length === 1) { parts.unshift("#" + CSS.escape(n.id)); break; } } catch (e) {}
+      }
       let part = n.tagName.toLowerCase();
       const parent = n.parentElement;
       if (parent) {
@@ -487,16 +495,31 @@ var elementCenterRefJS = `(() => {
     }
     return "body > " + parts.join(" > ");
   }
-  function centerOf(el) {
+  function centerOf(el, sel) {
     el.scrollIntoView({ block: "center" });
     const r = el.getBoundingClientRect();
-    return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2, selector: pathOf(el) });
+    let selector = sel;
+    if (!selector) {
+      // Generated paths (the name-stage hits) are VERIFIED: the page
+      // just resolved the element by name, not by selector — a path that
+      // querySelector cannot resolve back to the same element is wrong
+      // (a duplicate id, a namespace quirk) and the exact chain is used.
+      selector = pathOf(el, false);
+      let q = null;
+      try { q = document.querySelector(selector); } catch (e) {}
+      if (q !== el) selector = pathOf(el, true);
+    }
+    return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2, selector });
   }
   let el = null;
   try { el = document.querySelector(sel); } catch (e) {}
   if (el && visible(el) && el.getBoundingClientRect().width > 0) {
     const same = el.tagName.toLowerCase() === tag && nameOf(el) === norm(name);
-    if (sel.startsWith("#") || same) return centerOf(el);
+    // sel JUST resolved to this element (the querySelector above) — it
+    // is queryable BY CONSTRUCTION. Returning it (instead of a freshly
+    // generated path) is what makes a #N-resolved selector usable by
+    // select: the generated path was the dead end.
+    if (sel.startsWith("#") || same) return centerOf(el, sel);
   }
   const nm = norm(name);
   if (!nm) return JSON.stringify({ why: "missing" });
@@ -509,7 +532,7 @@ var elementCenterRefJS = `(() => {
   ];
   for (const stage of stages) {
     const hits = cands.filter(stage);
-    if (hits.length === 1) return centerOf(hits[0]);
+    if (hits.length === 1) return centerOf(hits[0], "");
     if (hits.length > 1) return JSON.stringify({ why: "multiple" });
   }
   return JSON.stringify({ why: "missing" });
@@ -859,30 +882,112 @@ func (i *Instance) ClickAt(ctx context.Context, session string, x, y float64) er
 // Input.insertText (the full string at once — no per-key latency; newlines
 // inside the text are inserted as text, a trailing "\n" is sent as a real
 // Enter key so forms submit).
+//
+// The date/time family is the exception (see setSpecialValueJS): those
+// inputs edit through segment editors that reject synthetic text
+// insertion, so a focused one gets its value set directly instead.
 func (i *Instance) TypeAt(ctx context.Context, session string, x, y float64, text string) error {
 	if err := i.ClickAt(ctx, session, x, y); err != nil {
 		return err
 	}
-	if strings.HasSuffix(text, "\n") {
-		body := strings.TrimSuffix(text, "\n")
-		if body != "" {
+	// The trailing "\n" (the submit contract) is the ENTER, not part of
+	// the value — strip it for the text that goes into the field.
+	value, submits := text, false
+	if strings.HasSuffix(value, "\n") {
+		value, submits = strings.TrimSuffix(value, "\n"), true
+	}
+	valueJSON, _ := json.Marshal(value)
+	if body, err := i.evaluateString(ctx, session, fmt.Sprintf(setSpecialValueJS, valueJSON)); err == nil {
+		var sp struct {
+			Special bool   `json:"special"`
+			Value   string `json:"value"`
+			Type    string `json:"type"`
+		}
+		if json.Unmarshal([]byte(body), &sp) == nil && sp.Special {
+			if sp.Value != value {
+				// The editor rejected the value (a time input holding ""
+				// after "19:00" is the observed gap — CDP reported the
+				// insertion, the page kept nothing). Say so with the
+				// format the type expects; a silent "typed 5 characters"
+				// is what made the agent re-read the empty field.
+				return fmt.Errorf("the %s field rejected %q (it expects %s)", sp.Type, value, specialValueHint(sp.Type))
+			}
+			if submits {
+				return pressEnter(ctx, i, session)
+			}
+			return nil
+		}
+	}
+	if submits {
+		if body := value; body != "" {
 			if _, err := i.cdp.Call(ctx, session, "Input.insertText", map[string]any{"text": body}); err != nil {
 				return err
 			}
 		}
-		for _, ph := range []map[string]any{
-			{"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
-			{"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
-		} {
-			if _, err := i.cdp.Call(ctx, session, "Input.dispatchKeyEvent", ph); err != nil {
-				return err
-			}
-		}
-		return nil
+		return pressEnter(ctx, i, session)
 	}
-	_, err := i.cdp.Call(ctx, session, "Input.insertText", map[string]any{"text": text})
+	_, err := i.cdp.Call(ctx, session, "Input.insertText", map[string]any{"text": value})
 	return err
 }
+
+// pressEnter sends a real Enter key (keyDown + keyUp — the Input
+// domain) at the current focus: a form's submit from a field.
+func pressEnter(ctx context.Context, i *Instance, session string) error {
+	for _, ph := range []map[string]any{
+		{"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
+		{"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
+	} {
+		if _, err := i.cdp.Call(ctx, session, "Input.dispatchKeyEvent", ph); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// specialValueHint tells the model the value format a special input type
+// expects (its rejection is silent — the field just stays empty):
+func specialValueHint(t string) string {
+	switch t {
+	case "date":
+		return "YYYY-MM-DD, e.g. 2026-12-07"
+	case "time":
+		return "HH:MM (24-hour), e.g. 19:00"
+	case "datetime-local":
+		return "YYYY-MM-DDTHH:MM, e.g. 2026-12-07T19:00"
+	case "month":
+		return "YYYY-MM, e.g. 2026-12"
+	case "week":
+		return "YYYY-Www, e.g. 2026-W49"
+	case "range":
+		return "a number within the field's min/max"
+	case "color":
+		return "a hex color, e.g. #ff0000"
+	}
+	return "the value its step/min/max allow"
+}
+
+// setSpecialValueJS: the date/time family of input types (plus range and
+// color) edit through SEGMENT EDITORS, not text insertion:
+// Input.insertText "succeeds" (CDP reports the insertion) but the field
+// keeps "" (the observed time-input gap — "typed 5 characters", the field
+// empty, the POST empty). When the click of a TypeAt focused one of
+// those, set the value directly instead: the native value SETTER (a
+// framework's value tracking sees it — a plain el.value = would be
+// invisible to a patched setter) + the events a real edit fires (the
+// same mechanism select uses). %s is the JSON-marshaled value (the
+// trailing-\n submit is already stripped by the caller).
+var setSpecialValueJS = `(() => {
+  // __bevinSpecial (the test marker — the scripted CDP endpoint dispatches on it)
+  const el = document.activeElement;
+  if (!el || el.tagName !== "INPUT") return JSON.stringify({ special: false });
+  const t = (el.type || "text").toLowerCase();
+  if (!["date", "datetime-local", "datetime", "month", "time", "week", "range", "color"].includes(t)) return JSON.stringify({ special: false });
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+  setter.call(el, %s);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return JSON.stringify({ special: true, value: el.value, type: t });
+})()`
 
 // readFieldValueJS reads back a field's CURRENT value (fill's
 // verification — see ReadFieldValue): input/textarea → el.value,

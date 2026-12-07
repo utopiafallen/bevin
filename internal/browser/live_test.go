@@ -48,6 +48,10 @@ func TestWebBrowserLive(t *testing.T) {
 <div id="after" style="display:none"></div>
 <input id="q" type="text" placeholder="search">
 <select id="pick"><option value="a">Option A</option><option value="b">Option B</option></select>
+<input id="t1" type="time" aria-label="departure time">
+<input id="t2" type="time" aria-label="arrival time">
+<div id="deep1"><div><div><div><div><div><div><div><select id="deepsel" aria-label="deep one select"><option value="d1">Deep One</option><option value="d2">Deep Two</option></select></div></div></div></div></div></div></div>
+<div id="deep2"><div><div><div><div><div><div><div><div><select aria-label="deep two select"><option value="d3">Deep Three</option><option value="d4">Deep Four</option></select></div></div></div></div></div></div></div>
 <span id="actwrap"><button class="applybtn" onclick="var d=document.getElementById('after2');d.style.display='block';d.textContent='applied!'">apply</button></span>
 <div id="after2" style="display:none"></div>
 <div id="formwrap"><input id="f1" type="text" placeholder="first field"><input id="f2" type="text" placeholder="second field"><button class="submitbtn" onclick="var d=document.getElementById('after3');d.style.display='block';d.textContent=document.getElementById('f1').value+'|'+document.getElementById('f2').value">send</button></div>
@@ -177,6 +181,82 @@ func TestWebBrowserLive(t *testing.T) {
 	}
 	if !strings.Contains(out, "Option B") {
 		t.Fatalf("SelectValue = %q, want the chosen option", out)
+	}
+
+	// type into a TIME input via #N (the date/time family edits through
+	// segment editors, not text insertion: Input.insertText "succeeds" —
+	// CDP reports the insertion — but the field stays empty. TypeAt must
+	// set the value directly). The read-back is the field's value.
+	timeIn := find("textbox", "departure time")
+	if timeIn.N < 1 {
+		t.Fatalf("the departure time input is not in the element table:\\n%s", FormatRead(pr))
+	}
+	tx, ty, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", timeIn.N), false)
+	if err != nil {
+		t.Fatalf("ElementTarget(#%d time): %v", timeIn.N, err)
+	}
+	if err := inst.TypeAt(ctx, session, tx, ty, "19:00"); err != nil {
+		t.Fatalf("TypeAt(time input, \"19:00\"): %v — a valid value must land", err)
+	}
+	v, err = inst.Evaluate(ctx, session, `document.getElementById("t1").value`)
+	if err != nil {
+		t.Fatalf("Evaluate(t1): %v", err)
+	}
+	if strings.TrimSpace(string(v)) != `"19:00"` {
+		t.Fatalf("time input value = %s, want \"19:00\" (text insertion does not land in a segment editor — the value must be set directly)", v)
+	}
+	// An INVALID value must FAIL, not report "typed 5 characters" with an
+	// empty field (the observed time-input gap): the field's editor
+	// rejects it silently, so the command is the one that must say so.
+	timeIn2 := find("textbox", "arrival time")
+	if timeIn2.N < 1 {
+		t.Fatalf("the arrival time input is not in the element table:\\n%s", FormatRead(pr))
+	}
+	tx2, ty2, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", timeIn2.N), false)
+	if err != nil {
+		t.Fatalf("ElementTarget(#%d time): %v", timeIn2.N, err)
+	}
+	if err := inst.TypeAt(ctx, session, tx2, ty2, "9am"); err == nil {
+		t.Fatal("TypeAt(time input, \"9am\") succeeded — an invalid value must be reported with the expected format")
+	}
+
+	// A SELECT resolved via #N at JS-tree depth (9 levels below body): the
+	// resolved selector must still be QUERYABLE. The observed failure —
+	// select #N "not found" while fill/type/click on the SAME #N worked
+	// (they use only the geometry): the resolver's generated path capped
+	// at 8 parts, producing a selector the page's querySelector cannot
+	// resolve. First with an id on the select (the stored selector is
+	// sound; the resolver's returned one must be too), then without any id
+	// (the read's stored path itself must survive the depth).
+	deepOne := find("combobox", "deep one select")
+	if deepOne.N < 1 {
+		t.Fatalf("the deep one select is not in the element table:\\n%s", FormatRead(pr))
+	}
+	dSel := ""
+	if _, _, s, e := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", deepOne.N), false); e != nil {
+		t.Fatalf("ElementTarget(#%d deep select): %v", deepOne.N, e)
+	} else {
+		dSel = s
+	}
+	if out, err := inst.SelectValue(ctx, session, dSel, "Deep Two"); err != nil {
+		t.Fatalf("SelectValue(deep select, resolved selector %q): %v — the #N-resolved selector must be queryable", dSel, err)
+	} else if !strings.Contains(out, "Deep Two") {
+		t.Fatalf("SelectValue = %q, want Deep Two", out)
+	}
+	deepTwo := find("combobox", "deep two select")
+	if deepTwo.N < 1 {
+		t.Fatalf("the deep two select is not in the element table (the id-less deep element must be READABLE too):\\n%s", FormatRead(pr))
+	}
+	dSel2 := ""
+	if _, _, s, e := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", deepTwo.N), false); e != nil {
+		t.Fatalf("ElementTarget(#%d id-less deep select): %v", deepTwo.N, e)
+	} else {
+		dSel2 = s
+	}
+	if out, err := inst.SelectValue(ctx, session, dSel2, "Deep Four"); err != nil {
+		t.Fatalf("SelectValue(id-less deep select, resolved selector %q): %v — the stored path must survive 9 levels", dSel2, err)
+	} else if !strings.Contains(out, "Deep Four") {
+		t.Fatalf("SelectValue = %q, want Deep Four", out)
 	}
 
 	// Re-match (BROWSER-ROBUST batch 1): the "apply" button has NO id —
@@ -732,8 +812,19 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	if err != nil {
 		t.Fatalf("ElementTarget(bare text) = %v — the tool's own text form must resolve", err)
 	}
-	if !strings.Contains(sel, "see-btn") {
-		t.Fatalf("bare-text resolved %q — want see-btn, not the same-text wrapper", sel)
+	// The resolved selector must be QUERYABLE and resolve to the button,
+	// not the same-text wrapper: select consumes it via querySelector, so
+	// resolvability is the contract (the old assertion demanded an id in
+	// the selector string — the pre-fix generated form 'body > #see-btn'
+	// carried the id yet resolved to NOTHING, because the button is not
+	// body's child).
+	probe, _ := json.Marshal(sel)
+	v, err := inst.Evaluate(ctx, session, fmt.Sprintf("(() => { const el = document.querySelector(%s); return el ? el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') : ''; })()", probe))
+	if err != nil {
+		t.Fatalf("Evaluate(resolve %s): %v", sel, err)
+	}
+	if strings.TrimSpace(string(v)) != `"button#see-btn"` {
+		t.Fatalf("bare-text resolved %q → %s, want the see-btn button (not the same-text wrapper)", sel, v)
 	}
 	if err := inst.ClickAt(ctx, session, x, y); err != nil {
 		t.Fatalf("ClickAt: %v", err)

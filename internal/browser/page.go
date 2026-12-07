@@ -131,8 +131,18 @@ var pageCleanerJS = `(() => {
   function pathOf(el) {
     const parts = [];
     let n = el;
-    while (n && n.nodeType === 1 && n.tagName.toLowerCase() !== 'body' && parts.length < 8) {
-      if (n.id) { parts.unshift('#' + CSS.escape(n.id)); break; }
+    // No depth cap: a capped path ('body > ' + 8 parts) stops BELOW body
+    // and the top part is no longer body's child — the selector matches
+    // nothing, and a JS-tree depth of 9+ (the norm on framework pages)
+    // silently produces a dead selector (the observed deep-select
+    // failure: select #N 'not found' while fill/type/click on the same
+    // #N worked — they used only the geometry).
+    while (n && n.nodeType === 1 && n.tagName.toLowerCase() !== 'body') {
+      // The id shortcut is safe only for a UNIQUE id (a duplicate id at
+      // an ancestor resolves the path into the wrong subtree):
+      if (n.id) {
+        try { if (document.querySelectorAll('#' + CSS.escape(n.id)).length === 1) { parts.unshift('#' + CSS.escape(n.id)); break; } } catch (e) {}
+      }
       let part = n.tagName.toLowerCase();
       const parent = n.parentElement;
       if (parent) {
