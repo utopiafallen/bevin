@@ -130,6 +130,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// (its recent turns are already in context — a self-nudge would
 	// point at what the model just said).
 	if hits, err := vi.SearchFilterEx(ctx, handle, query, nudgeMaxHits*2, nil, map[string]string{"conversation_id": convID}); err == nil {
+		swept := map[string]bool{}
 		for _, h := range hits {
 			// File-chunk points carry no conversation_id — the file leg
 			// owns them (a mustNot exclusion can't express "kind !=
@@ -140,13 +141,25 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			if h.Score < nudgeThreshold {
 				continue
 			}
-			title := h.ConversationID
-			if c, err := us.GetConversation(h.ConversationID); err == nil {
-				title = c.Title
+			// The title lookup doubles as the ORPHAN check: a point
+			// whose conversation is gone (a deletion made before the
+			// delete-time sweep, or a crash in the commit→sweep window)
+			// must not feed a deleted conversation's text into the
+			// model's context — drop it, and sweep the residue so the
+			// collection converges.
+			c, cerr := us.GetConversation(h.ConversationID)
+			if cerr != nil {
+				if !swept[h.ConversationID] {
+					swept[h.ConversationID] = true
+					if serr := vi.DeleteConversationPoints(ctx, handle, h.ConversationID); serr != nil {
+						logVectorIndexError("sweep orphan points (nudge)", serr)
+					}
+				}
+				continue
 			}
 			out = append(out, nudgeHit{
 				key:      fmt.Sprintf("msg:%s:%d", h.ConversationID, h.Seq),
-				identity: fmt.Sprintf("conversation %q (%s)", title, h.Role),
+				identity: fmt.Sprintf("conversation %q (%s)", c.Title, h.Role),
 				text:     h.Content,
 				score:    h.Score,
 			})

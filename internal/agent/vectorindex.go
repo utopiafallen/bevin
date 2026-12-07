@@ -168,6 +168,20 @@ func (v *vectorIndex) DeleteMessages(ctx context.Context, handle string, msgIDs 
 	return v.qd.DeletePoints(ctx, v.collection(handle), msgIDs)
 }
 
+// DeleteConversationPoints removes a whole conversation's points (the
+// search leg's orphan sweep — see the agent's discardOrphanHits): one
+// payload delete of everything the conversation indexed. The payload
+// match (conversation_id) is exact — file points carry no conversation_id
+// key, so a conversation sweep can never touch the file corpus.
+func (v *vectorIndex) DeleteConversationPoints(ctx context.Context, handle, conversationID string) error {
+	if v.qd == nil {
+		return nil
+	}
+	return v.qd.DeleteByFilter(ctx, v.collection(handle), map[string]string{
+		"conversation_id": conversationID,
+	})
+}
+
 // Search embeds the query and returns the user's nearest message points.
 // A query longer than one embedder input is chunked like a message (each
 // piece keeps the search prefix) and combined the same way.

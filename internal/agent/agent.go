@@ -1771,7 +1771,11 @@ func (a *Agent) SearchConversations(ctx context.Context, handle, query string, l
 	if vi == nil {
 		return []SearchHit{}, nil
 	}
-	return vi.Search(ctx, handle, query, limit)
+	hits, err := vi.Search(ctx, handle, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	return a.discardOrphanHits(ctx, handle, hits), nil
 }
 
 // SearchConversationsInConversation is SearchConversations restricted to one
@@ -1783,7 +1787,56 @@ func (a *Agent) SearchConversationsInConversation(ctx context.Context, handle, c
 	if vi == nil {
 		return []SearchHit{}, nil
 	}
-	return vi.SearchInConversation(ctx, handle, conversationID, query, limit)
+	hits, err := vi.SearchInConversation(ctx, handle, conversationID, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	return a.discardOrphanHits(ctx, handle, hits), nil
+}
+
+// discardOrphanHits is the search leg's self-heal: a hit whose
+// conversation no longer exists in the store is an ORPHAN — a deletion
+// made before the delete-time vector sweep existed, or one lost to a
+// crash in the commit→sweep window (the SQLite rows commit first, the
+// points follow best-effort). Orphans are discarded from the result AND
+// their points swept (a payload delete of the whole conversation, so the
+// collection converges with use): a deleted conversation can never
+// surface in search, whatever build left its points behind. A hit whose
+// conversation still exists is untouched (an archived conversation stays
+// searchable — the archive is not a deletion).
+func (a *Agent) discardOrphanHits(ctx context.Context, handle string, hits []SearchHit) []SearchHit {
+	if len(hits) == 0 {
+		return hits
+	}
+	us, err := a.userStore(handle)
+	if err != nil {
+		return hits
+	}
+	vi := a.vectorIndex()
+	if vi == nil {
+		return hits
+	}
+	kept := hits[:0]
+	exists := map[string]bool{}
+	for _, h := range hits {
+		ok, seen := exists[h.ConversationID]
+		if !seen {
+			_, err := us.GetConversation(h.ConversationID)
+			ok = err == nil
+			exists[h.ConversationID] = ok
+			if !ok {
+				if err := vi.DeleteConversationPoints(ctx, handle, h.ConversationID); err != nil {
+					logVectorIndexError("sweep orphan points", err)
+				} else {
+					log.Printf("bevin: swept the vector points of deleted conversation %s (orphaned before the delete-time sweep)", h.ConversationID)
+				}
+			}
+		}
+		if ok {
+			kept = append(kept, h)
+		}
+	}
+	return kept
 }
 
 // UserProfileData returns the user's profile-page data: bevin's profile of

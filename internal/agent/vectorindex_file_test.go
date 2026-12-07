@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -59,6 +60,12 @@ type qdrantFileFake struct {
 	points []qdrant.Point
 	// deleted filters, in order (the request's must map per delete call).
 	deleted []map[string]string
+	// deletedIDs: the point ids removed by has_id deletes (the
+	// conversation sweep) — the fake is STATEFUL for them: the points
+	// leave f.points, so a later search sees the deletion (the
+	// conversation-delete contract: search must not find the removed
+	// conversation).
+	deletedIDs []int64
 	// searches: the filter per search call (nil when unfiltered).
 	searches [][]filterCond
 	canned   []qdrant.Hit
@@ -129,8 +136,19 @@ func (f *qdrantFileFake) Server() *httptest.Server {
 			if len(cond.must) > 0 || len(cond.mustNot) > 0 {
 				f.searches = append(f.searches, []filterCond{cond})
 			}
-			out := make([]qdrant.Hit, 0, len(f.canned))
-			for _, h := range f.canned {
+			// Canned hits (the file-layer tests) win; otherwise the
+			// search is served from the LIVE points — a search after a
+			// has_id delete must see the deletion (the conversation
+			// sweep's contract).
+			source := f.canned
+			if len(source) == 0 {
+				source = make([]qdrant.Hit, 0, len(f.points))
+				for _, p := range f.points {
+					source = append(source, qdrant.Hit{ID: p.ID, Score: 0.9, Payload: p.Payload})
+				}
+			}
+			out := make([]qdrant.Hit, 0, len(source))
+			for _, h := range source {
 				ok := true
 				for k, v := range cond.must {
 					if str(h.Payload[k]) != v {
@@ -163,10 +181,52 @@ func (f *qdrantFileFake) Server() *httptest.Server {
 			}
 			must := map[string]string{}
 			for _, m := range body.Filter.Must {
-				must[m.Key] = str(m.Match["value"])
+				if m.Key != "" {
+					must[m.Key] = str(m.Match["value"])
+				}
+				for _, idn := range m.HasID {
+					if id, err := idn.Int64(); err == nil {
+						must[fmt.Sprintf("has_id:%d", id)] = "x"
+					}
+				}
 			}
 			f.mu.Lock()
 			f.deleted = append(f.deleted, must)
+			// Stateful: both delete forms remove the points (Qdrant
+			// semantics — wait=true, durable on return). has_id by the
+			// point id (the conversation sweep at delete time),
+			// key/match by payload (the orphan sweep at search time, the
+			// file deletes).
+			seen := map[int64]bool{}
+			payloadKeys := map[string]string{}
+			for k := range must {
+				var id int64
+				if _, err := fmt.Sscanf(k, "has_id:%d", &id); err == nil {
+					seen[id] = true
+					continue
+				}
+				payloadKeys[k] = must[k]
+			}
+			kept := f.points[:0]
+			for _, p := range f.points {
+				if seen[p.ID] {
+					f.deletedIDs = append(f.deletedIDs, p.ID)
+					continue
+				}
+				match := len(payloadKeys) > 0
+				for k, v := range payloadKeys {
+					if str(p.Payload[k]) != v {
+						match = false
+						break
+					}
+				}
+				if match {
+					f.deletedIDs = append(f.deletedIDs, p.ID)
+					continue
+				}
+				kept = append(kept, p)
+			}
+			f.points = kept
 			f.mu.Unlock()
 			ioJSON(w, map[string]any{"result": map[string]any{"status": "completed"}})
 		default:
@@ -179,6 +239,9 @@ func (f *qdrantFileFake) Server() *httptest.Server {
 type matchEntry struct {
 	Key   string         `json:"key"`
 	Match map[string]any `json:"match"`
+	// HasID is the id-form delete ({"has_id": [...]}): the conversation
+	// point sweep (point ids ARE the message ids).
+	HasID []json.Number `json:"has_id"`
 }
 
 func ioJSON(w http.ResponseWriter, v any) { _ = json.NewEncoder(w).Encode(v) }
