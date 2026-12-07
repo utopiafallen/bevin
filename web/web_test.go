@@ -483,3 +483,100 @@ func TestAuditPageWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkspacePageWiring pins the master-detail workspace browser
+// (the 2026-12-07 rework — the user found the old single-page layout
+// confusing: the workspace list and the selected workspace's contents
+// sat on one page with no clear relationship, and uploading to a
+// subfolder meant TYPING a path next to the Upload button). The new
+// shape: the left pane is the list, the right pane is the selected
+// workspace's navigable file browser (breadcrumb + clickable folders +
+// per-folder filter), the upload destination is the folder you are in
+// (button label + drag-drop, NO path field), "New folder" creates the
+// folders you navigate, and nothing is auto-selected (the "pick a
+// workspace" empty state).
+func TestWorkspacePageWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return b.Bytes()
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The master-detail container + the two panes.
+		`id="wsSplit"`,
+		`class="ws-pane ws-pane-list"`,
+		`class="ws-pane ws-pane-detail" id="wsDetailPane"`,
+		// The no-auto-select empty state (decision: "pick a workspace").
+		`id="wsEmpty"`,
+		`Pick a workspace from the list to see and manage its files.`,
+		`syncWsDetailVisibility();`,
+		`$("wsSplit").classList.toggle("detail-open", !!ws.current);`,
+		// "New workspace" toggles the inline create form in the list
+		// pane (the create form is no longer at the bottom of the page).
+		`id="wsNewBtn"`,
+		`id="wsCreateCancelBtn"`,
+		// The breadcrumb (the permanent "where am I").
+		`id="wsBreadcrumb"`,
+		`renderWsBreadcrumb()`,
+		// Navigable folders: the tree is derived client-side from the
+		// server's flat recursive list (no server change for browsing).
+		`function wsDirEntries()`,
+		`function wsOpenDir(path)`,
+		// The per-folder filter (decision: filter the current directory).
+		`Filter this folder`,
+		// Upload to HERE: the button names its destination, the file
+		// input is multi, and drag-drop lands in the current folder.
+		`"Upload to "`,
+		`id="wsUploadFile" multiple hidden`,
+		`uploadWsFiles(Array.prototype.slice.call(this.files || []))`,
+		`fd.append("path", ws.dir);`,
+		`wsFilesEl.addEventListener("drop"`,
+		// New folder (decision: ship it now) — the small server
+		// endpoint the row posts to.
+		`id="wsNewFolderBtn"`,
+		`"/folders", {`,
+		// The mobile back button (app.css shows it only at the narrow
+		// breakpoint).
+		`id="wsBackBtn"`,
+		`$("wsBackBtn").addEventListener("click", closeWorkspace);`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the workspace browser wiring: %s", want)
+		}
+	}
+	// THE regression pin: the old "Subfolder (e.g. docs)" text field —
+	// the way to upload to a specific directory that the user reported
+	// as confusing — must be GONE (the destination is the folder you
+	// are in).
+	if bytes.Contains(page, []byte(`wsUploadPath`)) {
+		t.Error("index.html still carries the wsUploadPath field — the upload destination must be the current folder, not a typed path")
+	}
+	// The client-side tree + upload-to-here logic must be real (not
+	// dead strings): the folder click handler descends, and the
+	// breadcrumb's destination label comes from ws.dir.
+	if !bytes.Contains(page, []byte(`row.addEventListener("click", function () { wsOpenDir(f.path); });`)) {
+		t.Error("index.html missing the folder-row click-to-descend handler")
+	}
+	// app.css: the two-pane grid + the mobile list/detail swap.
+	css := read("app.css")
+	for _, want := range []string{
+		`.ws-split {`,
+		`grid-template-columns: 260px minmax(0, 1fr);`,
+		`.ws-crumb.current`,
+		`.ws-files.dropping`,
+		`.ws-split.detail-open .ws-pane-list { display: none; }`,
+	} {
+		if !bytes.Contains(css, []byte(want)) {
+			t.Errorf("app.css missing the workspace browser styling: %s", want)
+		}
+	}
+}

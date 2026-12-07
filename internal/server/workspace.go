@@ -692,6 +692,52 @@ func (a *App) deleteWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+// POST /api/workspaces/{id}/folders — create a (possibly nested)
+// directory from its workspace-relative path (body: {"path": "docs/
+// reports"}). The client's "New folder" control — the user's only other
+// ways to make a folder are an upload (the server mkdir's the upload's
+// parents on demand) or the agent writing files. MkdirAll semantics:
+// existing folders are a no-op success; a FILE at the path is a 409.
+func (a *App) newWorkspaceFolder(w http.ResponseWriter, r *http.Request) {
+	u, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a JSON body with \"path\" is required"})
+		return
+	}
+	rel, err := safeRelPath(body.Path)
+	if err != nil || rel == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a workspace-relative folder path is required"})
+		return
+	}
+	target, err := joinSafe(ws.FolderPath, rel)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if st, err := os.Stat(target); err == nil && !st.IsDir() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a file already exists at that path"})
+		return
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		log.Printf("workspace folder create: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create the folder"})
+		return
+	}
+	refreshWorkspaceSize(us, ws)
+	_ = u
+	writeJSON(w, http.StatusCreated, map[string]bool{"created": true})
+}
+
 // Note: there is deliberately NO user-facing "run a command in the
 // workspace" endpoint (user directive): the AGENT is the one that
 // manages the user's environment (ensuring it + running commands in a

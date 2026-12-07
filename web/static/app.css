@@ -1001,29 +1001,86 @@ body.page-chat .column { max-width: none; }
   .model-chip .mbar { width: 1.4rem; height: 0.5rem; }
 }
 
-/* ---- the workspaces page ---- */
-.ws-list { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.7rem; }
+/* ---- the workspaces page (master-detail, 2026-12-07 rework) ----
+ * Left pane = the workspace list; right pane = the selected workspace's
+ * navigable file browser. Spatial containment IS the list/contents
+ * relationship. Mobile (<=839px) collapses to one column: the .detail-
+ * open class (toggled by the JS on #wsSplit) swaps list <-> detail. */
+.ws-split {
+  display: grid; grid-template-columns: 260px minmax(0, 1fr);
+  gap: 0.9rem; margin-top: 0.7rem; align-items: start;
+}
+.ws-pane { min-width: 0; }
+.ws-pane-list { display: flex; flex-direction: column; gap: 0.6rem; }
+.ws-new-btn { align-self: flex-start; }
+#wsCreateForm {
+  display: flex; flex-direction: column; gap: 0.5rem;
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 0.6rem; background: var(--surface);
+}
+.ws-create-actions { display: flex; gap: 0.5rem; }
+
+/* The list is a vertical stack (it sits in a narrow left pane, so the
+   old wrap-row grid would crowd it). */
+.ws-list { display: flex; flex-direction: column; gap: 0.6rem; }
 .ws-card {
-  flex: 1 1 12rem; max-width: 16rem;
   border: 1px solid var(--border); border-radius: 10px;
   padding: 0.6rem 0.7rem; cursor: pointer;
   background: var(--surface);
   transition: background 0.15s, border-color 0.15s;
 }
 .ws-card:hover { background: var(--surface-2); }
-.ws-card.active { border-color: var(--accent); }
+.ws-card.active { border-color: var(--accent); background: var(--surface-2); }
 .ws-card-title { font-weight: 600; font-size: 0.95rem; color: var(--text); }
 .ws-card-desc { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.15rem; }
 .ws-card-meta { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.4rem; }
 
-.ws-files { margin-top: 0.7rem; display: flex; flex-direction: column; }
+/* The detail pane: a bordered container so "contents live INSIDE the
+   workspace" reads spatially. */
+.ws-pane-detail {
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 0.7rem 0.8rem; background: var(--surface);
+  min-height: 12rem;
+}
+.ws-empty { color: var(--text-muted); font-size: 0.9rem; padding: 2rem 0.5rem; text-align: center; }
+.ws-detail-head { display: flex; gap: 0.6rem; align-items: flex-start; justify-content: space-between; }
+.ws-detail-id { min-width: 0; flex: 1; }
+.ws-detail-title { margin: 0; font-size: 1.05rem; }
+.ws-back { display: none; align-self: flex-start; }
+
+/* The breadcrumb: the permanent "where am I". */
+.ws-breadcrumb {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.15rem;
+  margin: 0.6rem 0 0.5rem; font-size: 0.85rem; min-height: 1.1rem;
+}
+.ws-crumb {
+  color: var(--accent); cursor: pointer; border-radius: 4px;
+  padding: 0 0.25rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 14rem;
+}
+.ws-crumb:hover { background: var(--surface-2); text-decoration: underline; }
+.ws-crumb.current { color: var(--text); font-weight: 600; cursor: default; }
+.ws-crumb.current:hover { background: none; text-decoration: none; }
+.ws-crumb-sep { color: var(--text-muted); }
+
+.ws-toolbar { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.4rem; }
+
+.ws-files { margin-top: 0.2rem; display: flex; flex-direction: column; border-radius: 8px; }
+/* The dropzone affordance: a dashed outline while a drag hovers. */
+.ws-files.dropping {
+  outline: 2px dashed var(--accent); outline-offset: 2px;
+  background: var(--surface-2);
+}
 .ws-file-row {
   display: flex; align-items: center; gap: 0.6rem;
   padding: 0.3rem 0.4rem; border-radius: 6px;
   font-size: 0.85rem; color: var(--text);
 }
 .ws-file-row:hover { background: var(--surface-2); }
-.ws-file-row.dir { color: var(--text-muted); }
+/* Directories are navigable (click to descend) — that is the whole
+   point of the rework. */
+.ws-file-row.dir { cursor: pointer; }
+.ws-file-row.dir .ws-file-path { color: var(--text); font-weight: 500; }
 .ws-file-path {
   flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-family: var(--font-mono); font-size: 0.8rem;
@@ -1037,6 +1094,16 @@ body.page-chat .column { max-width: none; }
   font-size: 1rem; line-height: 1; cursor: pointer; padding: 0.1rem 0.3rem; border-radius: 4px;
 }
 .ws-file-del:hover { background: var(--border); color: var(--danger); }
+
+/* Mobile: one column. The list shows by default; .detail-open (JS)
+   swaps it for the detail pane, and the back button returns. */
+@media (max-width: 839px) {
+  .ws-split { grid-template-columns: 1fr; }
+  .ws-pane-detail { display: none; }
+  .ws-split.detail-open .ws-pane-list { display: none; }
+  .ws-split.detail-open .ws-pane-detail { display: block; }
+  .ws-back { display: inline-flex; }
+}
 
 /* ---- PWA install prompt (mobile onboarding card) ----
  * A one-shot recommend-install card: fixed top-center on mobile only

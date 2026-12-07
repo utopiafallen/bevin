@@ -342,45 +342,89 @@
 
           <!-- The workspaces page: the user's working folders on the
                server — the user's persistent working STATE (browse,
-               upload, download, delete). Execution is NOT a user
-               surface: the agent manages the user's environment (a
-               container under the hood — a hidden detail from the
-               user; the UI says "environment", never "container"). -->
+               upload, download, delete). MASTER-DETAIL (the 2026-12-07
+               workspace browser rework): the left pane is the workspace
+               list, the right pane is the selected workspace's file
+               browser — spatial containment is the list/contents
+               relationship. Inside the browser: a real navigable folder
+               tree (breadcrumb + clickable folders), the upload
+               destination is the folder you are in (no path field), and
+               "New folder" creates the folders you navigate. Execution
+               is NOT a user surface: the agent manages the user's
+               environment (a container under the hood — a hidden detail
+               from the user; the UI says "environment", never
+               "container"). -->
           <section class="page-card" id="workspacePage" style="display:none;">
             <div class="eyebrow">Workspaces</div>
             <h3 style="margin:.3rem 0 .2rem;">Your workspaces</h3>
             <p class="muted" style="margin-top:.2rem;">
-              A workspace is a folder on bevin's server — upload files
-              and bevin works with them for you.
+              A workspace is a folder on bevin's server — upload files,
+              move through its folders, and bevin works with them for
+              you.
             </p>
-            <div id="wsList" class="ws-list"></div>
-            <form id="wsCreateForm" style="display:flex; gap:.5rem; flex-wrap:wrap; margin-top:.8rem;">
-              <input id="wsTitle" placeholder="Workspace title" autocomplete="off" maxlength="120" style="flex:1; min-width:10rem;">
-              <input id="wsDesc" placeholder="What is it for? (optional)" autocomplete="off" maxlength="500" style="flex:1; min-width:10rem;">
-              <button class="btn btn-primary" type="submit">Create</button>
-            </form>
-            <span id="wsMsg" class="muted" style="font-size:.85rem;"></span>
-
-            <div id="wsDetail" hidden>
-              <div class="profile-section">
-                <h4 id="wsDetailTitle"></h4>
-                <div id="wsDescRow" style="margin-top:.3rem; display:flex; gap:.5rem; align-items:baseline; flex-wrap:wrap;">
-                  <span id="wsDescText" class="muted" style="font-size:.9rem;"></span>
-                  <button id="wsDescEditBtn" class="btn btn-ghost" type="button" style="padding:.1rem .6rem; font-size:.8rem;">Edit</button>
+            <div class="ws-split" id="wsSplit">
+              <!-- Left pane: the list, and only the list. "New
+                   workspace" on top (the action that creates an item of
+                   the list sits with the list), the cards below. -->
+              <div class="ws-pane ws-pane-list">
+                <button class="btn btn-primary ws-new-btn" id="wsNewBtn" type="button">New workspace</button>
+                <form id="wsCreateForm" hidden>
+                  <input id="wsTitle" placeholder="Workspace title" autocomplete="off" maxlength="120">
+                  <input id="wsDesc" placeholder="What is it for? (optional)" autocomplete="off" maxlength="500">
+                  <div class="ws-create-actions">
+                    <button class="btn btn-primary" type="submit">Create</button>
+                    <button class="btn btn-ghost" id="wsCreateCancelBtn" type="button">Cancel</button>
+                  </div>
+                </form>
+                <div id="wsList" class="ws-list"></div>
+                <span id="wsMsg" class="muted" style="font-size:.85rem;"></span>
+              </div>
+              <!-- Right pane: the selected workspace's contents (the
+                   master-detail's detail). Nothing selected = the "pick
+                   a workspace" empty state (no auto-select). -->
+              <div class="ws-pane ws-pane-detail" id="wsDetailPane">
+                <div id="wsEmpty" class="ws-empty">
+                  Pick a workspace from the list to see and manage its files.
                 </div>
-                <div id="wsDescEdit" hidden style="gap:.5rem; flex-wrap:wrap; align-items:center; margin-top:.3rem;">
-                  <input id="wsDescInput" placeholder="What is this workspace for? (optional)" autocomplete="off" maxlength="500" style="flex:1; min-width:12rem;">
-                  <button class="btn btn-primary" id="wsDescSaveBtn" type="button">Save</button>
-                  <button class="btn btn-ghost" id="wsDescCancelBtn" type="button">Cancel</button>
+                <div id="wsDetail" hidden>
+                  <div class="ws-detail-head">
+                    <div class="ws-detail-id">
+                      <!-- Mobile-only back (app.css hides it on
+                           desktop, where both panes are always
+                           visible). -->
+                      <button class="btn btn-ghost ws-back" id="wsBackBtn" type="button" style="margin-bottom:.2rem;">&#8592; Workspaces</button>
+                      <h4 id="wsDetailTitle" class="ws-detail-title"></h4>
+                      <div id="wsDescRow" style="margin-top:.3rem; display:flex; gap:.5rem; align-items:baseline; flex-wrap:wrap;">
+                        <span id="wsDescText" class="muted" style="font-size:.9rem;"></span>
+                        <button id="wsDescEditBtn" class="btn btn-ghost" type="button" style="padding:.1rem .6rem; font-size:.8rem;">Edit</button>
+                      </div>
+                      <div id="wsDescEdit" hidden style="gap:.5rem; flex-wrap:wrap; align-items:center; margin-top:.3rem;">
+                        <input id="wsDescInput" placeholder="What is this workspace for? (optional)" autocomplete="off" maxlength="500" style="flex:1; min-width:12rem;">
+                        <button class="btn btn-primary" id="wsDescSaveBtn" type="button">Save</button>
+                        <button class="btn btn-ghost" id="wsDescCancelBtn" type="button">Cancel</button>
+                      </div>
+                    </div>
+                    <button class="btn btn-danger" id="wsDeleteWsBtn" type="button">Delete workspace</button>
+                  </div>
+                  <!-- The breadcrumb: the permanent "where am I" (root =
+                       the workspace, then each folder; click a segment
+                       to go up). -->
+                  <div id="wsBreadcrumb" class="ws-breadcrumb"></div>
+                  <div class="ws-toolbar">
+                    <input id="wsFilter" placeholder="Filter this folder&hellip;" autocomplete="off" style="flex:1; min-width:10rem;" title="Filters the folders and files in the current folder">
+                    <button class="btn" id="wsNewFolderBtn" type="button">New folder</button>
+                    <input type="file" id="wsUploadFile" multiple hidden>
+                    <button class="btn btn-primary" id="wsUploadBtn" type="button">Upload</button>
+                  </div>
+                  <!-- The new-folder row (toggled by "New folder"): the
+                       folder is created IN the current folder. -->
+                  <div id="wsNewFolderRow" hidden style="display:flex; gap:.5rem; flex-wrap:wrap; margin-bottom:.5rem;">
+                    <input id="wsNewFolderName" placeholder="Folder name" autocomplete="off" maxlength="200" style="flex:1; min-width:10rem;">
+                    <button class="btn btn-primary" id="wsNewFolderCreateBtn" type="button">Create</button>
+                    <button class="btn btn-ghost" id="wsNewFolderCancelBtn" type="button">Cancel</button>
+                  </div>
+                  <div id="wsFiles" class="ws-files" title="Drop files here to upload them into this folder"></div>
                 </div>
-                <div style="display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; margin-top:.5rem;">
-                  <input id="wsFilter" placeholder="Filter files&hellip;" autocomplete="off" style="flex:1; min-width:10rem;">
-                  <input id="wsUploadPath" placeholder="Subfolder (e.g. docs)" style="width:11rem;" title="Optional subfolder for the upload">
-                  <input type="file" id="wsUploadFile" hidden>
-                  <button class="btn" id="wsUploadBtn" type="button">Upload</button>
-                  <button class="btn btn-ghost" id="wsDeleteWsBtn" type="button">Delete workspace</button>
-                </div>
-                <div id="wsFiles" class="ws-files"></div>
               </div>
             </div>
           </section>
@@ -6748,7 +6792,7 @@ if (threadPaneEl) {
     // the "resume" conversation), and no chat-list re-highlight (run
     // conversations aren't in the list — the visibility rule).
     var transcriptMode = false;
-    var ws = { current: null, files: [], desc: "" };
+    var ws = { current: null, files: [], desc: "", dir: "", wsTitle: "" };
     function wsEsc(s) {
       var d = document.createElement("div");
       d.textContent = s;
@@ -6787,7 +6831,7 @@ if (threadPaneEl) {
         card.addEventListener("click", function () { openWorkspace(w.id, w.title); });
         list.appendChild(card);
       });
-      renderWsDesc();
+      syncWsDetailVisibility();
     }
 
     // The description row (the user's half of the edit mirror — the
@@ -6841,10 +6885,36 @@ if (threadPaneEl) {
 
     async function openWorkspace(id, title) {
       ws.current = id;
-      $("wsDetail").hidden = false;
+      ws.wsTitle = title || "Workspace";
+      ws.dir = "";
+      $("wsFilter").value = "";
       $("wsDetailTitle").textContent = title || "Workspace";
+      syncWsDetailVisibility();
       await loadWorkspaceCards(); // refresh the active card (+ description row)
       await loadWsFiles();
+    }
+
+    // closeWorkspace: the mobile back button and the post-delete state —
+    // nothing selected, the "pick a workspace" empty state takes the
+    // detail pane (the approved no-auto-select behavior).
+    function closeWorkspace() {
+      ws.current = null;
+      ws.wsTitle = "";
+      ws.dir = "";
+      ws.files = [];
+      closeWsNewFolder();
+      syncWsDetailVisibility();
+    }
+
+    // syncWsDetailVisibility: the empty state and the browser are
+    // mutually exclusive in the detail pane; the .detail-open class is
+    // the mobile list/detail toggle (app.css scopes it to the narrow
+    // layout — desktop always shows both panes).
+    function syncWsDetailVisibility() {
+      $("wsEmpty").hidden = !!ws.current;
+      $("wsDetail").hidden = !ws.current;
+      $("wsSplit").classList.toggle("detail-open", !!ws.current);
+      renderWsDesc();
     }
 
     // ---- The skills page (the user's review surface — the design log's
@@ -7560,35 +7630,115 @@ if (threadPaneEl) {
         alert("Could not update: " + err.message);
       }
     }
+    // wsDirEntries: the entries directly under ws.dir, derived from the
+    // flat recursive list (the server walks the disk — the disk is the
+    // source of truth — and the client builds the tree from it; no
+    // server change needed for browsing).
+    function wsDirEntries() {
+      var prefix = ws.dir ? ws.dir + "/" : "";
+      var dirs = [], files = [];
+      ws.files.forEach(function (f) {
+        if (f.path.indexOf(prefix) !== 0) return;
+        var rest = f.path.slice(prefix.length);
+        if (rest.indexOf("/") !== -1) return; // deeper than this folder
+        (f.dir ? dirs : files).push(f);
+      });
+      return { dirs: dirs, files: files };
+    }
+
+    // wsItemCount: a folder's direct-children count (the "N items"
+    // label) — derived from the same flat list.
+    function wsItemCount(dirPath) {
+      var prefix = dirPath + "/";
+      var n = 0;
+      ws.files.forEach(function (f) {
+        if (f.path.indexOf(prefix) !== 0) return;
+        var rest = f.path.slice(prefix.length);
+        if (rest.indexOf("/") === -1) n++;
+      });
+      return n;
+    }
+
     function renderWsFiles() {
       var box = $("wsFiles");
       box.innerHTML = "";
+      renderWsBreadcrumb();
+      // The filter is per-FOLDER (the approved decision): it matches the
+      // names in the current folder, not paths across the workspace
+      // (cross-workspace text search is the search page's job).
       var filter = $("wsFilter").value.trim().toLowerCase();
-      var files = ws.files.filter(function (f) {
-        return !filter || f.path.toLowerCase().indexOf(filter) !== -1;
-      });
-      if (files.length === 0) {
+      var e = wsDirEntries();
+      var dirs = e.dirs.filter(function (f) { return !filter || f.name.toLowerCase().indexOf(filter) !== -1; });
+      var files = e.files.filter(function (f) { return !filter || f.name.toLowerCase().indexOf(filter) !== -1; });
+      if (dirs.length === 0 && files.length === 0) {
         box.innerHTML = "<div class=\"muted\" style=\"font-size:.85rem; padding:.4rem 0;\">" +
-          (filter ? "No files match the filter." : "No files yet — upload one, or run a command that creates some.") + "</div>";
+          (filter ? "No files match the filter." : "This folder is empty — upload a file or create a folder.") + "</div>";
         return;
       }
-      files.forEach(function (f) {
+      dirs.forEach(function (f) {
         var row = document.createElement("div");
-        row.className = "ws-file-row" + (f.dir ? " dir" : "");
-        var actions = "";
-        if (!f.dir) {
-          var dl = '<a class="ws-file-dl" href="/api/workspaces/' + ws.current + '/files/raw?path=' + encodeURIComponent(f.path) + '">download</a>';
-          actions = '<span class="ws-file-actions">' + dl +
-            '<button class="ws-file-del" type="button" title="Delete ' + wsEsc(f.path) + '">&#215;</button></span>';
-        }
-        var size = f.dir ? "" : '<span class="ws-file-size">' + wsSize(f.size) + (f.modified_at ? " · " + new Date(f.modified_at).toLocaleDateString() : "") + "</span>";
+        row.className = "ws-file-row dir";
         row.innerHTML =
-          '<span class="ws-file-path">' + (f.dir ? "📁 " : "") + wsEsc(f.path) + "</span>" + size + actions;
-        if (!f.dir) {
-          row.querySelector(".ws-file-del").addEventListener("click", function () { deleteWsFile(f.path); });
-        }
+          '<span class="ws-file-path">&#128193; ' + wsEsc(f.name) + "</span>" +
+          '<span class="ws-file-size">' + wsItemCount(f.path) + " items</span>";
+        row.addEventListener("click", function () { wsOpenDir(f.path); });
         box.appendChild(row);
       });
+      files.forEach(function (f) {
+        var row = document.createElement("div");
+        row.className = "ws-file-row";
+        var dl = '<a class="ws-file-dl" href="/api/workspaces/' + ws.current + '/files/raw?path=' + encodeURIComponent(f.path) + '">download</a>';
+        var actions = '<span class="ws-file-actions">' + dl +
+          '<button class="ws-file-del" type="button" title="Delete ' + wsEsc(f.name) + '">&#215;</button></span>';
+        var size = '<span class="ws-file-size">' + wsSize(f.size) + (f.modified_at ? " · " + new Date(f.modified_at).toLocaleDateString() : "") + "</span>";
+        // NAME, not full path — you are already there; the breadcrumb
+        // carries the path.
+        row.innerHTML = '<span class="ws-file-path">' + wsEsc(f.name) + "</span>" + size + actions;
+        row.querySelector(".ws-file-del").addEventListener("click", function () { deleteWsFile(f.path); });
+        box.appendChild(row);
+      });
+    }
+
+    // renderWsBreadcrumb: the permanent "where am I" — the workspace
+    // name (root) then each folder, click any segment to go up. The
+    // upload button names its destination from the same state (the
+    // folder you are in — the least-surprise invariant: a file goes
+    // where you are, no path field anywhere).
+    function renderWsBreadcrumb() {
+      var cr = $("wsBreadcrumb");
+      if (!cr) return;
+      cr.innerHTML = "";
+      var segs = ws.dir ? ws.dir.split("/") : [];
+      var root = document.createElement("span");
+      root.className = "ws-crumb" + (segs.length === 0 ? " current" : "");
+      root.textContent = ws.wsTitle || "Workspace";
+      if (segs.length > 0) root.addEventListener("click", function () { wsOpenDir(""); });
+      cr.appendChild(root);
+      segs.forEach(function (name, i) {
+        var sep = document.createElement("span");
+        sep.className = "ws-crumb-sep";
+        sep.textContent = " / ";
+        cr.appendChild(sep);
+        var seg = document.createElement("span");
+        seg.className = "ws-crumb" + (i === segs.length - 1 ? " current" : "");
+        seg.textContent = name;
+        if (i < segs.length - 1) {
+          var target = segs.slice(0, i + 1).join("/");
+          seg.addEventListener("click", function () { wsOpenDir(target); });
+        }
+        cr.appendChild(seg);
+      });
+      $("wsUploadBtn").textContent = "Upload to " + (segs.length ? segs[segs.length - 1] : (ws.wsTitle || "Workspace"));
+    }
+
+    // wsOpenDir: descend (or go up) — the filter is a transient query,
+    // so navigation resets it; the new-folder row closes (its name is
+    // only valid in one folder).
+    function wsOpenDir(path) {
+      ws.dir = path;
+      $("wsFilter").value = "";
+      closeWsNewFolder();
+      renderWsFiles();
     }
     async function loadWsFiles() {
       if (!ws.current) return;
@@ -7601,11 +7751,17 @@ if (threadPaneEl) {
       }
     }
     async function deleteWsFile(path) {
-      if (!confirm("Delete " + path + " from the workspace?")) return;
+      var isDir = ws.files.some(function (f) { return f.path === path && f.dir; });
+      if (!confirm(isDir ? "Delete " + path + " and everything in it?" : "Delete " + path + " from the workspace?")) return;
       try {
         var r = await fetch("/api/workspaces/" + ws.current + "/files?path=" + encodeURIComponent(path), { method: "DELETE" });
         if (!r.ok) throw new Error((await r.json()).error || ("HTTP " + r.status));
         await loadWsFiles();
+        // Deleting the folder you are in (or one inside it): go up to
+        // the nearest ancestor that still exists.
+        if (ws.dir === path || ws.dir.indexOf(path + "/") === 0) {
+          wsOpenDir(path.slice(0, path.lastIndexOf("/")) || "");
+        }
       } catch (err) {
         wsMsg("⚠ " + err.message, true);
       }
@@ -7628,6 +7784,9 @@ if (threadPaneEl) {
         if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
         $("wsTitle").value = "";
         $("wsDesc").value = "";
+        $("wsCreateForm").hidden = true;
+        $("wsCreateForm").style.display = "";
+        $("wsNewBtn").textContent = "New workspace";
         await loadWorkspaceCards();
         openWorkspace(d.workspace.id, d.workspace.title);
       } catch (err) {
@@ -7636,25 +7795,53 @@ if (threadPaneEl) {
     });
 
     $("wsUploadBtn").addEventListener("click", function () { $("wsUploadFile").click(); });
-    $("wsUploadFile").addEventListener("change", async function () {
-      var f = this.files[0];
+    $("wsUploadFile").addEventListener("change", function () {
+      uploadWsFiles(Array.prototype.slice.call(this.files || []));
       this.value = "";
-      if (!f || !ws.current) return;
-      var fd = new FormData();
-      fd.append("path", $("wsUploadPath").value.trim());
-      fd.append("file", f);
-      $("wsMsg").textContent = "Uploading " + f.name + "…";
-      try {
-        var r = await fetch("/api/workspaces/" + ws.current + "/files", { method: "POST", body: fd });
-        if (await diskRedirect(r)) throw new Error("disk exceeded");
-        var d = await r.json();
-        if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
-        $("wsMsg").textContent = "";
-        await loadWsFiles();
-      } catch (err) {
-        wsMsg("⚠ " + err.message, true);
-      }
     });
+    // Drag-and-drop onto the file pane: the same destination as the
+    // button (the folder you are in) — the classic file-manager
+    // affordance.
+    var wsFilesEl = $("wsFiles");
+    ["dragenter", "dragover"].forEach(function (ev) {
+      wsFilesEl.addEventListener(ev, function (e) {
+        e.preventDefault();
+        wsFilesEl.classList.add("dropping");
+      });
+    });
+    ["dragleave", "drop"].forEach(function (ev) {
+      wsFilesEl.addEventListener(ev, function (e) {
+        e.preventDefault();
+        wsFilesEl.classList.remove("dropping");
+      });
+    });
+    wsFilesEl.addEventListener("drop", function (e) {
+      uploadWsFiles(Array.prototype.slice.call((e.dataTransfer && e.dataTransfer.files) || []));
+    });
+    // uploadWsFiles: one request per file, into ws.dir — the destination
+    // is the folder you are in (there is no path field anywhere on the
+    // page anymore; the button label and the breadcrumb show it).
+    async function uploadWsFiles(files) {
+      if (!files.length || !ws.current) return;
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        var fd = new FormData();
+        fd.append("path", ws.dir);
+        fd.append("file", f);
+        wsMsg("Uploading " + (i + 1) + "/" + files.length + ": " + f.name + "…");
+        try {
+          var r = await fetch("/api/workspaces/" + ws.current + "/files", { method: "POST", body: fd });
+          if (await diskRedirect(r)) throw new Error("disk exceeded");
+          var d = await r.json();
+          if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+        } catch (err) {
+          wsMsg("⚠ " + err.message, true);
+          return;
+        }
+      }
+      wsMsg("");
+      await loadWsFiles();
+    }
 
     $("wsDeleteWsBtn").addEventListener("click", async function () {
       if (!ws.current) return;
@@ -7662,14 +7849,76 @@ if (threadPaneEl) {
       try {
         var r = await fetch("/api/workspaces/" + ws.current, { method: "DELETE" });
         if (!r.ok) throw new Error((await r.json()).error || ("HTTP " + r.status));
-        ws.current = null;
-        ws.files = [];
-        $("wsDetail").hidden = true;
+        closeWorkspace();
         await loadWorkspaceCards();
       } catch (err) {
         wsMsg("⚠ " + err.message, true);
       }
     });
+
+    // New workspace: the toggle button shows the inline create form in
+    // the list pane (the action that creates a list item sits with the
+    // list).
+    $("wsNewBtn").addEventListener("click", function () {
+      var form = $("wsCreateForm");
+      var showing = !form.hidden;
+      form.hidden = showing;
+      form.style.display = showing ? "" : "flex";
+      $("wsNewBtn").textContent = showing ? "New workspace" : "Create workspace";
+      if (!showing) $("wsTitle").focus();
+    });
+    $("wsCreateCancelBtn").addEventListener("click", function () {
+      $("wsCreateForm").hidden = true;
+      $("wsCreateForm").style.display = "";
+      $("wsTitle").value = "";
+      $("wsDesc").value = "";
+      $("wsNewBtn").textContent = "New workspace";
+    });
+
+    // New folder: the inline row creates a folder IN the current folder
+    // (same destination rule as upload).
+    function openWsNewFolder() {
+      var row = $("wsNewFolderRow");
+      row.hidden = false;
+      row.style.display = "flex";
+      $("wsNewFolderName").value = "";
+      $("wsNewFolderName").focus();
+    }
+    function closeWsNewFolder() {
+      var row = $("wsNewFolderRow");
+      row.hidden = true;
+      row.style.display = "";
+    }
+    $("wsNewFolderBtn").addEventListener("click", function () {
+      if ($("wsNewFolderRow").hidden) openWsNewFolder(); else closeWsNewFolder();
+    });
+    $("wsNewFolderCancelBtn").addEventListener("click", closeWsNewFolder);
+    $("wsNewFolderName").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); createWsFolder(); }
+    });
+    $("wsNewFolderCreateBtn").addEventListener("click", createWsFolder);
+    async function createWsFolder() {
+      var name = $("wsNewFolderName").value.trim();
+      if (!name || !ws.current) return;
+      var rel = ws.dir ? ws.dir + "/" + name : name;
+      try {
+        var r = await fetch("/api/workspaces/" + ws.current + "/folders", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: rel })
+        });
+        var d = await r.json().catch(function () { return {}; });
+        if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+        closeWsNewFolder();
+        await loadWsFiles();
+        wsMsg("Folder " + rel + " created.");
+      } catch (err) {
+        wsMsg("⚠ " + err.message, true);
+      }
+    }
+
+    // The back button: mobile-only (app.css hides it on desktop, where
+    // both panes are always visible) — returns to the list.
+    $("wsBackBtn").addEventListener("click", closeWorkspace);
 
     // ------------------------------------------------------------------
     // The devices page (design log: NODE EMBED + DEVICES WIZARD) — the

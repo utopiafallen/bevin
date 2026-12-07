@@ -361,3 +361,101 @@ func TestWorkspacePatchDescription(t *testing.T) {
 		t.Fatalf("unknown patch code = %d, want 404", w.Code)
 	}
 }
+
+// TestWorkspaceNewFolder — the workspace browser's "New folder" control
+// (POST /api/workspaces/{id}/folders): a possibly-nested directory is
+// created on disk (MkdirAll — the intermediate folders come with it);
+// re-creating an existing folder is a no-op success; a FILE at the path
+// is a 409; traversal and blank paths are 400; and the created folder
+// shows up in the files listing with dir=true.
+func TestWorkspaceNewFolder(t *testing.T) {
+	a, _, _ := twoModelApp(t)
+	bob := "tok-bob"
+
+	// A workspace to work in.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces", bob, map[string]string{"title": "Folders"}))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create code = %d body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Workspace struct {
+			ID         string `json:"id"`
+			FolderPath string `json:"folder_path"`
+		} `json:"workspace"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	wsID := created.Workspace.ID
+	base := created.Workspace.FolderPath
+
+	// 1. A nested folder: 201 + the leaf (and its parents) on disk.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces/"+wsID+"/folders", bob, map[string]string{"path": "docs/reports"}))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("folder create code = %d body=%s", w.Code, w.Body.String())
+	}
+	for _, p := range []string{filepath.Join(base, "docs"), filepath.Join(base, "docs", "reports")} {
+		st, err := os.Stat(p)
+		if err != nil || !st.IsDir() {
+			t.Fatalf("%s missing on disk: %v", p, err)
+		}
+	}
+
+	// 2. Re-create: a no-op success (MkdirAll semantics).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces/"+wsID+"/folders", bob, map[string]string{"path": "docs/reports"}))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("re-create code = %d body=%s, want 201 (no-op)", w.Code, w.Body.String())
+	}
+
+	// 3. A FILE at the path: 409.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, uploadRequest("/api/workspaces/"+wsID+"/files", "", "blocker.txt", "x"))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("upload code = %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces/"+wsID+"/folders", bob, map[string]string{"path": "blocker.txt"}))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("file-at-path code = %d body=%s, want 409", w.Code, w.Body.String())
+	}
+
+	// 4. Traversal + blank: 400.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces/"+wsID+"/folders", bob, map[string]string{"path": "../escape"}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("traversal code = %d, want 400", w.Code)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces/"+wsID+"/folders", bob, map[string]string{"path": "  "}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("blank code = %d, want 400", w.Code)
+	}
+
+	// 5. The new folder appears in the listing (dir=true).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/workspaces/"+wsID+"/files", bob, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("files code = %d", w.Code)
+	}
+	var fl struct {
+		Files []struct {
+			Path string `json:"path"`
+			Dir  bool   `json:"dir"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &fl); err != nil {
+		t.Fatal(err)
+	}
+	docsRows := 0
+	for _, f := range fl.Files {
+		if f.Path == "docs" && f.Dir {
+			docsRows++
+		}
+	}
+	if docsRows != 1 {
+		t.Fatalf("docs dir rows = %d (listing %+v), want 1", docsRows, fl.Files)
+	}
+}
