@@ -176,7 +176,7 @@ const perceptionSystemPrompt = `You are the perception model behind Bevin, a per
 func registerImageAnalyzeTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "image_analyze",
-		Description: "Analyze an image attached to the user's current message (a user upload or a device_screen capture): a vision model reads the file and returns a detailed text description — subjects, all visible text transcribed, UI elements with their values, layout where it matters. The returned description is your complete record of what the image shows. Call once per image (image = the attachment number, 1 = the first). Skip it if the message's text suffices.",
+		Description: "Analyze an image attached to the user's current message: a vision model reads the file, and the text description it returns is your complete record of what the image shows. image = the attachment number (1 = the first).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
