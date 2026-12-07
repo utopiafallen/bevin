@@ -365,17 +365,14 @@
             <div class="ws-split" id="wsSplit">
               <!-- Left pane: the list, and only the list. "New
                    workspace" on top (the action that creates an item of
-                   the list sits with the list), the cards below. -->
+                   the list sits with the list) — it opens the create
+                   form in a MODAL (the user: the inline form made the
+                   pane read as clutter, and the list below should read
+                   as a plain list). The rows below are list rows (one
+                   bordered container, hairline dividers — not a stack
+                   of cards). -->
               <div class="ws-pane ws-pane-list">
                 <button class="btn btn-primary ws-new-btn" id="wsNewBtn" type="button">New workspace</button>
-                <form id="wsCreateForm" hidden>
-                  <input id="wsTitle" placeholder="Workspace title" autocomplete="off" maxlength="120">
-                  <input id="wsDesc" placeholder="What is it for? (optional)" autocomplete="off" maxlength="500">
-                  <div class="ws-create-actions">
-                    <button class="btn btn-primary" type="submit">Create</button>
-                    <button class="btn btn-ghost" id="wsCreateCancelBtn" type="button">Cancel</button>
-                  </div>
-                </form>
                 <div id="wsList" class="ws-list"></div>
                 <span id="wsMsg" class="muted" style="font-size:.85rem;"></span>
               </div>
@@ -428,6 +425,27 @@
               </div>
             </div>
           </section>
+
+          <!-- The new-workspace MODAL (the user: keep the button; the
+               create form lives in a modal, not inline in the list
+               pane). The app's modal language (the confirmDialog shape):
+               overlay + card, Escape / overlay-click cancels, focus
+               lands on the title. -->
+          <div class="confirm-overlay" id="wsCreateModal" hidden>
+            <div class="confirm-card" role="dialog" aria-modal="true">
+              <div class="confirm-title">New workspace</div>
+              <div class="confirm-msg">A workspace is a folder on bevin's server — upload files to it and bevin works with them for you.</div>
+              <form id="wsCreateForm">
+                <input id="wsTitle" placeholder="Workspace title" autocomplete="off" maxlength="120" required>
+                <input id="wsDesc" placeholder="What is it for? (optional)" autocomplete="off" maxlength="500">
+                <div id="wsCreateErr" class="ws-create-err" role="alert"></div>
+                <div class="confirm-btns">
+                  <button class="btn" id="wsCreateCancelBtn" type="button">Cancel</button>
+                  <button class="btn btn-primary" type="submit">Create</button>
+                </div>
+              </form>
+            </div>
+          </div>
 
           <!-- The skills page (the user's review + delete surface — the
                design log's SKILL SYSTEM section: bevin AUTHORS the skills,
@@ -7711,8 +7729,18 @@ if (threadPaneEl) {
         row.className = "ws-file-row dir";
         row.innerHTML =
           '<span class="ws-file-path">&#128193; ' + wsEsc(f.name) + "</span>" +
-          '<span class="ws-file-size">' + wsItemCount(f.path) + " items</span>";
+          '<span class="ws-file-size">' + wsItemCount(f.path) + " items</span>" +
+          '<span class="ws-file-actions">' +
+          '<button class="ws-file-del" type="button" title="Delete ' + wsEsc(f.name) + ' and everything in it">&#215;</button></span>';
         row.addEventListener("click", function () { wsOpenDir(f.path); });
+        // The × deletes the folder (stopPropagation — the row's own click
+        // descends into it). deleteWsFile knows it's a dir: the confirm
+        // names the contents, and the view walks up to the surviving
+        // ancestor if you deleted the folder you were in.
+        row.querySelector(".ws-file-del").addEventListener("click", function (e) {
+          e.stopPropagation();
+          deleteWsFile(f.path);
+        });
         box.appendChild(row);
       });
       files.forEach(function (f) {
@@ -7804,7 +7832,7 @@ if (threadPaneEl) {
       e.preventDefault();
       var title = $("wsTitle").value.trim();
       var desc = $("wsDesc").value.trim();
-      if (!title) return;
+      if (!title) { $("wsCreateErr").textContent = "A title is required."; return; }
       try {
         var r = await fetch("/api/workspaces", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -7813,15 +7841,13 @@ if (threadPaneEl) {
         if (await diskRedirect(r)) throw new Error("disk exceeded");
         var d = await r.json();
         if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
-        $("wsTitle").value = "";
-        $("wsDesc").value = "";
-        $("wsCreateForm").hidden = true;
-        $("wsCreateForm").style.display = "";
-        $("wsNewBtn").textContent = "New workspace";
+        closeWsCreateModal();
         await loadWorkspaceCards();
         openWorkspace(d.workspace.id, d.workspace.title);
       } catch (err) {
-        wsMsg("⚠ " + err.message, true);
+        // The error reads IN the modal (the user's eyes are there) — the
+        // list pane's msg line would be out of sight behind the overlay.
+        $("wsCreateErr").textContent = "⚠ " + err.message;
       }
     });
 
@@ -7887,23 +7913,25 @@ if (threadPaneEl) {
       }
     });
 
-    // New workspace: the toggle button shows the inline create form in
-    // the list pane (the action that creates a list item sits with the
-    // list).
-    $("wsNewBtn").addEventListener("click", function () {
-      var form = $("wsCreateForm");
-      var showing = !form.hidden;
-      form.hidden = showing;
-      form.style.display = showing ? "" : "flex";
-      $("wsNewBtn").textContent = showing ? "New workspace" : "Create workspace";
-      if (!showing) $("wsTitle").focus();
-    });
-    $("wsCreateCancelBtn").addEventListener("click", function () {
-      $("wsCreateForm").hidden = true;
-      $("wsCreateForm").style.display = "";
+    // New workspace: the button opens the create form's MODAL (the
+    // user: the form lives in a modal — the list pane reads as a plain
+    // list). The app's modal language (the confirmDialog shape):
+    // Escape and overlay-click cancel.
+    function openWsCreateModal() {
       $("wsTitle").value = "";
       $("wsDesc").value = "";
-      $("wsNewBtn").textContent = "New workspace";
+      $("wsCreateErr").textContent = "";
+      $("wsCreateModal").hidden = false;
+      setTimeout(function () { $("wsTitle").focus(); }, 30);
+    }
+    function closeWsCreateModal() { $("wsCreateModal").hidden = true; }
+    $("wsNewBtn").addEventListener("click", openWsCreateModal);
+    $("wsCreateCancelBtn").addEventListener("click", closeWsCreateModal);
+    $("wsCreateModal").addEventListener("click", function (e) {
+      if (e.target === this) closeWsCreateModal();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !$("wsCreateModal").hidden) closeWsCreateModal();
     });
 
     // New folder: the inline row creates a folder IN the current folder

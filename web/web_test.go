@@ -520,10 +520,20 @@ func TestWorkspacePageWiring(t *testing.T) {
 		`Pick a workspace from the list to see and manage its files.`,
 		`syncWsDetailVisibility();`,
 		`$("wsSplit").classList.toggle("detail-open", !!ws.current);`,
-		// "New workspace" toggles the inline create form in the list
-		// pane (the create form is no longer at the bottom of the page).
+		// "New workspace" stays a button; the create form lives in a
+		// MODAL (the user: the inline form cluttered the list pane —
+		// the form belongs in a modal; the app's modal language:
+		// overlay + card, Escape / overlay-click cancel, the error
+		// reads in the modal).
 		`id="wsNewBtn"`,
+		`id="wsCreateModal"`,
+		`role="dialog" aria-modal="true"`,
 		`id="wsCreateCancelBtn"`,
+		`id="wsCreateErr"`,
+		`function openWsCreateModal()`,
+		`$("wsNewBtn").addEventListener("click", openWsCreateModal);`,
+		`if (e.key === "Escape" && !$("wsCreateModal").hidden) closeWsCreateModal();`,
+		`$("wsCreateModal").addEventListener("click", function (e) {`,
 		// The breadcrumb (the permanent "where am I").
 		`id="wsBreadcrumb"`,
 		`renderWsBreadcrumb()`,
@@ -544,6 +554,13 @@ func TestWorkspacePageWiring(t *testing.T) {
 		// endpoint the row posts to.
 		`id="wsNewFolderBtn"`,
 		`"/folders", {`,
+		// Folder DELETE (the user: "the workspace browser needs a way
+		// to delete a folder"): the × on folder rows stops propagation
+		// (the row's own click descends into the folder) and runs the
+		// same dir-aware deleteWsFile the files use (the confirm
+		// names the contents; deleting the folder you're in walks up).
+		`Delete ' + wsEsc(f.name) + ' and everything in it`,
+		"e.stopPropagation();\n          deleteWsFile(f.path);",
 		// The mobile back button (app.css shows it only at the narrow
 		// breakpoint).
 		`id="wsBackBtn"`,
@@ -574,6 +591,16 @@ func TestWorkspacePageWiring(t *testing.T) {
 		`.ws-crumb.current`,
 		`.ws-files.dropping`,
 		`.ws-split.detail-open .ws-pane-list { display: none; }`,
+		// The list reads as a LIST (the user: the stack of cards
+		// didn't): one bordered container, hairline row dividers,
+		// active row = the accent left-bar.
+		`border-bottom: 1px solid var(--border);`,
+		`border-left-color: var(--accent);`,
+		// The modal's [hidden] override: .confirm-overlay sets
+		// display:flex, which beats the UA's [hidden] rule (author
+		// over UA) — without this explicit override the modal would
+		// never actually hide.
+		`#wsCreateModal[hidden] { display: none; }`,
 	} {
 		if !bytes.Contains(css, []byte(want)) {
 			t.Errorf("app.css missing the workspace browser styling: %s", want)

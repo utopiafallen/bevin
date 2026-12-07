@@ -1028,27 +1028,41 @@ body.page-chat .column { max-width: none; }
 .ws-pane { min-width: 0; }
 .ws-pane-list { display: flex; flex-direction: column; gap: 0.6rem; }
 .ws-new-btn { align-self: flex-start; }
-#wsCreateForm {
-  display: flex; flex-direction: column; gap: 0.5rem;
-  border: 1px solid var(--border); border-radius: 10px;
-  padding: 0.6rem; background: var(--surface);
-}
-.ws-create-actions { display: flex; gap: 0.5rem; }
+/* The new-workspace modal's form (the create form lives in the
+   app's modal language — the confirmDialog shape). Two specifics:
+   the .confirm-overlay class sets display:flex, which OVERRIDES the
+   UA's [hidden] rule (author beats UA) — the explicit [hidden]
+   override below is why the modal actually hides; and the error line
+   (wsCreateErr) reads under the inputs, in the danger color. */
+#wsCreateModal[hidden] { display: none; }
+#wsCreateForm { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.4rem; }
+#wsCreateForm input { width: 100%; }
+.ws-create-err { font-size: 0.82rem; color: var(--danger); min-height: 0; }
+.ws-create-err:empty { display: none; }
 
-/* The list is a vertical stack (it sits in a narrow left pane, so the
-   old wrap-row grid would crowd it). */
-.ws-list { display: flex; flex-direction: column; gap: 0.6rem; }
-.ws-card {
+/* The workspace list reads as a LIST (the user: the stack of cards
+   didn't read as a list): ONE bordered container, flat rows with
+   hairline dividers, no per-row card chrome (no gaps, no radii, no
+   shadows). Hover = a fill; active = the fill + an accent left-bar
+   (the standard list-selection marker). */
+.ws-list {
+  display: flex; flex-direction: column;
   border: 1px solid var(--border); border-radius: 10px;
-  padding: 0.6rem 0.7rem; cursor: pointer;
+  overflow: hidden; /* the rows' corners follow the container */
   background: var(--surface);
+}
+.ws-card {
+  padding: 0.55rem 0.7rem; cursor: pointer;
+  border-bottom: 1px solid var(--border);
+  border-left: 2px solid transparent;
   transition: background 0.15s, border-color 0.15s;
 }
+.ws-list .ws-card:last-child { border-bottom: none; }
 .ws-card:hover { background: var(--surface-2); }
-.ws-card.active { border-color: var(--accent); background: var(--surface-2); }
-.ws-card-title { font-weight: 600; font-size: 0.95rem; color: var(--text); }
-.ws-card-desc { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.15rem; }
-.ws-card-meta { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.4rem; }
+.ws-card.active { border-left-color: var(--accent); background: var(--surface-2); }
+.ws-card-title { font-weight: 600; font-size: 0.95rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-card-desc { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.15rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-card-meta { font-size: 0.72rem; color: var(--text-muted); margin-top: 0.3rem; }
 
 /* The detail pane: a bordered container so "contents live INSIDE the
    workspace" reads spatially. */
