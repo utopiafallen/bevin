@@ -1273,6 +1273,55 @@ body.page-chat .column { max-width: none; }
   padding: 0.7rem 0.9rem 0.9rem;
 }
 
+/* ---- The image viewer modal (chat-native) ----
+   Clicking an attachment thumbnail (the staged send's preview row, or a
+   sent message's thumb grid) opens the full image HERE instead of a new
+   tab — the data-URL anchor used to open a blank tab. Same visibility
+   contract as the other modals: the `hidden` attribute, and the
+   overlay's display lives here with an explicit [hidden] guard (the UA
+   [hidden] rule loses to any author display rule — the .btn pitfall).
+   z 90: above the flow popup (80) — the image can be inspected over
+   anything the app paints. Fit-to-viewport: object-fit contain, no
+   zoom/pan in v1. The close sits in the viewport corner (fixed), so it
+   never overlaps the image whatever its ratio. */
+#imageModal {
+  position: fixed; inset: 0; z-index: 90;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(15, 12, 7, .82);
+  cursor: zoom-out;
+}
+#imageModal[hidden] { display: none; }
+.img-viewer {
+  display: flex; flex-direction: column; align-items: center; gap: 0.55rem;
+  max-width: 94vw; max-height: 92vh;
+}
+#imageModalImg {
+  max-width: 94vw; max-height: calc(92vh - 2.2rem);
+  object-fit: contain;
+  border-radius: var(--radius);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, .45);
+  background: var(--surface);
+  cursor: default;
+}
+.img-viewer-name {
+  font-size: 0.8rem; color: var(--text-muted);
+  max-width: 80vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#imageModalClose {
+  position: fixed; top: 0.9rem; right: 1rem; z-index: 1;
+  font-size: 1.45rem; line-height: 1; padding: 0.15rem 0.7rem;
+}
+/* The attachment thumbs are buttons now (they open the viewer instead of
+   a new tab): the reset keeps the img the visual — no button chrome of
+   its own (the img already carries the border + radius + the zoom-in
+   cursor), and hover warms the img's border as the click affordance. */
+.msg-attach-open,
+.attach-thumb-open {
+  padding: 0; border: 0; background: none; line-height: 0; cursor: zoom-in;
+}
+.msg-attach-open:hover img,
+.attach-thumb-open:hover img { border-color: var(--brand); }
+
 /* ---- The devices page (design log: NODE EMBED + DEVICES WIZARD) ----
    The wizard's fields + the pairing code box + the device list rows. */
 .dev-wizard { display: flex; flex-direction: column; gap: .55rem; }

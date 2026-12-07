@@ -817,6 +817,26 @@
             </div>
           </div>
 
+          <!-- The image viewer modal (chat-native): clicking an
+               attachment thumbnail — the staged send's preview row, or a
+               sent message's thumb grid — opens the full image HERE
+               instead of a new tab (the data-URL anchor used to open a
+               blank tab). The app's modal language: visibility is the
+               `hidden` attribute, the display lives in app.css with an
+               explicit [hidden] guard (the .btn pitfall). z 90: above
+               the flow popup (80). Fit-to-viewport (object-fit:
+               contain) — no zoom/pan in v1. Close: the ×, a backdrop
+               click, or Escape. OUTSIDE #chatCard on purpose: the
+               thread pane clones the card, so an id in it would
+               duplicate; both chat views open this one instance. -->
+          <div id="imageModal" hidden role="dialog" aria-modal="true" aria-label="Image preview">
+            <div class="img-viewer">
+              <img id="imageModalImg" alt="">
+              <div id="imageModalName" class="img-viewer-name" hidden></div>
+            </div>
+            <button id="imageModalClose" class="btn btn-ghost" type="button" title="Close (Esc)" aria-label="Close image preview">&times;</button>
+          </div>
+
           <section class="page-card" id="profilePage" style="display:none;">
             <div class="eyebrow">Profile</div>
             <h3 style="margin:.3rem 0 .2rem;">Your profile</h3>
@@ -1521,16 +1541,18 @@
         imgs.forEach(function (im) {
           var src = im.dataURL || im.src;
           if (!src) return;
-          var a = document.createElement("a");
-          a.href = src;
-          a.target = "_blank";
-          a.rel = "noopener";
+          // A button, not an anchor: clicking opens the chat's own
+          // image viewer modal (a data-URL anchor opens a blank tab).
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "msg-attach-open";
+          b.title = (im.name || "image") + " — click to view";
           var i = document.createElement("img");
           i.src = src;
           i.alt = im.name || "image";
-          i.title = im.name || "";
-          a.appendChild(i);
-          grid.appendChild(a);
+          b.appendChild(i);
+          b.addEventListener("click", function () { openImageViewer(src, im.name || "image"); });
+          grid.appendChild(b);
         });
         m.querySelector(".bubble").appendChild(grid);
       }
@@ -2626,14 +2648,17 @@
       pendingImages.forEach(function (im, i) {
         var t = document.createElement("div");
         t.className = "attach-thumb";
-        var a = document.createElement("a");
-        a.href = im.dataURL;
-        a.target = "_blank";
-        a.rel = "noopener";
+        // A button, not an anchor: clicking opens the chat's own
+        // image viewer modal (a data-URL anchor opens a blank tab).
+        var a = document.createElement("button");
+        a.type = "button";
+        a.className = "attach-thumb-open";
+        a.title = (im.name || "image") + " — click to view";
         var img = document.createElement("img");
         img.src = im.dataURL;
         img.alt = im.name || "attachment";
         a.appendChild(img);
+        a.addEventListener("click", function () { openImageViewer(im.dataURL, im.name || "attachment"); });
         t.appendChild(a);
         var name = document.createElement("span");
         name.className = "attach-name";
@@ -7774,6 +7799,42 @@ if (threadPaneEl) {
       if (transcriptConv) closeJobTranscript();
       else if (!$("jobDetailModal").hidden) closeJobDetail();
     });
+    // The image viewer modal (chat-native): the attachment previews
+    // (the staged send's thumbs + the sent message's grid) open the
+    // full image here instead of a new tab — a data-URL anchor opens a
+    // blank tab. One global instance (the modal lives outside
+    // #chatCard; both chat views open it through these functions).
+    // Close: the ×, a backdrop click, or Escape.
+    var imageViewerOpen = false;
+    var imageViewerReturn = null;
+    function openImageViewer(src, name) {
+      if (!src) return;
+      imageViewerReturn = document.activeElement;
+      $("imageModalImg").src = src;
+      $("imageModalImg").alt = name || "image";
+      $("imageModalName").textContent = name || "";
+      $("imageModalName").hidden = !name;
+      $("imageModal").hidden = false;
+      imageViewerOpen = true;
+      $("imageModalClose").focus();
+    }
+    function closeImageViewer() {
+      if (!imageViewerOpen) return;
+      $("imageModal").hidden = true;
+      imageViewerOpen = false;
+      $("imageModalImg").removeAttribute("src"); // release the dataURL
+      var ret = imageViewerReturn;
+      imageViewerReturn = null;
+      if (ret && ret.focus) { try { ret.focus(); } catch (e) {} }
+    }
+    $("imageModalClose").addEventListener("click", closeImageViewer);
+    $("imageModal").addEventListener("click", function (e) {
+      if (e.target === this) closeImageViewer(); // the backdrop, not the image
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && imageViewerOpen) closeImageViewer();
+    });
+
     async function deleteSkill(scope, s) {
       if (!confirm("Delete the skill \u201c" + s.name + "\u201d? bevin can write it again if it needs it.")) return;
       try {
