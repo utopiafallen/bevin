@@ -2740,9 +2740,11 @@
       // before the placeholder auto-creation — the row belongs in the
       // persisted order, ABOVE the turn's reply bubble (user row,
       // delivery, tool rows, reply): it inserts before the current
-      // untagged bubble when one exists, and the first later event's
-      // bubble lands below it when it doesn't. A viewer that already
-      // has the row (its history pull rendered it) dedupes on the seq.
+      // untagged in-flight bubble when one exists (that bubble's seq
+      // outranks the delivery's), else at its seq position among the
+      // on-screen rows (placeRowGroup — the tail when nothing
+      // outranks it). A viewer that already has the row (its history
+      // pull rendered it) dedupes on the seq.
       if (evt === "agentmsg") {
         if (!p.seq || chatLog.querySelector('[data-seq="' + p.seq + '"]')) return false;
         var amRow = buildAgentMsgRow({
@@ -2756,9 +2758,9 @@
         }, false);
         amRow.setAttribute("data-seq", String(p.seq));
         if (streamAsst && streamAsst.m && !streamAsst.m.getAttribute("data-seq")) {
-          chatLog.insertBefore(amRow, streamAsst.m); // above the turn's reply bubble
+          chatLog.insertBefore(amRow, streamAsst.m); // above this turn's in-flight bubble (its seq outranks the delivery's)
         } else {
-          chatLog.appendChild(amRow);
+          placeRowGroup(p.seq, [amRow]); // the seq position among the on-screen rows (the tail when nothing outranks it)
         }
         if (p.id) {
           // The faded pending twin (spec §10): the solid delivery row
@@ -3854,6 +3856,55 @@
       syncTimer = setTimeout(doSync, 300);
     }
 
+    // The systemic placement rule for rows that arrive LATE (the
+    // row-identity doctrine, 78a619e, extended past the turn's own
+    // rows): every render path APPENDS at the tail (the live stream's
+    // contract, renderHistoryMessage's contract), but a row's persisted
+    // seq can belong BELOW an on-screen row — its live stream event was
+    // missed (a drop, a page switch mid-turn; the agentmsg delivery
+    // chunk is the turn's FIRST, the most exposed to one) and the sync
+    // pull now renders it after newer rows already landed. The rule: a
+    // freshly rendered group (the contiguous children one stored row
+    // added, all tagged with its seq) moves before the first on-screen
+    // row with a HIGHER seq; with none higher, the tail IS its
+    // position. The common pull (newer rows only) finds no higher
+    // on-screen seq — a no-op.
+    function placeRowGroup(seq, group) {
+      if (!seq || !group.length) return;
+      var kids = chatLog.children;
+      var inGroup = function (el) {
+        for (var g = 0; g < group.length; g++) if (group[g] === el) return true;
+        return false;
+      };
+      var target = null;
+      for (var i = 0; i < kids.length; i++) {
+        if (inGroup(kids[i])) continue;
+        var s = parseInt(kids[i].getAttribute("data-seq"), 10);
+        if (s && s > seq) { target = kids[i]; break; }
+      }
+      if (!target) {
+        // No on-screen row outranks the group: the tail is its position
+        // — connect a detached group (the live path), leave a
+        // just-appended one (the pull's path) where it landed.
+        for (var a = 0; a < group.length; a++) {
+          if (group[a].parentNode !== chatLog) chatLog.appendChild(group[a]);
+        }
+        return;
+      }
+      for (var b = 0; b < group.length; b++) chatLog.insertBefore(group[b], target);
+    }
+    // The pulled group's bookkeeping (see placeRowGroup): the contiguous
+    // children one stored row just added, queued for the placement pass
+    // that runs ONCE after the pull's reconciliation — an adoption tags
+    // a row in place during the pass, and the walk must see those
+    // tagged rows when it looks for the first higher-seq anchor.
+    function collectPulledGroup(log, before, seq, out) {
+      if (typeof seq !== "number") return;
+      var els = [];
+      for (var i = before; i < log.children.length; i++) els.push(log.children[i]);
+      out.push({ seq: seq, els: els });
+    }
+
     // The sync pull: fetch the recent history page and APPEND the rows not
     // already on screen (recognized by their data-seq tag — history rows
     // tag at render; a turn's optimistically rendered rows are tagged by
@@ -3878,6 +3929,7 @@
         var log = chatLog;
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
+        var appendedGroups = []; // the pulled groups, for the placement pass
         msgs.forEach(function (m) {
           if (m.role === "browser_flow" || m.role === "vault_flow") {
             // The flow / vault card settles IN PLACE (the seq is
@@ -3896,7 +3948,9 @@
               }
               return;
             }
+            var fvBefore = log.children.length;
             renderHistoryMessage(m);
+            collectPulledGroup(log, fvBefore, m.seq, appendedGroups);
             appended++;
             return;
           }
@@ -3920,7 +3974,9 @@
               if ((m.compacted_from || m.compacted_to) && lab && lab.textContent === compactionLabel(m.compacted_from, m.compacted_to)) { hit = marks[mi]; break; }
             }
             if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }
+            var smBefore = log.children.length;
             renderHistoryMessage(m); // no live marker on screen — this tab was away
+            collectPulledGroup(log, smBefore, m.seq, appendedGroups);
             appended++;
             return;
           }
@@ -4004,9 +4060,18 @@
             }
             if (adopted) return;
           }
+          var gnBefore = log.children.length;
           renderHistoryMessage(m);
+          collectPulledGroup(log, gnBefore, m.seq, appendedGroups);
           appended++;
         });
+        // The systemic placement pass (placeRowGroup): the pulled
+        // groups land at their persisted seq among the on-screen rows —
+        // a late row (its live stream event missed) no longer sits at
+        // the tail, below newer rows, until a full refresh.
+        for (var pg = 0; pg < appendedGroups.length; pg++) {
+          placeRowGroup(appendedGroups[pg].seq, appendedGroups[pg].els);
+        }
         // The pending-queue reconciliation (agent messaging v2, spec
         // §10): a message delivered by this pull retires its faded row
         // (the solid delivery row just rendered above is the record);
