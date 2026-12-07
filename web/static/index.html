@@ -5949,6 +5949,7 @@ if (threadPaneEl) {
     // newest first — flipping the arrow is the reversible step).
     function defaultSortDir(mode) { return mode === "az" ? "asc" : "desc"; }
     var archivedOpen = false;        // the archived section is collapsed by default
+    var convListLocked = false;      // an archive/restore/delete is in flight
 
     // The label the row renders (the rolling purpose in place of the
     // title — the list-label rule).
@@ -6051,7 +6052,12 @@ if (threadPaneEl) {
         restore.title = "Restore to the active list";
         restore.addEventListener("click", function (e) {
           e.stopPropagation();
-          patchConv(c.id, { archived: false }).then(function (ok) { if (ok) flashConvRow(c.id); });
+          if (convListLocked) return; // an op is already in flight
+          setConvListLocked(true);
+          patchConv(c.id, { archived: false }).then(function (ok) {
+            setConvListLocked(false);
+            if (ok) flashConvRow(c.id);
+          });
         });
         line1.appendChild(restore);
         var del = document.createElement("button");
@@ -6071,12 +6077,17 @@ if (threadPaneEl) {
         arch.title = "Close (archive) this conversation — it moves to Archived; its history stays";
         arch.addEventListener("click", function (e) {
           e.stopPropagation();
+          if (convListLocked) return; // an op is already in flight
+          setConvListLocked(true);
           // The move is the point — make it visible: the row lands in the
           // archived section, so open that section and flash the row in its
           // new place (otherwise the list looks unchanged and the chat
           // appears to have vanished).
           archivedOpen = true;
-          patchConv(c.id, { archived: true }).then(function (ok) { if (ok) flashConvRow(c.id); });
+          patchConv(c.id, { archived: true }).then(function (ok) {
+            setConvListLocked(false);
+            if (ok) flashConvRow(c.id);
+          });
         });
         line1.appendChild(arch);
       }
@@ -6260,6 +6271,21 @@ if (threadPaneEl) {
       });
     }
 
+    // setConvListLocked: while an archive/restore/delete is in flight
+    // (each takes ~a second of network), the WHOLE chat pane is inert —
+    // the app.css .panel-busy class takes pointer-events off (no row
+    // can be opened, no other ×/↩ can fire, search + new chat are dead)
+    // and dims it so the lock is VISIBLE. The JS flag double-guards the
+    // handlers in the same frame (CSS only takes effect on the next
+    // paint, so two rapid clicks could both pass a CSS-only check).
+    // The panel HEAD (title/close) stays live — closing the pane mid-op
+    // is fine: the op completes server-side and refreshHistory re-renders
+    // whatever is visible.
+    function setConvListLocked(on) {
+      convListLocked = on;
+      $("panel").classList.toggle("panel-busy", on);
+    }
+
     // One PATCH against a conversation (archive / restore). Both are
     // reversible and non-destructive — no confirm. Resolves true when the
     // patch landed (the caller can then react to the re-render), false on
@@ -6306,14 +6332,16 @@ if (threadPaneEl) {
     }
 
     function doDeleteConv(c) {
+      setConvListLocked(true);
       fetch("/api/conversations/" + c.id, { method: "DELETE" }).then(function (rr) {
         if (rr.ok) {
           if (c.id === mainView.getConvId()) { // it was the open one: start fresh
             try { localStorage.removeItem("bevin-conv"); } catch (e2) {}
             mainView.resetWithNote("Conversation deleted.");
           }
-          refreshHistory();
-          return;
+          // Unlock only AFTER the re-render: the rows are rebuilt, and a
+          // live pane mid-swap could take a click aimed at a stale row.
+          return refreshHistory().then(function () { setConvListLocked(false); });
         }
         return rr.json().then(function (je) {
           throw new Error((je && je.error) || ("HTTP " + rr.status));
@@ -6321,7 +6349,10 @@ if (threadPaneEl) {
           if (e instanceof SyntaxError) throw new Error("HTTP " + rr.status); // non-JSON error body
           throw e;
         });
-      }).catch(function (err) { alert("Could not delete: " + err.message); });
+      }).catch(function (err) {
+        setConvListLocked(false);
+        alert("Could not delete: " + err.message);
+      });
     }
 
     // Flash a row briefly after it MOVES sections (archive/restore): the

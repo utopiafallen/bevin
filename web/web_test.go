@@ -580,3 +580,65 @@ func TestWorkspacePageWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestChatListBusyLock pins the chat-pane lock for in-flight list ops
+// (the user: "archiving and deleting chats both seem to take a second,
+// so while they're active, input to the chat list pane should be
+// blocked so the user doesn't accidentally trigger a bunch of
+// operations"). The shape: a JS convListLocked flag (the same-frame
+// guard — CSS only takes effect on the next paint) + the .panel-busy
+// class on #panel, which app.css renders inert AND dimmed (the dim is
+// the "wait a second" feedback) with the panel head kept live. The
+// lock must wrap the slow ops: archive, restore, and delete — and be
+// RELEASED on every exit path (success AND the error catches), or one
+// failed op wedges the pane forever.
+func TestChatListBusyLock(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return b.Bytes()
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The flag + the class toggle.
+		"var convListLocked = false;",
+		`$("panel").classList.toggle("panel-busy", on);`,
+		// The archive (active rows' ×) locks, guards, and releases on
+		// every path (patchConv resolves true/false — its .then always
+		// fires, so the unlock is unconditional there).
+		"if (convListLocked) return; // an op is already in flight",
+		`patchConv(c.id, { archived: true }).then(function (ok) {
+            setConvListLocked(false);`,
+		// The restore (archived rows' ↩) — same wrap.
+		`patchConv(c.id, { archived: false }).then(function (ok) {
+            setConvListLocked(false);`,
+		// The delete: the lock starts BEFORE the fetch, releases after
+		// the re-render on success…
+		"return refreshHistory().then(function () { setConvListLocked(false); });",
+		// …and on the error path (a failed op must not wedge the pane).
+		"}).catch(function (err) {\n        setConvListLocked(false);\n        alert(\"Could not delete: \" + err.message);",
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the chat list busy-lock wiring: %s", want)
+		}
+	}
+	css := read("app.css")
+	for _, want := range []string{
+		`#panel.panel-busy .panel-newchat,`,
+		`#panel.panel-busy .panel-search,`,
+		`#panel.panel-busy .panel-scroll {`,
+		"pointer-events: none; opacity: 0.55;",
+	} {
+		if !bytes.Contains(css, []byte(want)) {
+			t.Errorf("app.css missing the panel-busy lock styling: %s", want)
+		}
+	}
+}

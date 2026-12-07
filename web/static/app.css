@@ -159,6 +159,21 @@ body.panel-chats .panel { display: flex; }
    scroll INDEPENDENTLY: each section takes its share of the panel, its
    LIST scrolls within it, and the section headers stay put. */
 .panel-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0 0.9rem 0.6rem; }
+/* The chat pane while an archive/restore/delete is in flight (each
+   takes ~a second; the JS setConvListLocked toggles .panel-busy): the
+   pane's CONTENTS go INERT — pointer-events off, so no row can be
+   opened, no other ×/↩ can fire, and search + new chat are dead too —
+   and are DIMMED so the lock is visible (the dim, not the block, is
+   the "wait a second" feedback). The panel HEAD stays live: closing
+   the pane mid-op is fine (the op completes server-side and
+   refreshHistory re-renders on the way back). The JS convListLocked
+   flag double-guards the handlers in the same frame — CSS only takes
+   effect on the next paint. */
+#panel.panel-busy .panel-newchat,
+#panel.panel-busy .panel-search,
+#panel.panel-busy .panel-scroll {
+  pointer-events: none; opacity: 0.55; transition: opacity 0.12s ease;
+}
 .sb-section {
   font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
   font-size: 0.72rem; color: var(--text-muted);
