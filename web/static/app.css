@@ -2,11 +2,12 @@
  *
  * The header bar is gone: a narrow ICON RAIL (the collapsed sidebar) is
  * always visible on the left — the brand mark at the top (the logo is always
- * visible), one icon per function in the middle (chats, new chat, search,
- * workspace, task board), and theme + the user's profile button at the
- * bottom. Clicking the chats icon opens the NESTED PANEL for that function
- * (the conversation list); search and profile open their dedicated pages in
- * the main stage.
+ * visible), then the functions in THREE groups (each divided by a hairline):
+ * the work loop (chats, search), the operating context bevin works with
+ * (workspaces, skills, vault), and the oversight (jobs, devices, security),
+ * with theme + the user's profile button at the bottom. Clicking the chats
+ * icon opens the NESTED PANEL for that function (the conversation list);
+ * the others open their dedicated pages in the main stage.
  *
  * Mobile / narrow portrait: the rail (+ the panel, when open) become an
  * off-canvas drawer behind a floating hamburger, with the brand mark sitting
@@ -71,10 +72,12 @@ body { margin: 0; min-height: 0; overflow: hidden; }
 }
 .rail-btn:hover { background: var(--surface-2); color: var(--text); }
 .rail-btn.active { background: var(--brand-soft); color: var(--brand-strong); }
-/* Stub functions (workspace, task board): visible but inert — the layout is
-   final, the functions land later. */
-.rail-btn.stub { opacity: 0.45; cursor: default; }
-.rail-btn.stub:hover { background: transparent; color: var(--text-muted); }
+/* The rail's group dividers: the functions are grouped by relationship to
+   bevin — the work loop (chats, search), the operating context (workspaces,
+   skills, vault), the oversight (jobs, devices, security). The hairline +
+   the extra gap around it make the groups read without labels (the rail is
+   icon-width; no text fits). */
+.rail-sep { height: 1px; width: 2.2rem; margin: 0.2rem 0; background: var(--border); }
 
 /* The rail's theme toggle: the brand.css .theme-toggle icon swap
    (sun/moon) still applies; this pins it into the rail grid. */

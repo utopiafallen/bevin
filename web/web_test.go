@@ -206,6 +206,10 @@ func TestStreamRetryWiring(t *testing.T) {
 // instead of rendering the summary row a second time (the "duplicate
 // message around compaction" report — the marker had no data-seq, so the
 // post-turn sync re-rendered the stored summary row beside the live one).
+// Since the row-identity architecture (2026-12-06) the marker's seq comes
+// ONLY from the event (or the pull's adoption) — the done-time positional
+// tagger is gone, and this test pins its absence so the skip-class
+// regression cannot sneak back.
 func TestCompactionDedupeWiring(t *testing.T) {
 	f, err := FS.Open("static/index.html")
 	if err != nil {
@@ -231,16 +235,17 @@ func TestCompactionDedupeWiring(t *testing.T) {
 		// not re-rendered.
 		`if (m.role === "summary") {`,
 		`if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }`,
-		// The done-seq tagger skips already-tagged candidates (their
-		// event-time seq is authoritative) and matches the marker's real
-		// class (msg-compaction — the old "msg msg-compaction" check never
-		// matched, so the marker never entered the mapping).
-		`if (c.getAttribute("data-seq")) continue; // event-time tagged (flow/vault/compaction cards) — its seq is authoritative, no re-mapping`,
-		`c.className.indexOf("msg-compaction") !== -1`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the compaction dedupe wiring: %s", want)
 		}
+	}
+	// The done-time positional tagger is GONE (the row-identity
+	// architecture): markers learn their seq at event time (above) or by
+	// the pull's adoption — there is no positional re-mapping left that
+	// could skip an already-tagged or mid-stream marker.
+	if bytes.Contains(page, []byte("syncTagOwnTurn")) {
+		t.Errorf("index.html still carries the positional tagger syncTagOwnTurn — the row-identity architecture removed it (markers tag at event time + the pull's adoption)")
 	}
 }
 
