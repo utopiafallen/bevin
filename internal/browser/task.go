@@ -14,6 +14,7 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -111,6 +112,13 @@ func (i *Instance) Collect(ctx context.Context, tabID, selector string) (*Collec
 		}
 		sr, err := i.Scroll(ctx, tabID, "down", 1)
 		if err != nil {
+			if stop, isStop := collectStopOnScrollErr(err); isStop {
+				// The page fits the viewport (no inner scroll container
+				// either): the pass that just extracted saw everything the
+				// page has — its items are the complete list.
+				rep.Stop = stop
+				return rep, nil
+			}
 			return nil, err
 		}
 		if sr.Bottom || sr.Top == prevTop {
@@ -150,6 +158,19 @@ func (i *Instance) Collect(ctx context.Context, tabID, selector string) (*Collec
 		rep.Stop = "steps" // the step budget ran out without a stop signal
 	}
 	return rep, nil
+}
+
+// collectStopOnScrollErr: a scroll error INSIDE the collect loop is a
+// stop condition, not a failure, exactly when the page has nothing
+// scrollable (it fits the viewport — no inner scroll container either):
+// the pass that just extracted saw everything the page has, so its items
+// are the complete list (reported as "bottom"). Any other scroll error
+// is a real failure (the connection, the tab) — it stands.
+func collectStopOnScrollErr(err error) (stop string, isStop bool) {
+	if errors.Is(err, ErrNothingScrollable) {
+		return "bottom", true
+	}
+	return "", false
 }
 
 // addCollected appends pi's items to rep that have not been seen before
@@ -230,12 +251,12 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 		keys = append(keys, k)
 	}
 	sort.Strings(keys) // deterministic order (map iteration is random) and report order
-	var done, failed []string
+	var done, failed, unverified []string
 	for _, k := range keys {
 		text := fields[k]
 		// strict (no text rescue): a field is an interactive element by
 		// its name — a text-shaped key must not "type" into a heading.
-		x, y, _, err := i.ElementTarget(ctx, session, convID, k, false)
+		x, y, sel, err := i.ElementTarget(ctx, session, convID, k, false)
 		if err != nil {
 			failed = append(failed, fmt.Sprintf("%s: %v", k, err))
 			continue
@@ -244,6 +265,40 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 			failed = append(failed, fmt.Sprintf("%s: %v", k, err))
 			continue
 		}
+		// Verify the text LANDED (the read-back): TypeAt succeeding is
+		// the CDP call going out, not the page holding the text — a
+		// click that focused the wrong element, a controlled component
+		// that rejects the synthetic insertion, and a re-render that
+		// clears the field all report success (the observed fill loss:
+		// "filled 3 field(s)" with one of them empty at POST time). The
+		// settle before the read gives a framework time to REJECT the
+		// value (a controlled input re-renders the DOM value from its
+		// state — the rejection is a mutation only a settled read
+		// catches). A field whose text ends in "\n" SUBMITS the form
+		// (the real Enter) — its read-back would be a different page,
+		// so it is exempt.
+		if !strings.HasSuffix(text, "\n") {
+			settled := false
+			if _, _, serr := i.Settle(ctx, tabID); serr == nil {
+				settled = true
+			}
+			if settled {
+				rb, rbText, ok, rerr := i.ReadFieldValue(ctx, session, sel)
+				if rerr == nil {
+					if status, detail := fillVerify(text, rb, rbText, ok); status == fillMismatch {
+						failed = append(failed, fmt.Sprintf("%s: the text did not land (expected %q, the field holds %q)",
+							k, shortFieldText(text), shortFieldText(detail)))
+						continue
+					} else if status == fillUnverified {
+						unverified = append(unverified, k)
+					}
+				} else {
+					unverified = append(unverified, k)
+				}
+			} else {
+				unverified = append(unverified, k)
+			}
+		}
 		done = append(done, k)
 	}
 	if len(failed) > 0 {
@@ -251,16 +306,72 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 			len(done), len(fields), strings.Join(failed, "; ")), nil
 	}
 	if submit == "" {
-		return fmt.Sprintf("filled %d field(s)", len(fields)), nil
+		return fillReportLine(len(fields), unverified), nil
 	}
 	x, y, _, err := i.ElementTarget(ctx, session, convID, submit, false)
 	if err != nil {
 		return fmt.Sprintf("filled %d field(s) but submit %q failed: %v — not submitted; read the page.",
-			len(fields), submit, err), nil
+			len(fields), submit, err) + fillUnverifiedNote(unverified), nil
 	}
 	if err := i.ClickAt(ctx, session, x, y); err != nil {
 		return fmt.Sprintf("filled %d field(s) but the submit %q click failed: %v — not submitted; read the page.",
-			len(fields), submit, err), nil
+			len(fields), submit, err) + fillUnverifiedNote(unverified), nil
 	}
-	return fmt.Sprintf("filled %d field(s) and submitted (%q clicked).", len(fields), submit), nil
+	return fmt.Sprintf("filled %d field(s) and submitted (%q clicked).", len(fields), submit) + fillUnverifiedNote(unverified), nil
+}
+
+const (
+	fillVerified   = "verified"   // the read-back equals the typed text
+	fillMismatch   = "mismatch"   // the field holds something else — a failed field
+	fillUnverified = "unverified" // gone or not a readable text control — the typing may have been fine
+)
+
+// fillVerify compares the text Fill typed into a field with what the
+// field HOLDS afterwards (ReadFieldValue's read-back): verified when the
+// value — or, for a <select>, the selected option's visible text —
+// equals what was typed (typing "Delaware" into a select whose option
+// VALUE is "DE" did land). ok=false (the element is gone, or it is not a
+// readable text control) is UNVERIFIED, not a failure: the typing may
+// well have done its job (a wizard that advanced, a non-text control),
+// the value just can't be checked. A mismatch IS a failure — under
+// Fill's invariant a known-incomplete form is never submitted.
+func fillVerify(typed, readBack, readBackText string, ok bool) (status, detail string) {
+	if !ok {
+		return fillUnverified, ""
+	}
+	if readBack == typed || (readBackText != "" && readBackText == typed) {
+		return fillVerified, ""
+	}
+	return fillMismatch, readBack
+}
+
+// fillReportLine is fill's no-submit report: the verified wording, plus
+// — only when some fields could not be read back — the note that names
+// them (a silent "filled 3" that included an unreadable field is the
+// gap this verification closes).
+func fillReportLine(n int, unverified []string) string {
+	base := fmt.Sprintf("filled %d field(s)", n)
+	if len(unverified) == 0 {
+		return base
+	}
+	return base + fillUnverifiedNote(unverified)
+}
+
+// fillUnverifiedNote names the fields whose typed text could not be
+// read back (the element is gone or not a readable text control) — the
+// typing may have landed; the value just can't be checked.
+func fillUnverifiedNote(unverified []string) string {
+	return fmt.Sprintf(" (%d not read back: %s — the text may have landed; read the page to confirm)",
+		len(unverified), strings.Join(unverified, ", "))
+}
+
+// shortFieldText bounds a value quoted in a fill report (a long typed
+// text must not balloon the failure line — 60 runes is plenty to spot
+// the mismatch).
+func shortFieldText(s string) string {
+	r := []rune(s)
+	if len(r) > 60 {
+		return string(r[:60]) + "…"
+	}
+	return s
 }

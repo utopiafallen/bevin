@@ -3,9 +3,21 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// ErrNothingScrollable is a STATE of the page, not a FAILURE: neither the
+// document nor any inner container has scrollable overflow — the page
+// fits the viewport. The standalone scroll command still reports it
+// (scrolling a page that cannot scroll is a useful no-op for the model),
+// but a caller mid-collection treats it as a STOP condition: the pass
+// that just extracted saw everything the page has — its items are the
+// complete list (the observed short-page failure: collect discarded the
+// first pass's items on this error instead of returning them).
+var ErrNothingScrollable = errors.New("nothing scrollable (the page fits the viewport)")
 
 // scrollJS: find the scroll TARGET (the document when it scrolls, else the
 // largest-area element with real scrollable overflow — the inner-container
@@ -88,6 +100,9 @@ func (i *Instance) Scroll(ctx context.Context, tabID, direction string, viewport
 		return nil, fmt.Errorf("parsing the scroll result: %w", err)
 	}
 	if raw.Error != "" {
+		if strings.HasPrefix(raw.Error, "nothing scrollable") {
+			return nil, ErrNothingScrollable
+		}
 		return nil, fmt.Errorf("%s", raw.Error)
 	}
 	// Trigger grace (the design log's LAZY-LIST TIER, "trigger grace"

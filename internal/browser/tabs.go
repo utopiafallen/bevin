@@ -884,6 +884,58 @@ func (i *Instance) TypeAt(ctx context.Context, session string, x, y float64, tex
 	return err
 }
 
+// readFieldValueJS reads back a field's CURRENT value (fill's
+// verification — see ReadFieldValue): input/textarea → el.value,
+// select → the value PLUS the selected option's visible text (typing
+// "Delaware" into a select whose option value is "DE" did land — the
+// option text is the verification target too), contenteditable →
+// innerText. gone/unreadable are reported as STATES, not errors: the
+// typing may have been fine, the value just can't be checked.
+var readFieldValueJS = `(() => {
+  const el = document.querySelector(%s);
+  if (!el) return JSON.stringify({ gone: true });
+  if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+    const t = (el.type || "text").toLowerCase();
+    if (t === "checkbox" || t === "radio" || t === "hidden" || t === "submit" || t === "button" || t === "file") return JSON.stringify({ unreadable: true });
+    return JSON.stringify({ value: el.value });
+  }
+  if (el.tagName === "SELECT") {
+    const o = el.selectedOptions && el.selectedOptions[0];
+    return JSON.stringify({ value: el.value, text: o ? o.text.trim() : "" });
+  }
+  if (el.isContentEditable) return JSON.stringify({ value: (el.innerText || el.textContent || "").trim() });
+  return JSON.stringify({ unreadable: true });
+})()`
+
+// ReadFieldValue reads a field's CURRENT value (fill's verification —
+// TypeAt succeeding at the protocol level proves the CDP call went out,
+// not that the page took the text: a click that focused the wrong
+// element, a controlled component that rejects the synthetic insertion,
+// and a re-render that clears the field all report success). Returns
+// (value, selectedOptionText, ok): ok=false means the element is gone
+// or not a readable text control — the typing may have been fine, the
+// value just can't be verified.
+func (i *Instance) ReadFieldValue(ctx context.Context, session, selector string) (value, optionText string, ok bool, err error) {
+	sel, _ := json.Marshal(selector)
+	body, err := i.evaluateString(ctx, session, fmt.Sprintf(readFieldValueJS, sel))
+	if err != nil {
+		return "", "", false, err
+	}
+	var raw struct {
+		Gone       bool   `json:"gone"`
+		Unreadable bool   `json:"unreadable"`
+		Value      string `json:"value"`
+		Text       string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(body), &raw); err != nil {
+		return "", "", false, fmt.Errorf("parsing the field read-back: %w", err)
+	}
+	if raw.Gone || raw.Unreadable {
+		return "", "", false, nil
+	}
+	return raw.Value, raw.Text, true, nil
+}
+
 // SelectValue sets a <select>'s value (by option value or text) and fires
 // the input + change events a page's listeners expect.
 func (i *Instance) SelectValue(ctx context.Context, session, selector, value string) (string, error) {
