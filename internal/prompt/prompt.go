@@ -37,7 +37,7 @@ const (
 
 	coreUI = `Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose.`
 
-	coreWork = `Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
+	coreWork = `Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Prefer grounding over memory: for anything about the user's system or the present, check the live source before answering — recall is a hypothesis, not evidence. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
 
 	coreVault = `Credentials never leave the vault: if you encounter a credential (a password, token, API key) — pasted into chat or found while working (in a file, in output, in a repo) — do not use, repeat, or write it anywhere: save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
 
@@ -73,9 +73,11 @@ const (
 // The work standard (coreWork) lives here for the same reason (policy in
 // the prompt, never in tool descriptions): it is base behavior for every
 // profile — act with tools rather than narrating intent, claim only what
-// was observed or checked, never present invented output as real, and
-// review one's own work before finishing (the review-verify loop; design
-// log 2026-12-01 "Base prompt — the work standard").
+// was observed or checked, prefer grounding over trained memory (recall is
+// a hypothesis, not evidence — the 2026-12-06 grounding clause), never
+// present invented output as real, and review one's own work before
+// finishing (the review-verify loop; design log 2026-12-01 "Base prompt —
+// the work standard").
 //
 // The credential standard (coreVault) is the same split for the vault
 // (design log's CREDENTIAL VAULT — v3; condensed 2026-12-05): any
