@@ -2806,8 +2806,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		return conv.ID, "", fmt.Errorf("no enabled provider for active model %q", conv.ActiveModelID)
 	}
 	// Persist the user message first, so history is always durable/consistent.
-	// An image-only message (no text) persists a marker: the transcript
-	// carries the fact of the attachment. The image BYTES themselves are
+	// A turn with attached images persists the attachment marker — as the
+	// whole row when the message is image-only, or as a line under the
+	// user's text when text and images ride together: the transcript must
+	// carry the fact of the attachment on EVERY turn the user attached
+	// images (the count doubles as the image_analyze tool's attachment
+	// numbers), or the model has no signal that attachment #1 exists to
+	// analyze. The image BYTES themselves are
 	// persisted a step later (persistTurnAttachments — the disk file + P20
 	// row, best-effort); the marker stays the model-facing form. A shared
 	// location persists as a marker line the same way (it IS text — the
@@ -2829,8 +2834,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 	} else {
 		storedText := userText
-		if strings.TrimSpace(storedText) == "" && len(images) > 0 {
-			storedText = attachedImagesMarker(len(images))
+		if len(images) > 0 {
+			if strings.TrimSpace(storedText) == "" {
+				storedText = attachedImagesMarker(len(images))
+			} else {
+				storedText += "\n" + attachedImagesMarker(len(images))
+			}
 		}
 		if loc != nil {
 			if strings.TrimSpace(storedText) == "" {

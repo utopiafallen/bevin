@@ -2655,9 +2655,11 @@
       });
     }
 
-    // The transcript text of an image-only message (must match the
+    // The transcript text of a turn's attached images (must match the
     // server's stored marker, so the optimistic bubble and the persisted
-    // row — and the model's wire — all agree).
+    // row — and the model's wire — all agree): the whole bubble's text
+    // when the message is image-only, a line under the user's text when
+    // text and images ride together.
     function attachedMarker(n) {
       return n === 1 ? "(1 image attached)" : "(" + n + " images attached)";
     }
@@ -3114,12 +3116,14 @@
       var sentImages = images.slice();
       var sentLocation = loc ? { lat: loc.lat, lon: loc.lon, accuracy: loc.accuracy } : null;
       clearPendingImages();
-      // The optimistic bubble matches what the server persists: an
-      // image-only message carries the marker text (the bytes are never
-      // persisted — the image_analyze tool result is the record); a shared
+      // The optimistic bubble matches what the server persists: a turn's
+      // attached images carry the marker (the whole text when image-only,
+      // a line under the user's text otherwise — the bytes are never
+      // persisted, the image_analyze tool result is the record); a shared
       // location appends its marker line (the marker text IS the record —
       // the coordinates are the content).
-      var userText = text || (sentImages.length ? attachedMarker(sentImages.length) : "");
+      var userText = text || "";
+      if (sentImages.length) userText = userText ? userText + "\n" + attachedMarker(sentImages.length) : attachedMarker(sentImages.length);
       if (sentLocation) userText = userText ? userText + "\n" + locationMarkerText(sentLocation) : locationMarkerText(sentLocation);
       try {
         addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation);

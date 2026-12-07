@@ -359,6 +359,81 @@ func TestImageOnlyMessageMarker(t *testing.T) {
 	}
 }
 
+// TestTextImageMessageMarker pins the transcript contract for a text+image
+// turn: the persisted user row carries the user's text on the top line
+// with the attachment marker appended below it (the marker is what tells
+// the model attachment #1 EXISTS for image_analyze — before this, a
+// text+image message recorded no such fact, and the model had no signal
+// that any attachment was analyzable). The wire carries exactly the
+// stored row. A shared location appends its marker after the image marker.
+func TestTextImageMessageMarker(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	fp := &scriptedProvider{script: []provider.Result{{Text: "ok"}, {Text: "ok"}}}
+	a.providers["m1"] = fp
+
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+
+	// 1. Text + one image: text on top, marker on its own line below.
+	_, _, err = a.Turn(context.Background(), "u1", convID, "what's in this screenshot?", []TurnImage{
+		{Name: "shot.png", MimeType: "image/png", Data: pngBytes},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userContent string
+	for _, m := range msgs {
+		if m.Role == roleUser {
+			userContent = m.Content
+		}
+	}
+	want := "what's in this screenshot?\n(1 image attached)"
+	if userContent != want {
+		t.Fatalf("persisted user row = %q, want %q", userContent, want)
+	}
+	// The wire carried the marker — that is the point: the model can know
+	// attachment #1 exists and call image_analyze on it.
+	sawMarker := false
+	for _, m := range fp.allCalls()[0].Messages {
+		if m.Role == "user" && strings.Contains(m.Text, "(1 image attached)") {
+			sawMarker = true
+		}
+	}
+	if !sawMarker {
+		t.Fatalf("the first model call lacks the image marker: %+v", fp.allCalls()[0].Messages)
+	}
+
+	// 2. Text + image + location: the image marker precedes the location
+	// marker (the UI mirrors the exact same order).
+	_, _, err = a.Turn(context.Background(), "u1", convID, "where was this taken?", []TurnImage{
+		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
+	}, &TurnLocation{Lat: 1, Lon: 2})
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	msgs, _ = us.ListMessages(convID)
+	for _, m := range msgs {
+		if m.Role == roleUser && strings.Contains(m.Content, "where was this taken") {
+			userContent = m.Content
+		}
+	}
+	want2 := "where was this taken?\n(1 image attached)\n[location shared: 1.00000, 2.00000]"
+	if userContent != want2 {
+		t.Fatalf("persisted user row = %q, want %q", userContent, want2)
+	}
+}
+
 // TestImageAnalyzeSharedPoolSelfDeadlock pins the one case where the
 // perception must NOT submit to the scheduler: the aux exactly matches the
 // conversation's active model and that pool has 1 slot — the turn holds the

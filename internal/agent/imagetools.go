@@ -128,8 +128,12 @@ func turnImagesFromContext(ctx context.Context) []TurnImage {
 	return s.list()
 }
 
-// attachedImagesMarker is the transcript text of an image-only message (the
-// bytes are never persisted — the image_analyze tool result is the record).
+// attachedImagesMarker is the transcript text of a turn's attached images
+// (the bytes are never persisted — the image_analyze tool result is the
+// record): the whole user row when the message is image-only, a line under
+// the user's text when text and images ride together. The web UI's
+// optimistic bubble composes the SAME string (the attachedMarker mirror in
+// web/static/index.html).
 func attachedImagesMarker(n int) string {
 	if n == 1 {
 		return "(1 image attached)"
