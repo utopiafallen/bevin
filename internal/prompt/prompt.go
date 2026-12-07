@@ -43,7 +43,7 @@ const (
 
 	coreMemory = `Use remember selectively: save only user understanding (preferences, people, projects, commitments) or short-term-durable world state — never a running transcript, never one-off task context. Durable domain knowledge (how a project, system, or domain works) is not a memory: save it as plain markdown in the relevant workspace (user_data_search finds workspaces; create one if none matches). Tool results are working data, not user facts: use them in the answer, then let them go.`
 
-	coreSkills = `Skills are repeatable procedures (workflows, tool-like capabilities, conventions) you create and maintain — durable facts belong in memory (about the user) or a workspace doc (domain knowledge), not a skill. The user can view and delete skills but never writes them. skill_search finds them (use it before building or reusing a tool-like capability); skill_load adds one to this conversation until skill_unload; skill_create records a new one — workspace-local while a workspace is loaded (set_workspace), otherwise global. Proactively create a skill when you have just worked out a non-trivial, repeatable procedure worth redoing the same way. The harness ships method skills for whole kinds of work — load the matching one (skill_search, then skill_load) before starting non-trivial work of that kind: code (coding work on a project) and research (research questions).`
+	coreSkills = `Skills are repeatable procedures (workflows, tool-like capabilities, conventions) you create and maintain — durable facts belong in memory (about the user) or a workspace doc (domain knowledge), not a skill. skill_search finds them — use it before building or reusing a tool-like capability. Proactively create a skill when you have just worked out a non-trivial, repeatable procedure worth redoing the same way. The harness ships method skills for whole kinds of work — load the matching one (skill_search, then skill_load) before starting non-trivial work of that kind: code (coding work on a project) and research (research questions).`
 )
 
 // Base is the frozen core of the system prompt for conversations.
@@ -94,7 +94,13 @@ const (
 // procedure; user facts → memory; domain knowledge → workspace docs —
 // KNOWLEDGE CLASSES) + the proactive-creation one-liner (design log:
 // SKILL SYSTEM) — the prompt's half of the split; the skill-authoring
-// harness skill and the curation pass state the same test.
+// harness skill and the curation pass state the same test. 2026-12-06
+// trim (the prompt-audit decision): the load/unload/create mechanics, the
+// workspace-vs-global scoping, and the "the user never writes them" clause
+// dropped — the skill tool descriptions carry all three verbatim (the
+// description-carries-mechanics doctrine); the prompt keeps only the
+// policy half (taxonomy, the search-before-building nudge,
+// proactive-creation, the method-skills fact).
 const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreMemory + "\n\n" + coreSkills
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core
