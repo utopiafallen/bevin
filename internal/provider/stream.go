@@ -105,7 +105,7 @@ func (a *oaiToolAccumulator) Result() []ToolCall {
 	out := make([]ToolCall, 0, len(idxs))
 	for _, i := range idxs {
 		acc := a.tools[i]
-		out = append(out, ToolCall{ID: acc.id, Name: acc.name, Arguments: acc.args.String()})
+		out = append(out, ToolCall{ID: acc.id, Name: acc.name, Arguments: acc.args.String(), Index: i})
 	}
 	return out
 }

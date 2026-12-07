@@ -50,6 +50,7 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments string // JSON-encoded arguments
+	Index     int    // the provider wire's tool_call index (the order the model streamed the calls; OAI delta.tool_calls[i].index / Anthropic content-block index)
 }
 
 // ToolCallDelta is one streamed tool-call fragment (the OAI wire's
@@ -141,6 +142,11 @@ type Chunk struct {
 	StopReason         string          // stop_reason from message_delta
 	Usage              *Usage
 	Done               bool
+
+	// ToolIndex (issue events only) = the provider wire's index of the
+	// issued call — the UI matches it against the early "tool_start"
+	// indicator's index and adopts that row in place (no second row).
+	ToolIndex *int
 
 	// Harness-level tool-call indicators (the backends never set these;
 	// the agent's turn loop emits them so the UI can render a row per

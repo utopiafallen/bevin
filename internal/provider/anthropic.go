@@ -367,6 +367,13 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 		case "content_block_start":
 			if ev.ContentBlock.Type == "tool_use" {
 				openTools[ev.Index] = &openTool{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
+				// Early indicator for the harness/UI: the tool call
+				// EXISTED from the first block event (id + name are
+				// final) — the arguments still stream in
+				// input_json_delta. Emitting the fragment now is what
+				// lets the UI show the indicator row immediately
+				// instead of waiting for the whole call to decode.
+				c.ToolCallDeltas = append(c.ToolCallDeltas, ToolCallDelta{Index: ev.Index, ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name})
 			}
 			if ev.ContentBlock.Type == "thinking" && ev.ContentBlock.Signature != "" {
 				res.ReasoningSignature = ev.ContentBlock.Signature
@@ -391,7 +398,7 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 				if args == "" {
 					args = "{}"
 				}
-				res.ToolCalls = append(res.ToolCalls, ToolCall{ID: ot.id, Name: ot.name, Arguments: args})
+				res.ToolCalls = append(res.ToolCalls, ToolCall{ID: ot.id, Name: ot.name, Arguments: args, Index: ev.Index})
 				delete(openTools, ev.Index)
 			}
 			// The finalized thinking block carries the per-turn signature
@@ -409,7 +416,7 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 				res.Usage = &Usage{PromptTokens: inputTokens, CompletionTokens: ev.Usage.OutputTokens, TotalTokens: inputTokens + ev.Usage.OutputTokens}
 			}
 		}
-		if c.TextDelta != "" || c.ReasoningDelta != "" || c.StopReason != "" || c.ReasoningSignature != "" {
+		if c.TextDelta != "" || c.ReasoningDelta != "" || c.StopReason != "" || c.ReasoningSignature != "" || len(c.ToolCallDeltas) > 0 {
 			if emit != nil {
 				if err := emit(c); err != nil {
 					return &res, err

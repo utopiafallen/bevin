@@ -1682,6 +1682,31 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			})
 			return nil
 		}
+		if len(c.ToolCallDeltas) > 0 {
+			// Early tool-call indicators (the provider's streamed
+			// fragments — the name arrives on a call's first fragment,
+			// the arguments on the rest): the UI shows the indicator
+			// row the moment the model STARTS the call, instead of
+			// waiting for the whole call to decode + issue (the
+			// perceived "tool-call delay" — a call with large arguments
+			// can stream for seconds). The row is UNTAGGED — the
+			// carrier row (and its seq) only exists once the call is
+			// issued: the "tool" event below adopts it in place
+			// (matched by the wire's call index), the sync pull adopts
+			// it the same way, and the turn's terminal settles an
+			// orphan (a call that never issued — nothing was stored for
+			// it, so nothing re-renders it). The Name is non-empty only
+			// on a call's first fragment on the OAI wire (some
+			// backends repeat it; the UI's pending-chip dedupe catches
+			// that); this branch must not consume the chunk — the same
+			// fragment can carry text deltas too.
+			for _, td := range c.ToolCallDeltas {
+				if td.Name == "" {
+					continue
+				}
+				emitEvent("tool_start", map[string]any{"name": td.Name, "index": td.Index})
+			}
+		}
 		if c.ToolName != "" {
 			// Harness-level tool-call indicators (not model deltas): the
 			// UI renders one row per issued call — the model's next reply
@@ -1696,6 +1721,9 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 				emitEvent("tool_done", map[string]any{"name": c.ToolName, "success": c.ToolSuccess})
 			} else {
 				payload := map[string]any{"name": c.ToolName}
+				if c.ToolIndex != nil {
+					payload["index"] = *c.ToolIndex
+				}
 				if c.ToolSeq != nil {
 					payload["seq"] = *c.ToolSeq
 				}

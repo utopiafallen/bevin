@@ -2825,6 +2825,30 @@
         // row from history (tagged) — the event is a no-op for it.
         var uRow = lastUserRow();
         if (uRow && !uRow.getAttribute("data-seq")) uRow.setAttribute("data-seq", String(p.seq));
+      } else if (evt === "tool_start") {
+        // Early tool-call indicator (the provider's first fragment for
+        // this call — the name is final, the arguments still stream):
+        // the row lands NOW, not when the call decodes + issues (a
+        // call with large arguments can stream for seconds — the
+        // perceived "tool-call delay"). UNTAGGED: the carrier row (and
+        // its seq) exists only once the call is issued — the "tool"
+        // event adopts this row in place (matched by the wire index),
+        // the sync pull adopts it the same way, and the turn's
+        // terminal (done / error) settles an orphan via
+        // settleAllToolRows (a call that never issued was never
+        // stored, so nothing re-renders it). Placement: the log's
+        // tail — the same spot the issue event's row lands. If the
+        // message has streamed nothing yet, its carrier row doesn't
+        // exist: create the bare placeholder (the "tool" event drops
+        // a bare one — the existing path — or deltas fill it).
+        if (typeof p.index === "number") {
+          var dupRow = chatLog.querySelector('.msg-tool[data-idx="' + p.index + '"]');
+          if (dupRow && dupRow.querySelector(".tool-chip.pending")) return; // a backend repeated the name fragment
+        }
+        if (!ss.asst) ss.asst = startAssistantMsg(); // the row that carries the call (bare — dropped when the call issues if nothing streamed)
+        var startRow = addToolRow(p.name, false, false, null);
+        if (typeof p.index === "number") startRow.setAttribute("data-idx", String(p.index));
+        scrollChat();
       } else if (evt === "tool") {
         // The model issued a tool call: one indicator row per call
         // (parallel calls stack). The model's next reply —
@@ -2849,7 +2873,19 @@
             ss.asst.m.remove();
           }
         }
-        addToolRow(p.name, false, false, p.seq);
+        // Adopt the early row if this call started one (the
+        // "tool_start" indicator — still pending + untagged, matched
+        // by the wire's call index): tag it with the carrier's seq in
+        // place (the sync dedupe identity) — no second row, no
+        // re-render. No early row (a non-streaming provider, a missed
+        // event): render fresh, as before.
+        var toolRow = null;
+        if (typeof p.index === "number") toolRow = chatLog.querySelector('.msg-tool[data-idx="' + p.index + '"]');
+        if (toolRow && !toolRow.getAttribute("data-seq") && toolRow.querySelector(".tool-chip.pending")) {
+          toolRow.setAttribute("data-seq", String(p.seq));
+        } else {
+          toolRow = addToolRow(p.name, false, false, p.seq);
+        }
         ss.asst = startAssistantMsg();
         ss.reasoning = ""; // the new bubble owns a fresh thinking block
         if (tBelow) chatScroll.scrollTop = chatScroll.scrollHeight;
@@ -3660,7 +3696,31 @@
           }
         }
         if (hasCalls) {
-          m.tool_calls.forEach(function (tc) { addToolRow(tc.name, true, tc.success); });
+          m.tool_calls.forEach(function (tc) {
+            // An early indicator row for this call may be on screen
+            // still pending + untagged (the "tool_start" row — the
+            // carrier row didn't exist when it rendered, so the
+            // pull's group dedupe can't see it): adopt it — settle it
+            // in place with the stored outcome — instead of rendering
+            // a second row (the re-attach duplicate the live path
+            // must not create). No early row: render the settled chip
+            // as before (the rendered row carries the group's dedupe
+            // tag).
+            var adopted = false;
+            var pending = chatLog.querySelectorAll(".msg-tool .tool-chip.pending");
+            for (var i = 0; i < pending.length; i++) {
+              if (pending[i].getAttribute("data-tool") !== tc.name) continue;
+              var prow = pending[i].parentElement; // the .msg-tool row
+              if (prow.getAttribute("data-seq")) continue; // an adoption already tagged it
+              pending[i].classList.remove("pending");
+              var pDot = pending[i].querySelector(".tool-dot");
+              pDot.textContent = tc.success ? "✓" : "✗";
+              pDot.className = "tool-dot " + (tc.success ? "ok" : "bad");
+              adopted = true;
+              break;
+            }
+            if (!adopted) addToolRow(tc.name, true, tc.success);
+          });
         }
       } else if (m.role === "summary") {
         // A context-compaction event: the persistent "Context compacted

@@ -3154,7 +3154,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 			for _, tc := range res.ToolCalls {
 				if emit != nil {
-					if err := emit(provider.Chunk{ToolName: tc.Name, ToolSeq: &assistantMsg.Seq}); err != nil {
+					if err := emit(provider.Chunk{ToolName: tc.Name, ToolIndex: &tc.Index, ToolSeq: &assistantMsg.Seq}); err != nil {
 						return conv.ID, "", err
 					}
 				}
@@ -3192,7 +3192,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// was persisted just above — the UI tags the live row with
 			// it at render time (the sync dedupe identity).
 			if emit != nil {
-				if err := emit(provider.Chunk{ToolName: tc.Name, ToolSeq: &assistantMsg.Seq}); err != nil {
+				if err := emit(provider.Chunk{ToolName: tc.Name, ToolIndex: &tc.Index, ToolSeq: &assistantMsg.Seq}); err != nil {
 					return conv.ID, "", err
 				}
 			}
