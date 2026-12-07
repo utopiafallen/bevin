@@ -8,7 +8,7 @@
 //	device_app       invoke an app connector's capability on a device
 //	device_screen    capture a device's display (native resolution — no
 //	                 downscaling; the capture lands in the turn's image
-//	                 set, so image_analyze sees it)
+//	                 set, so image_analyze can analyze it)
 //	device_file      read/write/list files on a device (allowlisted dirs)
 //	device_shortcuts list/add/remove launch shortcuts on a device
 //
@@ -135,7 +135,7 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "device_screen",
-			Description: "Capture a paired device's display at NATIVE resolution (never downscaled — the capture is as large as the display is) and attach it to this conversation's turn: the result names the image number, and image_analyze sees the pixels (call image_analyze with that number to describe/inspect them). device = the device's name.",
+			Description: "Capture a paired device's display at NATIVE resolution (never downscaled — the capture is as large as the display is) and attach it to this conversation's turn: the result names the attachment number (call image_analyze with it for the text description). device = the device's name.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
