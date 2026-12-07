@@ -170,6 +170,67 @@ func TestNudgeMemoryLegThreshold(t *testing.T) {
 	}
 }
 
+// The MEMORY leg runs the SHARED hybrid ranker (rankMemoriesScored —
+// the search tool's own memory leg, recall's blend), not a private
+// cosine loop: the nudge's FLOOR still gates the COSINE part (its
+// threshold predates the blend — apples-to-apples, unchanged), but the
+// ORDER is the full blend — confidence, recency and the lexical hit
+// participate. A higher-cosine, low-confidence, non-lexical memory must
+// rank BELOW a lower-cosine, high-confidence, fresh, lexical-hit one
+// (the inline-cosine order would list it first).
+func TestNudgeMemoryLegHybridOrdering(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	query := "the deploy question about the service ops team" // 8 words — over the word gate
+	emb.vecs[query] = unitVec(0)
+	// memA: cosine 0.80 (above the floor), confidence 0.2, no lexical
+	// hit ("question", "about", "service", "ops", "team" absent) →
+	// blend ≈ 0.55·0.80 + 0.20·0.2 + 0.15·1 ≈ 0.63.
+	if _, err := us.CreateMemory("ops", "how the deploy pipeline stages to staging", nil, 0.2, "test", unitVec(math.Acos(0.80))); err != nil {
+		t.Fatalf("CreateMemory A: %v", err)
+	}
+	// memB: cosine 0.68 (ALSO above the floor — lower than A's),
+	// confidence 1.0, fresh, and every query token in the statement (a
+	// lexical hit) → blend ≈ 0.55·0.68 + 0.20·1 + 0.15·1 + 0.10 ≈ 0.82.
+	if _, err := us.CreateMemory("ops", query, nil, 1, "test", unitVec(math.Acos(0.68))); err != nil {
+		t.Fatalf("CreateMemory B: %v", err)
+	}
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query)
+	var memHits []nudgeHit
+	for _, h := range hits {
+		if strings.HasPrefix(h.key, "mem:") {
+			memHits = append(memHits, h)
+		}
+	}
+	if len(memHits) != 2 {
+		t.Fatalf("memory hits = %v, want both (both clear the cosine floor)", memHits)
+	}
+	if !strings.Contains(memHits[0].text, query) {
+		t.Fatalf("first memory hit = %+v, want the blend winner (the fresh high-confidence lexical hit) — inline cosine order would list the 0.80-cosine low-confidence memory first", memHits[0])
+	}
+}
+
+// The nudge's floor gates the COSINE part, not the blend: a memory
+// below the cosine floor must not surface as an unsolicited hint even
+// when its blend (confidence + recency + lexical) clears the floor —
+// the threshold is calibrated on apples-to-apples cosine (raw query vs
+// raw memory), and re-gating the blend would silently loosen the gate.
+func TestNudgeMemoryLegGateIsCosine(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	query := "the deploy question about the service ops team"
+	emb.vecs[query] = unitVec(0)
+	// cos 0.60 (below the 0.67 floor), confidence 1.0, fresh, every
+	// query token in the statement → blend ≈ 0.55·0.6 + 0.2 + 0.15 +
+	// 0.1 ≈ 0.78 — above the floor, but the gate is the cosine part.
+	if _, err := us.CreateMemory("ops", query, nil, 1, "test", unitVec(math.Acos(0.60))); err != nil {
+		t.Fatalf("CreateMemory: %v", err)
+	}
+	for _, h := range a.relevanceNudge(context.Background(), us, "u1", convID, query) {
+		if strings.HasPrefix(h.key, "mem:") {
+			t.Fatalf("below-floor memory surfaced: %+v (the gate is the cosine part, not the blend)", h)
+		}
+	}
+}
+
 // THE SKILLS leg: a user's global skill at high cosine is a hit (key
 // skill:<name>, identity skill "<name>", action skill_load it); a
 // low-cosine skill is not. A store with ONLY skills still opens the

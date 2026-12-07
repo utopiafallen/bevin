@@ -55,6 +55,14 @@ const (
 	// nudgeSnippetMax: a hit's snippet cap (~200 chars — recognition +
 	// context, not a copy). Named tunable.
 	nudgeSnippetMax = 200
+	// nudgeMemCandidatePool: the memory leg's candidate budget for the
+	// SHARED ranker — the nudge's floor gates the COSINE part, and a
+	// low-blend memory can still clear it (cosine 0.68, stale, zero
+	// confidence ≈ blend 0.37), so the pool must not pre-truncate the
+	// gated set (the pre-consolidation leg gated the WHOLE active set).
+	// The memory corpus is small by design (a manageable list); 100 is a
+	// generous budget, and the leg's final cap stays nudgeMaxHits.
+	nudgeMemCandidatePool = 100
 )
 
 // nudgeHit is one leg's qualifying result, rendered identity-first (the
@@ -201,34 +209,27 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			qvec = v
 		}
 	}
-	// THE MEMORY leg: the recall cosine over the active set (the query is
-	// embedded RAW — memories are stored raw, no search prefix; the same
-	// apples-to-apples rule as the search tool's memory leg).
+	// THE MEMORY leg: the SHARED memory ranker (rankMemoriesScored — the
+	// search tool's own memory leg, recall's hybrid blend; this leg
+	// stopped re-deriving it inline 2026-12-07 — one memory ranker). The
+	// nudge's floor gates the COSINE part (it predates the blend — the
+	// gate stays apples-to-apples with raw query vs raw memory, no
+	// loosening); the hit's SCORE — and the leg's order — is the full
+	// blend, so confidence, recency and the lexical hit participate in
+	// the same relevance judgment the search tool makes. The query is
+	// embedded RAW by the ranker (memories are stored raw — the same
+	// apples-to-apples rule).
 	if hasMem && qvec != nil {
-		if mems, err := us.ListActiveMemories(); err == nil {
-			type scoredMem struct {
-				m store.Memory
-				c float64
-			}
-			var kept []scoredMem
-			for _, m := range mems {
-				c := cosine(qvec, m.Embedding)
-				if c >= nudgeThreshold {
-					kept = append(kept, scoredMem{m, c})
+		if scored, err := a.rankMemoriesScored(ctx, us, query, "", nudgeMemCandidatePool, qvec); err == nil {
+			for _, s := range scored {
+				if s.cosine < nudgeThreshold {
+					continue
 				}
-			}
-			sort.Slice(kept, func(i, j int) bool {
-				if kept[i].c != kept[j].c {
-					return kept[i].c > kept[j].c
-				}
-				return kept[i].m.ID < kept[j].m.ID
-			})
-			for _, s := range kept {
 				out = append(out, nudgeHit{
-					key:      fmt.Sprintf("mem:%d", s.m.ID),
-					identity: fmt.Sprintf("memory #%d (%s)", s.m.ID, s.m.Facet),
-					text:     s.m.Statement,
-					score:    s.c,
+					key:      fmt.Sprintf("mem:%d", s.mem.ID),
+					identity: fmt.Sprintf("memory #%d (%s)", s.mem.ID, s.mem.Facet),
+					text:     s.mem.Statement,
+					score:    s.score,
 				})
 			}
 		}
@@ -293,7 +294,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 func renderNudge(query string, hits []nudgeHit) string {
 	var b strings.Builder
 	b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data with the query ")
-	b.WriteString(`"` + snippet(query, nudgeQueryMax) + `"` + fmt.Sprintf(" and found these matches above the %.0f%% relevance floor. If this turn touches them, run a targeted user_data_search (the query above, or a better one) first — these are hints, not answers.\n", nudgeThreshold*100))
+	b.WriteString(`"` + snippet(query, nudgeQueryMax) + `" and found these matches above each leg's relevance floor (` + fmt.Sprintf("%.0f%%", nudgeThreshold*100) + `). If this turn touches them, run a targeted user_data_search (the query above, or a better one) first — these are hints, not answers.\n`)
 	for _, h := range hits {
 		if h.action != "" {
 			fmt.Fprintf(&b, "- [%s] %s (%.0f%%) — %s\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100, h.action)

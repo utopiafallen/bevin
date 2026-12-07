@@ -112,30 +112,54 @@ type rankedMemory struct {
 
 // rankMemories is the search tool / search page's memory leg — recall's
 // hybrid blend, folded into search (2026-11-27, user directive: recall was
-// the same search restricted to memories). It scores the user's active
-// memories for the query:
+// the same search restricted to memories). It is a thin projection of
+// rankMemoriesScored (the one memory ranker — the relevance nudge's
+// memory leg runs it too, gating its unsolicited-hint floor on the
+// cosine part).
+func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, conversationID string, limit int) ([]store.Memory, error) {
+	var qvec []float32
+	if a.vec != nil {
+		if v, err := a.vec.embedInputs(ctx, []string{query}); err == nil {
+			qvec = v
+		}
+	}
+	scored, err := a.rankMemoriesScored(ctx, us, query, conversationID, limit, qvec)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]store.Memory, 0, len(scored))
+	for _, s := range scored {
+		out = append(out, s.mem)
+	}
+	return out, nil
+}
+
+// rankMemoriesScored is the memory ranker with its score parts exposed
+// (the nudge gates on the cosine part — its floor predates the blend;
+// SearchAll projects it to memories and keeps no score). It scores the
+// user's active memories for the query:
 //
-//	semantic mode (an embedder is configured): every active memory is a
-//	candidate, scored 0.55·cosine + 0.20·confidence + 0.15·recency
+//	semantic mode (qvec provided): every active memory is a candidate,
+//	scored 0.55·cosine + 0.20·confidence + 0.15·recency
 //	(+ 0.10 for an FTS hit). The query is embedded RAW — memories are
 //	stored raw, with no "task: search result" prefix (that belongs to the
 //	conversation leg's query encoding), so the cosine is apples-to-apples.
-//	lexical mode (no embedder, or the embed call fails): only the FTS hits
-//	are candidates, scored 0.5·confidence + 0.5·recency.
+//	lexical mode (qvec nil): only the FTS hits are candidates, scored
+//	0.5·confidence + 0.5·recency.
 //
 // conversationID != "" restricts the CANDIDATE SET to memories whose
-// provenance touches that conversation (the search scope) — before scoring,
-// so a scoped search never surfaces another conversation's memories. The
-// result is sorted best-first and capped at limit.
-func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, conversationID string, limit int) ([]store.Memory, error) {
+// provenance touches that conversation (the search scope) — before
+// scoring, so a scoped search never surfaces another conversation's
+// memories. The result is sorted best-first and capped at limit.
+func (a *Agent) rankMemoriesScored(ctx context.Context, us *store.UserStore, query, conversationID string, limit int, qvec []float32) ([]rankedMemory, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	// The lexical floor: which memories the FTS pre-filter hit. In
-	// semantic mode this is the +0.10 bonus set; in lexical mode it IS the
-	// candidate set. The cap is the candidate budget, never the final list
-	// size — a small `limit` must not pre-truncate the pool by id order and
-	// defeat the ranking.
+	// semantic mode this is the +0.10 bonus set; in lexical mode it IS
+	// the candidate set. The cap is the candidate budget, never the final
+	// list size — a small `limit` must not pre-truncate the pool by id
+	// order and defeat the ranking.
 	fq := ftsQuery(query)
 	ftsSet := map[int64]bool{}
 	var lexicalHits []store.Memory
@@ -151,14 +175,6 @@ func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, co
 		}
 		for _, h := range lexicalHits {
 			ftsSet[h.ID] = true
-		}
-	}
-	// One embedding call per search (the query's vector for cosine). Absent
-	// embedder (or a failed call) → lexical mode, best-effort.
-	var qvec []float32
-	if a.vec != nil {
-		if v, err := a.vec.embedInputs(ctx, []string{query}); err == nil {
-			qvec = v
 		}
 	}
 	var candidates []store.Memory
@@ -213,11 +229,7 @@ func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, co
 	if len(scored) > limit {
 		scored = scored[:limit]
 	}
-	out := make([]store.Memory, 0, len(scored))
-	for _, s := range scored {
-		out = append(out, s.mem)
-	}
-	return out, nil
+	return scored, nil
 }
 
 // memoryAge renders an age for the result text.
