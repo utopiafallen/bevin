@@ -16,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -278,6 +280,57 @@ func runReport(run *store.CronRun) string {
 
 // ---- creation (the agent's cron tools) ---------------------------------
 
+// dataRelPath normalizes a model-written file path into the canonical
+// data-dir-RELATIVE form the job action configs store. The model thinks
+// in container paths (its exec/edit_file world is the container, where
+// the user's data dir is C:\data on windows and /data on linux), but the
+// action's files are written host-side under the user's data dir — a
+// container-absolute path rooted at the data dir names exactly that
+// place, so both forms are accepted and the stored form is the relative
+// one: the job's artifact shows the same path the model would use to
+// read the file back from the container. Paths outside the data dir
+// (the container's C:\Windows, the host's /etc) are refused — the same
+// containment as userPath, which stays the fire-time backstop.
+func dataRelPath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", errors.New("path is required")
+	}
+	norm := p
+	if runtime.GOOS == "windows" {
+		norm = strings.ReplaceAll(norm, "/", `\`)
+	} else {
+		norm = strings.ReplaceAll(norm, "\\", "/")
+	}
+	var rel string
+	if runtime.GOOS == "windows" {
+		// C:\data\… (case-insensitive drive, backslash-normalized above).
+		if len(norm) >= 9 && isASCIILetter(norm[0]) && norm[1] == ':' && norm[2] == '\\' &&
+			strings.EqualFold(norm[3:7], "data") && norm[7] == '\\' {
+			rel = norm[8:]
+		}
+	} else if strings.HasPrefix(norm, "/data/") {
+		rel = norm[len("/data/"):]
+	}
+	if rel == "" {
+		// Not data-rooted: it must be a plain relative path (the original
+		// contract) — never another drive or a host-absolute path.
+		if runtime.GOOS == "windows" {
+			if len(norm) >= 2 && isASCIILetter(norm[0]) && norm[1] == ':' {
+				return "", fmt.Errorf(`path %q is outside the user's data dir — use a path relative to it, or absolute inside the container under its data dir (C:\data\…)`, p)
+			}
+		} else if strings.HasPrefix(norm, "/") {
+			return "", fmt.Errorf("path %q is outside the user's data dir — use a path relative to it, or absolute inside the container under its data dir (/data/…)", p)
+		}
+		rel = norm
+	}
+	clean := filepath.Clean(rel)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q is outside the user's data dir — use a path relative to it", p)
+	}
+	return clean, nil
+}
+
 // JobSpec is the agent-facing job definition (cron_create /
 // cron_update's flat arguments): schedule + action + optional hook.
 // Empty fields on an update mean "keep" (replace-or-keep per field).
@@ -425,7 +478,11 @@ func jobActionConfig(spec JobSpec) (string, error) {
 		if strings.TrimSpace(spec.LogPath) == "" {
 			return "", errors.New("a log action needs log_path")
 		}
-		cfg = map[string]string{"path": spec.LogPath}
+		rel, err := dataRelPath(spec.LogPath)
+		if err != nil {
+			return "", err
+		}
+		cfg = map[string]string{"path": rel}
 	case "command":
 		if strings.TrimSpace(spec.Command) == "" {
 			return "", errors.New("a command action needs command")
@@ -469,7 +526,11 @@ func jobActionConfig(spec JobSpec) (string, error) {
 		switch policy {
 		case "log":
 			if spec.LogPath != "" {
-				cfg["log_path"] = spec.LogPath
+				rel, err := dataRelPath(spec.LogPath)
+				if err != nil {
+					return "", err
+				}
+				cfg["log_path"] = rel
 			}
 		case "notify":
 			if spec.NotifyTitle != "" {
@@ -688,7 +749,11 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 		if strings.TrimSpace(path) == "" {
 			return "", errors.New("a log action needs a path")
 		}
-		newCfg = map[string]string{"path": path}
+		rel, err := dataRelPath(path)
+		if err != nil {
+			return "", err
+		}
+		newCfg = map[string]string{"path": rel}
 	case "command":
 		command := spec.Command
 		if command == "" {
@@ -738,6 +803,13 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 		logPath := spec.LogPath
 		if logPath == "" {
 			logPath = oldCfg["log_path"]
+		}
+		if logPath != "" {
+			rel, err := dataRelPath(logPath)
+			if err != nil {
+				return "", err
+			}
+			logPath = rel
 		}
 		notifyTitle := spec.NotifyTitle
 		if notifyTitle == "" {

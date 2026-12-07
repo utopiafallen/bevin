@@ -43,7 +43,10 @@ const (
 // wait ("" when there is none), the current state, and — when exited — the
 // exit code. OmittedBytes counts output lost to the ring wrap between this
 // wait and the previous one (the 64 KB budget: the tail is kept, the count
-// says how much was dropped).
+// says how much was dropped). IdleSeconds is the session's no-output streak
+// (the host-side stall signal — a long idle on a running state is
+// "probably waiting for input" on a platform that cannot report the wait
+// reason (windows v1); the model, which sees the output, makes the call).
 type PtyWaitResult struct {
 	NewOutput    string
 	State        PtyState
@@ -51,6 +54,7 @@ type PtyWaitResult struct {
 	Prompt       string
 	TotalBytes   int64
 	OmittedBytes int64
+	IdleSeconds  int
 }
 
 // ptyRingBytes is the output ring: the LAST 64 KB of a session's output is
@@ -97,6 +101,34 @@ type ptySession struct {
 	// model; deliver() hands out exactly the bytes after it (or the whole
 	// ring + an omitted count when the ring wrapped past it).
 	deliveredBytes int64
+	// lastTotal/lastMove: the host-side stall tracker (IdleSeconds) —
+	// lastTotal is the TotalBytes last observed, lastMove the moment the
+	// bytes last advanced (zero = the session has not been read yet).
+	// The state file's UpdatedAt cannot serve (a liveness marker the
+	// helper rewrites at least once a second, output or no output).
+	lastTotal int64
+	lastMove  time.Time
+}
+
+// noteOutput advances the stall tracker (the output last moved now, or
+// the first read is stamped so a fresh session reports a small idle,
+// not 0-forever).
+func (s *ptySession) noteOutput(total int64) {
+	if total > s.lastTotal {
+		s.lastTotal = total
+		s.lastMove = time.Now()
+	} else if s.lastMove.IsZero() {
+		s.lastMove = time.Now()
+	}
+}
+
+// idleSeconds is the session's no-output streak (the stall signal the
+// agent renders into the wait result); 0 until the first read.
+func (s *ptySession) idleSeconds() int {
+	if s.lastMove.IsZero() {
+		return 0
+	}
+	return int(time.Since(s.lastMove).Seconds())
 }
 
 // deliver computes the output the model should see since the last read

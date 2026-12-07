@@ -47,6 +47,10 @@ type winPtySession struct {
 	code       int
 	readers    sync.WaitGroup
 	exitCh     chan struct{} // closed when the child exits (wait fired)
+	// lastMove: the session's output last moved here (the stall tracker —
+	// PtyWait reports the streak as IdleSeconds; set at start so a
+	// session with no output at all reports its age, not 0).
+	lastMove time.Time
 }
 
 // appendRing appends console output to the ring + updates the prompt (the
@@ -55,6 +59,7 @@ type winPtySession struct {
 func (s *winPtySession) appendRing(b []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lastMove = time.Now()
 	s.ring = append(s.ring, b...)
 	if len(s.ring) > ptyRingBytes {
 		s.ring = s.ring[len(s.ring)-ptyRingBytes:]
@@ -145,7 +150,7 @@ func (b *windowsBackend) PtyStart(ctx context.Context, handle, command, cwd stri
 		_ = p.Close()
 		return "", err
 	}
-	s := &winPtySession{id: id, handle: handle, proc: p, stdin: stdin, exitCh: make(chan struct{})}
+	s := &winPtySession{id: id, handle: handle, proc: p, stdin: stdin, exitCh: make(chan struct{}), lastMove: time.Now()}
 	s.readers.Add(2)
 	go s.readPipe(stdout)
 	go s.readPipe(stderr)
@@ -208,14 +213,15 @@ func (b *windowsBackend) PtyWait(ctx context.Context, handle, sessionID string, 
 	for {
 		s.mu.Lock()
 		var res PtyWaitResult
+		idleSec := int(time.Since(s.lastMove) / time.Second)
 		switch {
 		case s.exited:
 			out, omitted := s.deliverLocked()
-			res = PtyWaitResult{NewOutput: out, State: PtyStateExited, ExitCode: s.code, Prompt: s.prompt, TotalBytes: s.totalBytes, OmittedBytes: omitted}
+			res = PtyWaitResult{NewOutput: out, State: PtyStateExited, ExitCode: s.code, Prompt: s.prompt, TotalBytes: s.totalBytes, OmittedBytes: omitted, IdleSeconds: idleSec}
 		default:
 			out, omitted := s.deliverLocked()
 			state := PtyStateRunning // v1: the wait-reason refinement is a follow-up
-			res = PtyWaitResult{NewOutput: out, State: state, Prompt: s.prompt, TotalBytes: s.totalBytes, OmittedBytes: omitted}
+			res = PtyWaitResult{NewOutput: out, State: state, Prompt: s.prompt, TotalBytes: s.totalBytes, OmittedBytes: omitted, IdleSeconds: idleSec}
 		}
 		s.mu.Unlock()
 		switch {

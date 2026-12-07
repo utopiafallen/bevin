@@ -50,6 +50,11 @@ import (
 const (
 	ptyWaitDefaultSec = 10
 	ptyWaitMaxSec     = 120
+	// ptyIdleHintSec: the no-output streak that earns the stall hint in
+	// the wait result (the "no output yet is normal early on" grace —
+	// early waits stay quiet; a long silence on a running state says
+	// "send input or leave").
+	ptyIdleHintSec = 15
 	// interactiveTitleMax caps the task title (the command line, truncated
 	// — the full command lives in the task description).
 	interactiveTitleMax = 60
@@ -282,6 +287,8 @@ How to work it:
 - Start it with env_pty_start (the command; the same working directory when given).
 - Read it with env_pty_wait. When the state is waiting_input, the prompt excerpt shows what it asks — send the answer with env_pty_input (a trailing newline when the program expects one), then wait again.
 - Answer from what the prompt asks and what the command needs. NEVER invent or guess a secret (a password, a token, an OTP): when it asks for one the user has not provided, stop, and report the task blocked with advance_task (state "blocked") saying exactly what it needs — the report lands in the user's conversation and the user can answer it.
+- A prompt that only needs a keypress ("Press any key to continue", Enter to proceed, a bare cursor) is answered with a bare newline — a keypress is not an invented answer. Only stop and report blocked when it asks for something you do not have.
+- If the output stops and the last line is not something you can answer (a dead end), do not keep re-waiting: close the session and report what you saw — "done" if the work is complete, "blocked" with what is missing otherwise.
 - When the command exits, env_pty_wait reports the exit code. Then report the task (advance_task: "done", or "blocked" with a note) — your final reply is the completion summary: the exit code, what the command asked and what you answered, and any artifacts it produced (paths).`)
 	return b.String()
 }
@@ -639,6 +646,9 @@ func renderPtyWait(res sandbox.PtyWaitResult) string {
 	b.WriteString("\n")
 	if res.NewOutput == "" {
 		fmt.Fprintf(&b, "(no output during the wait — total %d bytes so far)\n", res.TotalBytes)
+		if res.State == sandbox.PtyStateRunning && res.IdleSeconds >= ptyIdleHintSec {
+			fmt.Fprintf(&b, "(no output for ~%ds — it may be waiting for input: if the last line is a prompt, send the answer with env_pty_input (a bare newline answers a \"press any key\" prompt); if nothing can answer it, close the session and report what you saw)\n", res.IdleSeconds)
+		}
 	} else {
 		b.WriteString(res.NewOutput)
 		if !strings.HasSuffix(res.NewOutput, "\n") {

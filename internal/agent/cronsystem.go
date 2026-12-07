@@ -622,6 +622,14 @@ func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.Cro
 		if p == "" {
 			p = "cron/" + j.ID + ".log"
 		}
+		// Defensive normalization (a hand-edited row may carry the
+		// model's container-absolute form — the creation gate stores
+		// the relative one; userPath stays the containment backstop).
+		if rel, err := dataRelPath(p); err != nil {
+			return "", err
+		} else {
+			p = rel
+		}
 		full, err := cs.userPath(handle, p)
 		if err != nil {
 			return "", err

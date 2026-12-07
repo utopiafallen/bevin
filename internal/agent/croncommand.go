@@ -439,7 +439,16 @@ func (cs *cronSystem) commandSpawnTask(handle string, cfg commandActionConfig, r
 // log action's containment + append mechanics — the archive; the audit
 // row keeps the capped copy too).
 func (cs *cronSystem) commandLog(handle string, j *store.CronJob, cfg commandActionConfig, output string) error {
-	full, err := cs.userPath(handle, cfg.LogPath)
+	// Defensive normalization (a hand-edited row may carry the model's
+	// container-absolute form — the creation gate stores the relative
+	// one; userPath stays the containment backstop below).
+	logPath := cfg.LogPath
+	if rel, err := dataRelPath(logPath); err != nil {
+		return err
+	} else {
+		logPath = rel
+	}
+	full, err := cs.userPath(handle, logPath)
 	if err != nil {
 		return err
 	}

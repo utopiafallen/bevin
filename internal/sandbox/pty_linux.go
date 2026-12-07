@@ -185,22 +185,24 @@ func (b *linuxBackend) PtyWait(ctx context.Context, handle, sessionID string, ti
 		if rerr == nil {
 			newOut, omitted := s.deliver(st)
 			state := mapPtyState(st.State)
+			s.noteOutput(st.TotalBytes)
+			idle := s.idleSeconds()
 			switch {
 			case state == PtyStateExited:
-				return PtyWaitResult{NewOutput: newOut, State: state, ExitCode: st.ExitCode, Prompt: st.Prompt, TotalBytes: st.TotalBytes, OmittedBytes: omitted}, nil
+				return PtyWaitResult{NewOutput: newOut, State: state, ExitCode: st.ExitCode, Prompt: st.Prompt, TotalBytes: st.TotalBytes, OmittedBytes: omitted, IdleSeconds: idle}, nil
 			case newOut != "" || state != lastState:
-				return PtyWaitResult{NewOutput: newOut, State: state, Prompt: st.Prompt, TotalBytes: st.TotalBytes, OmittedBytes: omitted}, nil
+				return PtyWaitResult{NewOutput: newOut, State: state, Prompt: st.Prompt, TotalBytes: st.TotalBytes, OmittedBytes: omitted, IdleSeconds: idle}, nil
 			}
 			lastState = state
 		}
 		if time.Now().After(deadline) {
 			// Timeout: return the last known state (no error — the model
 			// simply waits again).
-			return PtyWaitResult{State: lastState}, nil
+			return PtyWaitResult{State: lastState, IdleSeconds: s.idleSeconds()}, nil
 		}
 		select {
 		case <-ctx.Done():
-			return PtyWaitResult{State: lastState}, ctx.Err()
+			return PtyWaitResult{State: lastState, IdleSeconds: s.idleSeconds()}, ctx.Err()
 		case <-time.After(ptyPollInterval):
 		}
 	}
