@@ -578,7 +578,34 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		// admits the row. '' = not a checkpoint (every other row — the
 		// column default).
 		version: 28,
-		up: `ALTER TABLE messages ADD COLUMN checkpoint_state TEXT NOT NULL DEFAULT '';`,
+		up:      `ALTER TABLE messages ADD COLUMN checkpoint_state TEXT NOT NULL DEFAULT '';`,
+	},
+	{
+		// v29: the user message queue (P27, internal/store/userqueue.go):
+		// every user send enqueues a row FIRST; the running turn's
+		// boundaries (and the next interactive turn's start) deliver the
+		// head. The queue row is the lifecycle record; the P3 message row
+		// is the delivery (the P23 agent_messages idiom). FIFO by id.
+		// held = an edit is in progress: only the head's held state gates
+		// delivery (editing a later row never blocks its head).
+		// location/images are JSON ('' = none): the image BYTES live in
+		// the row until delivery (the P20 rows are keyed by the message
+		// row, which exists only at delivery).
+		version: 29,
+		up: `
+		CREATE TABLE IF NOT EXISTS queued_user_messages (
+			id              INTEGER PRIMARY KEY AUTOINCREMENT,
+			conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+			content         TEXT NOT NULL DEFAULT '',
+			location        TEXT NOT NULL DEFAULT '',
+			images          TEXT NOT NULL DEFAULT '',
+			state           TEXT NOT NULL DEFAULT 'queued',
+			held            INTEGER NOT NULL DEFAULT 0,
+			created_at      TEXT NOT NULL,
+			delivered_at    TEXT
+		);
+		CREATE INDEX IF NOT EXISTS idx_queued_user_messages ON queued_user_messages(conversation_id, state, id);
+		`,
 	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)

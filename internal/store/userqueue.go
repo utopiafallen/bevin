@@ -1,0 +1,315 @@
+// P27 queued user message (the user message queue, one FIFO per
+// conversation, shared by all of the user's clients).
+//
+// Every user send enqueues a row FIRST; delivery happens at a turn's
+// assistant-message boundaries (a running turn's tool-batch tail,
+// final-answer, and stop decision points) and at the next interactive
+// turn's start. The queue row is the lifecycle record; the P3 message row
+// is the delivery (the P23 agent_messages idiom — the delivered mark
+// follows the persisted row).
+//
+// FIFO by id, no reorder. Any queued row is editable while queued; `held`
+// marks an in-progress edit and gates delivery only for the HEAD (editing
+// a later row never blocks its head — when the head comes up it is
+// delivered as-is).
+//
+// location/images are JSON (” = none). The image bytes live in the row
+// until delivery: the P20 attachment rows are keyed by the MESSAGE row,
+// which exists only at delivery (persistTurnAttachments writes them from
+// the delivered row's images).
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+)
+
+// P27 states (the row's lifecycle).
+const (
+	QueuedUserQueued    = "queued"
+	QueuedUserDelivered = "delivered"
+	QueuedUserCanceled  = "canceled"
+)
+
+// QueuedImage is one attached image of a queued message (the base64 form —
+// the HTTP body already carries it base64; the agent decodes it into a
+// TurnImage at delivery).
+type QueuedImage struct {
+	Name     string `json:"name"`
+	MimeType string `json:"mime_type"`
+	Data     string `json:"data"`
+	Source   string `json:"source,omitempty"` // "" = upload | "device"
+}
+
+// QueuedLocation is the precise shared location (the agent's TurnLocation,
+// stored JSON so the store stays agent-free).
+type QueuedLocation struct {
+	Lat       float64 `json:"lat"`
+	Lon       float64 `json:"lon"`
+	AccuracyM float64 `json:"accuracy_m"`
+}
+
+// QueuedUserMessage is one P27 row (timestamps are the store's RFC3339
+// strings, the Message convention).
+type QueuedUserMessage struct {
+	ID             int64           `json:"id"`
+	ConversationID string          `json:"conversation_id"`
+	Content        string          `json:"content"`
+	Location       *QueuedLocation `json:"location,omitempty"`
+	Images         []QueuedImage   `json:"images,omitempty"`
+	State          string          `json:"state"`
+	Held           bool            `json:"held"`
+	CreatedAt      string          `json:"created_at"`
+	DeliveredAt    string          `json:"delivered_at,omitempty"`
+}
+
+// queuedSelect is the P27 row's column list (every reader uses it, so the
+// scan shape has one definition). delivered_at is COALESCEd: fresh rows
+// carry NULL (a NULL would not scan into a string).
+const queuedSelect = `id, conversation_id, content, location, images, state, held, created_at, COALESCE(delivered_at, '') AS delivered_at`
+
+// queueRowToMsg decodes one P27 row (the location/images JSON, the held
+// flag, the optional delivered_at).
+func queueRowToMsg(id int64, convID, content, locStr, imgStr, state string, held int, createdAt, deliveredAt string) (*QueuedUserMessage, error) {
+	m := &QueuedUserMessage{
+		ID: id, ConversationID: convID, Content: content,
+		State: state, Held: held != 0, CreatedAt: createdAt,
+		DeliveredAt: deliveredAt,
+	}
+	if locStr != "" {
+		var loc QueuedLocation
+		if err := json.Unmarshal([]byte(locStr), &loc); err != nil {
+			return nil, fmt.Errorf("queue location %q: %w", locStr, err)
+		}
+		m.Location = &loc
+	}
+	if imgStr != "" {
+		if err := json.Unmarshal([]byte(imgStr), &m.Images); err != nil {
+			return nil, fmt.Errorf("queue images %q: %w", imgStr, err)
+		}
+	}
+	return m, nil
+}
+
+// EnqueueUserMessage appends a queued user message to the conversation's
+// FIFO (the P27 row). The conversation must exist; an empty message (no
+// content, images, or location) is rejected — the send path validates the
+// same way it rejects empty turns today.
+func (s *UserStore) EnqueueUserMessage(convID, content string, loc *QueuedLocation, images []QueuedImage) (*QueuedUserMessage, error) {
+	if _, err := s.GetConversation(convID); err != nil {
+		return nil, err
+	}
+	if content == "" && len(images) == 0 && loc == nil {
+		return nil, fmt.Errorf("empty queued message: no content, images, or location")
+	}
+	locStr, imgStr := "", ""
+	if loc != nil {
+		b, err := json.Marshal(loc)
+		if err != nil {
+			return nil, err
+		}
+		locStr = string(b)
+	}
+	if len(images) > 0 {
+		b, err := json.Marshal(images)
+		if err != nil {
+			return nil, err
+		}
+		imgStr = string(b)
+	}
+	var (
+		id        int64
+		content2  string
+		loc2Str   string
+		img2Str   string
+		state     string
+		held      int
+		createdAt string
+		delivAt   string
+		convID2   string
+	)
+	err := s.db.QueryRow(
+		`INSERT INTO queued_user_messages (conversation_id, content, location, images, state, held, created_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?)
+		 RETURNING `+queuedSelect,
+		convID, content, locStr, imgStr, QueuedUserQueued, nowUTC(),
+	).Scan(&id, &convID2, &content2, &loc2Str, &img2Str, &state, &held, &createdAt, &delivAt)
+	if err != nil {
+		return nil, err
+	}
+	return queueRowToMsg(id, convID2, content2, loc2Str, img2Str, state, held, createdAt, delivAt)
+}
+
+// GetQueuedUserMessage returns one P27 row by id (any state) or nil when
+// the id is unknown.
+func (s *UserStore) GetQueuedUserMessage(id int64) (*QueuedUserMessage, error) {
+	var (
+		id2                int64
+		convID             string
+		content            string
+		locStr             string
+		imgStr             string
+		state              string
+		held               int
+		createdAt, delivAt string
+	)
+	err := s.db.QueryRow(
+		`SELECT `+queuedSelect+` FROM queued_user_messages WHERE id = ?`, id,
+	).Scan(&id2, &convID, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return queueRowToMsg(id2, convID, content, locStr, imgStr, state, held, createdAt, delivAt)
+}
+
+// PeekQueuedUserMessage returns the head of the conversation's queue (the
+// next message to be delivered — oldest first) or nil when the queue is
+// empty.
+func (s *UserStore) PeekQueuedUserMessage(convID string) (*QueuedUserMessage, error) {
+	var (
+		id                             int64
+		convID2                        string
+		content, locStr, imgStr, state string
+		held                           int
+		createdAt, delivAt             string
+	)
+	err := s.db.QueryRow(
+		`SELECT `+queuedSelect+` FROM queued_user_messages
+		 WHERE conversation_id = ? AND state = ?
+		 ORDER BY id LIMIT 1`, convID, QueuedUserQueued,
+	).Scan(&id, &convID2, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The row's conversation_id is the parameter (the WHERE clause) — the
+	// throwaway scan keeps the shared select list intact.
+	return queueRowToMsg(id, convID, content, locStr, imgStr, state, held, createdAt, delivAt)
+}
+
+// ListQueuedUserMessages returns the conversation's queued rows in FIFO
+// order (the delivered/canceled rows stay in the table as lifecycle
+// records, the P23 idiom — the UI lists only the queued ones).
+func (s *UserStore) ListQueuedUserMessages(convID string) ([]QueuedUserMessage, error) {
+	rows, err := s.db.Query(
+		`SELECT `+queuedSelect+` FROM queued_user_messages
+		 WHERE conversation_id = ? AND state = ?
+		 ORDER BY id`, convID, QueuedUserQueued)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QueuedUserMessage
+	for rows.Next() {
+		var (
+			id                             int64
+			convID2                        string
+			content, locStr, imgStr, state string
+			held                           int
+			createdAt, delivAt             string
+		)
+		if err := rows.Scan(&id, &convID2, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt); err != nil {
+			return nil, err
+		}
+		m, err := queueRowToMsg(id, convID, content, locStr, imgStr, state, held, createdAt, delivAt)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
+	}
+	return out, rows.Err()
+}
+
+// EditQueuedUserMessage rewrites a queued row's content/location/images
+// (the user's in-place edit). Only QUEUED rows are editable — a delivered
+// row's message exists (P3), a canceled row is gone.
+func (s *UserStore) EditQueuedUserMessage(id int64, content string, loc *QueuedLocation, images []QueuedImage) error {
+	if content == "" && len(images) == 0 && loc == nil {
+		return fmt.Errorf("empty queued message: no content, images, or location")
+	}
+	locStr, imgStr := "", ""
+	if loc != nil {
+		b, err := json.Marshal(loc)
+		if err != nil {
+			return err
+		}
+		locStr = string(b)
+	}
+	if len(images) > 0 {
+		b, err := json.Marshal(images)
+		if err != nil {
+			return err
+		}
+		imgStr = string(b)
+	}
+	res, err := s.db.Exec(
+		`UPDATE queued_user_messages SET content = ?, location = ?, images = ?
+		 WHERE id = ? AND state = ?`,
+		content, locStr, imgStr, id, QueuedUserQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("queued message %d: not editable (not in the queue)", id)
+	}
+	return nil
+}
+
+// SetQueuedUserMessageHeld marks an in-progress edit (held = delivery is
+// paused for this row; only the head's held state actually gates delivery).
+// Only QUEUED rows can be held.
+func (s *UserStore) SetQueuedUserMessageHeld(id int64, held bool) error {
+	v := 0
+	if held {
+		v = 1
+	}
+	res, err := s.db.Exec(
+		`UPDATE queued_user_messages SET held = ? WHERE id = ? AND state = ?`,
+		v, id, QueuedUserQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("queued message %d: not in the queue", id)
+	}
+	return nil
+}
+
+// CancelQueuedUserMessage drops a queued row (the user's delete — the row
+// becomes the canceled lifecycle record; its image bytes go with it, the
+// P20 rows never existed). Only QUEUED rows can be canceled.
+func (s *UserStore) CancelQueuedUserMessage(id int64) error {
+	res, err := s.db.Exec(
+		`UPDATE queued_user_messages SET state = ? WHERE id = ? AND state = ?`,
+		QueuedUserCanceled, id, QueuedUserQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("queued message %d: not in the queue", id)
+	}
+	return nil
+}
+
+// MarkQueuedUserMessageDelivered stamps the delivery (the P23 idiom: called
+// AFTER the P3 message row is persisted). Only QUEUED rows can be marked —
+// a concurrent delete between the peek and the mark surfaces here.
+func (s *UserStore) MarkQueuedUserMessageDelivered(id int64) error {
+	res, err := s.db.Exec(
+		`UPDATE queued_user_messages SET state = ?, delivered_at = ?
+		 WHERE id = ? AND state = ?`,
+		QueuedUserDelivered, nowUTC(), id, QueuedUserQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("queued message %d: not in the queue (deleted or delivered before the mark)", id)
+	}
+	return nil
+}
