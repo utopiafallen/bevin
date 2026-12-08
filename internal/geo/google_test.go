@@ -2,6 +2,8 @@ package geo
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -165,5 +167,68 @@ func TestGoogleRouteFlexInt(t *testing.T) {
 	}
 	if res.Duration.Seconds() != 165 {
 		t.Errorf("duration = %s, want 165s", res.Duration)
+	}
+}
+
+// TestGoogleNearbyRestriction pins the searchText REQUEST contract: the
+// tool promises "places within radiusM of the point", so the request must
+// send locationRestriction (the hard circle constraint the API enforces) —
+// not locationBias (a soft ranking hint the API may ignore, which let
+// out-of-radius results through: a 1 km search returned places up to
+// 4.3 km away). The conformance fake never inspected the request body, so
+// the regression is pinned here.
+func TestGoogleNearbyRestriction(t *testing.T) {
+	var mu sync.Mutex
+	var body []byte
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/places:searchText", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		body = b
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"places":[]}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	p, err := New("google", Config{APIKey: "k", BaseURL: srv.URL, Counter: newFakeCounter()})
+	if err != nil {
+		t.Fatalf("New(google): %v", err)
+	}
+	if _, err := p.Nearby(context.Background(), "coffee", Point{Lat: 37.422, Lon: -122.0847}, 1000, 5); err != nil {
+		t.Fatalf("Nearby: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var req map[string]any
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatalf("request body is not a JSON object: %s", body)
+	}
+	if _, ok := req["locationBias"]; ok {
+		t.Errorf("request must not send locationBias (a soft hint the API may ignore): %s", body)
+	}
+	restr, ok := req["locationRestriction"].(map[string]any)
+	if !ok {
+		t.Fatalf("request must send locationRestriction (the hard circle constraint): %s", body)
+	}
+	circle, ok := restr["circle"].(map[string]any)
+	if !ok {
+		t.Fatalf("locationRestriction must be a circle: %s", body)
+	}
+	if radius, _ := circle["radius"].(float64); radius != 1000 {
+		t.Errorf("circle radius = %v, want 1000: %s", circle["radius"], body)
+	}
+	center, ok := circle["center"].(map[string]any)
+	if !ok {
+		t.Fatalf("circle must have a center: %s", body)
+	}
+	if lat, _ := center["latitude"].(float64); lat != 37.422 {
+		t.Errorf("center latitude = %v, want 37.422: %s", center["latitude"], body)
+	}
+	if lon, _ := center["longitude"].(float64); lon != -122.0847 {
+		t.Errorf("center longitude = %v, want -122.0847: %s", center["longitude"], body)
+	}
+	if ps, _ := req["pageSize"].(float64); ps != 5 {
+		t.Errorf("pageSize = %v, want 5: %s", req["pageSize"], body)
 	}
 }

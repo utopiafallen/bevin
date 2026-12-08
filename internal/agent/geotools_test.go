@@ -405,3 +405,41 @@ func TestGeoQuotaLedgerWiring(t *testing.T) {
 		t.Fatalf("the ledger reached must be the agent's wired one (count = %d)", n)
 	}
 }
+
+// TestGeoNearbyOrdering — the executor orders nearby results by distance
+// from the point (nearest first): the provider's relevance ranking is not
+// the nearby contract (a 1 km search returned distances 1.9, 1.5, 4.3,
+// 4.0, 1.5 km — unsorted). A stable sort keeps the provider's order on
+// exact ties.
+func TestGeoNearbyOrdering(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	setGeoLive(a, config.Geo{Enabled: true, Provider: "google", APIKey: "k"})
+
+	// ref point (37.422, -122.0847); the fake returns them far-to-near
+	// (same meridian — the distance is latitude only): A ≈ 0.5 km,
+	// B ≈ 0.12 km, C ≈ 2.0 km.
+	fp := &fakeGeoProvider{
+		places: []geo.Place{
+			{Name: "Alpha Mid", Lat: 37.4266, Lon: -122.0847},
+			{Name: "Beta Near", Lat: 37.4231, Lon: -122.0847},
+			{Name: "Gamma Far", Lat: 37.4401, Lon: -122.0847},
+		},
+	}
+	orig := newGeoProvider
+	newGeoProvider = func(config.Geo, geo.QuotaCounter) geo.Provider { return fp }
+	defer func() { newGeoProvider = orig }()
+
+	tl, ok := a.tools.Get("nearby_places")
+	if !ok {
+		t.Fatal("nearby_places must resolve")
+	}
+	out, err := tl.Execute(context.Background(), "u1", json.RawMessage(`{"lat":37.422,"lon":-122.0847,"query":"coffee","radius_m":5000,"limit":3}`))
+	if err != nil {
+		t.Fatalf("nearby_places: %v", err)
+	}
+	iBeta, iAlpha, iGamma := strings.Index(out, "Beta Near"), strings.Index(out, "Alpha Mid"), strings.Index(out, "Gamma Far")
+	if !(iBeta >= 0 && iBeta < iAlpha && iAlpha < iGamma) {
+		t.Fatalf("nearby results must be nearest-first:\n%s", out)
+	}
+}
