@@ -71,9 +71,7 @@ func (l *Llama) Chat(ctx context.Context, model string, req ChatRequest) (*Resul
 	if err := l.do(ctx, http.MethodPost, "/chat/completions", body, &cr); err != nil {
 		return nil, err
 	}
-	res := decodeOAIResult(cr)
-	l.noteTurnCompletion(ctx, req.ConversationID, slot)
-	return res, nil
+	return decodeOAIResult(cr), nil
 }
 
 func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit func(Chunk) error) (*Result, error) {
@@ -148,13 +146,13 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 		}
 	}
 	res.ToolCalls = acc.Result()
-	// Save only on a COMPLETED stream: a mid-stream failure leaves a partial
-	// message whose KV must never become the conversation's on-disk state.
-	// (The always-save rule makes stream completion the exact save trigger.)
+	// A mid-stream failure is the call's error. The partial message's KV
+	// stays in the slot, but it never becomes the transcript, so a later
+	// prefix match can't reach past the divergence — the slot (and any
+	// cache saved from it at the turn's release) stays valid.
 	if err := scanner.Err(); err != nil {
 		return &res, err
 	}
-	l.noteTurnCompletion(ctx, req.ConversationID, slot)
 	return &res, nil
 }
 
@@ -164,15 +162,6 @@ func (l *Llama) authorize(req *http.Request) {
 	if l.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+l.APIKey)
 	}
-}
-
-// completionTokens returns a result's completion-token count (0 when the
-// backend didn't report usage).
-func completionTokens(r *Result) int {
-	if r == nil || r.Usage == nil {
-		return 0
-	}
-	return r.Usage.CompletionTokens
 }
 
 // Models lists models with their modalities (llama exposes

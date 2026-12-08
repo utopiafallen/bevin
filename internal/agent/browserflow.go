@@ -703,7 +703,8 @@ func (a *Agent) flowYieldIfBusy(ctx context.Context, handle, convID string) func
 	return func() error {
 		if a.sched.QueueLen(modelID) > 0 {
 			// The slot is about to go to another conversation — persist
-			// this conversation's KV cache first (the yield-save rule).
+			// this conversation's KV cache first (the release-save rule,
+			// the flow-wait seam).
 			a.saveKVBeforeYield(ctx, p, convID)
 			return yield()
 		}

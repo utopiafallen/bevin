@@ -323,11 +323,11 @@ data: [DONE]
 // TestLlamaSlotCache verifies the per-conversation KV cache management on the
 // llama provider: the slot pinning (id_slot), the load decision driven by the
 // cache-hit check (load the conversation's cache only when the outgoing request
-// matches the slot's current cache <= 50%), the ALWAYS-save rule (every
-// completed assistant message saves — the fork's differential writes keep each
-// save to the new delta, and the save-on-eviction is subsumed), and the
-// best-effort guarantees (a failed cache-hit check falls back to a load; a
-// failed save/restore never breaks the request). A mock llama server serves a
+// matches the slot's current cache <= 50%), the RELEASE-save rule's provider
+// half (the provider alone never saves — the agent saves the pinned slot at
+// every slot release, via SaveConversationCache), and the best-effort
+// guarantees (a failed cache-hit check falls back to a load; a failed
+// save/restore never breaks the request). A mock llama server serves a
 // configurable cache-hit ratio + records the cache-management slot calls
 // (save/restore; the read-only cache-hit check is served but not recorded).
 func TestLlamaSlotCache(t *testing.T) {
@@ -337,8 +337,6 @@ func TestLlamaSlotCache(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var calls []call
-	completionTokens := 100 // per-turn completion tokens (usage only — the
-	// always-save rule no longer keys saves off tokens)
 	failSlots := false    // when true, save/restore return 500 (best-effort)
 	cacheHitRatio := 0.0  // the ratio the cache-hit check reports
 	failCacheHit := false // when true, the cache-hit check returns 500
@@ -386,12 +384,10 @@ func TestLlamaSlotCache(t *testing.T) {
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 			return
 		default:
-			// chat completions: return a configurable completion-token count.
-			mu.Lock()
-			ct := completionTokens
-			mu.Unlock()
+			// chat completions: a plain final answer (the provider no longer
+			// keys any cache action off the completion).
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":%d,"total_tokens":%d}}`, ct, 5+ct)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":10,"total_tokens":15}}`))
 		}
 	}))
 	defer srv.Close()
@@ -430,11 +426,20 @@ func TestLlamaSlotCache(t *testing.T) {
 		}
 		return false
 	}
+	countCall := func(cs []call, action, filename string) int {
+		n := 0
+		for _, c := range cs {
+			if c.action == action && c.filename == filename {
+				n++
+			}
+		}
+		return n
+	}
 
 	// Turn A1: convA's FIRST turn — the slot is empty (the check reports a 0
 	// match) so it restores A's cache (a no-op load of a not-yet-existing
-	// file), and the completed turn saves (the always-save rule: every
-	// completed assistant message).
+	// file). NO completion save: the provider alone never saves — the
+	// release-save rule runs in the agent, at the slot release.
 	setRatio(0.0)
 	before := len(snapshot())
 	if err := chat("convA"); err != nil {
@@ -444,37 +449,40 @@ func TestLlamaSlotCache(t *testing.T) {
 	if !hasCall(newCalls, "restore", cacheFile("convA")) {
 		t.Fatalf("A1 must restore cache_conv_convA.bin (cache miss), new calls = %v", newCalls)
 	}
-	if !hasCall(newCalls, "save", cacheFile("convA")) {
-		t.Fatalf("A1 (a completed assistant message) must save cache_conv_convA.bin, new calls = %v", newCalls)
+	if len(newCalls) != 1 {
+		t.Fatalf("A1 must make exactly one cache action (the restore — the provider alone never saves), new calls = %v", newCalls)
 	}
-	if len(newCalls) != 2 {
-		t.Fatalf("A1 must make exactly two cache actions (the restore, then the completion save), new calls = %v", newCalls)
+
+	// RELEASE-save rule, provider half: SaveConversationCache saves the
+	// conversation's PINNED slot's file (the agent calls it at every slot
+	// release — the turn's end or a yield). A never-pinned conversation has
+	// no slot to save — a no-op.
+	p.SaveConversationCache(context.Background(), "convA")
+	if n := countCall(newCallsSince(before+1), "save", cacheFile("convA")); n != 1 {
+		t.Fatalf("SaveConversationCache must save convA's pinned slot exactly once, new calls = %v", newCallsSince(before+1))
+	}
+	p.SaveConversationCache(context.Background(), "convNeverPinned")
+	if n := countCall(newCallsSince(before+1), "save", cacheFile("convNeverPinned")); n != 0 {
+		t.Fatalf("a never-pinned conversation must not save, new calls = %v", newCallsSince(before+1))
 	}
 
 	// Turn A2: the SAME conversation again, and the slot now matches it well
-	// (ratio > 0.5) — the slot's cache is reused: no restore. The completed
-	// message still saves (the always-save rule — the fork's differential
-	// write costs only this message's tokens).
+	// (ratio > 0.5) — the slot's cache is reused: no restore, and no save
+	// (a mid-turn model call never saves — only the slot release does).
 	setRatio(0.9)
 	before = len(snapshot())
 	if err := chat("convA"); err != nil {
 		t.Fatalf("A2: %v", err)
 	}
 	newCalls = newCallsSince(before)
-	if !hasCall(newCalls, "save", cacheFile("convA")) {
-		t.Fatalf("A2 (a completed assistant message) must save cache_conv_convA.bin, new calls = %v", newCalls)
-	}
-	if hasCall(newCalls, "restore", cacheFile("convA")) {
-		t.Fatalf("A2 (match > 50%%) must NOT restore, new calls = %v", newCalls)
-	}
-	if len(newCalls) != 1 {
-		t.Fatalf("A2 must make exactly one cache action (the completion save), new calls = %v", newCalls)
+	if len(newCalls) != 0 {
+		t.Fatalf("A2 (match > 50%%, mid-turn) must make no cache actions, new calls = %v", newCalls)
 	}
 
 	// Turn B1: switch to conversation B — the slot no longer matches (ratio
-	// <= 0.5), so it restores B's cache. No save of A: A's file is already
-	// current through A2's completed message (the always-save rule subsumed
-	// the old save-on-eviction). B's completed message saves B.
+	// <= 0.5), so it restores B's cache. No save of A: A's file is current
+	// through A's last release (the release-save rule subsumed the old
+	// save-on-eviction and the per-message save).
 	setRatio(0.1)
 	before = len(snapshot())
 	if err := chat("convB"); err != nil {
@@ -484,19 +492,16 @@ func TestLlamaSlotCache(t *testing.T) {
 	if !hasCall(newCalls, "restore", cacheFile("convB")) {
 		t.Fatalf("B1 must restore cache_conv_convB.bin, new calls = %v", newCalls)
 	}
-	if !hasCall(newCalls, "save", cacheFile("convB")) {
-		t.Fatalf("B1 (a completed assistant message) must save cache_conv_convB.bin, new calls = %v", newCalls)
-	}
 	if hasCall(newCalls, "save", cacheFile("convA")) {
-		t.Fatalf("B1 must NOT save convA (its file is already current — always-save), new calls = %v", newCalls)
+		t.Fatalf("B1 must NOT save convA (its file is current through its last release), new calls = %v", newCalls)
 	}
-	if len(newCalls) != 2 {
-		t.Fatalf("B1 must make exactly two cache actions (restore, completion save), new calls = %v", newCalls)
+	if len(newCalls) != 1 {
+		t.Fatalf("B1 must make exactly one cache action (the restore), new calls = %v", newCalls)
 	}
 
 	// Turn A3: back to conversation A — the slot now holds B (low match), so
-	// it restores A's cache (current through A2) and A's completed message
-	// saves. No save of B either (B's file is current through B1).
+	// it restores A's cache (current through A's last release). No save of
+	// B either.
 	before = len(snapshot())
 	if err := chat("convA"); err != nil {
 		t.Fatalf("A3: %v", err)
@@ -505,20 +510,16 @@ func TestLlamaSlotCache(t *testing.T) {
 	if !hasCall(newCalls, "restore", cacheFile("convA")) {
 		t.Fatalf("A3 must re-restore cache_conv_convA.bin, new calls = %v", newCalls)
 	}
-	if !hasCall(newCalls, "save", cacheFile("convA")) {
-		t.Fatalf("A3 (a completed assistant message) must save cache_conv_convA.bin, new calls = %v", newCalls)
-	}
 	if hasCall(newCalls, "save", cacheFile("convB")) {
-		t.Fatalf("A3 must NOT save convB (its file is already current), new calls = %v", newCalls)
+		t.Fatalf("A3 must NOT save convB (its file is current through its last release), new calls = %v", newCalls)
 	}
-	if len(newCalls) != 2 {
-		t.Fatalf("A3 must make exactly two cache actions (restore, completion save), new calls = %v", newCalls)
+	if len(newCalls) != 1 {
+		t.Fatalf("A3 must make exactly one cache action (the restore), new calls = %v", newCalls)
 	}
 
 	// Best-effort: a failing cache-hit check (500) falls back to the safe
-	// load (a fresh conversation on the slot → restore this, then the
-	// completion save). No save of the prior conversation (the always-save
-	// rule made it redundant).
+	// load (a fresh conversation on the slot → restore this). No save of the
+	// prior conversation (its file is current through its last release).
 	mu.Lock()
 	failCacheHit = true
 	mu.Unlock()
@@ -530,14 +531,15 @@ func TestLlamaSlotCache(t *testing.T) {
 	if !hasCall(newCalls, "restore", cacheFile("convC")) {
 		t.Fatalf("a failing cache-hit check must fall back to restoring convC, new calls = %v", newCalls)
 	}
-	if !hasCall(newCalls, "save", cacheFile("convC")) {
-		t.Fatalf("the completed turn must still save convC, new calls = %v", newCalls)
-	}
 	if hasCall(newCalls, "save", cacheFile("convA")) {
-		t.Fatalf("the fallback must NOT save the prior conversation (always-save), new calls = %v", newCalls)
+		t.Fatalf("the fallback must NOT save the prior conversation, new calls = %v", newCalls)
+	}
+	if len(newCalls) != 1 {
+		t.Fatalf("the fallback must make exactly one cache action (the restore), new calls = %v", newCalls)
 	}
 
-	// Best-effort: a failing save/restore (500) never breaks the request.
+	// Best-effort: a failing save/restore (500) never breaks the request —
+	// including the release save itself.
 	mu.Lock()
 	failCacheHit = false
 	failSlots = true
@@ -546,6 +548,8 @@ func TestLlamaSlotCache(t *testing.T) {
 	if err := chat("convD"); err != nil {
 		t.Fatalf("a failing slot API must not break the request, got: %v", err)
 	}
+	// A failing release save is logged and swallowed — the release proceeds.
+	p.SaveConversationCache(context.Background(), "convD")
 }
 
 // // TestLlamaConversationCacheDelete verifies the conversation-delete KV-cache
@@ -612,14 +616,17 @@ func TestLlamaConversationCacheDelete(t *testing.T) {
 		return n
 	}
 
-	// Pin convA to the slot: its first turn restores its cache and then
-	// saves it (a new conversation's first completed turn always gets an
-	// on-disk entry).
+	// Pin convA to the slot: its first turn restores its cache — no save
+	// (the provider alone never saves; the agent's release save creates the
+	// on-disk entry at the turn's slot release).
 	if err := chat("convA"); err != nil {
 		t.Fatalf("turn A: %v", err)
 	}
 	if got := snapshot(); count(got, "restore") != 1 {
 		t.Fatalf("A's first turn must restore once, calls = %+v", got)
+	}
+	if got := snapshot(); count(got, "save") != 0 {
+		t.Fatalf("A's first turn must not save (the provider alone never saves), calls = %+v", got)
 	}
 
 	// Delete convA: issues the delete action on its pinned slot (clearing the
@@ -636,9 +643,8 @@ func TestLlamaConversationCacheDelete(t *testing.T) {
 	// convA again: it is a FRESH pin (tracking cleared) — it restores its
 	// own cache (the slot's last-conversation was reset by the delete, so
 	// nothing else is saved first), with NO re-delete (the delete already
-	// ran) — and as a fresh conversation, its first completed turn saves a
-	// NEW on-disk entry (the delete removed the old file + cleared the
-	// saved flag).
+	// ran). No save either — the provider alone never saves; the agent's
+	// release save recreates the on-disk entry at the turn's slot release.
 	if err := chat("convA"); err != nil {
 		t.Fatalf("turn A (post-delete): %v", err)
 	}
@@ -649,8 +655,8 @@ func TestLlamaConversationCacheDelete(t *testing.T) {
 	if count(got, "delete") != 1 {
 		t.Fatalf("post-delete convA must NOT re-delete (no new delete), calls = %+v", got)
 	}
-	if got[len(got)-1].action != "save" || got[len(got)-1].filename != "cache_conv_convA.bin" {
-		t.Fatalf("post-delete convA's first completed turn must save a fresh on-disk entry, calls = %+v", got)
+	if got[len(got)-1].action != "restore" || got[len(got)-1].filename != "cache_conv_convA.bin" {
+		t.Fatalf("post-delete convA's turn must end at its own restore (no save — the agent's release save recreates the entry), calls = %+v", got)
 	}
 
 	// Deleting a conversation that was never pinned to this server: the

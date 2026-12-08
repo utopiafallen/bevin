@@ -570,10 +570,11 @@ func (s *UserStore) GetConversationKVBackend(id string) (string, error) {
 
 // SetConversationKVBackend records ("" clears) the llama backend that holds
 // the conversation's KV cache file. Written after every completed model call
-// on a llama backend (the always-save rule keeps the file current there) and
-// cleared when the tracked backend disappears from the config; model
-// resolution prefers a provider on the recorded holder (cache locality over
-// least-loaded). store.ErrNotFound when the conversation is missing.
+// on a llama backend (the release-save rule keeps the file current there, at
+// every slot release) and cleared when the tracked backend disappears from
+// the config; model resolution prefers a provider on the recorded holder
+// (cache locality over least-loaded). store.ErrNotFound when the
+// conversation is missing.
 func (s *UserStore) SetConversationKVBackend(id, backend string) error {
 	res, err := s.db.Exec(`UPDATE conversations SET kv_cache_backend = ? WHERE id = ?`, backend, id)
 	if err != nil {

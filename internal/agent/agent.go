@@ -2077,22 +2077,42 @@ func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string)
 }
 
 // saveKVBeforeYield persists the conversation's KV cache on its llama
-// backend before the turn yields its scheduler slot to queued work — the
-// YIELD-save rule: the yield hands the slot to another
-// conversation, whose prefill may clobber this conversation's in-slot KV on
-// the same llama slot (a slot assignment is stable per conversation but not
-// exclusive — a full pool reuses). Saving first makes the restore path
-// (prepareSlotCache) bring the full prefix back on resume, even across a
-// server restart in the gap. It complements the always-save rule
-// (noteTurnCompletion): that keeps the file current through every COMPLETED
-// assistant message; this covers the handoff moment itself, independent of
-// whether the last save already captured it. Llama only (the only provider
-// with explicit cache management) — other providers are no-ops. Best-effort:
-// a save failure never blocks the yield.
+// backend before the turn yields its scheduler slot to queued work — one
+// seam of the RELEASE-save rule (the other is the turn's end:
+// saveKVOnRelease). The yield hands the slot to another conversation, whose
+// prefill may clobber this conversation's in-slot KV on the same llama slot
+// (a slot assignment is stable per conversation but not exclusive — a full
+// pool reuses). Saving first makes the restore path (prepareSlotCache) bring
+// the full prefix back on resume, even across a server restart in the gap.
+// Llama only (the only provider with explicit cache management) — other
+// providers are no-ops. Best-effort: a save failure never blocks the yield.
 func (a *Agent) saveKVBeforeYield(ctx context.Context, p provider.Provider, convID string) {
 	if ll, ok := p.(*provider.Llama); ok {
 		ll.SaveConversationCache(ctx, convID)
 	}
+}
+
+// saveKVOnRelease persists the conversation's KV cache on its llama backend
+// when the turn releases its scheduler slot — the turn-end seam of the
+// RELEASE-save rule. The turn ends here in every case (final answer, error,
+// cancellation); runJob takes the slot back as soon as it returns, and the
+// next conversation on this llama slot may clobber this one's in-slot KV
+// (a slot is stable per conversation but not exclusive). Saving at the
+// release keeps the file current through the last slot release — for an
+// uncontended conversation (an empty pool queue never yields) that is every
+// turn's end, so a bevin or llama-server restart between turns loses
+// nothing. The turn's own ctx must NOT drive the save: a canceled ctx is
+// exactly one way a turn ends, and the handoff still happens, so the save
+// runs on its own short context. Llama only; best-effort: a save failure
+// never blocks the turn's end (it is a defer).
+func (a *Agent) saveKVOnRelease(p provider.Provider, convID string) {
+	ll, ok := p.(*provider.Llama)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ll.SaveConversationCache(ctx, convID)
 }
 
 // ConversationSummary is one row of the user's conversation list: the
@@ -2851,6 +2871,16 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if !ok {
 		return conv.ID, "", fmt.Errorf("no enabled provider for active model %q", conv.ActiveModelID)
 	}
+	// RELEASE-save rule: the turn releases its scheduler slot when it
+	// returns (runJob takes it back), whatever the outcome — persist the
+	// conversation's KV cache at the handoff (see saveKVOnRelease). No
+	// per-message save: between releases the conversation HOLDS the slot, so
+	// its in-slot KV is safe, and the file is current through the last
+	// release. Registered before any further return path: a turn that dies
+	// before its first model call has nothing new to save (the pinned
+	// slot's KV is unchanged since the last release, and a conversation this
+	// provider never pinned is a no-op).
+	defer a.saveKVOnRelease(p, convID)
 	// Persist the user message first, so history is always durable/consistent.
 	// A turn with attached images persists the attachment marker — as the
 	// whole row when the message is image-only, or as a line under the
@@ -3112,10 +3142,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 		// Bevin-side KV-cache backend tracking: a completed
 		// model call on a llama backend means the conversation's KV cache
-		// file belongs to that backend (the always-save rule just
-		// wrote/updated it there). Record the holder durably so model
-		// resolution can route the conversation back to it (cache locality
-		// beats least-loaded). Every conversation records its holder —
+		// file belongs to that backend (the release-save rule keeps the
+		// file current there, at every slot release). Record the holder
+		// durably so model resolution can route the conversation back to
+		// it (cache locality beats least-loaded). Every conversation records its holder —
 		// system-owned ones included (the old exclusion is gone; their
 		// cache is released when the owning task settles). Best-effort: a
 		// tracking write failure never affects the turn.
@@ -3259,7 +3289,8 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// last message.
 		if yield := YieldFromContext(ctx); yield != nil && a.sched.QueueLen(conv.ActiveModelID) > 0 {
 			// The slot is about to go to another conversation — persist this
-			// conversation's KV cache first (the yield-save rule).
+			// conversation's KV cache first (the release-save rule, yield
+			// seam).
 			a.saveKVBeforeYield(ctx, p, convID)
 			if yerr := yield(); yerr != nil {
 				return conv.ID, "", yerr

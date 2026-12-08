@@ -111,10 +111,10 @@ func TestUpdateConversationKVBackendPreference(t *testing.T) {
 
 // TestTurnRecordsKVBackend verifies the turn-side half of bevin's explicit
 // KV management: after a completed model call on a llama backend, the
-// conversation's KV-cache holder is recorded durably (the always-save rule
-// wrote the file on that backend), so model resolution can route the
-// conversation back to it. A turn on a non-llama model records nothing (its
-// backend holds no bevin-managed KV file).
+// conversation's KV-cache holder is recorded durably (the release-save rule
+// writes the file on that backend, at every slot release), so model
+// resolution can route the conversation back to it. A turn on a non-llama
+// model records nothing (its backend holds no bevin-managed KV file).
 func TestTurnRecordsKVBackend(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()

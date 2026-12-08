@@ -106,10 +106,10 @@ func countKV(calls []kvSlotCall, action string) int {
 }
 
 // TestTaskSettleReleasesKVCache pins the settle release (KV hygiene v2): a
-// system task's conversation saves its KV cache like any other DURING the
-// run (the always-save reaches the llama server under the conversation
-// key), and when the task SETTLES to a terminal state the cache entry is
-// deleted immediately — the slot-agnostic delete against
+// system task's conversation saves its KV cache like any other at the
+// turn's slot release (the release-save rule reaches the llama server under
+// the conversation key), and when the task SETTLES to a terminal state the
+// cache entry is deleted immediately — the slot-agnostic delete against
 // cache_conv_<id>.bin — and the holder tracking is cleared.
 func TestTaskSettleReleasesKVCache(t *testing.T) {
 	srv, snapshot := recordedKVServer(t, kvFinalBody)
@@ -146,7 +146,8 @@ func TestTaskSettleReleasesKVCache(t *testing.T) {
 	convID := *tk.ConversationID
 
 	// The run SAVED the conversation's cache (the exclusion is gone — the
-	// always-save reached the server under the conversation key).
+	// release save at the turn's slot release reached the server under the
+	// conversation key).
 	got := snapshot()
 	if n := countKV(got, "save"); n < 1 {
 		t.Fatalf("the run must save the conversation's cache, calls = %+v", got)
@@ -205,8 +206,8 @@ func TestFlowWaitYieldSavesKVCache(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 
-	// Phase 1: a real turn on the conversation — pins the slot and does
-	// the always-save (save #1).
+	// Phase 1: a real turn on the conversation — pins the slot and lands
+	// the turn-end release save (save #1).
 	if _, _, err := a.Turn(ctx, "alice", conv.ID, "hi", nil, nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -360,13 +361,14 @@ func TestTurnYieldSavesKVCache(t *testing.T) {
 	got := snapshot()
 	f1 := "cache_conv_" + conv1.ID + ".bin"
 	f2 := "cache_conv_" + conv2.ID + ".bin"
-	// T1's saves: the always-save after the tool-call completion (#1), the
-	// YIELD save before the handoff (#2), the always-save after the final
-	// completion (#3). T2's: its always-save after the final completion.
-	// The yield save (T1's #2) must PRECEDE T2's save — T2 ran inside T1's
-	// yield window, so nothing of T2's can have happened before the
+	// T1's saves: the RELEASE save before the batch-boundary handoff (#1),
+	// then the turn-end release save after T2 ran (#2) — the per-message
+	// saves are gone (the turn made two model calls, the tool call and the
+	// final answer, and saved neither of them). T2's: its turn-end release
+	// save. The yield save (T1's #1) must PRECEDE T2's save — T2 ran inside
+	// T1's yield window, so nothing of T2's can have happened before the
 	// handoff.
-	idx1, idx2, n1 := -1, -1, 0
+	idx1, idx2, n1, n2 := -1, -1, 0, 0
 	for i, c := range got {
 		if c.action != "save" {
 			continue
@@ -374,31 +376,162 @@ func TestTurnYieldSavesKVCache(t *testing.T) {
 		switch c.filename {
 		case f1:
 			n1++
-			if n1 == 2 {
+			if n1 == 1 {
 				idx1 = i
 			}
 		case f2:
-			idx2 = i
+			n2++
+			if n2 == 1 {
+				idx2 = i
+			}
 		}
 	}
-	if n1 != 3 {
-		t.Fatalf("T1's conversation must save 3 times (turn save + yield save + turn save), saves = %d, calls = %+v", n1, got)
+	if n1 != 2 {
+		t.Fatalf("T1's conversation must save 2 times (yield save + turn-end release save — no per-message saves), saves = %d, calls = %+v", n1, got)
 	}
-	if idx2 == -1 {
-		t.Fatalf("T2's conversation never saved, calls = %+v", got)
+	if n2 != 1 {
+		t.Fatalf("T2's conversation must save once (the turn-end release save), saves = %d, calls = %+v", n2, got)
 	}
-	if idx1 == -1 || idx1 >= idx2 {
-		t.Fatalf("the yield save (T1 save #2 at index %d) must precede T2's save (index %d) — the handoff happened between them", idx1, idx2)
+	if idx1 == -1 || idx2 == -1 || idx1 >= idx2 {
+		t.Fatalf("the yield save (T1's first save, index %d) must precede T2's save (index %d) — the handoff happened between them", idx1, idx2)
+	}
+}
+
+// TestTurnReleaseSavesKVCache pins the release-save rule's turn-end seam —
+// the common case a yield-only save misses: a turn that ends WITHOUT
+// yielding (the pool's queue is empty, so the tier-2 yield never fires)
+// still saves the conversation's KV cache exactly once, at the slot release
+// — and a multi-call turn saves once, not per message (the always-save is
+// gone). The file is thus current through every turn's end, so a bevin or
+// llama-server restart between turns loses nothing.
+func TestTurnReleaseSavesKVCache(t *testing.T) {
+	toolCall := []byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"gate","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+	srv, snapshot := recordedKVServer(t, func(n int) []byte {
+		if n == 1 {
+			return toolCall
+		}
+		return kvFinalBody(n)
+	})
+	a := kvNewAgent(t, srv.URL)
+	if err := a.tools.Register(Tool{
+		Name:        "gate",
+		Description: "test gate tool",
+		Parameters:  map[string]any{},
+		Execute:     func(ctx context.Context, handle string, args json.RawMessage) (string, error) { return "ok", nil },
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	ctx := context.Background()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("release conv", "m1")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	// The turn makes TWO model calls (the tool call, then the final answer)
+	// and the queue is never non-empty (no one else runs) — no yield, no
+	// per-message saves: exactly one save, at the release.
+	if _, _, err := a.Turn(ctx, "u1", conv.ID, "hi", nil, nil); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	got := snapshot()
+	f := "cache_conv_" + conv.ID + ".bin"
+	if n := countKV(got, "save"); n != 1 {
+		t.Fatalf("the turn must save exactly once (at the slot release — not per message), saves = %d, calls = %+v", n, got)
+	}
+	if last := got[len(got)-1]; last.action != "save" || last.filename != f {
+		t.Fatalf("the release save must be the turn's last slot call, last = %+v, calls = %+v", last, got)
+	}
+}
+
+// TestTurnCancelStillSavesKVCache pins the release save's DETACHED context:
+// a canceled turn (the user canceled mid-tool-batch) still releases its
+// scheduler slot — the handoff happens regardless of the turn's outcome — so
+// the release save must still fire. The turn's ctx is canceled exactly then,
+// so a save riding the turn's ctx would silently no-op; this test fails
+// without the save's own short context.
+func TestTurnCancelStillSavesKVCache(t *testing.T) {
+	toolCall := []byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"gate","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+	srv, snapshot := recordedKVServer(t, func(n int) []byte {
+		if n == 1 {
+			return toolCall
+		}
+		return kvFinalBody(n)
+	})
+	a := kvNewAgent(t, srv.URL)
+
+	entered := make(chan struct{})
+	var gateMu sync.Mutex
+	gateEntered := false
+	if err := a.tools.Register(Tool{
+		Name:        "gate",
+		Description: "test gate tool",
+		Parameters:  map[string]any{},
+		Execute: func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+			gateMu.Lock()
+			if !gateEntered {
+				gateEntered = true
+				gateMu.Unlock()
+				close(entered)
+			} else {
+				gateMu.Unlock()
+			}
+			// Park until the turn's ctx is canceled (the test cancels it):
+			// the tool returns, the loop's next model call fails on the
+			// canceled ctx, and the turn ends in error.
+			<-ctx.Done()
+			return "the turn was canceled", nil
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("cancel conv", "m1")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, e := a.Turn(ctx, "u1", conv.ID, "hi", nil, nil)
+		done <- e
+	}()
+	<-entered
+	cancel()
+	if e := <-done; e == nil {
+		t.Fatal("the canceled turn must return an error")
+	}
+	// The slot release still happened (the turn ended in error) — and with
+	// it the release save, on the save's own context (the turn's was
+	// already canceled).
+	got := snapshot()
+	f := "cache_conv_" + conv.ID + ".bin"
+	if n := countKV(got, "save"); n != 1 {
+		t.Fatalf("the canceled turn must still save at the slot release (detached ctx), saves = %d, calls = %+v", n, got)
+	}
+	if last := got[len(got)-1]; last.action != "save" || last.filename != f {
+		t.Fatalf("the release save must be the turn's last slot call, last = %+v, calls = %+v", last, got)
 	}
 }
 
 // TestSystemOwnedConversationKeepsKVCache verifies KV hygiene v2
 // (supersedes the earlier exclusion): a conversation owned by
 // a SYSTEM task is cache-managed like any other — its model calls carry the
-// conversation id (the provider pins the slot and saves the cache under the
-// conversation's key) and the KV-cache holder is recorded. The new
-// difference — the cache entries are deleted when the task SETTLES — is
-// pinned by TestTaskSettleReleasesKVCache.
+// conversation id (the provider pins the slot; the release save writes the
+// cache under the conversation's key at the turn's slot release) and the
+// KV-cache holder is recorded. The new difference — the cache entries are
+// deleted when the task SETTLES — is pinned by
+// TestTaskSettleReleasesKVCache.
 func TestSystemOwnedConversationKeepsKVCache(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
@@ -444,7 +577,7 @@ func TestSystemOwnedConversationKeepsKVCache(t *testing.T) {
 			t.Fatalf("call %d on a system-owned conversation carried conversation id %q, want %q (system-owned conversations are cache-managed like any other)", i, c.ConversationID, convID)
 		}
 	}
-	// The holder is recorded (the file the always-save wrote belongs to
+	// The holder is recorded (the file the release save writes belongs to
 	// that backend — a stale file is released at the task's settle).
 	if b, err := us.GetConversationKVBackend(convID); err != nil || b != "http://llama-a:8080/v1" {
 		t.Fatalf("kv backend = (%q, %v), want (\"http://llama-a:8080/v1\", nil) (the holder is recorded for every conversation)", b, err)
@@ -459,8 +592,8 @@ func TestSystemOwnedConversationKeepsKVCache(t *testing.T) {
 // KV-cache holder tracking (the file it points at is gone), while the
 // conversation row itself stays (archive is a visibility stamp).
 // Restoring the conversation issues no further delete and leaves it
-// usable — the next llama completion re-saves the cache + re-records the
-// holder.
+// usable — the next turn's release save re-saves the cache + the next model
+// call re-records the holder.
 func TestArchiveConversationReleasesKVCache(t *testing.T) {
 	type slotCall struct {
 		action   string
@@ -585,8 +718,14 @@ func TestArchiveConversationReleasesKVCache(t *testing.T) {
 	if _, _, err := a.Turn(ctx, "u1", convID, "hi again", nil, nil); err != nil {
 		t.Fatalf("post-restore Turn: %v", err)
 	}
+	// The post-restore turn's release save recreated the on-disk entry the
+	// archive delete removed (one save per turn — the first turn's release
+	// save + this one).
+	if got := snapshot(); count(got, "save") != 2 {
+		t.Fatalf("the first turn + the post-restore turn must each save once at their slot release, saves = %d, calls = %+v", count(got, "save"), got)
+	}
 	if b, err := us.GetConversationKVBackend(convID); err != nil || b != srv.URL {
-		t.Fatalf("post-restore kv backend = (%q, %v), want (%q, nil) (the next llama completion re-records the holder)", b, err, srv.URL)
+		t.Fatalf("post-restore kv backend = (%q, %v), want (%q, nil) (the next turn re-records the holder)", b, err, srv.URL)
 	}
 }
 

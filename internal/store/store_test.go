@@ -760,8 +760,8 @@ func TestConversationKVBackendTracking(t *testing.T) {
 	if b, err := s.GetConversationKVBackend(c.ID); err != nil || b != "" {
 		t.Fatalf("new conversation: backend = (%q, %v), want (\"\", nil)", b, err)
 	}
-	// Record the holder (a completed llama model call just saved the file
-	// there — the always-save rule).
+	// Record the holder (a completed llama model call means the file lives
+	// on that backend — the release-save rule keeps it current there).
 	if err := s.SetConversationKVBackend(c.ID, "http://a:1/v1"); err != nil {
 		t.Fatal(err)
 	}

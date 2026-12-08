@@ -24,10 +24,12 @@ func cacheFile(convID string) string {
 // (a server's slots are a server-level resource, not a per-model one): the
 // slot count, the conversation->slot assignment (stable within a run, so a
 // conversation keeps its cache across its turns), and the per-slot "last
-// conversation" (decides when a slot must restore the new conversation's
-// cache). The on-disk cache is kept current by the ALWAYS-save rule
-// (noteTurnCompletion: every completed assistant message saves), so this
-// state carries no per-conversation save bookkeeping.
+// conversation" (vestigial bookkeeping — the load decision is the cache-hit
+// ratio; the delete path still resets it). The on-disk cache is kept current
+// by the RELEASE-save rule (the agent saves the pinned slot at every slot
+// release — the turn's end or a yield to queued work — via
+// SaveConversationCache), so this state carries no per-conversation save
+// bookkeeping.
 //
 // All of this is best-effort: a save/restore failure is logged and the request
 // continues normally (the user's explicit requirement).
@@ -120,9 +122,9 @@ const cacheHitThreshold = 0.5
 // load) bevin loads this conversation's cache. Both are best-effort. It returns
 // the slot to pin the request to (via id_slot), or -1 when there is no
 // conversation (a meta-call, which carries no ConversationID and has no cache).
-// The evicted conversation's cache is NOT saved here: the always-save rule
-// (noteTurnCompletion) already kept its file current through its last
-// completed message.
+// The evicted conversation's cache is NOT saved here: the release-save rule
+// already kept its file current through its last slot release (its last
+// turn's end or yield).
 func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChatRequest) int {
 	if convID == "" {
 		return -1
@@ -211,30 +213,6 @@ func (l *Llama) assignSlotLocked(sc *slotCache, convID string, numSlots int) int
 	return best
 }
 
-// noteTurnCompletion records a completed model call for a pinned conversation
-// and saves its KV cache — the ALWAYS-save rule: the
-// conversation's on-disk cache is kept current through EVERY completed
-// assistant message, so a later load — after an eviction, a slot switch, a
-// process restart, or an interleaved conversation — restores the full prefix
-// and the next request prefills only the new delta. The llama fork writes
-// DIFFERENTIALLY: a save costs only the tokens generated since that
-// conversation's last save, so an always-save costs about the trajectory's
-// total generated tokens, with no redundant full saves. This replaces the old
-// save machinery — the first-completed-turn special case (savedOnce), the
-// 8k-completion-token resave cadence (tokensNew), and the save-on-eviction in
-// prepareSlotCache (subsumed: at eviction time the evicted conversation's
-// file is already current through its last completed message) — and it makes
-// the on-disk cache a stress test of the differential-write system under
-// interleaved conversation workloads. slot is the slot the turn ran on
-// (-1 = no pin, no-op).
-func (l *Llama) noteTurnCompletion(ctx context.Context, convID string, slot int) {
-	if convID == "" || slot < 0 {
-		return
-	}
-	// The conversation's KV is now on disk through this completion.
-	l.saveSlotCache(ctx, slot, cacheFile(convID))
-}
-
 // saveSlotCache saves a slot's KV cache to a file (POST /slots/{id}?action=save).
 // Best-effort: failures are logged, never fatal.
 func (l *Llama) saveSlotCache(ctx context.Context, slot int, filename string) {
@@ -259,15 +237,17 @@ func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) {
 }
 
 // SaveConversationCache saves the conversation's pinned slot's KV cache to
-// disk NOW (POST /slots/{slot}?action=save) — the YIELD-save rule
-//: when a conversation is about to yield its scheduler slot to
-// queued work, its in-slot KV is persisted BEFORE the handoff, so a clobber
-// by the next conversation on the same llama slot (or a server restart in
-// the gap) loses nothing — the restore path (prepareSlotCache) brings the
-// full prefix back on resume. The conversation must be pinned on THIS
-// server (a never-pinned conversation has no slot to save; the call is a
-// no-op). Best-effort, like every cache op: a failure is logged, never
-// returned (the yield proceeds regardless).
+// disk NOW (POST /slots/{slot}?action=save) — the RELEASE-save rule: when
+// a conversation stops holding its scheduler slot (its turn ends, or it
+// yields the slot to queued work), its in-slot KV is persisted BEFORE the
+// handoff, so a clobber by the next conversation on the same llama slot (or
+// a server restart in the gap) loses nothing — the restore path
+// (prepareSlotCache) brings the full prefix back on resume. The file is
+// always current through the conversation's last slot release (there is no
+// per-message save). The conversation must be pinned on THIS server (a
+// never-pinned conversation has no slot to save; the call is a no-op).
+// Best-effort, like every cache op: a failure is logged, never returned
+// (the release proceeds regardless).
 func (l *Llama) SaveConversationCache(ctx context.Context, convID string) {
 	if convID == "" {
 		return
@@ -293,9 +273,9 @@ func (l *Llama) SaveConversationCache(ctx context.Context, convID string) {
 // conversation (so its cache is never restored again) and, when the
 // conversation was last served by a slot, resets that slot's "last
 // conversation" so the slot's next conversation restores ITS OWN cache
-// instead of the always-save rule re-saving the closed conversation's
-// in-memory KV back to disk (the one path that would resurrect the
-// deleted file). Best-effort: the delete failure is logged, never
+// instead of the release-save rule re-saving the closed conversation's
+// in-memory KV back to disk at its next slot release (the one path that
+// would resurrect the deleted file). Best-effort: the delete failure is logged, never
 // returned. Called once per distinct llama server (baseURL).
 func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey string) {
 	if convID == "" {
