@@ -339,11 +339,14 @@ type googleSearchResponse struct {
 
 // Nearby calls the Places (New) Text Search API:
 // POST {places}/v1/places:searchText with the Pro field mask (REQUIRED —
-// omit = error) + a locationRestriction circle (the API's own 0–50000 m
-// limit; the HARD constraint the tool's "within radiusM" contract needs —
-// a locationBias circle is a soft ranking hint the API may ignore) +
-// pageSize (1–20). One call, one SKU (Text Search Pro) — the grounding
-// note explains why this beats the 2-step ID-Only + Details design.
+// omit = error) + a locationRestriction rectangle (the HARD constraint —
+// "results outside given location will not be returned" — shaped as the
+// circle's bounding box: SearchText's restriction type is rectangle-ONLY,
+// a circle exists only in SearchNearby/Autocomplete restrictions) +
+// pageSize (1–20). The box is the API-level pre-filter; the executor
+// trims the corners to the exact radius and sorts nearest-first. One call,
+// one SKU (Text Search Pro) — the grounding note explains why this beats
+// the 2-step ID-Only + Details design.
 func (p *googleProvider) Nearby(ctx context.Context, query string, at Point, radiusM, limit int) ([]Place, error) {
 	if radiusM <= 0 {
 		radiusM = 1000
@@ -357,20 +360,21 @@ func (p *googleProvider) Nearby(ctx context.Context, query string, at Point, rad
 	if limit > 20 { // the API's pageSize limit
 		limit = 20
 	}
+	// locationRestriction, not locationBias: the tool promises
+	// "within radiusM of the point" — a bias is a soft hint the API
+	// may ignore (a 1 km search returned places up to 4.3 km away).
+	// SearchText's restriction is rectangle-only (the proto's
+	// SearchTextRequest.LocationRestriction has no circle — that shape
+	// belongs to SearchNearby/Autocomplete), so the circle rides as its
+	// bounding box; the executor enforces the exact radius and
+	// nearest-first order, provider-agnostic.
+	low, high := rectFromBias(&Bias{Point: at, RadiusM: radiusM})
 	body, err := json.Marshal(map[string]any{
 		"textQuery": query,
-		// locationRestriction, not locationBias: the tool promises
-		// "within radiusM of the point" — a bias is a soft hint the API
-		// may ignore (QA 2026-12-08: a 1 km search returned places up to
-		// 4.3 km away). The restriction is mutually exclusive with
-		// rankPreference; this request sends neither, so the constraint
-		// is free. (Nearest-first ordering can't come from
-		// rankPreference=NEARNESS for the same reason — the executor
-		// sorts, provider-agnostic.)
 		"locationRestriction": map[string]any{
-			"circle": map[string]any{
-				"center": map[string]any{"latitude": at.Lat, "longitude": at.Lon},
-				"radius": float64(radiusM),
+			"rectangle": map[string]any{
+				"low":  map[string]any{"latitude": low.Lat, "longitude": low.Lon},
+				"high": map[string]any{"latitude": high.Lat, "longitude": high.Lon},
 			},
 		},
 		"pageSize": limit,

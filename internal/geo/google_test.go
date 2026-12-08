@@ -172,11 +172,14 @@ func TestGoogleRouteFlexInt(t *testing.T) {
 
 // TestGoogleNearbyRestriction pins the searchText REQUEST contract: the
 // tool promises "places within radiusM of the point", so the request must
-// send locationRestriction (the hard circle constraint the API enforces) —
-// not locationBias (a soft ranking hint the API may ignore, which let
-// out-of-radius results through: a 1 km search returned places up to
-// 4.3 km away). The conformance fake never inspected the request body, so
-// the regression is pinned here.
+// send locationRestriction — the hard constraint ("results outside given
+// location will not be returned") — as the circle's bounding rectangle
+// (SearchText's restriction type is rectangle-only; a circle exists only
+// in SearchNearby/Autocomplete restrictions), NOT locationBias (a soft
+// ranking hint the API may ignore, which let out-of-radius results
+// through: a 1 km search returned places up to 4.3 km away). The
+// conformance fake never inspected the request body, so the regression is
+// pinned here.
 func TestGoogleNearbyRestriction(t *testing.T) {
 	var mu sync.Mutex
 	var body []byte
@@ -209,25 +212,31 @@ func TestGoogleNearbyRestriction(t *testing.T) {
 	}
 	restr, ok := req["locationRestriction"].(map[string]any)
 	if !ok {
-		t.Fatalf("request must send locationRestriction (the hard circle constraint): %s", body)
+		t.Fatalf("request must send locationRestriction (the hard constraint): %s", body)
 	}
-	circle, ok := restr["circle"].(map[string]any)
+	if _, ok := restr["circle"]; ok {
+		t.Fatalf("SearchText's restriction type is rectangle-only — a circle is INVALID here (it exists only in SearchNearby/Autocomplete restrictions): %s", body)
+	}
+	rect, ok := restr["rectangle"].(map[string]any)
 	if !ok {
-		t.Fatalf("locationRestriction must be a circle: %s", body)
+		t.Fatalf("locationRestriction must be a rectangle (the circle's bounding box): %s", body)
 	}
-	if radius, _ := circle["radius"].(float64); radius != 1000 {
-		t.Errorf("circle radius = %v, want 1000: %s", circle["radius"], body)
+	at := Point{Lat: 37.422, Lon: -122.0847}
+	wantLow, wantHigh := rectFromBias(&Bias{Point: at, RadiusM: 1000})
+	corner := func(name string, want Point) {
+		t.Helper()
+		c, ok := rect[name].(map[string]any)
+		if !ok {
+			t.Fatalf("rectangle.%s missing: %s", name, body)
+		}
+		lat, _ := c["latitude"].(float64)
+		lon, _ := c["longitude"].(float64)
+		if lat != want.Lat || lon != want.Lon {
+			t.Errorf("rectangle.%s = (%v, %v), want (%v, %v): %s", name, lat, lon, want.Lat, want.Lon, body)
+		}
 	}
-	center, ok := circle["center"].(map[string]any)
-	if !ok {
-		t.Fatalf("circle must have a center: %s", body)
-	}
-	if lat, _ := center["latitude"].(float64); lat != 37.422 {
-		t.Errorf("center latitude = %v, want 37.422: %s", center["latitude"], body)
-	}
-	if lon, _ := center["longitude"].(float64); lon != -122.0847 {
-		t.Errorf("center longitude = %v, want -122.0847: %s", center["longitude"], body)
-	}
+	corner("low", wantLow)
+	corner("high", wantHigh)
 	if ps, _ := req["pageSize"].(float64); ps != 5 {
 		t.Errorf("pageSize = %v, want 5: %s", req["pageSize"], body)
 	}

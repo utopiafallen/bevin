@@ -270,8 +270,9 @@ func TestGeoExecutorFormatting(t *testing.T) {
 	}
 
 	// Nearby: the second place is ~3.4 km from the query point — the
-	// distance line must be present + the map link from the first place.
-	out = mustExec("nearby_places", `{"lat":37.422,"lon":-122.0847,"query":"coffee"}`)
+	// distance line must be present + the map link from the first place
+	// (radius 5 km so both fakes survive the exact-radius trim).
+	out = mustExec("nearby_places", `{"lat":37.422,"lon":-122.0847,"query":"coffee","radius_m":5000}`)
 	if !strings.Contains(out, "away") || !strings.Contains(out, "https://maps.example/1") {
 		t.Fatalf("nearby result = %q", out)
 	}
@@ -406,24 +407,27 @@ func TestGeoQuotaLedgerWiring(t *testing.T) {
 	}
 }
 
-// TestGeoNearbyOrdering — the executor orders nearby results by distance
-// from the point (nearest first): the provider's relevance ranking is not
-// the nearby contract (a 1 km search returned distances 1.9, 1.5, 4.3,
-// 4.0, 1.5 km — unsorted). A stable sort keeps the provider's order on
-// exact ties.
-func TestGeoNearbyOrdering(t *testing.T) {
+// TestGeoNearbyOrderAndRadius — the executor (1) trims results to the
+// exact radius (the provider's location constraint is a bounding box whose
+// corners run ~41% past the radius) and (2) orders what remains
+// nearest-first: the provider's relevance ranking is not the nearby
+// contract (a 1 km search returned distances 1.9, 1.5, 4.3, 4.0, 1.5 km —
+// unsorted). A stable sort keeps the provider's order on exact ties.
+func TestGeoNearbyOrderAndRadius(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	setGeoLive(a, config.Geo{Enabled: true, Provider: "google", APIKey: "k"})
 
 	// ref point (37.422, -122.0847); the fake returns them far-to-near
 	// (same meridian — the distance is latitude only): A ≈ 0.5 km,
-	// B ≈ 0.12 km, C ≈ 2.0 km.
+	// B ≈ 0.12 km, C ≈ 2.0 km, Delta ≈ 6.0 km (outside the 5 km radius —
+	// a bounding box would still contain it, so it must be trimmed).
 	fp := &fakeGeoProvider{
 		places: []geo.Place{
 			{Name: "Alpha Mid", Lat: 37.4266, Lon: -122.0847},
 			{Name: "Beta Near", Lat: 37.4231, Lon: -122.0847},
 			{Name: "Gamma Far", Lat: 37.4401, Lon: -122.0847},
+			{Name: "Delta Out", Lat: 37.4760, Lon: -122.0847},
 		},
 	}
 	orig := newGeoProvider
@@ -434,9 +438,12 @@ func TestGeoNearbyOrdering(t *testing.T) {
 	if !ok {
 		t.Fatal("nearby_places must resolve")
 	}
-	out, err := tl.Execute(context.Background(), "u1", json.RawMessage(`{"lat":37.422,"lon":-122.0847,"query":"coffee","radius_m":5000,"limit":3}`))
+	out, err := tl.Execute(context.Background(), "u1", json.RawMessage(`{"lat":37.422,"lon":-122.0847,"query":"coffee","radius_m":5000,"limit":4}`))
 	if err != nil {
 		t.Fatalf("nearby_places: %v", err)
+	}
+	if strings.Contains(out, "Delta Out") {
+		t.Fatalf("a place ~6 km out must be trimmed from a 5 km search:\n%s", out)
 	}
 	iBeta, iAlpha, iGamma := strings.Index(out, "Beta Near"), strings.Index(out, "Alpha Mid"), strings.Index(out, "Gamma Far")
 	if !(iBeta >= 0 && iBeta < iAlpha && iAlpha < iGamma) {

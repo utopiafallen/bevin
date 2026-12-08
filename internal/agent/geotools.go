@@ -319,14 +319,26 @@ func nearbyPlacesBody(ctx context.Context, p geo.Provider, args json.RawMessage)
 	if err != nil {
 		return "", false, err
 	}
+	// The provider's location constraint is a bounding box (the Google
+	// searchText restriction type is rectangle-only — see the provider's
+	// grounding note), so its corners extend ~41% past the radius: trim
+	// back to the exact circle. The 0.5% tolerance absorbs the
+	// ellipsoid-vs-sphere difference between the provider's geodesic and
+	// the haversineM here (the tool contract is "within radiusM").
+	maxD := float64(radius) * 1.005
+	kept := make([]geo.Place, 0, len(places))
+	for _, pl := range places {
+		if haversineM(lat, lon, pl.Lat, pl.Lon) <= maxD {
+			kept = append(kept, pl)
+		}
+	}
+	places = kept
 	if len(places) == 0 {
 		return fmt.Sprintf("no places matching %q within %s — try a larger radius or a broader query.", query, formatDistance(float64(radius))), false, nil
 	}
 	// The nearby contract is proximity: order nearest-first (stable — a
-	// tie keeps the provider's relevance order). The provider ranks by
-	// relevance (a Google searchText restriction can't also carry
-	// rankPreference=NEARNESS — the API makes them mutually exclusive),
-	// so the ordering lives here, provider-agnostic.
+	// tie keeps the provider's relevance order). The providers rank by
+	// relevance, so the ordering lives here, provider-agnostic.
 	sort.SliceStable(places, func(i, j int) bool {
 		return haversineM(lat, lon, places[i].Lat, places[i].Lon) <
 			haversineM(lat, lon, places[j].Lat, places[j].Lon)
