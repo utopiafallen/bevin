@@ -1206,6 +1206,78 @@ func TestCreateConversationWithModelAndEffort(t *testing.T) {
 	}
 }
 
+// TestCreateConversationWithWorkspace — the chat's pre-create workspace
+// pick: a brand-new chat has no conversation to PATCH, so the workspace_id
+// rides on POST /api/conversations. A real workspace lands on the row
+// (read back through the single get); a bad id is a 400 that creates
+// nothing (the row would 404 the .SKILLS read — the pointer is validated,
+// not stored).
+func TestCreateConversationWithWorkspace(t *testing.T) {
+	a, _ := reasoningModelApp(t)
+
+	wsRec := httptest.NewRecorder()
+	a.ServeHTTP(wsRec, newRequestAs(http.MethodPost, "/api/workspaces", "tok-bob", map[string]any{"title": "W"}))
+	if wsRec.Code != http.StatusCreated {
+		t.Fatalf("workspace create code = %d body=%s", wsRec.Code, wsRec.Body.String())
+	}
+	var wres struct {
+		Workspace struct {
+			ID string `json:"id"`
+		} `json:"workspace"`
+	}
+	_ = json.Unmarshal(wsRec.Body.Bytes(), &wres)
+	wsid := wres.Workspace.ID
+
+	listCount := func() int {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations", "tok-bob", nil))
+		var l struct {
+			Conversations []any `json:"conversations"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &l)
+		return len(l.Conversations)
+	}
+
+	// The pick pins the workspace at create: the row is born loaded into
+	// it (no PATCH round trip).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob",
+		map[string]any{"title": "pinned-ws", "workspace_id": wsid}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("workspace create code = %d body=%s", w.Code, w.Body.String())
+	}
+	var created map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	wsID := created["id"].(string)
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+wsID, "tok-bob", nil))
+	var one struct {
+		Conversation struct {
+			WorkspaceID string `json:"workspace_id"`
+		} `json:"conversation"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &one)
+	if one.Conversation.WorkspaceID != wsid {
+		t.Fatalf("created row workspace = %q, want %q", one.Conversation.WorkspaceID, wsid)
+	}
+
+	// A bad workspace id: 400, nothing created.
+	before := listCount()
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob",
+		map[string]any{"title": "bad-ws", "workspace_id": "nope"}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad workspace create code = %d, want 400 body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "nope") {
+		t.Fatalf("bad workspace body = %s, want the id named", w.Body.String())
+	}
+	if got := listCount(); got != before {
+		t.Fatalf("a rejected create still wrote a conversation (%d -> %d)", before, got)
+	}
+}
+
 // TestMeDefaultModel — /api/me carries the user's per-user default model
 // (agent.toml): "" when unset, the stored id otherwise (the client's
 // new-conversation preview preselects it the same way the create endpoint

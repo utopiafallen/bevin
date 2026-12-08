@@ -243,7 +243,10 @@
               <!-- The workspace picker: the workspace this conversation is
                    LOADED into (its skills are available; it's the search
                    tool's default file scope). Same chip + inline card
-                   pattern as the model picker. -->
+                   pattern as the model picker. Usable in a new chat too —
+                   the pick rides on the create when the first message is
+                   sent. (The disabled attribute is the pre-boot state;
+                   loadConvMeta re-evaluates it on every open/create.) -->
               <button id="workspaceChip" class="model-chip workspace-chip" type="button" disabled aria-haspopup="true" aria-expanded="false" title="The workspace this conversation works in — its skills are available and it's the default file scope for search."></button>
               <!-- The forensics button (the design log's AUDIT — zone 3):
                    opens the RAW conversation view — every row, the hidden
@@ -2481,6 +2484,8 @@
     async function loadConvMeta() {
       pendingModelID = ""; // the conversation's own model (or the fresh
       // default) now decides — a pre-create pick is spent.
+      pendingWorkspaceID = ""; // ditto — the conversation's own workspace
+      // pointer now decides.
       if (!convID) { buildModelSelect(null, ""); updateCtx(0, 0); setRoomLabel(""); currentWorkspaceID = ""; buildWorkspaceChip(); return; }
       var cid = convID; // captured: a modal close restores convID while this fetch is in flight
       try {
@@ -2616,14 +2621,20 @@
     // ---- The workspace picker (WORKSPACE LOADING) ----
     // The conversation's loaded workspace: its skills become available and
     // it's the search tool's default file scope. PATCH
-    // /api/conversations/{id} {workspace_id} ("" = clear). v1: existing
-    // conversations only (no pre-create pick).
+    // /api/conversations/{id} {workspace_id} ("" = clear). In a chat that
+    // does NOT exist yet there is nothing to PATCH — the pick rides on the
+    // create (pendingWorkspaceID, the same pattern as the model chip's
+    // pendingModelID).
     var currentWorkspaceID = "";
+    var pendingWorkspaceID = "";
     var workspaceCardOpen = false;
     function buildWorkspaceChip() {
       var chip = workspaceChipEl;
-      chip.textContent = currentWorkspaceID ? (wsTitles[currentWorkspaceID] || currentWorkspaceID) : "no workspace";
-      chip.disabled = !convID;
+      // The shown pick: the conversation's pointer, else the pre-create
+      // pick (it is spent on the create when the first message is sent).
+      var shown = currentWorkspaceID || pendingWorkspaceID;
+      chip.textContent = shown ? (wsTitles[shown] || shown) : "no workspace";
+      chip.disabled = false; // a new chat may pick too (the pick rides on the create)
       if (workspaceCardOpen) buildWorkspaceRows();
     }
     function buildWorkspaceRows() {
@@ -2637,9 +2648,12 @@
         row.addEventListener("click", function () { pickWorkspace(id); });
         return row;
       };
-      list.appendChild(mk("No workspace", "", currentWorkspaceID === ""));
+      // The active row follows the SHOWN pick (the pre-create pick while
+      // no conversation exists yet).
+      var shownWS = currentWorkspaceID || pendingWorkspaceID;
+      list.appendChild(mk("No workspace", "", shownWS === ""));
       workspaces.forEach(function (w) {
-        list.appendChild(mk((w.title || w.id) + "  (" + w.id + ")", w.id, currentWorkspaceID === w.id));
+        list.appendChild(mk((w.title || w.id) + "  (" + w.id + ")", w.id, shownWS === w.id));
       });
     }
     function openWorkspaceCard() {
@@ -2664,7 +2678,15 @@
       }
     }
     async function pickWorkspace(id) {
-      if (!convID) return;
+      if (!convID) {
+        // Brand-new chat: no conversation to PATCH — remember the pick
+        // (it rides on the create when the first message is sent — the
+        // model chip's pendingModelID is the same pattern).
+        pendingWorkspaceID = id;
+        closeWorkspaceCard();
+        buildWorkspaceChip();
+        return;
+      }
       closeWorkspaceCard();
       var chip = workspaceChipEl;
       chip.disabled = true;
@@ -3549,7 +3571,10 @@
             body: JSON.stringify({
               title: title,
               model_id: currentModelID || pendingModelID || newChatModelID() || "",
-              reasoning_effort: effortSel.hidden ? "" : (effortSel.value || "")
+              reasoning_effort: effortSel.hidden ? "" : (effortSel.value || ""),
+              // The pre-create workspace pick (a new chat has no
+              // conversation to PATCH — the pointer rides on the create).
+              workspace_id: currentWorkspaceID || pendingWorkspaceID || ""
             })
           });
           if (await diskRedirect(cr)) throw new Error("disk exceeded");
@@ -3722,6 +3747,13 @@
         if (streamConvID) { delete streamingConvs[streamConvID]; delete streamAborts[streamConvID]; }
         sendBtn.disabled = false; // the queue absorbs mid-turn sends (the in-flight POST was this one)
         if (convID === streamConvID) input.focus();
+        // The turn may have moved conversation-level state the composer
+        // bar shows: the workspace (the assistant's set_workspace) is the
+        // one that goes stale in practice — re-pull the meta row (the
+        // purpose label + context usage settle on the same fetch).
+        // Fire-and-forget: the stale-response guard inside keeps it safe
+        // if the user navigated in flight.
+        if (convID === streamConvID) loadConvMeta();
         // Multi-device sync: the tail is free again — a final re-pull
         // catches rows persisted while the stream was in flight (a sibling
         // tab's turn interleaved in the same conversation; the usual case
@@ -4528,6 +4560,7 @@
       historyHasMore = false;
       historyLoading = false;
       pendingModelID = "";
+      pendingWorkspaceID = ""; // the pre-create picks belong to the abandoned draft
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
       buildModelSelect(null, "");
       updateCtx(0, 0);
@@ -4594,6 +4627,7 @@
       convID = id;
       if (forensicsBtnEl) forensicsBtnEl.disabled = false; // the forensics view is per-conversation
       pendingModelID = "";
+      pendingWorkspaceID = ""; // the opened conversation's own pointer takes over
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
       sendBtn.disabled = false; // the queue absorbs mid-turn sends (an in-flight turn never blocks the composer)
       loadQueueStrip(); // the conversation's queued rows (chips)
@@ -6730,12 +6764,13 @@ if (threadPaneEl) {
       // The active list.
       // The thread children (the design log's CHAT THREADS): a thread row
       // renders UNDER its parent (indented, one level — threads can't
-      // nest), in both sections. A thread whose parent sorts AFTER it (or
-      // whose parent is in the other section / absent) renders at its own
-      // sorted position — the consumed guard keeps it out of the second
-      // pass when its parent renders later.
+      // nest), in both sections, at the PARENT's sorted position: a thread
+      // with newer activity than its parent stays nested under the parent
+      // instead of surfacing at its own position as a top-level row. A
+      // thread whose parent is absent from the section (deleted, in the
+      // other section, or filtered out by the search) renders at its own
+      // sorted position.
       activeBox.innerHTML = "";
-      var consumed = {};
       if (!activeHits.length) {
         var msg = q ? "no conversations match." : (convs.length ? "" : "no conversations yet.");
         if (msg) {
@@ -6746,17 +6781,25 @@ if (threadPaneEl) {
           activeBox.appendChild(p);
         }
       }
+      // This section's parent→threads map + id set (built from the sorted
+      // hits, so a parent's children keep their relative sort order).
+      var threadsByParent = {};
+      var idInSection = {};
       activeHits.forEach(function (c) {
-        if (consumed[c.id]) return; // already rendered under its parent
-        consumed[c.id] = true; // marked at render time: a thread that sorts
-        // BEFORE its parent renders top-level here (with its 🧵 marker) and
-        // must NOT be re-rendered (indented) when the parent's turn comes
+        idInSection[c.id] = true;
+        if (!c.parent_conversation_id) return;
+        if (!threadsByParent[c.parent_conversation_id]) threadsByParent[c.parent_conversation_id] = [];
+        threadsByParent[c.parent_conversation_id].push(c);
+      });
+      activeHits.forEach(function (c) {
+        // A thread whose parent is IN this section is claimed by the
+        // parent's row (rendered nested under it, in whichever order the
+        // two sort) — its own top-level slot is skipped. A thread whose
+        // parent is absent renders at its own sorted position.
+        if (c.parent_conversation_id && idInSection[c.parent_conversation_id]) return;
         activeBox.appendChild(buildConvRow(c, false, { isThread: !!c.parent_conversation_id }));
-        activeHits.forEach(function (t) {
-          if (t.parent_conversation_id === c.id && !consumed[t.id]) {
-            consumed[t.id] = true;
-            activeBox.appendChild(buildConvRow(t, false, { isThread: true, indent: true }));
-          }
+        (threadsByParent[c.id] || []).forEach(function (t) {
+          activeBox.appendChild(buildConvRow(t, false, { isThread: true, indent: true }));
         });
       });
       // The archived list.
@@ -6768,16 +6811,21 @@ if (threadPaneEl) {
         p2.textContent = q ? "no archived conversations match." : "nothing archived.";
         archBox.appendChild(p2);
       }
-      var consumedArch = {};
+      // The archived list: the same nesting rule (threads claim to their
+      // parent's row when the parent is in THIS section).
+      var archThreadsByParent = {};
+      var archIdInSection = {};
       archHits.forEach(function (c) {
-        if (consumedArch[c.id]) return; // already rendered under its parent
-        consumedArch[c.id] = true; // same render-time rule as the active list
+        archIdInSection[c.id] = true;
+        if (!c.parent_conversation_id) return;
+        if (!archThreadsByParent[c.parent_conversation_id]) archThreadsByParent[c.parent_conversation_id] = [];
+        archThreadsByParent[c.parent_conversation_id].push(c);
+      });
+      archHits.forEach(function (c) {
+        if (c.parent_conversation_id && archIdInSection[c.parent_conversation_id]) return;
         archBox.appendChild(buildConvRow(c, true, { isThread: !!c.parent_conversation_id }));
-        archHits.forEach(function (t) {
-          if (t.parent_conversation_id === c.id && !consumedArch[t.id]) {
-            consumedArch[t.id] = true;
-            archBox.appendChild(buildConvRow(t, true, { isThread: true, indent: true }));
-          }
+        (archThreadsByParent[c.id] || []).forEach(function (t) {
+          archBox.appendChild(buildConvRow(t, true, { isThread: true, indent: true }));
         });
       });
     }

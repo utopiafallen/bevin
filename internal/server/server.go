@@ -864,11 +864,29 @@ func (a *App) createConversation(w http.ResponseWriter, r *http.Request) {
 		Title           string `json:"title"`
 		ModelID         string `json:"model_id"`
 		ReasoningEffort string `json:"reasoning_effort"`
+		WorkspaceID     string `json:"workspace_id"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	if req.ModelID != "" && !a.ag.ModelAvailable(req.ModelID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model not available"})
 		return
+	}
+	// The workspace pointer (the chat's pre-create pick — a brand-new
+	// chat has no conversation to PATCH, so the pick rides on the create):
+	// validated the same way as the PATCH (a dangling pointer would 404
+	// the .SKILLS read), applied as soon as the row exists.
+	var wsStore *store.UserStore
+	if req.WorkspaceID != "" {
+		var err error
+		wsStore, err = a.ag.UserStoreFor(u.Handle)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+			return
+		}
+		if _, err := wsStore.GetWorkspace(req.WorkspaceID); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("workspace %s does not exist", req.WorkspaceID)})
+			return
+		}
 	}
 	if req.ReasoningEffort != "" {
 		// The effort is validated against the model the conversation will
@@ -900,6 +918,14 @@ func (a *App) createConversation(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if wsStore != nil {
+		// The pre-create pick applied now — the conversation is born
+		// loaded into the workspace (no PATCH round trip).
+		if err := wsStore.SetConversationWorkspace(id, req.WorkspaceID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	// Nudge the user's other open tabs: the conversation list changed.
 	a.events.broadcast(u.Handle, event{Type: "conversation", ConversationID: id, Action: "created"})
