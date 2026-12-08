@@ -339,8 +339,10 @@ type googleSearchResponse struct {
 
 // Nearby calls the Places (New) Text Search API:
 // POST {places}/v1/places:searchText with the Pro field mask (REQUIRED —
-// omit = error) + a locationBias circle (the API's own 0–50000 m limit)
-// + pageSize (1–20). One call, one SKU (Text Search Pro) — the grounding
+// omit = error) + a locationRestriction circle (the API's own 0–50000 m
+// limit; the HARD constraint the tool's "within radiusM" contract needs —
+// a locationBias circle is a soft ranking hint the API may ignore) +
+// pageSize (1–20). One call, one SKU (Text Search Pro) — the grounding
 // note explains why this beats the 2-step ID-Only + Details design.
 func (p *googleProvider) Nearby(ctx context.Context, query string, at Point, radiusM, limit int) ([]Place, error) {
 	if radiusM <= 0 {
@@ -357,7 +359,15 @@ func (p *googleProvider) Nearby(ctx context.Context, query string, at Point, rad
 	}
 	body, err := json.Marshal(map[string]any{
 		"textQuery": query,
-		"locationBias": map[string]any{
+		// locationRestriction, not locationBias: the tool promises
+		// "within radiusM of the point" — a bias is a soft hint the API
+		// may ignore (QA 2026-12-08: a 1 km search returned places up to
+		// 4.3 km away). The restriction is mutually exclusive with
+		// rankPreference; this request sends neither, so the constraint
+		// is free. (Nearest-first ordering can't come from
+		// rankPreference=NEARNESS for the same reason — the executor
+		// sorts, provider-agnostic.)
+		"locationRestriction": map[string]any{
 			"circle": map[string]any{
 				"center": map[string]any{"latitude": at.Lat, "longitude": at.Lon},
 				"radius": float64(radiusM),

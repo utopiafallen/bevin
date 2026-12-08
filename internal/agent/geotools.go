@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -321,6 +322,15 @@ func nearbyPlacesBody(ctx context.Context, p geo.Provider, args json.RawMessage)
 	if len(places) == 0 {
 		return fmt.Sprintf("no places matching %q within %s — try a larger radius or a broader query.", query, formatDistance(float64(radius))), false, nil
 	}
+	// The nearby contract is proximity: order nearest-first (stable — a
+	// tie keeps the provider's relevance order). The provider ranks by
+	// relevance (a Google searchText restriction can't also carry
+	// rankPreference=NEARNESS — the API makes them mutually exclusive),
+	// so the ordering lives here, provider-agnostic.
+	sort.SliceStable(places, func(i, j int) bool {
+		return haversineM(lat, lon, places[i].Lat, places[i].Lon) <
+			haversineM(lat, lon, places[j].Lat, places[j].Lon)
+	})
 	return formatPlaces(places, limit, &geo.Point{Lat: lat, Lon: lon}), true, nil
 }
 
