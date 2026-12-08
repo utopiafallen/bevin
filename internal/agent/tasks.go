@@ -370,7 +370,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 			log.Printf("bevin: security review: freezing the review prompt for %s: %v", convID, err)
 		}
 	}
-	_, reply, terr := a.Turn(ctx, handle, convID, taskWorkMessage(task), nil, nil)
+	_, reply, terr := a.Turn(ctx, handle, convID, taskWorkMessage(task), nil, nil, 0)
 	// The model's own outcome report (advance_task) — consumed once here
 	// (even on the error/cancel paths, so a failed run's report never
 	// leaks into a later re-run).

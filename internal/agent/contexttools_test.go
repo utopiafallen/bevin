@@ -239,7 +239,7 @@ func TestCompactContextToolMidTurn(t *testing.T) {
 		replies:        []string{"narration", "final"},
 	}
 	a.providers["m1"] = fp
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestCompactContextToolNothingToFold(t *testing.T) {
 		replies:   []string{"narration", "final"},
 	}
 	a.providers["m1"] = fp
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestCompactContextEmitsCompactionIndicator(t *testing.T) {
 	a.providers["m1"] = fp
 	var mu sync.Mutex
 	var chunks []provider.Chunk
-	_, reply, err := a.TurnStream(context.Background(), "u1", convID, "go", nil, nil, func(c provider.Chunk) error {
+	_, reply, err := a.TurnStream(context.Background(), "u1", convID, "go", nil, nil, 0, func(c provider.Chunk) error {
 		mu.Lock()
 		chunks = append(chunks, c)
 		mu.Unlock()
@@ -539,7 +539,7 @@ func TestCompactContextToolFromUsesReportedUsage(t *testing.T) {
 		replies:        []string{"narration", "final"},
 	}
 	a.providers["m1"] = fp
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -637,7 +637,7 @@ func TestCheckpointDirectiveEndsTheRequest(t *testing.T) {
 		replies:        []string{"narration", "final"},
 	}
 	a.providers["m1"] = fp
-	if _, _, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	var chkReq *provider.ChatRequest

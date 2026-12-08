@@ -407,13 +407,13 @@ func TestTurnYieldsSlotBetweenToolBatches(t *testing.T) {
 	errCh := make(chan error, 2)
 	go func() {
 		defer close(done1)
-		_, _, e := a.Turn(ctx, "u1", conv1, "hi", nil, nil)
+		_, _, e := a.Turn(ctx, "u1", conv1, "hi", nil, nil, 0)
 		errCh <- e
 	}()
 	<-entered // T1 is executing its tool batch (holding m1's only slot)
 	go func() {
 		defer close(done2)
-		_, _, e := a.Turn(ctx, "u1", conv2, "hi", nil, nil)
+		_, _, e := a.Turn(ctx, "u1", conv2, "hi", nil, nil, 0)
 		errCh <- e
 	}()
 	// Wait until T2 is actually queued behind T1 (the yield fires on a
@@ -490,7 +490,7 @@ func TestTurnNoYieldOnEmptyQueue(t *testing.T) {
 		atomic.StoreInt32(&released, 1)
 		close(block)
 	}()
-	if _, _, err := a.Turn(ctx, "u1", conv, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", conv, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	if atomic.LoadInt32(&released) != 1 {

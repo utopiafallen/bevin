@@ -1387,7 +1387,7 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// across both chat paths; this one simply owes no push — its caller
 	// holds the reply synchronously.)
 	turnCtx := context.WithoutCancel(r.Context())
-	convID, reply, err := a.ag.Turn(turnCtx, u.Handle, id, req.Message, images, loc)
+	convID, reply, err := a.ag.Turn(turnCtx, u.Handle, id, req.Message, images, loc, 0)
 	if err != nil {
 		log.Printf("turn: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -1559,7 +1559,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			preSeq = n
 		}
 	}
-	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, loc, func(c provider.Chunk) error {
+	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, loc, 0, func(c provider.Chunk) error {
 		if c.Usage != nil {
 			lastUsage = c.Usage
 		}

@@ -43,7 +43,7 @@ func TestLocationMessageMarker(t *testing.T) {
 	}
 
 	// 1. Location-only: the persisted row is the marker alone.
-	_, _, err = a.Turn(context.Background(), "u1", convID, "", nil, &TurnLocation{Lat: 47.60621, Lon: -122.33214, AccuracyM: 12})
+	_, _, err = a.Turn(context.Background(), "u1", convID, "", nil, &TurnLocation{Lat: 47.60621, Lon: -122.33214, AccuracyM: 12}, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestLocationMessageMarker(t *testing.T) {
 	}
 
 	// 2. Text + location: text on top, marker appended on its own line.
-	_, _, err = a.Turn(context.Background(), "u1", convID, "what's around me?", nil, &TurnLocation{Lat: 48.8566, Lon: 2.3522})
+	_, _, err = a.Turn(context.Background(), "u1", convID, "what's around me?", nil, &TurnLocation{Lat: 48.8566, Lon: 2.3522}, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestLocationMessageMarker(t *testing.T) {
 
 	// 3. Images + location, no text: the image marker precedes the location
 	// marker (the UI mirrors the exact same order).
-	_, _, err = a.Turn(context.Background(), "u1", convID, "", []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes}}, &TurnLocation{Lat: 1, Lon: 2})
+	_, _, err = a.Turn(context.Background(), "u1", convID, "", []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes}}, &TurnLocation{Lat: 1, Lon: 2}, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}

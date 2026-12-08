@@ -43,6 +43,14 @@ type Agent struct {
 	// scheduler.go): each model's turns run up to its slot count, FIFO.
 	sched *Scheduler
 
+	// onQueueDelivery is the server-installed hook for a queued user
+	// message's delivery (the mid-loop injection, or an interactive
+	// turn's start delivery): the server broadcasts the "queue" nudge —
+	// the clients re-pull the queue strip (the delivered chip is gone)
+	// and the conversation (the delivered row is new history). nil in
+	// the CLI and tests.
+	onQueueDelivery func(handle, convID string)
+
 	mu    sync.Mutex
 	users map[string]*store.UserStore
 
@@ -2837,7 +2845,7 @@ func (a *Agent) persistTurnFailure(us *store.UserStore, conv *store.Conversation
 // and falls back to the char/4 estimate. A compaction failure is not fatal
 // (the reply is already persisted) — it is logged + the next turn retries.
 // Returns the reply text + the conversation id.
-func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, emit func(provider.Chunk) error) (string, string, error) {
+func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64, emit func(provider.Chunk) error) (string, string, error) {
 	// The conversation id rides the ctx for the memory tools'
 	// per-conversation state (remember's provenance) — harness plumbing,
 	// see memorytools.go.
@@ -2847,13 +2855,6 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// context…" indicator through it (see ctxEmitKey; nil for
 	// non-streaming turns, where there is no viewer).
 	ctx = context.WithValue(ctx, ctxEmitKey, emit)
-	// The turn's attached images ride the ctx for the image_analyze
-	// executor (same harness plumbing; see imagetools.go). The set is
-	// MUTABLE and ALWAYS created (even for a turn with no user images —
-	// a device_screen capture must be attachable on any turn): a capture
-	// joins mid-turn (addTurnImage), so it is analyzable in the same turn
-	// it was taken AND lands in the turn's persisted attachments.
-	ctx = context.WithValue(ctx, ctxTurnImagesKey, newTurnImageSet(images))
 	us, err := a.userStore(handle)
 	if err != nil {
 		return "", "", err
@@ -2862,6 +2863,35 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if err != nil {
 		return "", "", err
 	}
+	var queuedHeadID int64
+	if queueID != 0 {
+		// The INTERACTIVE turn: the turn's input is the head of the
+		// conversation's queue (P27) — strict FIFO (a survivor row from
+		// an earlier errored/aborted turn precedes the just-sent row
+		// and leads; the just-sent row then rides the first boundary).
+		// Resolved NOW (the row is the source of truth — an edit or
+		// delete that landed while the turn waited for its slot wins)
+		// so the turn's image set and the user-row persistence both
+		// see the row's images.
+		head, qerr := us.PeekQueuedUserMessage(convID)
+		if qerr != nil {
+			return conv.ID, "", qerr
+		}
+		if head == nil {
+			// Empty queue (the just-sent row was deleted before the
+			// turn started) — the turn carries no user message.
+			return conv.ID, "", errQueuedCanceled
+		}
+		queuedHeadID = head.ID
+		userText = head.Content
+		images = queuedImagesToTurnImages(head.Images)
+		loc = queuedLocationToTurnLocation(head.Location)
+	}
+	// MUTABLE and ALWAYS created (even for a turn with no user images —
+	// a device_screen capture must be attachable on any turn): a capture
+	// joins mid-turn (addTurnImage), so it is analyzable in the same
+	// turn it was taken AND lands in the turn's persisted attachments.
+	ctx = context.WithValue(ctx, ctxTurnImagesKey, newTurnImageSet(images))
 	// The ACTIVE SKILL SET's block floats at the head of this request's
 	// message list (the SKILL SYSTEM section's re-injection — see
 	// activeSkillBlock for the placement: after the compaction message,
@@ -2909,22 +2939,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			return conv.ID, "", err
 		}
 	} else {
-		storedText := userText
-		if len(images) > 0 {
-			if strings.TrimSpace(storedText) == "" {
-				storedText = attachedImagesMarker(len(images))
-			} else {
-				storedText += "\n" + attachedImagesMarker(len(images))
-			}
-		}
-		if loc != nil {
-			if strings.TrimSpace(storedText) == "" {
-				storedText = locationMarker(loc)
-			} else {
-				storedText += "\n" + locationMarker(loc)
-			}
-		}
-		userMsg, err := us.AppendMessage(convID, roleUser, storedText, "", "", nil)
+		userMsg, err := us.AppendMessage(convID, roleUser, storedUserText(userText, len(images), loc), "", "", nil)
 		if err != nil {
 			return conv.ID, "", err
 		}
@@ -2944,6 +2959,17 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// device_screen captures that joined mid-turn (the conversation must
 		// be replayable, not just inspectable — a capture is part of the turn).
 		a.persistTurnAttachments(handle, convID, userMsg, turnImagesFromContext(ctx), loc)
+		if queueID != 0 {
+			// The P23 idiom: the delivered mark follows the persisted
+			// row (a store failure here never affects the turn — the row
+			// is durable).
+			if merr := us.MarkQueuedUserMessageDelivered(queuedHeadID); merr != nil {
+				log.Printf("bevin: queue delivered-mark %s %d: %v", convID, queuedHeadID, merr)
+			}
+			if a.onQueueDelivery != nil {
+				a.onQueueDelivery(handle, convID)
+			}
+		}
 	}
 	// Turn-start awareness (concurrent-instances, layers 2+4): this
 	// conversation is in-flight for the turn's duration (its siblings'
@@ -3025,6 +3051,19 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	persistedInLoop := false // the reply row was persisted inside the loop (runaway)
 	for iter := 0; ; iter++ {
 		tools := wireTools
+		if np.stopped() {
+			// A queued user message RESCINDS the stop (the user's new
+			// input can alter the trajectory - it's how the user breaks
+			// a no-progress state): deliver it at this boundary, reset
+			// the accumulator, and keep the tools. The stop proceeds
+			// only when the queue is empty or the head is held.
+			if delivered, derr := a.deliverQueuedHead(ctx, us, handle, convID, conv); derr != nil {
+				a.persistTurnFailure(us, conv, derr)
+				return conv.ID, "", derr
+			} else if delivered {
+				np = newNoProgress(a.npCfg())
+			}
+		}
 		if np.stopped() {
 			tools = nil // the forced text-only final call (the hard stop)
 			stopped = true
@@ -3155,7 +3194,34 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 		}
 		if len(res.ToolCalls) == 0 {
-			break // the final answer
+			// A final answer is final ONLY when the queue is empty - a
+			// queued user message extends the turn (the loop continues,
+			// the model answers it). Held head: the answer is final (the
+			// edit finishes before the next boundary or turn start).
+			head, herr := deliverableHead(us, convID)
+			if herr != nil {
+				a.persistTurnFailure(us, conv, herr)
+				return conv.ID, "", herr
+			}
+			if head == nil {
+				break // the final answer
+			}
+			// Extended: persist this answer as a MID-TURN row first -
+			// the wire order matters (the answer precedes the injected
+			// row, so the next request is a strict prefix extension and
+			// the KV cache holds) - then deliver the queued row after.
+			// No reply_seq: the turn continues; the reply row is
+			// persisted after the loop.
+			stopped = false // the turn completes - it was not stopped
+			res.Text = stripLeadingTranscriptTimestamp(res.Text)
+			if _, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID); err != nil {
+				return conv.ID, "", err
+			}
+			if err := a.persistDeliveredHead(ctx, us, handle, convID, conv, head); err != nil {
+				a.persistTurnFailure(us, conv, err)
+				return conv.ID, "", err
+			}
+			continue // the next request: ... assistant answer, user steer
 		}
 		if np.stopped() {
 			// The stop: this call went out with NO tools on the wire, yet the
@@ -3277,6 +3343,20 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if len(nudgeKeys) > 0 {
 				_ = us.AddConversationNudgeSeen(convID, nudgeKeys)
 			}
+		}
+		// Mid-loop delivery: a queued user message is injected at this
+		// boundary (the row lands in history; the next iteration's
+		// request carries it - a strict prefix extension, the KV cache
+		// holds). Checked before the yield: this conversation's own work
+		// precedes the slot handoff.
+		if delivered, derr := a.deliverQueuedHead(ctx, us, handle, convID, conv); derr != nil {
+			a.persistTurnFailure(us, conv, derr)
+			return conv.ID, "", derr
+		} else if delivered {
+			// The user's new input resets the trajectory (the window is
+			// about the model's actions; a new instruction is a new
+			// trajectory).
+			np = newNoProgress(a.npCfg())
 		}
 		// Tier-2 cooperative yield: the tool batch is done and
 		// every P7 row is persisted — the transcript is durable through this
@@ -3539,28 +3619,34 @@ func (a *Agent) Pools() []PoolStatus {
 
 // Turn runs one chat turn (non-streaming) through the per-model slot pool:
 // it queues on the conversation's active model and holds one slot for the
-// duration of the turn. images are the user's attached images for the turn
-// (the image_analyze tool's input; nil = a text-only message). See runTurn
-// for the full flow.
-func (a *Agent) Turn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation) (string, string, error) {
-	return a.runScheduled(ctx, handle, convID, userText, images, loc, nil)
+// duration of the turn. queueID != 0: an interactive turn — its input is
+// the head of the conversation's queue (P27, strict FIFO; the
+// userText/images/loc params are then ignored and the row is the source
+// of truth, so an edit or delete that lands while the turn waited for its
+// slot wins). queueID == 0: a non-interactive turn (wake/task) —
+// userText/images/loc persist as today and the conversation's queue is
+// left untouched (a queued message is delivered by the running turn's
+// boundaries or the next interactive turn's start).
+func (a *Agent) Turn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64) (string, string, error) {
+	return a.runScheduled(ctx, handle, convID, userText, images, loc, queueID, nil)
 }
 
 // TurnStream runs one chat turn (streaming) through the per-model slot pool,
 // emitting each delta via emit once the turn holds a slot and the model call
 // starts. images are the user's attached images for the turn (nil = a
-// text-only message; loc is the shared precise location (see Turn).
-// See runTurn for the full flow.
-func (a *Agent) TurnStream(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, emit func(provider.Chunk) error) (string, string, error) {
-	return a.runScheduled(ctx, handle, convID, userText, images, loc, emit)
+// text-only message; loc is the shared precise location; queueID as in
+// Turn). See runTurn for the full flow.
+func (a *Agent) TurnStream(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64, emit func(provider.Chunk) error) (string, string, error) {
+	return a.runScheduled(ctx, handle, convID, userText, images, loc, queueID, emit)
 }
 
 // runScheduled resolves the conversation (so the scheduler knows which model
 // pool to queue on) and runs the turn under that pool's slot limit. A
 // conversation that no longer exists fails before anything is queued; a
-// canceled context drops the job out of the queue (the user message is not
-// persisted — the turn never ran).
-func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, emit func(provider.Chunk) error) (string, string, error) {
+// canceled context drops the job out of the queue (a direct-send user
+// message is not persisted — the turn never ran; a QUEUED message stays in
+// the queue — the next turn's start or boundary delivers it).
+func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64, emit func(provider.Chunk) error) (string, string, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return "", "", err
@@ -3574,7 +3660,7 @@ func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText strin
 		retErr error
 	)
 	jerr := a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: conv.ActiveModelID}, func(jobCtx context.Context) error {
-		_, reply, retErr = a.runTurn(jobCtx, handle, convID, userText, images, loc, emit)
+		_, reply, retErr = a.runTurn(jobCtx, handle, convID, userText, images, loc, queueID, emit)
 		return retErr
 	})
 	if jerr != nil {

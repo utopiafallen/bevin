@@ -52,7 +52,7 @@ func TestRowIdentityChunksCarryPersistedSeqs(t *testing.T) {
 	}
 	a.providers["m1"] = fp
 	var chunks []provider.Chunk
-	_, _, err = a.TurnStream(context.Background(), "u1", convID, "go", nil, nil, func(c provider.Chunk) error {
+	_, _, err = a.TurnStream(context.Background(), "u1", convID, "go", nil, nil, 0, func(c provider.Chunk) error {
 		chunks = append(chunks, c)
 		return nil
 	})

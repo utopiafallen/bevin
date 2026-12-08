@@ -94,7 +94,7 @@ func TestRosterFirstTurnAndDelta(t *testing.T) {
 	ctx := context.Background()
 
 	// Turn 1: the full roster (Beta with its purpose + conv id).
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
@@ -126,7 +126,7 @@ func TestRosterFirstTurnAndDelta(t *testing.T) {
 	}
 
 	// Turn 2: nothing changed — no new announcement.
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if n := countCheckins(t, us, ca.ID); n != 1 {
@@ -137,7 +137,7 @@ func TestRosterFirstTurnAndDelta(t *testing.T) {
 	if err := us.SetConversationSummary(cb.ID, "refactoring the billing module", "billing"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "third", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "third", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
@@ -149,7 +149,7 @@ func TestRosterFirstTurnAndDelta(t *testing.T) {
 	if err := us.DeleteConversation(cb.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "fourth", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "fourth", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
@@ -168,7 +168,7 @@ func TestRosterInflightState(t *testing.T) {
 
 	// Beta is mid-turn (a concurrent runTurn in flight).
 	a.enterInflight("u1", cb.ID)
-	if _, _, err := a.Turn(context.Background(), "u1", ca.ID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", ca.ID, "hi", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
@@ -181,7 +181,7 @@ func TestRosterInflightState(t *testing.T) {
 	if a.isInflight("u1", ca.ID) {
 		t.Fatal("Alpha must not be in-flight before its turn")
 	}
-	if _, _, err := a.Turn(context.Background(), "u1", ca.ID, "again", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", ca.ID, "again", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if a.isInflight("u1", ca.ID) {
@@ -202,7 +202,7 @@ func TestPurposeNudge(t *testing.T) {
 	// else — a NEW announcement with a purpose check is the failure).
 	for i := 1; i <= 2; i++ {
 		before := countCheckins(t, us, ca.ID)
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		if countCheckins(t, us, ca.ID) > before {
@@ -213,7 +213,7 @@ func TestPurposeNudge(t *testing.T) {
 		}
 	}
 	// Turn 3: due — no purpose yet.
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
@@ -254,14 +254,14 @@ func TestPurposeNudge(t *testing.T) {
 	// roster is unchanged); turn 6: due again, worded by staleness.
 	for i := 4; i <= 5; i++ {
 		before := countCheckins(t, us, ca.ID)
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		if after := countCheckins(t, us, ca.ID); after != before {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
@@ -280,7 +280,7 @@ func TestPurposeNudge(t *testing.T) {
 			betaID = c.ID
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", betaID, "beta turn", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", betaID, "beta turn", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, betaID)
@@ -301,7 +301,7 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 
 	// Turns 1-2: nothing at all (no siblings, nudge not yet due).
 	for i := 1; i <= 2; i++ {
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		if ci := lastCheckin(t, us, ca.ID); ci != "" {
@@ -309,7 +309,7 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 		}
 	}
 	// Turn 3: the nudge, ALONE (no siblings → no roster section).
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
@@ -333,14 +333,14 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 	// Turns 4-5: quiet again; turn 6: the staleness nudge, alone.
 	for i := 4; i <= 5; i++ {
 		before := countCheckins(t, us, ca.ID)
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		if after := countCheckins(t, us, ca.ID); after != before {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
@@ -361,14 +361,14 @@ func TestPurposeNudgeRearms(t *testing.T) {
 	// Turns 1-2: quiet; turn 3: due.
 	for i := 1; i <= 2; i++ {
 		before := countCheckins(t, us, ca.ID)
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		if after := countCheckins(t, us, ca.ID); after != before {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "PURPOSE CHECK") {
@@ -378,7 +378,7 @@ func TestPurposeNudgeRearms(t *testing.T) {
 	// behavior nudged every turn once due).
 	for i := 4; i <= 5; i++ {
 		before := countCheckins(t, us, ca.ID)
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		if after := countCheckins(t, us, ca.ID); after != before {
@@ -386,7 +386,7 @@ func TestPurposeNudgeRearms(t *testing.T) {
 		}
 	}
 	// Turn 6: due again — still no purpose stated.
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "no stated purpose") {
@@ -406,7 +406,7 @@ func TestPurposeNudgeRearms(t *testing.T) {
 	quiet := func(start, end int) {
 		for i := start; i <= end; i++ {
 			before := countCheckins(t, us, ca.ID)
-			if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("q%d", i), nil, nil); err != nil {
+			if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("q%d", i), nil, nil, 0); err != nil {
 				t.Fatal(err)
 			}
 			if after := countCheckins(t, us, ca.ID); after != before {
@@ -415,14 +415,14 @@ func TestPurposeNudgeRearms(t *testing.T) {
 		}
 	}
 	quiet(7, 8) // counter 1-2
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q9", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q9", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "3 turns old") {
 		t.Fatalf("turn q9: want the 3-turns-old nudge, got %q", ci)
 	}
 	quiet(10, 11) // counter 4-5
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q12", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q12", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "6 turns old") {
@@ -450,7 +450,7 @@ func TestPurposeNudgeCounterSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	// Two turns under the first process: quiet (the 3rd would nudge).
 	for i := 1; i <= 2; i++ {
-		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
+		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -485,7 +485,7 @@ func TestPurposeNudgeCounterSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
+	if _, _, err := b.Turn(ctx, "u1", ca.ID, "t3", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us2, ca.ID)
@@ -550,7 +550,7 @@ func TestAgentMessageQueueAndDelivery(t *testing.T) {
 	// agentmsg row at the turn's start (the never-silent guarantee —
 	// visible in the thread AND in the built request), and is marked
 	// delivered. The legacy hidden sibling section is gone.
-	if _, _, err := a.Turn(ctx, "u1", cb.ID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", cb.ID, "hi", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	row := findAgentMsgRow(t, us, cb.ID, "the 500 is a nil deref in session.go")
@@ -599,7 +599,7 @@ func TestRosterPresenceOnly(t *testing.T) {
 	// Grace 0: anything with past activity is idle → the roster is empty
 	// → all idle means nothing announced.
 	rosterQuietGrace = 0
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); ci != "" {
@@ -609,7 +609,7 @@ func TestRosterPresenceOnly(t *testing.T) {
 	// Beta is running right now → present regardless of grace (the
 	// in-flight flag beats the quiet window).
 	a.enterInflight("u1", cb.ID)
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
@@ -620,7 +620,7 @@ func TestRosterPresenceOnly(t *testing.T) {
 
 	// Beta went idle → the departure is announced once as went-idle (NOT
 	// no-longer-exists — the conversation still exists).
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 2", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 2", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
@@ -629,7 +629,7 @@ func TestRosterPresenceOnly(t *testing.T) {
 	}
 	//...and not re-announced on the next turn (still absent, nothing new).
 	before := countCheckins(t, us, ca.ID)
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 3", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 3", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if after := countCheckins(t, us, ca.ID); after != before {
@@ -641,7 +641,7 @@ func TestRosterPresenceOnly(t *testing.T) {
 	if _, err := us.AppendMessage(cb.ID, roleUser, "ping", "", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 4", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 4", nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)

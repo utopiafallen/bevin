@@ -824,7 +824,7 @@ func (a *App) wakeAgentMailTurn(handle, convID, wakeText string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil); err != nil {
+		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil, 0); err != nil {
 			log.Printf("agent mail: %s: wake %s: %v", handle, convID, err)
 		}
 	}()

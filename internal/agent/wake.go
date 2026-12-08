@@ -270,7 +270,7 @@ func (ts *taskSystem) runWake(handle, convID, stamp string) {
 	// messages a turn; a failed wake leaves them pending for the next
 	// trigger (the deferral path), and no one is watching this
 	// goroutine — a return value would be dead code.
-	_, _, _ = a.Turn(ctx, handle, convID, "", nil, nil)
+	_, _, _ = a.Turn(ctx, handle, convID, "", nil, nil, 0)
 	_ = stamp
 }
 

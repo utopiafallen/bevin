@@ -321,7 +321,7 @@ func (a *App) wakeDeviceJobTurn(handle, convID, wakeText string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil); err != nil {
+		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil, 0); err != nil {
 			log.Printf("node: %s: job wake %s: %v", handle, convID, err)
 		}
 	}()

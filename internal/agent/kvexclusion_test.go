@@ -208,7 +208,7 @@ func TestFlowWaitYieldSavesKVCache(t *testing.T) {
 
 	// Phase 1: a real turn on the conversation — pins the slot and lands
 	// the turn-end release save (save #1).
-	if _, _, err := a.Turn(ctx, "alice", conv.ID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "alice", conv.ID, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	got := snapshot()
@@ -331,12 +331,12 @@ func TestTurnYieldSavesKVCache(t *testing.T) {
 
 	done1, done2 := make(chan error), make(chan error)
 	go func() {
-		_, _, e := a.Turn(ctx, "u1", conv1.ID, "hi", nil, nil)
+		_, _, e := a.Turn(ctx, "u1", conv1.ID, "hi", nil, nil, 0)
 		done1 <- e
 	}()
 	<-entered
 	go func() {
-		_, _, e := a.Turn(ctx, "u1", conv2.ID, "hi", nil, nil)
+		_, _, e := a.Turn(ctx, "u1", conv2.ID, "hi", nil, nil, 0)
 		done2 <- e
 	}()
 
@@ -435,7 +435,7 @@ func TestTurnReleaseSavesKVCache(t *testing.T) {
 	// The turn makes TWO model calls (the tool call, then the final answer)
 	// and the queue is never non-empty (no one else runs) — no yield, no
 	// per-message saves: exactly one save, at the release.
-	if _, _, err := a.Turn(ctx, "u1", conv.ID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", conv.ID, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	got := snapshot()
@@ -503,7 +503,7 @@ func TestTurnCancelStillSavesKVCache(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, e := a.Turn(ctx, "u1", conv.ID, "hi", nil, nil)
+		_, _, e := a.Turn(ctx, "u1", conv.ID, "hi", nil, nil, 0)
 		done <- e
 	}()
 	<-entered
@@ -561,7 +561,7 @@ func TestSystemOwnedConversationKeepsKVCache(t *testing.T) {
 	if err := us.SetTaskConversation(task.ID, convID); err != nil {
 		t.Fatalf("SetTaskConversation: %v", err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 
@@ -660,7 +660,7 @@ func TestArchiveConversationReleasesKVCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	if got := snapshot(); count(got, "save") < 1 {
@@ -715,7 +715,7 @@ func TestArchiveConversationReleasesKVCache(t *testing.T) {
 	if got := snapshot(); count(got, "delete") != 1 {
 		t.Fatalf("restoring must not issue a delete, calls = %+v", got)
 	}
-	if _, _, err := a.Turn(ctx, "u1", convID, "hi again", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", convID, "hi again", nil, nil, 0); err != nil {
 		t.Fatalf("post-restore Turn: %v", err)
 	}
 	// The post-restore turn's release save recreated the on-disk entry the
@@ -787,7 +787,7 @@ func TestDeleteConversationStillReleasesKVCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", convID, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	if err := a.DeleteConversation(ctx, "u1", convID); err != nil {

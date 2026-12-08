@@ -260,7 +260,7 @@ func TestAgentMsgPostBackWakeDefersDuringInFlight(t *testing.T) {
 	turnDone := make(chan struct{})
 	go func() {
 		defer close(turnDone)
-		a.Turn(context.Background(), "u1", origin, "a long interactive turn", nil, nil)
+		a.Turn(context.Background(), "u1", origin, "a long interactive turn", nil, nil, 0)
 	}()
 	waitFor(t, func() bool { return rg.requestCount() >= 1 }, "the in-flight turn to reach the model")
 
@@ -496,7 +496,7 @@ func TestAgentMsgQuestionWakesAndReplies(t *testing.T) {
 	// The sender's next turn: the receipt section shows the delivery
 	// path (wake) and the reply state — and the R1 note reply sits
 	// pending for the sender's user turn (the user-turn gate).
-	if _, _, err := a.Turn(context.Background(), "u1", sender, "status?", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", sender, "status?", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	checkin := findCheckinRow(t, us, sender)
@@ -732,7 +732,7 @@ func TestAgentMsgWakeSpacingDefers(t *testing.T) {
 		t.Fatalf("pending = %d, want 1 (the deferral keeps it queued)", n)
 	}
 	// The next natural trigger — the target's user turn — delivers it.
-	if _, _, err := a.Turn(context.Background(), "u1", target, "continue?", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", target, "continue?", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	row := findAgentMsgRow(t, us, target, "the spaced question")
@@ -1002,7 +1002,7 @@ func TestAgentMsgNoteDeliversAtNextUserTurn(t *testing.T) {
 	// tab renders the row with, spec §7)…
 	var emitted []provider.Chunk
 	capture := func(c provider.Chunk) error { emitted = append(emitted, c); return nil }
-	if _, _, err := a.TurnStream(context.Background(), "u1", target, "what's on my plate?", nil, nil, capture); err != nil {
+	if _, _, err := a.TurnStream(context.Background(), "u1", target, "what's on my plate?", nil, nil, 0, capture); err != nil {
 		t.Fatalf("TurnStream: %v", err)
 	}
 	var am []provider.Chunk
@@ -1071,7 +1071,7 @@ func TestAgentMsgReceiptsNeverSpawnTurns(t *testing.T) {
 	}
 	// The sender's turn: the check-in shows BOTH receipts (the
 	// pending lines)…
-	if _, _, err := a.Turn(context.Background(), "u1", sender, "how are my messages doing?", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", sender, "how are my messages doing?", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	// …but the turn made exactly ONE model call (the receipts

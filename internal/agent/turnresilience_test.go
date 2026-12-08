@@ -28,7 +28,7 @@ func TestTurnFailureMarkerPersisted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	if _, _, err := a.Turn(context.Background(), "u1", convID, "hi", nil, nil); err == nil {
+	if _, _, err := a.Turn(context.Background(), "u1", convID, "hi", nil, nil, 0); err == nil {
 		t.Fatal("Turn succeeded, want the model error to surface")
 	}
 	us, err := a.userStore("u1")

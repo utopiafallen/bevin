@@ -217,7 +217,7 @@ func TestCompactContextRerendersSkillBlock(t *testing.T) {
 		replies:        []string{"narration", "final"},
 	}
 	a.providers["m1"] = fp
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}

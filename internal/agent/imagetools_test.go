@@ -207,7 +207,7 @@ func TestImageAnalyzeTurnEndToEnd(t *testing.T) {
 	}
 	_, reply, err := a.Turn(context.Background(), "u1", convID, "what does it say?", []TurnImage{
 		{Name: "shot.png", MimeType: "image/png", Data: pngBytes},
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -336,7 +336,7 @@ func TestImageOnlyMessageMarker(t *testing.T) {
 	_, _, err = a.Turn(context.Background(), "u1", convID, "", []TurnImage{
 		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
 		{Name: "b.png", MimeType: "image/png", Data: pngBytes},
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestTextImageMessageMarker(t *testing.T) {
 	// 1. Text + one image: text on top, marker on its own line below.
 	_, _, err = a.Turn(context.Background(), "u1", convID, "what's in this screenshot?", []TurnImage{
 		{Name: "shot.png", MimeType: "image/png", Data: pngBytes},
-	}, nil)
+	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -418,7 +418,7 @@ func TestTextImageMessageMarker(t *testing.T) {
 	// marker (the UI mirrors the exact same order).
 	_, _, err = a.Turn(context.Background(), "u1", convID, "where was this taken?", []TurnImage{
 		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
-	}, &TurnLocation{Lat: 1, Lon: 2})
+	}, &TurnLocation{Lat: 1, Lon: 2}, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}

@@ -212,7 +212,7 @@ func TestTurnToolLoopRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestTurnNoProgressStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "loop", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "loop", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -487,7 +487,7 @@ func TestTurnStreamExecutesToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
-	_, reply, err := a.TurnStream(context.Background(), "u1", convID, "use the tool", nil, nil, func(provider.Chunk) error { return nil })
+	_, reply, err := a.TurnStream(context.Background(), "u1", convID, "use the tool", nil, nil, 0, func(provider.Chunk) error { return nil })
 	if err != nil {
 		t.Fatalf("TurnStream: %v", err)
 	}
