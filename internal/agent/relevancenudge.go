@@ -31,10 +31,18 @@ import (
 )
 
 const (
-	// nudgeThreshold: the per-leg relevance floor — a hit below it never
-	// nudges (cosine on the semantic legs; the user's number, a starting
-	// point). Named tunable.
-	nudgeThreshold = 0.67
+	// nudgeThresholdUser / nudgeThresholdAssistant: the per-leg
+	// relevance floors, by which message drives the search — a hit
+	// below its caller's floor never nudges (cosine on the semantic
+	// legs). The turn-start nudge (driven by the USER message) runs at
+	// the original floor. The model-loop nudges (driven by ASSISTANT
+	// messages — the tool-loop narration and the final reply) run at
+	// the higher floor: the assistant's own text already sits in this
+	// conversation's context (and the conversation leg excludes it
+	// anyway), so only strong cross-data matches are worth the embed +
+	// search and the hint the nudge costs. Named tunables.
+	nudgeThresholdUser = 0.75
+	nudgeThresholdAssistant = 0.85
 	// nudgeMsgGate: the data-presence gate's message floor — the search is
 	// skipped when the user has no memories AND no ingested file chunks
 	// AND fewer than this many indexed messages (a fresh user is not worth
@@ -77,13 +85,15 @@ type nudgeHit struct {
 	action   string // optional per-hit next step (e.g. a skill hit: "skill_load it") — empty for the search-tool legs
 }
 
-// relevanceNudge runs the global pre-search over the user's raw latest
-// message and returns the qualifying hits (score-ordered, capped). It
+// relevanceNudge runs the global pre-search over a message text (the
+// user message at turn start, or an assistant message mid model loop)
+// and returns the qualifying hits (score-ordered, capped). It
 // returns nil (not an error — the nudge is best-effort by construction:
 // a blip is a missed hint, never a broken turn) when: the vector index is
 // unconfigured, the message is empty or nudgeWordGate words or fewer,
-// the data-presence gate fails, or no leg cleared the threshold.
-func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle, convID, query string) []nudgeHit {
+// the data-presence gate fails, or no leg cleared the caller's
+// threshold.
+func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle, convID, query string, threshold float64) []nudgeHit {
 	vi := a.vectorIndex()
 	if vi == nil {
 		return nil
@@ -160,7 +170,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			if h.ConversationID == "" {
 				continue
 			}
-			if h.Score < nudgeThreshold {
+			if h.Score < threshold {
 				continue
 			}
 			// The title lookup doubles as the ORPHAN check: a point
@@ -192,7 +202,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	if ingestedDocs > 0 {
 		if hits, err := vi.SearchFiles(ctx, handle, query, "", nudgeMaxHits*2); err == nil {
 			for _, h := range hits {
-				if h.Score < nudgeThreshold {
+				if h.Score < threshold {
 					continue
 				}
 				identity := "doc " + h.Path
@@ -237,7 +247,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	if hasMem && qvec != nil {
 		if scored, err := a.rankMemoriesScored(ctx, us, query, "", nudgeMemCandidatePool, qvec); err == nil {
 			for _, s := range scored {
-				if s.cosine < nudgeThreshold {
+				if s.cosine < threshold {
 					continue
 				}
 				out = append(out, nudgeHit{
@@ -271,7 +281,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			}
 			if svec, err := vi.embedInputs(ctx, []string{text}); err == nil {
 				c := cosine(qvec, svec)
-				if c < nudgeThreshold {
+				if c < threshold {
 					return
 				}
 				if harness && c <= topUserSkill {
@@ -323,11 +333,14 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 
 // renderNudge renders the awareness-row section: the query that was run
 // (so the agent can judge the pre-emptive query itself and re-search
-// differently) + the fresh hits, identity + snippet + score.
-func renderNudge(query string, hits []nudgeHit) string {
+// differently) + the fresh hits, identity + snippet + score. threshold
+// is the caller's floor — the header prints it so the model can weigh
+// how selective the pre-search was (the user-message and the
+// assistant-message nudges run at different floors).
+func renderNudge(query string, hits []nudgeHit, threshold float64) string {
 	var b strings.Builder
 	b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data with the query ")
-	b.WriteString(`"` + snippet(query, nudgeQueryMax) + `" and found these matches above each leg's relevance floor (` + fmt.Sprintf("%.0f%%", nudgeThreshold*100) + `). If this turn touches them, run a targeted user_data_search (the query above, or a better one) first — these are hints, not answers.\n`)
+	b.WriteString(`"` + snippet(query, nudgeQueryMax) + `" and found these matches above each leg's relevance floor (` + fmt.Sprintf("%.0f%%", threshold*100) + `). If this turn touches them, run a targeted user_data_search (the query above, or a better one) first — these are hints, not answers.\n`)
 	for _, h := range hits {
 		if h.action != "" {
 			fmt.Fprintf(&b, "- [%s] %s (%.0f%%) — %s\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100, h.action)
@@ -336,4 +349,47 @@ func renderNudge(query string, hits []nudgeHit) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// nudgeCheckinLine runs the relevance pre-search over query at the
+// caller's threshold, filters the hits down to the ones not yet
+// surfaced to this conversation (the delta-only tracker — the same
+// persistence/compaction-reset contract the turn-start nudge keeps),
+// and renders the awareness-row section. It returns ("", nil) when
+// there is nothing fresh to nudge (the caller persists nothing).
+//
+// The caller owns the two persistence steps, in order: append the
+// returned line as a roleCheckin row, and ONLY on a persisted row mark
+// the returned freshKeys as seen. Marking must follow the row, not
+// precede it — the tracker means "surfaced", so it advances with the
+// row, not before it (a failed mark re-nudges the same hits next time;
+// a mark without a row would suppress a hint the model never saw).
+// Best-effort throughout: a search or tracker blip is a missed hint,
+// never a failed turn.
+func (a *Agent) nudgeCheckinLine(ctx context.Context, us *store.UserStore, handle, convID, query string, threshold float64) (string, []string) {
+	hits := a.relevanceNudge(ctx, us, handle, convID, query, threshold)
+	if len(hits) == 0 {
+		return "", nil
+	}
+	var seenSet map[string]bool
+	if seen, serr := us.GetConversationNudgeSeen(convID); serr == nil {
+		seenSet = make(map[string]bool, len(seen))
+		for _, k := range seen {
+			seenSet[k] = true
+		}
+	}
+	fresh := make([]nudgeHit, 0, len(hits))
+	for _, h := range hits {
+		if !seenSet[h.key] {
+			fresh = append(fresh, h)
+		}
+	}
+	if len(fresh) == 0 {
+		return "", nil
+	}
+	keys := make([]string, len(fresh))
+	for i, h := range fresh {
+		keys[i] = h.key
+	}
+	return renderNudge(query, fresh, threshold), keys
 }

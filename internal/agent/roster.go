@@ -299,28 +299,12 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	// a restart; the context compaction resets it): already-nudged hits
 	// are not re-nudged. Best-effort: a search or tracker failure is a
 	// missed hint, never a failed turn.
-	var freshHits []nudgeHit
-	if hits := a.relevanceNudge(ctx, us, handle, convID, userText); len(hits) > 0 {
-		var seenSet map[string]bool
-		if seen, serr := us.GetConversationNudgeSeen(convID); serr == nil {
-			seenSet = make(map[string]bool, len(seen))
-			for _, k := range seen {
-				seenSet[k] = true
-			}
-		}
-		freshHits = make([]nudgeHit, 0, len(hits))
-		for _, h := range hits {
-			if !seenSet[h.key] {
-				freshHits = append(freshHits, h)
-			}
-		}
-		if len(freshHits) > 0 {
-			relevanceLine := renderNudge(userText, freshHits)
-			if nudgeLine == "" {
-				nudgeLine = relevanceLine
-			} else {
-				nudgeLine += "\n\n" + relevanceLine
-			}
+	relevanceLine, freshKeys := a.nudgeCheckinLine(ctx, us, handle, convID, userText, nudgeThresholdUser)
+	if relevanceLine != "" {
+		if nudgeLine == "" {
+			nudgeLine = relevanceLine
+		} else {
+			nudgeLine += "\n\n" + relevanceLine
 		}
 	}
 
@@ -358,12 +342,8 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	// tracker must mean "surfaced", so it advances with the row, not
 	// before it). Best-effort: a failed mark re-nudges the same hits
 	// next turn (a duplicate hint, not a failure).
-	if len(freshHits) > 0 {
-		seenKeys := make([]string, len(freshHits))
-		for i, h := range freshHits {
-			seenKeys[i] = h.key
-		}
-		_ = us.AddConversationNudgeSeen(convID, seenKeys)
+	if len(freshKeys) > 0 {
+		_ = us.AddConversationNudgeSeen(convID, freshKeys)
 	}
 	// The snapshot tracks what was ANNOUNCED about the siblings (the
 	// message/nudge sections don't change it).

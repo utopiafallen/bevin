@@ -101,7 +101,7 @@ func TestNudgeGateEmptyStore(t *testing.T) {
 	}
 	// 8 words — clears the message-length gate (the point here is the
 	// data-presence gate, not the word gate).
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "anything at all really at all here today")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "anything at all really at all here today", nudgeThresholdUser)
 	if hits != nil {
 		t.Fatalf("empty store nudged with %v, want nil (the gate)", hits)
 	}
@@ -135,7 +135,7 @@ func TestNudgeFileLeg(t *testing.T) {
 	f.canned = []qdrant.Hit{
 		{ID: 11, Score: 0.9, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "runbook.md", "name": "runbook.md", "chunk": float64(0), "content": "the deployment procedure: ..."}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "how do we deploy the service today now")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "how do we deploy the service today now", nudgeThresholdUser)
 	if len(hits) != 1 {
 		t.Fatalf("file leg hits = %v, want 1", hits)
 	}
@@ -162,7 +162,7 @@ func TestNudgeFileLegChunkLabel(t *testing.T) {
 	f.canned = []qdrant.Hit{
 		{ID: 22, Score: 0.8, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "b.md", "name": "b.md", "chunk": float64(2), "content": "deep chunk"}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the chunked document question we asked here today")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the chunked document question we asked here today", nudgeThresholdUser)
 	if len(hits) != 1 || !strings.HasSuffix(hits[0].identity, "(chunk 3)") {
 		t.Fatalf("chunk label = %v, want the (chunk 3) suffix", hits)
 	}
@@ -179,7 +179,7 @@ func TestNudgeMemoryLegThreshold(t *testing.T) {
 	if _, err := us.CreateMemory("kitchen", "how to bake bread", nil, 1, "test", unitVec(1.2)); err != nil { // cos = cos(1.2) ≈ 0.36
 		t.Fatalf("CreateMemory: %v", err)
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the deploy question about the service ops team")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the deploy question about the service ops team", nudgeThresholdUser)
 	if len(hits) != 1 {
 		t.Fatalf("memory leg hits = %v, want exactly the 0.9-cosine memory", hits)
 	}
@@ -204,19 +204,19 @@ func TestNudgeMemoryLegHybridOrdering(t *testing.T) {
 	a, us, _, emb, convID := nudgeSetup(t)
 	query := "the deploy question about the service ops team" // 8 words — over the word gate
 	emb.vecs[query] = unitVec(0)
-	// memA: cosine 0.80 (above the floor), confidence 0.2, no lexical
+	// memA: cosine 0.85 (above the floor), confidence 0.2, no lexical
 	// hit ("question", "about", "service", "ops", "team" absent) →
-	// blend ≈ 0.55·0.80 + 0.20·0.2 + 0.15·1 ≈ 0.63.
-	if _, err := us.CreateMemory("ops", "how the deploy pipeline stages to staging", nil, 0.2, "test", unitVec(math.Acos(0.80))); err != nil {
+	// blend ≈ 0.55·0.85 + 0.20·0.2 + 0.15·1 ≈ 0.66.
+	if _, err := us.CreateMemory("ops", "how the deploy pipeline stages to staging", nil, 0.2, "test", unitVec(math.Acos(0.85))); err != nil {
 		t.Fatalf("CreateMemory A: %v", err)
 	}
-	// memB: cosine 0.68 (ALSO above the floor — lower than A's),
+	// memB: cosine 0.78 (ALSO above the floor — lower than A's),
 	// confidence 1.0, fresh, and every query token in the statement (a
-	// lexical hit) → blend ≈ 0.55·0.68 + 0.20·1 + 0.15·1 + 0.10 ≈ 0.82.
-	if _, err := us.CreateMemory("ops", query, nil, 1, "test", unitVec(math.Acos(0.68))); err != nil {
+	// lexical hit) → blend ≈ 0.55·0.78 + 0.20·1 + 0.15·1 + 0.10 ≈ 0.88.
+	if _, err := us.CreateMemory("ops", query, nil, 1, "test", unitVec(math.Acos(0.78))); err != nil {
 		t.Fatalf("CreateMemory B: %v", err)
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query)
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	var memHits []nudgeHit
 	for _, h := range hits {
 		if strings.HasPrefix(h.key, "mem:") {
@@ -227,7 +227,7 @@ func TestNudgeMemoryLegHybridOrdering(t *testing.T) {
 		t.Fatalf("memory hits = %v, want both (both clear the cosine floor)", memHits)
 	}
 	if !strings.Contains(memHits[0].text, query) {
-		t.Fatalf("first memory hit = %+v, want the blend winner (the fresh high-confidence lexical hit) — inline cosine order would list the 0.80-cosine low-confidence memory first", memHits[0])
+		t.Fatalf("first memory hit = %+v, want the blend winner (the fresh high-confidence lexical hit) — inline cosine order would list the 0.85-cosine low-confidence memory first", memHits[0])
 	}
 }
 
@@ -240,13 +240,13 @@ func TestNudgeMemoryLegGateIsCosine(t *testing.T) {
 	a, us, _, emb, convID := nudgeSetup(t)
 	query := "the deploy question about the service ops team"
 	emb.vecs[query] = unitVec(0)
-	// cos 0.60 (below the 0.67 floor), confidence 1.0, fresh, every
+	// cos 0.60 (below the 0.75 floor), confidence 1.0, fresh, every
 	// query token in the statement → blend ≈ 0.55·0.6 + 0.2 + 0.15 +
 	// 0.1 ≈ 0.78 — above the floor, but the gate is the cosine part.
 	if _, err := us.CreateMemory("ops", query, nil, 1, "test", unitVec(math.Acos(0.60))); err != nil {
 		t.Fatalf("CreateMemory: %v", err)
 	}
-	for _, h := range a.relevanceNudge(context.Background(), us, "u1", convID, query) {
+	for _, h := range a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser) {
 		if strings.HasPrefix(h.key, "mem:") {
 			t.Fatalf("below-floor memory surfaced: %+v (the gate is the cosine part, not the blend)", h)
 		}
@@ -275,7 +275,7 @@ func TestNudgeSkillsLeg(t *testing.T) {
 	// string the leg builds; the map embedder keys on exact input).
 	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box")] = unitVec(0.45) // cos ≈ 0.9
 	emb.vecs[strings.TrimSpace("baking\nhow to bake bread")] = unitVec(1.2)                                 // cos ≈ 0.36
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box", nudgeThresholdUser)
 	if len(hits) != 1 {
 		t.Fatalf("skills leg hits = %v, want exactly the deploy skill", hits)
 	}
@@ -324,7 +324,7 @@ func TestNudgeWorkspaceSkillsLeg(t *testing.T) {
 	// name+description scoring text.
 	emb.vecs[strings.TrimSpace("gpu-deploy\nhow to deploy builds to the b70 rig")] = unitVec(0.45) // cos ≈ 0.9
 	emb.vecs[strings.TrimSpace("bread\nhow to bake bread")] = unitVec(1.2)                         // cos ≈ 0.36
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box", nudgeThresholdUser)
 	if len(hits) != 1 {
 		t.Fatalf("workspace skills leg hits = %v, want exactly the loaded workspace's gpu skill", hits)
 	}
@@ -351,7 +351,7 @@ func TestRenderNudgeAction(t *testing.T) {
 		score:    0.9,
 		action:   "skill_load it",
 	}}
-	out := renderNudge("deploy my sycl build", hits)
+	out := renderNudge("deploy my sycl build", hits, nudgeThresholdUser)
 	if !strings.Contains(out, `skill "deploy-sycl"`) {
 		t.Fatalf("render missing the skill identity: %q", out)
 	}
@@ -379,7 +379,7 @@ func TestNudgeConversationLegExcludesSelf(t *testing.T) {
 		{ID: 1, Score: 0.95, Payload: map[string]any{"conversation_id": convID, "seq": float64(4), "role": "user", "content": "my own earlier turn", "created_at": "t"}},
 		{ID: 2, Score: 0.9, Payload: map[string]any{"conversation_id": sib.ID, "seq": float64(9), "role": "assistant", "content": "the sibling's answer", "created_at": "t"}},
 	}
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the query about the conversation leg here now")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the query about the conversation leg here now", nudgeThresholdUser)
 	if len(hits) != 1 {
 		t.Fatalf("hits = %v, want only the sibling's (self excluded by mustNot)", hits)
 	}
@@ -400,7 +400,7 @@ func TestRenderNudgeShape(t *testing.T) {
 		text:  strings.Repeat("snippet ", 40), // > nudgeSnippetMax
 		score: 0.82,
 	}}
-	out := renderNudge(query, hits)
+	out := renderNudge(query, hits, nudgeThresholdUser)
 	if !strings.HasPrefix(out, "RELEVANCE HINT:") {
 		t.Fatalf("render = %q…, want the RELEVANCE HINT header", out[:30])
 	}
@@ -576,11 +576,11 @@ func TestNudgeWordGate(t *testing.T) {
 		{ID: 55, Score: 0.9, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "a.md", "name": "a.md", "chunk": float64(0), "content": "the answer"}},
 	}
 	// 7 words (the gate's floor) → no nudge.
-	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today"); hits != nil {
+	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today", nudgeThresholdUser); hits != nil {
 		t.Fatalf("7-word message nudged with %v, want nil (the word gate)", hits)
 	}
 	// 8 words (exceeds the floor) → the hit.
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today now")
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today now", nudgeThresholdUser)
 	if len(hits) != 1 {
 		t.Fatalf("8-word message hits = %v, want 1 (the gate is exceeded)", hits)
 	}
@@ -611,7 +611,7 @@ func TestNudgeHarnessLegSurfacesWhenTopHint(t *testing.T) {
 		t.Fatal("fixture skill not in the set")
 	}
 	emb.vecs[strings.TrimSpace(fx.Name+"\n"+fx.Description)] = unitVec(0.45) // cos ≈ 0.9
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query)
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	var h *nudgeHit
 	for i := range hits {
 		if hits[i].key == "skill:harness:nudge-harness-fixture" {
@@ -627,7 +627,7 @@ func TestNudgeHarnessLegSurfacesWhenTopHint(t *testing.T) {
 	if h.action != "skill_load it" {
 		t.Fatalf("action = %q, want 'skill_load it'", h.action)
 	}
-	if h.score < nudgeThreshold || h.score > 0.95 {
+	if h.score < nudgeThresholdUser || h.score > 0.95 {
 		t.Fatalf("score = %v, want ≈0.9", h.score)
 	}
 }
@@ -652,7 +652,7 @@ func TestNudgeHarnessLegYieldsToTopUserSkill(t *testing.T) {
 		t.Fatal("fixture skill not in the set")
 	}
 	emb.vecs[strings.TrimSpace(fx.Name+"\n"+fx.Description)] = unitVec(0.45)
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query)
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	if len(hits) != 1 || hits[0].key != "skill:deploy-sycl" {
 		t.Fatalf("hits = %v, want exactly the user skill (the harness fixture yielded)", hits)
 	}
@@ -677,7 +677,7 @@ func TestNudgeHarnessLegRespectsHidden(t *testing.T) {
 		t.Fatal("fixture skill not in the set")
 	}
 	emb.vecs[strings.TrimSpace(fx.Name+"\n"+fx.Description)] = unitVec(0.45)
-	for _, h := range a.relevanceNudge(context.Background(), us, "u1", convID, query) {
+	for _, h := range a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser) {
 		if strings.HasPrefix(h.key, "skill:harness:") {
 			t.Fatalf("hidden harness skill surfaced: %+v (hidden = not offered)", h)
 		}
