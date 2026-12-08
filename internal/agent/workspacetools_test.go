@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/utopiafallen/bevin/internal/store"
 )
 
 // The workspace tools (the design log's WORKSPACE TOOLS section): the matrix
@@ -35,9 +37,9 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 	rechecked := make(chan string, 1)
 	a.SetDiskRecheck(func(h string) { rechecked <- h })
 
-	// list: empty.
+	// list: only the reserved harness workspace (boot-seeded).
 	out := wsToolRun(t, a, a.execWorkspaceList, handle, "{}")
-	if !strings.Contains(out, "no workspaces") {
+	if strings.Contains(out, "no workspaces") || !strings.Contains(out, " | bevin — Harness-shipped docs") {
 		t.Fatalf("empty list = %s", out)
 	}
 
@@ -52,10 +54,10 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 		t.Fatal(err)
 	}
 	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
+	if err != nil || len(wss) != 2 {
 		t.Fatalf("ListWorkspaces = %+v, %v", wss, err)
 	}
-	ws := wss[0]
+	ws := func() *store.Workspace { for i := range wss { if wss[i].Title == "Proj" { return &wss[i] } }; return nil }(); if ws == nil { t.Fatalf("Proj row missing: %+v", wss) }
 	if ws.Title != "Proj" || ws.Description != "the thing" {
 		t.Fatalf("row = %+v (trim failed)", ws)
 	}
@@ -82,7 +84,7 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 	if !strings.Contains(out, "description too long") {
 		t.Fatalf("long description = %s", out)
 	}
-	if n, _ := us.ListWorkspaces(); len(n) != 1 {
+	if n, _ := us.ListWorkspaces(); len(n) != 2 {
 		t.Fatalf("rejected creates must not leave rows: %d", len(n))
 	}
 
@@ -93,7 +95,7 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 		t.Fatalf("frozen create = %s", out)
 	}
 	a.sched.SetFrozen(nil)
-	if n, _ := us.ListWorkspaces(); len(n) != 1 {
+	if n, _ := us.ListWorkspaces(); len(n) != 2 {
 		t.Fatalf("frozen create left a row: %d", len(n))
 	}
 
@@ -139,7 +141,7 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 	if _, err := os.Stat(folder); !os.IsNotExist(err) {
 		t.Fatalf("folder still exists after delete")
 	}
-	if n, _ := us.ListWorkspaces(); len(n) != 0 {
+	if n, _ := us.ListWorkspaces(); len(n) != 1 {
 		t.Fatalf("rows left after delete: %d", len(n))
 	}
 	select {

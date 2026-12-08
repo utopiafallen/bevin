@@ -67,6 +67,11 @@ const UserStateKeyHarnessSkillLoads = "harness_skill_loads"
 // it with the fresh working set.
 const UserStateKeyDocCurationWorkSet = "doc_curation_work_set"
 
+// UserStateKeyHarnessWorkspace holds the reserved harness workspace's ID
+// (the HARNESS DOCS seed — a stable per-user id keeps the boot seeding
+// idempotent across restarts; the agent's ensureHarnessWorkspace owns it).
+const UserStateKeyHarnessWorkspace = "harness_workspace_id"
+
 // GetUserState returns the value for key (ok = false when unset).
 func (s *UserStore) GetUserState(key string) (value string, ok bool, err error) {
 	err = s.db.QueryRow(`SELECT value FROM user_state WHERE key = ?`, key).Scan(&value)

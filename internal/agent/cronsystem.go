@@ -1039,6 +1039,10 @@ func (cs *cronSystem) syncBuiltins() {
 // pre-existing rows are DELETED (the upgrade path from before the
 // exclusion — a restart cannot re-arm them).
 func (cs *cronSystem) syncBuiltinsFor(handle string, us *store.UserStore) {
+	// The reserved harness workspace (the HARNESS DOCS seed) — before the
+	// curation gate on purpose: it is passive (a folder, a row, a doc), it
+	// never fires a task, so it runs for every user store.
+	cs.a.ensureHarnessWorkspace(handle, us)
 	if cs.a.envDenied(handle) {
 		_ = us.DeleteCronJob(curationCronJobID)
 		_ = us.DeleteCronJob(skillCurationCronJobID)
