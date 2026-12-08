@@ -3661,6 +3661,11 @@
         earlyToolRows = []; // ...nor a prior stream's unadopted early rows
         if (wasAtBottom) scrollChat();
         streamAsst.t0 = 0;
+        // The POST is resolved and the stream is ours: the Send button is
+        // free again (the line above's disabled flag guarded the in-flight
+        // POST only) - a send made mid-stream ENQUEUEs (the queue strip),
+        // it is never blocked by a running turn.
+        sendBtn.disabled = false;
         var reader = resp.body.getReader();
         var dec = new TextDecoder();
         var buf = "";
@@ -3745,7 +3750,7 @@
         // button only if the CURRENT conversation is not streaming;
         // refocus the composer only if we're still on this conversation.
         if (streamConvID) { delete streamingConvs[streamConvID]; delete streamAborts[streamConvID]; }
-        sendBtn.disabled = false; // the queue absorbs mid-turn sends (the in-flight POST was this one)
+        sendBtn.disabled = false; // the queue absorbs mid-turn sends (the SSE path re-enabled it before the stream read; this is the error-path net)
         if (convID === streamConvID) input.focus();
         // The turn may have moved conversation-level state the composer
         // bar shows: the workspace (the assistant's set_workspace) is the
