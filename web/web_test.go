@@ -709,8 +709,18 @@ func TestStreamDropRepairWiring(t *testing.T) {
 		// positional) goes through it; tagging alone left the "hanging
 		// message".
 		`function adoptReplyRow(ael, m) {`,
-		`adoptReplyRow(ael, m); adopted = true; break;`,
+		`adoptReplyRow(ael, m); adoptedEl = ael; adopted = true; break;`,
 		`adoptReplyRow(lastUntagged, m);`,
+		// The dead stream's "⚠ network error" note carries a back-link to
+		// the stream's row and RETIRES when the turn heals — a note beside
+		// a complete reply contradicts itself.
+		`function addErrorMsg(text, streamRow) {`,
+		`if (streamRow) streamRow._streamErrEl = m;`,
+		`function retireStreamErr(row) {`,
+		`try { addErrorMsg("\u26a0 " + err.message, streamAsst && streamAsst.m); } catch (e) {}`,
+		`retireStreamErr(adoptedEl);`,
+		`retireStreamErr(seqEx);`,
+		`{ retireStreamErr(oe); oe.remove(); }`,
 		// The thinking block syncs to the persisted trace — COLLAPSED
 		// (the row is done, not thinking) — the history-row look.
 		`det.open = false;`,

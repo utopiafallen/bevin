@@ -1703,15 +1703,25 @@
       var atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
       return atBottom;
     }
-    function addErrorMsg(text) {
+    function addErrorMsg(text, streamRow) {
       var m = document.createElement("div");
       m.className = "msg msg-assistant";
       m.innerHTML = '<div class="msg-head"><span class="who">bevin</span><span class="when"></span></div><span class="bubble error-text"></span>';
       var d = new Date();
       m.querySelector(".when").textContent = fmtWhen(d);
       m.querySelector(".bubble").textContent = text;
+      // A dead STREAM's note carries a back-link to the stream's row:
+      // when the turn heals server-side (the sync pull adopts the
+      // persisted reply), the note retires with it (retireStreamErr) —
+      // a "⚠ network error" beside a complete reply contradicts itself.
+      if (streamRow) streamRow._streamErrEl = m;
       chatLog.appendChild(m);
       chatScroll.scrollTop = chatScroll.scrollHeight;
+    }
+    function retireStreamErr(row) {
+      var e = row && row._streamErrEl;
+      if (e && e.parentNode) e.remove();
+      if (row) row._streamErrEl = null;
     }
     function addNote(text) {
       var p = document.createElement("p");
@@ -3208,7 +3218,7 @@
           settleAllToolRows();
           markStreamInterrupted();
           if (err && err.status === 401) { me = null; showLogin(); return; }
-          try { addErrorMsg("\u26a0 " + err.message); } catch (e) {}
+          try { addErrorMsg("\u26a0 " + err.message, streamAsst && streamAsst.m); } catch (e) {}
         }
       } finally {
         // Per-conversation cleanup (the send path's, scoped to THIS
@@ -3470,7 +3480,7 @@
           if (!reopened) {
             if (streamAsst && !streamAsst.buf && !streamReasoning) streamAsst.m.remove();
             settleAllToolRows();
-            addErrorMsg("⚠ The stream ended before the reply completed.");
+            addErrorMsg("⚠ The stream ended before the reply completed.", streamAsst && streamAsst.m);
           }
         }
       } catch (err) {
@@ -3501,7 +3511,7 @@
           if (!reopened2) {
             settleAllToolRows(); // the stream died — no row may keep pulsing
             markStreamInterrupted();
-            try { addErrorMsg("\u26a0 " + err.message); } catch (e) {}
+            try { addErrorMsg("\u26a0 " + err.message, streamAsst && streamAsst.m); } catch (e) {}
           }
         }
       } finally {
@@ -4110,8 +4120,13 @@
               var orphans = log.querySelectorAll(".msg.msg-assistant");
               for (var oi = 0; oi < orphans.length; oi++) {
                 var oe = orphans[oi];
-                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) oe.remove();
+                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) { retireStreamErr(oe); oe.remove(); }
               }
+              // The reply is on screen and complete: any dead-stream note
+              // from THIS turn (the 409-blip case — the stream died just
+              // after the reply landed, its note is beside a complete
+              // message) is stale.
+              retireStreamErr(seqEx);
             }
             return; // already on screen
           }
@@ -4167,6 +4182,7 @@
             // the done event already re-rendered it from the
             // authoritative reply when the two differed.
             var adopted = false;
+            var adoptedEl = null; // the row this reply is adopted into — its dead-stream note retires with the heal
             var lastUserIdx = -1;
             var lu = lastUserRow();
             if (lu) lastUserIdx = Array.prototype.indexOf.call(log.children, lu);
@@ -4178,7 +4194,7 @@
               var ab = ael.querySelector(".bubble");
               if (!ab) continue;
               if (!lastUntagged && ai > lastUserIdx) lastUntagged = ael;
-              if (ab.textContent === m.content) { adoptReplyRow(ael, m); adopted = true; break; }
+              if (ab.textContent === m.content) { adoptReplyRow(ael, m); adoptedEl = ael; adopted = true; break; }
               // The stream broke MID-REPLY (the "⚠ network error" case —
               // the turn continued server-side, its full reply is this
               // row): the interrupted bubble carries its raw partial
@@ -4188,7 +4204,7 @@
               // retire the "interrupted" stats — instead of rendering
               // the reply a second time.
               var partial = ael.dataset.interrupted;
-              if (partial && m.content.indexOf(partial) === 0) { adoptReplyRow(ael, m); adopted = true; break; }
+              if (partial && m.content.indexOf(partial) === 0) { adoptReplyRow(ael, m); adoptedEl = ael; adopted = true; break; }
             }
             if (!adopted && lastUntagged) {
               // The positional adopt (no text match): the stream dropped
@@ -4200,6 +4216,7 @@
               // mid-think: the "hanging message" (the last trace + the
               // animated placeholder, forever).
               adoptReplyRow(lastUntagged, m);
+              adoptedEl = lastUntagged;
               adopted = true;
             }
             if (adopted) {
@@ -4212,8 +4229,11 @@
               var orphans = log.querySelectorAll(".msg.msg-assistant");
               for (var oi = 0; oi < orphans.length; oi++) {
                 var oe = orphans[oi];
-                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) oe.remove();
+                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) { retireStreamErr(oe); oe.remove(); }
               }
+              // The reply is complete: the adopted row's dead-stream note
+              // ("⚠ network error") is stale — retire it.
+              retireStreamErr(adoptedEl);
               return;
             }
           }
