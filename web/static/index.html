@@ -1675,6 +1675,29 @@
       if (a.raf) return;
       a.raf = requestAnimationFrame(function () { paint(a); });
     }
+    // The interrupted-mark (BOTH dead-stream fallbacks — the send path and
+    // the attach pump): the row must read as DEAD, not thinking. A drop
+    // that hits the THINKING phase (no content delta ever arrived, so
+    // t0 = 0) used to fall through both branches and leave the row
+    // hanging — the last trace expanded + the animated "Thinking…"
+    // placeholder spinning forever. Now: the placeholder retires (paint
+    // removes it when content lands; a thinking-only drop never paints,
+    // so retire it here), the stats say interrupted (the estimate comes
+    // from the reasoning trace when no content streamed — the same
+    // 4-chars/token basis as liveStats), and the raw partial ("" in the
+    // thinking-only case) tags the row: the sync pull's self-heal
+    // (adoptReplyRow) re-renders the full reply into it when the turn
+    // lands server-side.
+    function markStreamInterrupted() {
+      if (!streamAsst) return;
+      if (!streamAsst.buf && !streamReasoning) { streamAsst.m.remove(); return; } // drop the bare placeholder
+      var est = streamAsst.t0 ? streamAsst.lastEst : Math.max(1, Math.round(streamReasoning.length / 4));
+      streamAsst.stats.hidden = false;
+      streamAsst.stats.textContent = "interrupted \u00b7 \u2248 " + est + " tokens";
+      streamAsst.m.dataset.interrupted = streamAsst.buf;
+      var th = streamAsst.bubble.querySelector(".thinking");
+      if (th) th.remove();
+    }
     function pinScroll(el) {
       if (!el) return false;
       var atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
@@ -3183,17 +3206,7 @@
             if (await attachInflightTurn(id, depth + 1)) return; // the new attach's pump owns the tail
           }
           settleAllToolRows();
-          if (streamAsst) {
-            if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
-            else if (streamAsst.t0) {
-              streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted \u00b7 \u2248 " + streamAsst.lastEst + " tokens";
-              // The raw partial, on the row: the sync pull's self-heal
-              // adopts it when the turn's full reply lands (a prefix
-              // match — the rendered text can't be compared, markdown
-              // rewrites it; the raw buf is the exact prefix).
-              streamAsst.m.dataset.interrupted = streamAsst.buf;
-            }
-          }
+          markStreamInterrupted();
           if (err && err.status === 401) { me = null; showLogin(); return; }
           try { addErrorMsg("\u26a0 " + err.message); } catch (e) {}
         }
@@ -3487,18 +3500,8 @@
           }
           if (!reopened2) {
             settleAllToolRows(); // the stream died — no row may keep pulsing
-            if (streamAsst) {
-              if (!streamAsst.buf && !streamReasoning) streamAsst.m.remove(); // drop the bare placeholder
-              else if (streamAsst.t0) {
-                streamAsst.stats.hidden = false; streamAsst.stats.textContent = "interrupted · ≈ " + streamAsst.lastEst + " tokens";
-                // The raw partial, on the row: the sync pull's self-heal
-                // adopts it when the turn's full reply lands (a prefix
-                // match — the rendered text can't be compared, markdown
-                // rewrites it; the raw buf is the exact prefix).
-                streamAsst.m.dataset.interrupted = streamAsst.buf;
-              }
-            }
-            try { addErrorMsg("⚠ " + err.message); } catch (e) {}
+            markStreamInterrupted();
+            try { addErrorMsg("\u26a0 " + err.message); } catch (e) {}
           }
         }
       } finally {
@@ -3990,6 +3993,56 @@
       out.push({ seq: seq, els: els });
     }
 
+    // The sync pull's self-heal for a DROPPED stream: the live remnant of
+    // the interrupted turn (an untagged assistant row — history rows tag
+    // at render, and doSync runs only when no local stream owns the tail,
+    // so an untagged one is a dead live bubble) becomes the persisted
+    // reply: the full text re-renders through the same paint path the
+    // history rows use (retiring the "interrupted" stats), and the
+    // thinking block syncs to the persisted trace (collapsed — the row
+    // is done, not thinking). The row ends up looking exactly like a
+    // reloaded history row: the dropped message does not stay
+    // half-alive (the last trace + the animated placeholder), it
+    // eventually looks complete.
+    function adoptReplyRow(ael, m) {
+      ael.setAttribute("data-seq", String(m.seq));
+      var ab = ael.querySelector(".bubble");
+      if (ab) {
+        ab.innerHTML = '<div class="md-tail"></div>';
+        paint({
+          m: ael,
+          bubble: ab,
+          tail: ab.querySelector(".md-tail"),
+          buf: m.content,
+          cut: 0,
+          raf: 0,
+          t0: 0,
+          r0: 0,
+          lastEst: 0,
+          stats: ael.querySelector(".msg-stats")
+        });
+      }
+      var st = ael.querySelector(".msg-stats");
+      if (st) { st.hidden = true; st.textContent = ""; }
+      var det = ael.querySelector("details.reasoning");
+      if (det) {
+        if (m.reasoning) {
+          det.style.display = "";
+          det.open = false; // the live rule expanded it while thinking; the reply is done
+          det.querySelector("pre").textContent = m.reasoning;
+          var ln = "";
+          m.reasoning.split("\n").forEach(function (l) {
+            if (!ln && l.trim()) ln = l.trim();
+          });
+          if (ln.length > 90) ln = ln.slice(0, 90) + "\u2026";
+          if (ln) det.querySelector("summary").textContent = "thinking \u2014 " + ln;
+        } else {
+          det.style.display = "none"; // the live trace has no persisted counterpart
+        }
+      }
+      ael.removeAttribute("data-interrupted");
+    }
+
     // The sync pull: fetch the recent history page and APPEND the rows not
     // already on screen (recognized by their data-seq tag — history rows
     // tag at render; a turn's optimistically rendered rows are tagged by
@@ -4039,7 +4092,29 @@
             appended++;
             return;
           }
-          if (log.querySelector('[data-seq="' + m.seq + '"]')) return; // already on screen
+          var seqEx = log.querySelector('[data-seq="' + m.seq + '"]');
+          if (seqEx) {
+            if (m.role === "assistant" && m.content) {
+              // The reply is already on screen (this tab saw the done
+              // live — e.g. the re-attach after the drop SUCCEEDED and
+              // streamed the turn to completion into a fresh bubble).
+              // The original send bubble may still hang below the user
+              // row: an UNTAGGED dead remnant (the RST wiped its data
+              // before the browser read it; the re-attach's pump
+              // rendered the reply elsewhere). Without this prune the
+              // user keeps a permanent "Thinking…" row above the
+              // complete reply — the hang, second form. No local
+              // stream owns the tail here (doSync's guard), so an
+              // untagged assistant row can only be a dead remnant of
+              // this turn — drop it; the tagged row is the record.
+              var orphans = log.querySelectorAll(".msg.msg-assistant");
+              for (var oi = 0; oi < orphans.length; oi++) {
+                var oe = orphans[oi];
+                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) oe.remove();
+              }
+            }
+            return; // already on screen
+          }
           if (m.role === "summary") {
             // A context-compaction row: the compaction event's marker is
             // tagged at event time (its done phase carries the seq) — this
@@ -4103,11 +4178,7 @@
               var ab = ael.querySelector(".bubble");
               if (!ab) continue;
               if (!lastUntagged && ai > lastUserIdx) lastUntagged = ael;
-              if (ab.textContent === m.content) {
-                ael.setAttribute("data-seq", String(m.seq));
-                adopted = true;
-                break;
-              }
+              if (ab.textContent === m.content) { adoptReplyRow(ael, m); adopted = true; break; }
               // The stream broke MID-REPLY (the "⚠ network error" case —
               // the turn continued server-side, its full reply is this
               // row): the interrupted bubble carries its raw partial
@@ -4117,33 +4188,34 @@
               // retire the "interrupted" stats — instead of rendering
               // the reply a second time.
               var partial = ael.dataset.interrupted;
-              if (partial && m.content.indexOf(partial) === 0) {
-                ael.setAttribute("data-seq", String(m.seq));
-                ab.innerHTML = '<div class="md-tail"></div>';
-                paint({
-                  m: ael,
-                  bubble: ab,
-                  tail: ab.querySelector(".md-tail"),
-                  buf: m.content,
-                  cut: 0,
-                  raf: 0,
-                  t0: 0,
-                  r0: 0,
-                  lastEst: 0,
-                  stats: ael.querySelector(".msg-stats")
-                });
-                var st = ael.querySelector(".msg-stats");
-                if (st) { st.hidden = true; st.textContent = ""; }
-                ael.removeAttribute("data-interrupted");
-                adopted = true;
-                break;
-              }
+              if (partial && m.content.indexOf(partial) === 0) { adoptReplyRow(ael, m); adopted = true; break; }
             }
             if (!adopted && lastUntagged) {
-              lastUntagged.setAttribute("data-seq", String(m.seq));
+              // The positional adopt (no text match): the stream dropped
+              // in the THINKING phase (no content delta ever reached
+              // this tab — an empty partial can't prefix-match), or this
+              // tab simply missed the done event. The row is this turn's
+              // dead live remnant — re-render the persisted full reply
+              // into it. Tagging alone would leave the bubble empty or
+              // mid-think: the "hanging message" (the last trace + the
+              // animated placeholder, forever).
+              adoptReplyRow(lastUntagged, m);
               adopted = true;
             }
-            if (adopted) return;
+            if (adopted) {
+              // Sibling dead remnants of the same turn (a re-attach
+              // after the drop rendered a second live bubble) are
+              // duplicates — the adopted row is the record. Untagged
+              // assistant rows can only be dead remnants here: history
+              // rows tag at render, error rows are skipped, and no
+              // local stream owns the tail (doSync's guard).
+              var orphans = log.querySelectorAll(".msg.msg-assistant");
+              for (var oi = 0; oi < orphans.length; oi++) {
+                var oe = orphans[oi];
+                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) oe.remove();
+              }
+              return;
+            }
           }
           var gnBefore = log.children.length;
           renderHistoryMessage(m);

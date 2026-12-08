@@ -669,3 +669,66 @@ func TestChatListBusyLock(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamDropRepairWiring pins the hanging-message fix: a stream that
+// dies in the THINKING phase (before any content delta reaches the tab)
+// used to leave the row half-alive — the last trace + the animated
+// "Thinking…" placeholder, no interrupted-mark, and the sync pull only
+// TAGGED the row (tagging alone leaves the bubble empty or mid-think).
+// The fix: the dead-stream fallback marks the thinking-only drop like a
+// mid-reply drop (the shared markStreamInterrupted), and the sync pull's
+// adoption re-renders the persisted full reply into the dead live remnant
+// — the dropped message eventually looks complete, the reloaded-history
+// look (full text, collapsed thinking block, retired stats).
+func TestStreamDropRepairWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := b.Bytes()
+	for _, want := range []string{
+		// ONE interrupted-mark for both dead-stream fallbacks (the
+		// send path and the re-attach pump) — the thinking-only drop
+		// is marked too, not only the mid-reply drop (t0).
+		`function markStreamInterrupted() {`,
+		`markStreamInterrupted();`,
+		// The thinking-only drop (t0 = 0) estimates from the trace —
+		// the same 4-chars/token basis as liveStats.
+		`Math.round(streamReasoning.length / 4)`,
+		// The animated placeholder is a lie once the stream is dead:
+		// paint retires it when content lands; a thinking-only drop
+		// never paints, so retire it here.
+		`var th = streamAsst.bubble.querySelector(".thinking");`,
+		// The sync pull's adoption re-renders the persisted reply INTO
+		// the dead live remnant — every adopt path (exact, prefix,
+		// positional) goes through it; tagging alone left the "hanging
+		// message".
+		`function adoptReplyRow(ael, m) {`,
+		`adoptReplyRow(ael, m); adopted = true; break;`,
+		`adoptReplyRow(lastUntagged, m);`,
+		// The thinking block syncs to the persisted trace — COLLAPSED
+		// (the row is done, not thinking) — the history-row look.
+		`det.open = false;`,
+		// Sibling dead remnants of the same turn (a re-attach after the
+		// drop rendered a second live bubble) are removed — the adopted
+		// row is the record.
+		`var orphans = log.querySelectorAll(".msg.msg-assistant");`,
+		// The hang's SECOND form: the re-attach SUCCEEDED (this tab saw
+		// the done live, the reply is already on screen) but the
+		// original send bubble still hangs untagged below the user row.
+		// The "already on screen" early-return must prune it too —
+		// without that the user keeps a permanent "Thinking…" row above
+		// the complete reply.
+		`var seqEx = log.querySelector('[data-seq="' + m.seq + '"]');`,
+		`return; // already on screen`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the stream-drop repair wiring: %s", want)
+		}
+	}
+}
