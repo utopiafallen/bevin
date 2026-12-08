@@ -23,7 +23,11 @@ import (
 // verified against the file's CURRENT content at execution time, so an edit
 // can never be applied to content that isn't there: if the file changed
 // since the model last looked, it gets the closest current region back
-// (the self-healing signal) — never a blind overwrite. All failure modes
+// (the self-healing signal) — never a blind overwrite. Line endings are
+// matched leniently (CRLF and LF are interchangeable — the model's
+// old_string and the file may use different ones); the replacement is
+// written in the matched region's own line-ending style, so an edit
+// never mixes line-ending styles into a file. All failure modes
 // are RESULTS back to the model, never a turn error — the same contract as
 // web_search/web_browser.
 //
@@ -44,7 +48,7 @@ type editArgs struct {
 func registerEditTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "edit_file",
-		Description: "Replace an exact string in a text file anywhere in the user's container (absolute path; workspaces live under workspaces/<id>/ in the mapped data dir). The match is verified against the file's CURRENT content — if it changed since you last read it, you get the closest current region back instead of a silent overwrite.",
+		Description: "Replace an exact string in a text file anywhere in the user's container (absolute path; workspaces live under workspaces/<id>/ in the mapped data dir). The match is verified against the file's CURRENT content — if it changed since you last read it, you get the closest current region back instead of a silent overwrite. Line endings are matched leniently (CRLF and LF are interchangeable); the replacement is written in the file's own line-ending style.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -54,7 +58,7 @@ func registerEditTool(r *ToolRegistry, a *Agent) error {
 				},
 				"old_string": map[string]any{
 					"type":        "string",
-					"description": "the exact text to find (byte-for-byte, including whitespace)",
+					"description": "the exact text to find (including whitespace; CRLF and LF line endings are interchangeable)",
 				},
 				"new_string": map[string]any{
 					"type":        "string",
@@ -202,17 +206,32 @@ func (a *Agent) execEditFile(ctx context.Context, handle string, args json.RawMe
 	}
 	s := string(data)
 	count := strings.Count(s, ea.OldString)
+	tolerant := false
+	if count == 0 {
+		// The byte-exact anchor missed: the model's old_string uses the
+		// other line ending (it writes LF, the file is CRLF, or vice
+		// versa). Retry with the two line endings treated as equivalent.
+		if c := tolerantCount(s, ea.OldString); c > 0 {
+			count = c
+			tolerant = true
+		}
+	}
 	switch {
 	case count == 0:
 		return "no exact match in " + p + " — " + editNearMiss(s, ea.OldString), nil
 	case count > 1 && !ea.ReplaceAll:
 		return fmt.Sprintf("%d occurrences in %s — include more surrounding context to make the match unique, or set replace_all to replace them all.", count, p), nil
 	}
-	n := count
-	if ea.ReplaceAll {
-		n = -1
+	var updated []byte
+	if tolerant {
+		updated = []byte(tolerantReplace(s, ea.OldString, ea.NewString, ea.ReplaceAll))
+	} else if ea.ReplaceAll {
+		updated = []byte(replaceExactAll(s, ea.OldString, ea.NewString))
+	} else {
+		i := strings.Index(s, ea.OldString)
+		region := s[i : i+len(ea.OldString)]
+		updated = []byte(s[:i] + reline(ea.NewString, region, s) + s[i+len(ea.OldString):])
 	}
-	updated := []byte(strings.Replace(s, ea.OldString, ea.NewString, n))
 	if err := bk.WriteFileAtomic(ctx, handle, p, updated); err != nil {
 		return fmt.Sprintf("could not write %s: %v", p, err), nil
 	}
@@ -223,10 +242,127 @@ func (a *Agent) execEditFile(ctx context.Context, handle string, args json.RawMe
 	return fmt.Sprintf("replaced the match in %s (%d bytes written).", p, len(updated)), nil
 }
 
+// --- Line-ending-tolerant matching (the CRLF ~= LF retry) ---
+//
+// The byte-exact anchor runs first — it is the precise one. When it
+// misses (the model's old_string uses the other line ending than the
+// file), the match is retried with CRLF and LF treated as equivalent,
+// and the replacement is re-lined to the matched region's own style,
+// so an edit never mixes line-ending styles into a file.
+
+// leNorm collapses CRLF to LF — the only line-ending normalization
+// (a lone CR is left alone; whitespace significance is untouched).
+func leNorm(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
+// tolerantCount counts old's occurrences in s with CRLF ~= LF.
+func tolerantCount(s, old string) int {
+	if old == "" {
+		return 0
+	}
+	return strings.Count(leNorm(s), leNorm(old))
+}
+
+// tolerantReplace replaces old's occurrence(s) in s (all, or the single
+// one) with repl, matching line endings leniently (CRLF ~= LF). Each
+// match's span is located in the original bytes, and repl is re-lined
+// to the matched region's line ending, so a CRLF file stays CRLF.
+func tolerantReplace(s, old, repl string, all bool) string {
+	norm := leNorm(s)
+	nOld := leNorm(old)
+	if nOld == "" {
+		return s
+	}
+	// toOrig[k] = the index in s of norm's k-th byte (a CRLF pair maps
+	// to its LF, the pair's surviving byte).
+	toOrig := make([]int, 0, len(s))
+	for i := 0; i < len(s); {
+		if i+1 < len(s) && s[i] == '\r' && s[i+1] == '\n' {
+			toOrig = append(toOrig, i+1)
+			i += 2
+		} else {
+			toOrig = append(toOrig, i)
+			i++
+		}
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	prev, from := 0, 0
+	for {
+		i := strings.Index(norm[from:], nOld)
+		if i < 0 {
+			break
+		}
+		k := from + i
+		start := toOrig[k]
+		end := toOrig[k+len(nOld)-1] + 1
+		out.WriteString(s[prev:start])
+		out.WriteString(reline(repl, s[start:end], s))
+		prev, from = end, k+len(nOld)
+		if !all {
+			break
+		}
+	}
+	out.WriteString(s[prev:])
+	return out.String()
+}
+
+// replaceExactAll replaces every byte-exact occurrence of old in s
+// with repl, each re-lined to its matched region's line-ending style.
+func replaceExactAll(s, old, repl string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	prev, from := 0, 0
+	for {
+		i := strings.Index(s[from:], old)
+		if i < 0 {
+			break
+		}
+		k := from + i
+		out.WriteString(s[prev:k])
+		out.WriteString(reline(repl, s[k:k+len(old)], s))
+		prev, from = k+len(old), k+len(old)
+	}
+	out.WriteString(s[prev:])
+	return out.String()
+}
+
+// reline rewrites the replacement text's line endings to the matched
+// region's line ending (the file's dominant one when the region has
+// none) — a CRLF file stays CRLF, an LF file stays LF.
+func reline(repl, region, file string) string {
+	le := "\n"
+	switch {
+	case strings.Contains(region, "\r\n"):
+		le = "\r\n"
+	case !strings.Contains(region, "\n"):
+		le = dominantLineEnding(file)
+	}
+	r := strings.ReplaceAll(repl, "\r\n", "\n")
+	if le == "\r\n" {
+		r = strings.ReplaceAll(r, "\n", "\r\n")
+	}
+	return r
+}
+
+// dominantLineEnding is CRLF when the file has more CRLF pairs than lone
+// LFs, LF otherwise.
+func dominantLineEnding(s string) string {
+	crlf := strings.Count(s, "\r\n")
+	if crlf > strings.Count(s, "\n")-crlf {
+		return "\r\n"
+	}
+	return "\n"
+}
+
 // editNearMiss turns a 0-match edit into the model's self-healing signal:
 // casing hints, the closest line region (±3 lines, numbered), and the
 // widen-the-match advice. Never a silent fuzzy apply.
 func editNearMiss(content, old string) string {
+	// Line-ending tolerance (the same CRLF ~= LF as the match):
+	// score and display on LF-normalized text so a CRLF file's
+	// region reads clean.
+	content = leNorm(content)
+	old = leNorm(old)
 	if countFold := foldCount(content, old); countFold == 1 {
 		return "a case-insensitive match exists — fix the casing of old_string to match the file exactly"
 	}

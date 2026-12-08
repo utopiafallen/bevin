@@ -605,3 +605,101 @@ func TestUpsertWorkspaceFileStore(t *testing.T) {
 		t.Fatalf("refresh row: %+v", rows)
 	}
 }
+
+// TestEditFileLineEndings: CRLF and LF are matched leniently (the model
+// writes LF, the file is often CRLF — and vice versa); the replacement
+// is written in the matched region's line-ending style, so a file's
+// style is never mixed. The byte-exact match still runs first.
+func TestEditFileLineEndings(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	bk := wireContainerBackend(t, a)
+	ctx := context.Background()
+	const p = "/data/le.txt"
+	run := func(args string) string {
+		out, err := a.execEditFile(ctx, "u1", []byte(args))
+		if err != nil {
+			t.Fatalf("execEditFile(%s): %v", args, err)
+		}
+		return out
+	}
+
+	// CRLF file, LF old_string: the match applies and the file stays CRLF.
+	bk.set(p, "alpha\r\nbeta\r\ngamma\r\n")
+	out := run(`{"path":"` + p + `","old_string":"beta","new_string":"BETA"}`)
+
+	if !strings.Contains(out, "replaced the match") {
+		t.Fatalf("out = %s", out)
+	}
+	if got := bk.get(p); got != "alpha\r\nBETA\r\ngamma\r\n" {
+		t.Fatalf("file = %q", got)
+	}
+
+	// CRLF file, LF multi-line old_string: the span crosses CRLF
+	// boundaries, the replacement takes the file's line ending.
+	bk.set(p, "alpha\r\nbeta\r\ngamma\r\n")
+	run(`{"path":"` + p + `","old_string":"alpha\nbeta","new_string":"one two"}`)
+
+	if got := bk.get(p); got != "one two\r\ngamma\r\n" {
+		t.Fatalf("file = %q", got)
+	}
+
+	// The reverse direction: LF file, CRLF old_string.
+	bk.set(p, "alpha\nbeta\ngamma\n")
+	run(`{"path":"` + p + `","old_string":"alpha\r\nbeta","new_string":"one two"}`)
+
+	if got := bk.get(p); got != "one two\ngamma\n" {
+		t.Fatalf("file = %q", got)
+	}
+
+	// A multi-line replacement (LF new_string) takes the file's line
+	// ending, not the model's.
+	bk.set(p, "alpha\r\nbeta\r\n")
+	run(`{"path":"` + p + `","old_string":"beta","new_string":"B1\nB2"}`)
+
+	if got := bk.get(p); got != "alpha\r\nB1\r\nB2\r\n" {
+		t.Fatalf("file = %q", got)
+	}
+
+	// The byte-exact match still runs first: with BOTH a LF and a CRLF
+	// occurrence present, the byte-exact unique match wins (the tolerant
+	// match would be ambiguous).
+	bk.set(p, "x a\nb y\nz a\r\nb w\n")
+	run(`{"path":"` + p + `","old_string":"a\nb","new_string":"Q"}`)
+
+	if got := bk.get(p); got != "x Q y\nz a\r\nb w\n" {
+		t.Fatalf("file = %q", got)
+	}
+
+	// Ambiguity under the tolerant match: refused with the count ...
+	bk.set(p, "b x\r\nb x\r\nb x\r\n")
+	out = run(`{"path":"` + p + `","old_string":"b x\n","new_string":"3"}`)
+
+	if !strings.Contains(out, "3 occurrences") {
+		t.Fatalf("out = %s", out)
+	}
+	// ... and replace_all re-lines every tolerant occurrence.
+	out = run(`{"path":"` + p + `","old_string":"b x\n","new_string":"3","replace_all":true}`)
+
+	if !strings.Contains(out, "replaced all 3 occurrences") {
+		t.Fatalf("out = %s", out)
+	}
+	if got := bk.get(p); got != "333" {
+		t.Fatalf("file = %q", got)
+	}
+
+	// No match under either matching: the near-miss survives — and the
+	// region it displays is CR-clean.
+	bk.set(p, "alpha\r\nbeta\r\n")
+	out = run(`{"path":"` + p + `","old_string":"beta beta","new_string":"x"}`)
+
+	if !strings.Contains(out, "no exact match") || !strings.Contains(out, "closest region") {
+		t.Fatalf("out = %s", out)
+	}
+	if strings.Contains(out, "\r") {
+		t.Fatalf("the region carries a CR: %q", out)
+	}
+	if bk.get(p) != "alpha\r\nbeta\r\n" {
+		t.Fatal("a near-miss must not modify the file")
+	}
+}
