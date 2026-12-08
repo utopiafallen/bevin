@@ -198,9 +198,9 @@ func TestPurposeNudge(t *testing.T) {
 	newRosterConversation(t, a, "Beta")
 	ctx := context.Background()
 
-	// Turns 1-6: no nudge (turn 1's announcement is the roster, nothing
+	// Turns 1-2: no nudge (turn 1's announcement is the roster, nothing
 	// else — a NEW announcement with a purpose check is the failure).
-	for i := 1; i <= 6; i++ {
+	for i := 1; i <= 2; i++ {
 		before := countCheckins(t, us, ca.ID)
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
@@ -212,13 +212,13 @@ func TestPurposeNudge(t *testing.T) {
 			}
 		}
 	}
-	// Turn 7: due — no purpose yet.
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t7", nil, nil); err != nil {
+	// Turn 3: due — no purpose yet.
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
 	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "no stated purpose") {
-		t.Fatalf("turn 7: want the no-purpose nudge, got %q", ci)
+		t.Fatalf("turn 3: want the no-purpose nudge, got %q", ci)
 	}
 
 	// set_purpose (the tool, with the conversation context): the cadence
@@ -250,9 +250,9 @@ func TestPurposeNudge(t *testing.T) {
 		t.Fatalf("long purpose result = %q", out)
 	}
 
-	// Turns 8-13: no announcement at all (the cadence restarted and the
-	// roster is unchanged); turn 14: due again, worded by staleness.
-	for i := 8; i <= 13; i++ {
+	// Turns 4-5: no announcement at all (the cadence restarted and the
+	// roster is unchanged); turn 6: due again, worded by staleness.
+	for i := 4; i <= 5; i++ {
 		before := countCheckins(t, us, ca.ID)
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
@@ -261,12 +261,12 @@ func TestPurposeNudge(t *testing.T) {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t14", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
-	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "7 turns old") {
-		t.Fatalf("turn 14: want the staleness nudge, got %q", ci)
+	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "3 turns old") {
+		t.Fatalf("turn 6: want the staleness nudge, got %q", ci)
 	}
 
 	// The sibling's roster now carries Alpha's purpose.
@@ -299,8 +299,8 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 	ca := newRosterConversation(t, a, "Solo")
 	ctx := context.Background()
 
-	// Turns 1-6: nothing at all (no siblings, nudge not yet due).
-	for i := 1; i <= 6; i++ {
+	// Turns 1-2: nothing at all (no siblings, nudge not yet due).
+	for i := 1; i <= 2; i++ {
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -308,13 +308,13 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, ci)
 		}
 	}
-	// Turn 7: the nudge, ALONE (no siblings → no roster section).
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t7", nil, nil); err != nil {
+	// Turn 3: the nudge, ALONE (no siblings → no roster section).
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us, ca.ID)
 	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "no stated purpose") {
-		t.Fatalf("turn 7: want the no-purpose nudge, got %q", ci)
+		t.Fatalf("turn 3: want the no-purpose nudge, got %q", ci)
 	}
 	if strings.Contains(ci, "conversations of yours") || strings.Contains(ci, "Changes among") {
 		t.Fatalf("a nudge-only announcement must not carry a roster section: %q", ci)
@@ -330,8 +330,8 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 		t.Fatalf("set_purpose = %q, %v", out, err)
 	}
 
-	// Turns 8-13: quiet again; turn 14: the staleness nudge, alone.
-	for i := 8; i <= 13; i++ {
+	// Turns 4-5: quiet again; turn 6: the staleness nudge, alone.
+	for i := 4; i <= 5; i++ {
 		before := countCheckins(t, us, ca.ID)
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
@@ -340,12 +340,12 @@ func TestPurposeNudgeNoSiblings(t *testing.T) {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t14", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	ci = lastCheckin(t, us, ca.ID)
-	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "7 turns old") {
-		t.Fatalf("turn 14: want the staleness nudge, got %q", ci)
+	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "3 turns old") {
+		t.Fatalf("turn 6: want the staleness nudge, got %q", ci)
 	}
 }
 
@@ -358,8 +358,8 @@ func TestPurposeNudgeRearms(t *testing.T) {
 	ca := newRosterConversation(t, a, "Solo")
 	ctx := context.Background()
 
-	// Turns 1-6: quiet; turn 7: due.
-	for i := 1; i <= 6; i++ {
+	// Turns 1-2: quiet; turn 3: due.
+	for i := 1; i <= 2; i++ {
 		before := countCheckins(t, us, ca.ID)
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
@@ -368,15 +368,15 @@ func TestPurposeNudgeRearms(t *testing.T) {
 			t.Fatalf("turn %d: unexpected announcement: %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t7", nil, nil); err != nil {
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "PURPOSE CHECK") {
-		t.Fatalf("turn 7: want the nudge, got %q", ci)
+		t.Fatalf("turn 3: want the nudge, got %q", ci)
 	}
-	// Turns 8-13: QUIET again — the nudge re-armed (the old sticky
+	// Turns 4-5: QUIET again — the nudge re-armed (the old sticky
 	// behavior nudged every turn once due).
-	for i := 8; i <= 13; i++ {
+	for i := 4; i <= 5; i++ {
 		before := countCheckins(t, us, ca.ID)
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
@@ -385,16 +385,16 @@ func TestPurposeNudgeRearms(t *testing.T) {
 			t.Fatalf("turn %d: the nudge must have re-armed, got %q", i, lastCheckin(t, us, ca.ID))
 		}
 	}
-	// Turn 14: due again — still no purpose stated.
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t14", nil, nil); err != nil {
+	// Turn 6: due again — still no purpose stated.
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "t6", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "no stated purpose") {
-		t.Fatalf("turn 14: want the no-purpose nudge, got %q", ci)
+		t.Fatalf("turn 6: want the no-purpose nudge, got %q", ci)
 	}
 
 	// Now state a purpose (the cadence restarts) and let it go stale:
-	// the staleness wording counts UP across re-arms (7, then 14).
+	// the staleness wording counts UP across re-arms (3, then 6).
 	ll, ok := a.tools.Get("set_purpose")
 	if !ok {
 		t.Fatal("set_purpose not registered")
@@ -414,19 +414,19 @@ func TestPurposeNudgeRearms(t *testing.T) {
 			}
 		}
 	}
-	quiet(15, 20) // counter 1-6
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q21", nil, nil); err != nil {
+	quiet(7, 8) // counter 1-2
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q9", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "7 turns old") {
-		t.Fatalf("turn q21: want the 7-turns-old nudge, got %q", ci)
+	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "3 turns old") {
+		t.Fatalf("turn q9: want the 3-turns-old nudge, got %q", ci)
 	}
-	quiet(22, 27) // counter 8-13
-	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q28", nil, nil); err != nil {
+	quiet(10, 11) // counter 4-5
+	if _, _, err := a.Turn(ctx, "u1", ca.ID, "q12", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "14 turns old") {
-		t.Fatalf("turn q28: want the 14-turns-old nudge (the count kept running), got %q", ci)
+	if ci := lastCheckin(t, us, ca.ID); !strings.Contains(ci, "6 turns old") {
+		t.Fatalf("turn q12: want the 6-turns-old nudge (the count kept running), got %q", ci)
 	}
 }
 
@@ -448,8 +448,8 @@ func TestPurposeNudgeCounterSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	// Six turns under the first process: quiet (the 7th would nudge).
-	for i := 1; i <= 6; i++ {
+	// Two turns under the first process: quiet (the 3rd would nudge).
+	for i := 1; i <= 2; i++ {
 		if _, _, err := a.Turn(ctx, "u1", ca.ID, fmt.Sprintf("t%d", i), nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -458,13 +458,13 @@ func TestPurposeNudgeCounterSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conv.PurposeTurns != 6 {
-		t.Fatalf("PurposeTurns after 6 turns = %d, want 6 (the counter must be persisted)", conv.PurposeTurns)
+	if conv.PurposeTurns != 2 {
+		t.Fatalf("PurposeTurns after 2 turns = %d, want 2 (the counter must be persisted)", conv.PurposeTurns)
 	}
 	a.Close()
 
 	// A restarted process on the same data dir: fresh in-memory roster
-	// state, but the counter comes from the row — the 7th turn nudges.
+	// state, but the counter comes from the row — the 3rd turn nudges.
 	cfg := &config.ServerConfig{
 		Version: config.ConfigVersion,
 		Auth:    config.Auth{Mode: "internal", SessionSecret: "test-secret"},
@@ -485,12 +485,12 @@ func TestPurposeNudgeCounterSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.Turn(ctx, "u1", ca.ID, "t7", nil, nil); err != nil {
+	if _, _, err := b.Turn(ctx, "u1", ca.ID, "t3", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	ci := lastCheckin(t, us2, ca.ID)
 	if !strings.Contains(ci, "PURPOSE CHECK") || !strings.Contains(ci, "no stated purpose") {
-		t.Fatalf("post-restart turn 7: want the nudge (the counter survived), got %q", ci)
+		t.Fatalf("post-restart turn 3: want the nudge (the counter survived), got %q", ci)
 	}
 }
 

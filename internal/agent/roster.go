@@ -26,11 +26,10 @@ import (
 // staleness is a fact about the conversation, not about the process.
 const (
 	// purposeNudgeCadence: the purpose nudge fires EVERY this many user
-	// turns per conversation (turns 7, 14, 21, … until answered) — the
-	// design's ~5-10 turn tunable, a background whisper that re-arms
-	// after each nudge instead of demanding attention every turn;
-	// set_purpose restarts the count.
-	purposeNudgeCadence = 7
+	// turns per conversation (turns 3, 6, 9, … until answered) — a
+	// background whisper that re-arms after each nudge instead of
+	// demanding attention every turn; set_purpose restarts the count.
+	purposeNudgeCadence = 3
 )
 
 // rosterQuietGrace: a sibling whose last activity is within this window is
