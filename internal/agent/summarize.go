@@ -34,6 +34,12 @@ const summarizeTrailingInstruction = "Now write the context summary of the conve
 // since it. The result is the content of the next role=summary message
 // (chained: each new summary folds in the previous, so the latest alone
 // carries the history).
+//
+// This is the LEGACY meta-call — the overflow backstop's last resort
+// (compactIfNeeded): the CONTEXT CHECKPOINT path (the directive row on the
+// conversation's own request) is the main path, and this foreign-prompt
+// call runs only when even the force-path tail cut still overflows the
+// model's context (one giant tail message). Kept, not deleted.
 // The summarizer sees the turns in the same model-facing form as the chat
 // request builder (user turns stamped with their timestamp, assistant turns
 // plain + stored reasoning replayed in the API's native field when the
