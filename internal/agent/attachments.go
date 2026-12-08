@@ -1,4 +1,4 @@
-// IMAGE PERSISTENCE (the design log's BEVIN NODE section): every image that
+// IMAGE PERSISTENCE: every image that
 // arrives in a conversation is persisted with it — the bytes land on disk
 // under the user's data dir (users/<handle>/attachments/<conv-id>/
 // <seq>-<ord>.<ext>) with a P20 metadata row, and a shared location gets
@@ -9,7 +9,7 @@
 // the image grid and the location chip survive a reload the way the
 // assistant's tool-call rows already do.
 //
-// Best-effort by design: an attachment failure (disk full, ...) is logged
+// Best-effort by design: an attachment failure (disk full,...) is logged
 // and skipped — the turn, the model wire, and the marker row are never
 // affected (the marker is persisted before this runs, in the same turn
 // step). The server's GET endpoint scopes each attachment to its

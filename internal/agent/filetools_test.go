@@ -671,14 +671,14 @@ func TestEditFileLineEndings(t *testing.T) {
 		t.Fatalf("file = %q", got)
 	}
 
-	// Ambiguity under the tolerant match: refused with the count ...
+	// Ambiguity under the tolerant match: refused with the count...
 	bk.set(p, "b x\r\nb x\r\nb x\r\n")
 	out = run(`{"path":"` + p + `","old_string":"b x\n","new_string":"3"}`)
 
 	if !strings.Contains(out, "3 occurrences") {
 		t.Fatalf("out = %s", out)
 	}
-	// ... and replace_all re-lines every tolerant occurrence.
+	//... and replace_all re-lines every tolerant occurrence.
 	out = run(`{"path":"` + p + `","old_string":"b x\n","new_string":"3","replace_all":true}`)
 
 	if !strings.Contains(out, "replaced all 3 occurrences") {

@@ -20,8 +20,7 @@ type googleFakeHeaders struct {
 }
 
 // newGoogleFake builds the httptest fake of the Google endpoints the
-// provider calls (the grounded response shapes — the API grounding
-// block in the design log's GEO GROUNDING section).
+// provider calls (the grounded response shapes — the API grounding block).
 func newGoogleFake(h *googleFakeHeaders) *httptest.Server {
 	write := func(w http.ResponseWriter, body string) {
 		w.Header().Set("Content-Type", "application/json")
@@ -93,7 +92,7 @@ func TestGoogleConformance(t *testing.T) {
 	}
 }
 
-// TestGoogleQuota is the fail-closed quota policy (the user directive:
+// TestGoogleQuota is the fail-closed quota policy (
 // the first call that would be billed is refused; past 90% the call
 // proceeds with a usage line; SKUs are independent).
 func TestGoogleQuota(t *testing.T) {
@@ -141,7 +140,7 @@ func TestGoogleErrorMapping(t *testing.T) {
 
 // TestGoogleRouteFlexInt pins the proto3 int64 duality: the docs show
 // distanceMeters as a number, but the API may serialize it as a string —
-// both must decode (the grounding note, design log).
+// both must decode (the grounding note).
 func TestGoogleRouteFlexInt(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/directions/v2:computeRoutes", func(w http.ResponseWriter, r *http.Request) {

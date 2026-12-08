@@ -1,6 +1,6 @@
 //go:build linux
 
-// bevin-pty — the in-container pty runner (the design log's WS2 section).
+// bevin-pty — the in-container pty runner.
 // Linux-only (the pty + /proc wait-chain protocol; the windows backend's
 // sessions run in the host process over hcsshim pipes — no helper).
 //
@@ -10,22 +10,22 @@
 // current version):
 //
 //	systemd-run -M <m> --unit bevin-pty-<id>.service /run/bevin-pty \
-//	  --state-file /data/.bevin-pty/<id>.state [--cwd P] [--pipe] \
-//	  [--cols N --rows N] -- <command> [args...]
+//	 --state-file /data/.bevin-pty/<id>.state [--cwd P] [--pipe] \
+//	 [--cols N --rows N] -- <command> [args...]
 //
 // It runs the command on a pseudo-terminal (pty mode; --pipe = plain
 // pipes, for the exec-semantics diagnostic) and does three things:
 //
-//  1. Output bridge: everything the command writes is kept in an in-memory
-//     ring (the last 64 KB) + a total-byte counter.
-//  2. Input bridge: the host appends the model's input to the session's
-//     input file (<state-file>.in); this process polls it (~100 ms) and
-//     writes the bytes to the pty master (or the stdin pipe in pipe mode).
-//  3. Wait-chain classification: a blocking read on fd 0 = waiting_input
-//     (only a process reading stdin does that); a blocking read/write on
-//     any other fd = waiting (a child, the network); anything else =
-//     running. The classification + ring + counters are written ATOMICALLY
-//     (tmp + rename) to the state file in the bind-mounted data dir.
+// 1. Output bridge: everything the command writes is kept in an in-memory
+// ring (the last 64 KB) + a total-byte counter.
+// 2. Input bridge: the host appends the model's input to the session's
+// input file (<state-file>.in); this process polls it (~100 ms) and
+// writes the bytes to the pty master (or the stdin pipe in pipe mode).
+// 3. Wait-chain classification: a blocking read on fd 0 = waiting_input
+// (only a process reading stdin does that); a blocking read/write on
+// any other fd = waiting (a child, the network); anything else =
+// running. The classification + ring + counters are written ATOMICALLY
+// (tmp + rename) to the state file in the bind-mounted data dir.
 //
 // ALL I/O flows over the bind-mounted data dir — there is no side-channel
 // protocol: the host never touches this process's stdio (the unit's stdio
@@ -329,7 +329,7 @@ func (h *helper) classify() string {
 
 // classifySyscallFile parses one /proc/<pid>/syscall file (the pure part
 // of classify — unit-testable without /proc access):
-// "<syscall-number> <arg0> <arg1> ..." — the syscall number is decimal,
+// "<syscall-number> <arg0> <arg1>..." — the syscall number is decimal,
 // the arguments are 0x-prefixed hex; for read(2)/write(2) arg0 is the fd.
 // A blocking read on fd 0 = waiting_input (only a process reading stdin
 // does that); a blocking read/write anywhere else = waiting; not in a

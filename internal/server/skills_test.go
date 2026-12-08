@@ -9,16 +9,14 @@ import (
 	"testing"
 )
 
-// TestSkillsEndpoints — the user side of the SKILL SYSTEM (the design
-// log's SKILL SYSTEM section: the agent AUTHORS skills, the user REVIEWs
-// and DELETEs them): GET/DELETE the global skills (store rows) +
-// GET/DELETE a workspace's .SKILLS/ files (the disk is the source of
+// TestSkillsEndpoints — the user side of the SKILL SYSTEM (the agent AUTHORS skills, the user REVIEWs and DELETEs them): GET/DELETE the global skills (store rows) +
+// GET/DELETE a workspace's.SKILLS/ files (the disk is the source of
 // truth — the listing reads the files, the delete removes one).
 func TestSkillsEndpoints(t *testing.T) {
 	a, _, _ := twoModelApp(t)
 	bob := "tok-bob"
 
-	// A workspace (created with its .SKILLS/ folder).
+	// A workspace (created with its.SKILLS/ folder).
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces", bob, map[string]string{"title": "Notes"}))
 	if w.Code != http.StatusCreated {
@@ -77,7 +75,7 @@ func TestSkillsEndpoints(t *testing.T) {
 	}
 
 	// A workspace-local skill file on disk (the agent's writer layout:
-	// one JSON file per skill in .SKILLS/).
+	// one JSON file per skill in.SKILLS/).
 	body, _ := json.Marshal(map[string]string{
 		"name": "build-notes", "description": "the build recipe", "content": "make && test",
 		"created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
@@ -166,8 +164,8 @@ func TestSkillsEndpoints(t *testing.T) {
 	}
 }
 
-// TestHarnessSkillsEndpoint — the design log's HARNESS SKILLS section,
-// user side: GET /api/skills lists the build's harness skills (read-only,
+// TestHarnessSkillsEndpoint — the user side: GET /api/skills lists the
+// build's harness skills (read-only,
 // full body, the per-user hidden flag) and POST /api/skills/harness
 // toggles the hide (per-user user_state); DELETE of a harness name is a
 // structured 400 (the floor is hide-able, not deletable).

@@ -15,7 +15,7 @@ import (
 	hcsshim "github.com/Microsoft/hcsshim"
 )
 
-// The windows pty backend (the design log's WS2 section). A session is an
+// The windows pty backend. A session is an
 // HCS process with EmulateConsole (the same mechanism Docker uses for -t
 // on Windows containers): stdio flows over the hcsshim process pipes
 // directly into this process's in-memory ring — no state-file protocol

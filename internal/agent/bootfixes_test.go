@@ -38,7 +38,7 @@ func TestIsSidecarDown(t *testing.T) {
 }
 
 // TestSyncBuiltinsAdminExcluded is the regression for the admin curation
-// jobs (live 2026-12-02): the code-defined built-ins were upserted into
+// jobs: the code-defined built-ins were upserted into
 // EVERY user store, including the admin's — the admin "does not participate
 // as a regular user", yet its boot curation fired at startup and fought the
 // user's turn for the model slot (and, before the environment gate,

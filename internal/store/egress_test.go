@@ -66,8 +66,7 @@ func TestEgressEventsCoversAppendAndList(t *testing.T) {
 	}
 }
 
-// TestEgressEventsFilters exercises the audit page's filter axes (the
-// design log's AUDIT step 4): lane, kind, conversation — each alone and
+// TestEgressEventsFilters exercises the audit page's filter axes: lane, kind, conversation — each alone and
 // combined — over the same rows as the list test.
 func TestEgressEventsFilters(t *testing.T) {
 	us, err := OpenUser(filepath.Join(t.TempDir(), "u"))

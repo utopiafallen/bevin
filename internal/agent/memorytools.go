@@ -14,7 +14,7 @@ import (
 
 // The memory tools: the model's own surface over the user's memories (P5).
 // Retrieval is the search tool's memory leg (rankMemories — recall was
-// folded into search, 2026-11-27: it was the same search restricted to
+// folded into search: it was the same search restricted to
 // memories); remember = consolidation-on-write (near-duplicates are
 // surfaced, the model decides via supersede_id); forget = supersede without
 // a replacement. All failures are RESULTS back to the model.
@@ -35,7 +35,7 @@ func conversationFromContext(ctx context.Context) string {
 
 // The memory ranking blend (internal constants) — recall's scoring, now
 // the search tool / search page's memory leg (recall was folded into
-// search, 2026-11-27): cosine is the primary signal (the query's one
+// search): cosine is the primary signal (the query's one
 // embedding call), confidence the model's stated certainty, recency the
 // half-life decay, the FTS hit the lexical floor (it keeps a keyword match
 // rankable when the semantics are weak). No embedder configured → lexical
@@ -111,7 +111,7 @@ type rankedMemory struct {
 }
 
 // rankMemories is the search tool / search page's memory leg — recall's
-// hybrid blend, folded into search (2026-11-27, user directive: recall was
+// hybrid blend, folded into search (recall was
 // the same search restricted to memories). It is a thin projection of
 // rankMemoriesScored (the one memory ranker — the relevance nudge's
 // memory leg runs it too, gating its unsolicited-hint floor on the

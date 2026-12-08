@@ -1,5 +1,4 @@
-// The cron engine (design log: CRON — SCHEDULED JOBS WITH DETERMINISTIC
-// HOOKS): the schedule layer.
+// The cron engine (CRON — SCHEDULED JOBS WITH DETERMINISTIC HOOKS): the schedule layer.
 //
 // A job = schedule (interval cadence) + hook (a Starlark script that
 // observes and decides, returning {fire, context, reason}) + a declared
@@ -42,8 +41,7 @@ const (
 	// job period v1 ships is 1m, so a 1 s poll bounds a fire to <=1 s
 	// late; the query is one indexed SELECT per user store.
 	cronTickInterval = time.Second
-	// cronHookTimeoutMin: the floor on a hook's wall-clock timeout (the
-	// design log's auto-scale rule is max(period, floor) — a hook longer
+	// cronHookTimeoutMin: the floor on a hook's wall-clock timeout — a hook longer
 	// than the period would delay the next instance, so the period is
 	// the natural bound; the floor keeps a 1 s test job from getting a
 	// 1 s hook budget).
@@ -241,8 +239,8 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 		_ = us.SetCronJobEnabled(j.ID, false)
 		return run
 	}
-	// The dependency gate (dependent one-shots — the design log's CRON
-	// DEPENDENCIES section). The scheduled path re-checked in evaluate
+	// The dependency gate (dependent one-shots). The scheduled path re-checked in
+	// evaluate
 	// (the waiting case short-circuits there, unrecorded); a recompute
 	// here settles the outcome: all-satisfied falls through to the
 	// hook, any failed records a TERMINAL skip (the at-defer disables
@@ -270,8 +268,7 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 			cs.clearInFlight(j.ID, taskID)
 			_ = us.FinishCronRun(j.ID, now)
 			// The skill-curation pass's DONE settles the pending
-			// tool-surface diff (the design log's SKILL SYSTEM
-			// consumption): the curator had the full current tool
+			// tool-surface diff: the curator had the full current tool
 			// surface, so the stale-reference signal is spent. A
 			// blocked/canceled task leaves the diff — the next tick
 			// re-fires (retry).
@@ -503,8 +500,8 @@ func nullOrNone(p *int64) any {
 }
 
 // lastFiredContext decodes the job's most recent fired run's context
-// payload (the hook's state handoff, kept in the audit — design log:
-// cron_runs is the "since last run" source).
+// payload (the hook's state handoff, kept in the audit — cron_runs is the
+// "since last run" source).
 func (cs *cronSystem) lastFiredContext(us *store.UserStore, jobID string) any {
 	run, err := us.LastFiredCronRun(jobID)
 	if err != nil || run == nil || run.Context == "" {
@@ -520,8 +517,8 @@ func (cs *cronSystem) lastFiredContext(us *store.UserStore, jobID string) any {
 // ---- actions ------------------------------------------------------------
 
 // runAction executes a fired job's declared action. The hook's context
-// binds into the action_config per the design log's Context binding
-// rule: a string field that is exactly "context.<dot.path>" resolves to
+// binds into the action_config per the Context binding rule: a string field
+// that is exactly "context.<dot.path>" resolves to
 // the VALUE (for non-string fields like task mem_start/mem_end), and
 // string fields additionally take textual {{context.path}} substitution
 // (the task description — the bug list lands in the agent's hand, zero
@@ -701,8 +698,7 @@ func resolveContextString(s string, ctx map[string]any) (string, error) {
 }
 
 // substContextString applies textual {{context.path}} substitution
-// inside a string field (the design log's task-description binding —
-// the filtered bug list rides the prompt verbatim).
+// inside a string field (the filtered bug list rides the prompt verbatim).
 func substContextString(s string, ctx map[string]any) (string, error) {
 	if !strings.Contains(s, "{{context.") {
 		return s, nil
@@ -842,7 +838,7 @@ func isTerminalTaskState(state string) bool {
 	return state == "done" || state == "blocked" || state == "canceled"
 }
 
-// ---- one-shot dependencies (the design log's CRON DEPENDENCIES) --------
+// ---- one-shot dependencies --------
 
 // depState is a dependency edge's settlement (the dependent job's gate).
 const (
@@ -959,7 +955,7 @@ func (cs *cronSystem) dependencySettlement(us *store.UserStore, j *store.CronJob
 
 // ---- built-ins -----------------------------------------------------------
 
-// curationCronJob is built-in #1 (design log: CRON — Built-in #1): memory
+// curationCronJob is built-in #1: memory
 // curation on a 1-minute schedule, REPLACING the old instant trigger
 // (curation.go's maybeSpawnCuration — removed). The threshold (10) lives
 // in the hook source — policy in the script. The accepted behavioral

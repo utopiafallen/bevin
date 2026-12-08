@@ -1,5 +1,5 @@
 // Package nodebin carries the bevin-node binaries INSIDE the bevin
-// server (the design log's NODE EMBED + DEVICES WIZARD section): the
+// server: the
 // server is a single-binary deploy, and it is also the distribution
 // channel for the node — the Devices page serves the user's platform
 // copy to download, and compares the node's reported version against

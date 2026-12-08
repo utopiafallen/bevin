@@ -6,7 +6,7 @@ import (
 )
 
 // TestResolveModelRefTracked verifies the bevin-side KV-cache backend
-// preference in model resolution (2026-11-27): a display name served by
+// preference in model resolution: a display name served by
 // several providers resolves to the provider on the tracked KV-cache holder
 // (cache locality beats least-loaded); a stale tracking (a backend gone from
 // the config) falls back to the plain least-loaded rule; concrete model IDs
@@ -49,7 +49,7 @@ func TestResolveModelRefTracked(t *testing.T) {
 }
 
 // TestUpdateConversationKVBackendPreference pins the model-switch path's
-// use of the tracking (2026-11-27): switching a conversation to a display
+// use of the tracking: switching a conversation to a display
 // name served by several providers lands it on the provider that HOLDS the
 // conversation's KV cache file (not the least-loaded one); a tracking whose
 // backend is gone from the config is stale — cleared by the switch, and the

@@ -14,8 +14,8 @@ import (
 // validation (hcnnetwork.go): every subnet with an address prefix needs
 // at least one route with a non-empty NextHop, and one of them must be
 // the default route (0.0.0.0/0) — otherwise network creation fails with
-// "no default gateway" and container startup breaks (the 2026-12-02
-// netfix: the first shipped spec had no routes at all).
+// "no default gateway" and container startup breaks (the netfix: the first
+// shipped spec had no routes at all).
 func TestNatNetworkSpecSatisfiesHcsshimValidation(t *testing.T) {
 	net := natNetworkSpec("bevin-test-net")
 	if net.Type != "NAT" {
@@ -42,8 +42,8 @@ func TestNatNetworkSpecSatisfiesHcsshimValidation(t *testing.T) {
 	}
 }
 
-// The 2026-12-03 live bug ("hcnCreateEndpoint ... Unspecified error
-// (0x80004005)"): the spec structs were sent with a zero SchemaVersion,
+// The live bug ("hcnCreateEndpoint... Unspecified error (0x80004005)"):
+// the spec structs were sent with a zero SchemaVersion,
 // which Go marshals to {"Major":0,"Minor":0} (omitempty does not skip
 // structs). HNS parses a zero schema as the legacy V1 schema, where
 // "Ipams"/"HostComputeNetwork" do not exist (V1: "Subnets"/
@@ -104,7 +104,7 @@ func TestNatNetworkSpecOK(t *testing.T) {
 		want bool
 	}{
 		{"healthy", func(n *hcn.HostComputeNetwork) {}, true},
-		// The 2026-12-03 broken state: V1 parse dropped "Ipams".
+		// The broken state: V1 parse dropped "Ipams".
 		{"no ipams", func(n *hcn.HostComputeNetwork) { n.Ipams = nil }, false},
 		{"no subnets", func(n *hcn.HostComputeNetwork) { n.Ipams[0].Subnets = nil }, false},
 		{"wrong prefix", func(n *hcn.HostComputeNetwork) { n.Ipams[0].Subnets[0].IpAddressPrefix = "10.0.0.0/8" }, false},

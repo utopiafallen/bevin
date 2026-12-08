@@ -6,8 +6,8 @@ import (
 	"github.com/utopiafallen/bevin/internal/config"
 )
 
-// TestValidateEmailRejectsControlChars pins the From-header gate (security
-// 2026-11-20): the display name + address are written verbatim into the sent
+// TestValidateEmailRejectsControlChars pins the From-header gate (security):
+// the display name + address are written verbatim into the sent
 // message, so a CRLF there would inject arbitrary headers (Bcc/Cc/Subject).
 // The username-derived from address (no @) must STAY legal — it is the
 // documented placeholder, and MAIL FROM is %q-escaped by net/smtp.

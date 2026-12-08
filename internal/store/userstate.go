@@ -29,7 +29,7 @@ const UserStateKeyOnboardingDone = "onboarding_complete"
 const UserStateKeyOnboardingConv = "onboarding_conversation"
 
 // UserStateKeyHiddenHarnessSkills holds the harness skill names the user
-// hid on the Skills page (the design log's HARNESS SKILLS section): a JSON
+// hid on the Skills page: a JSON
 // array of names. Hiding is per-user and an OFFERING choice, not an
 // erasure — skill_search stops offering the skill; a skill already loaded
 // in a conversation's active set stays loaded (the body is in the binary
@@ -37,8 +37,7 @@ const UserStateKeyOnboardingConv = "onboarding_conversation"
 const UserStateKeyHiddenHarnessSkills = "hidden_harness_skills"
 
 // UserStateKeyToolSurface holds the harness TOOL SURFACE this store last
-// saw: the sorted tool-name list as JSON (the design log's SKILL SYSTEM
-// tool-surface diff). The startup sync compares it against the build's
+// saw: the sorted tool-name list as JSON. The startup sync compares it against the build's
 // registry and records a pending diff when it moved.
 const UserStateKeyToolSurface = "tool_surface"
 
@@ -50,14 +49,14 @@ const UserStateKeyToolSurface = "tool_surface"
 const UserStateKeyToolSurfaceChanged = "tool_surface_changed"
 
 // UserStateKeyHarnessSkillLoads holds the HARNESS TIER's load telemetry
-// (the design log's SKILL SYSTEM load telemetry): a JSON map of skill
+//: a JSON map of skill
 // name → {count, last}. The harness skills are release-atomic (no store
 // row) — the global tier is the P10 columns, the workspace tier the
-// .SKILLS files.
+//.SKILLS files.
 const UserStateKeyHarnessSkillLoads = "harness_skill_loads"
 
 // UserStateKeyDocCurationWorkSet holds the doc-curation pass's FIRE-TIME
-// working set (the design log's KNOWLEDGE CLASSES section): a JSON array
+// working set: a JSON array
 // of {workspace_id, path} pairs. The hook's context rides the audit row
 // capped (a 20-file list can outgrow the cap), so the settle path reads
 // the working set from HERE, not the audit: on fire the engine stashes

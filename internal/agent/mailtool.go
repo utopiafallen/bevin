@@ -94,7 +94,7 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 			return "agent mail is not enabled on this server (no agent-mail provider configured).", nil
 		}
 		convID := conversationFromContext(ctx)
-		// Egress audit (the design log's AUDIT step 2, mail lane): the
+		// Egress audit: the
 		// OBSERVED row is the SEND ATTEMPT (a later cooldown/budget
 		// refusal still shows the intent) — recipient + subject,
 		// metadata only (the body never reaches the trail).

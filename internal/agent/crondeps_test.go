@@ -1,22 +1,21 @@
-// The one-shot dependency tests (the design log's CRON DEPENDENCIES
-// section). The engine semantics pinned here:
+// The one-shot dependency tests. The engine semantics pinned here:
 //
-//   - A dependent `at` job whose dependency SET is not settled is NOT
-//     evaluated: no audit row, no tick consumed, no disable — the next
-//     tick re-evaluates (the one-shot's opportunity is its FIRE, and a
-//     waiting tick is not one).
-//   - A satisfied set (every dependency completed successfully) fires
-//     normally — the task-graph join node.
-//   - A failed set (ANY dependency settled without a successful action,
-//     or is gone) terminal-skips the dependent: one audit row naming
-//     the failed dependency, then disabled — the graph edge ends.
-//   - cron_run overrides the wait (an explicit "run it now").
-//   - The set is replace-or-keep on update, and [] CLEARS it (the clear
-//     path — no delete + recreate).
-//   - Validation: one-shot to one-shot only, targets must exist, no
-//     cycles (direct, transitive, or via the set); DIAMONDS (two
-//     upstreams sharing a common upstream) are allowed; an interval
-//     job may not carry a set.
+// - A dependent `at` job whose dependency SET is not settled is NOT
+// evaluated: no audit row, no tick consumed, no disable — the next
+// tick re-evaluates (the one-shot's opportunity is its FIRE, and a
+// waiting tick is not one).
+// - A satisfied set (every dependency completed successfully) fires
+// normally — the task-graph join node.
+// - A failed set (ANY dependency settled without a successful action,
+// or is gone) terminal-skips the dependent: one audit row naming
+// the failed dependency, then disabled — the graph edge ends.
+// - cron_run overrides the wait (an explicit "run it now").
+// - The set is replace-or-keep on update, and [] CLEARS it (the clear
+// path — no delete + recreate).
+// - Validation: one-shot to one-shot only, targets must exist, no
+// cycles (direct, transitive, or via the set); DIAMONDS (two
+// upstreams sharing a common upstream) are allowed; an interval
+// job may not carry a set.
 package agent
 
 import (

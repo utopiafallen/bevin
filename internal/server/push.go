@@ -16,11 +16,11 @@ import (
 
 // Web push (the PWA stage 2): the server-side notification transport.
 //
-// Fire points (see the design log's PWA section):
-//   - pushTurnDone / pushTurnFailed — an interactive turn settled (the
-//     streaming handler's settle point, success AND error)
-//   - the NotifyTaskTerminal hook — a task settled done/blocked
-//   - App.notify — system notifications (restart, disk unfreeze)
+// Fire points:
+// - pushTurnDone / pushTurnFailed — an interactive turn settled (the
+// streaming handler's settle point, success AND error)
+// - the NotifyTaskTerminal hook — a task settled done/blocked
+// - App.notify — system notifications (restart, disk unfreeze)
 //
 // Deliberately NOT the store's per-row AfterAppend nudge: a turn
 // persists several rows (user + one assistant per tool-loop iteration +

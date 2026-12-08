@@ -1,5 +1,4 @@
-// The agent-facing cron tools (design log: JOBS — the agent side of the
-// jobs system). Nine granular tools, one verb each, flat simple
+// The agent-facing cron tools (JOBS — the agent side of the jobs system). Nine granular tools, one verb each, flat simple
 // parameters (the design tenets: remember/forget, the workspace tools,
 // exec). The user's board is a SUBSET of this surface (monitor + kill
 // only) — creation and edits go through these tools, in chat.

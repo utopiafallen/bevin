@@ -10,12 +10,12 @@ import (
 // under the data dir) into the form the BROWSER PROCESS needs for
 // --user-data-dir. The browser may be a different OS than bevin:
 //
-//   - native (the browser runs on bevin's own OS): the path as-is;
-//   - WSL (a Linux bevin launching the user's WINDOWS browser — the common
-//     desktop-box case: bevin under WSLg, Chrome/Edge on the Windows side):
-//     a drive-mounted path /mnt/<x>/... becomes <X>:\... (the Windows app
-//     sees the drives, not the WSL filesystem), and a WSL-filesystem path
-//     becomes \\wsl.localhost\<distro>\<path> (the interop UNC prefix).
+// - native (the browser runs on bevin's own OS): the path as-is;
+// - WSL (a Linux bevin launching the user's WINDOWS browser — the common
+// desktop-box case: bevin under WSLg, Chrome/Edge on the Windows side):
+// a drive-mounted path /mnt/<x>/... becomes <X>:\... (the Windows app
+// sees the drives, not the WSL filesystem), and a WSL-filesystem path
+// becomes \\wsl.localhost\<distro>\<path> (the interop UNC prefix).
 func toBrowserPath(p string) string {
 	if !isWSL() {
 		return p

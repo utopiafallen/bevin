@@ -1,7 +1,6 @@
 package browser
 
-// The browser-flow relay's browser-side half (the design log's BROWSER FLOW
-// section): a STATIC snapshot for the card, a live CDP screencast for the
+// The browser-flow relay's browser-side half: a STATIC snapshot for the card, a live CDP screencast for the
 // streaming popup, and the filtered input relay (user pointer/keyboard
 // events → CDP Input.* on the tab). The relay is a FILTER, not a pipe —
 // screencast frames in, whitelisted input events out, nothing else: no

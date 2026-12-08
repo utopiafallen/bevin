@@ -292,7 +292,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 		}
 	}
 
-	// The relevance nudge (the design log's KNOWLEDGE CLASSES section): a
+	// The relevance nudge: a
 	// hint that possibly relevant data exists (memories, other
 	// conversations' turns, doc chunks), with the query that was run so
 	// the agent can re-search differently. Delta-only against the

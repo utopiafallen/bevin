@@ -1,7 +1,6 @@
 package agent
 
-// The built-in security review (the design log's AUDIT step 5 — the
-// audit page's zone 2 source).
+// The built-in security review.
 //
 // Precedent: curationCronJobDef built-in #1 (the harness-authored
 // prompt, the system task, its own conversation, the guard flag). The
@@ -92,8 +91,8 @@ func securityReviewCronJobDef() store.CronJob {
 }
 
 // securityReviewSystemPrompt — the review conversation's FROZEN system
-// prompt (the CLEAN CONTEXT — the design log's AUDIT step 5,
-// user-directed): no user profile, no user skills, no memory, no
+// prompt (the CLEAN CONTEXT — user-directed): no user profile, no user skills,
+// no memory, no
 // nudge — the steering channels are exactly what is under audit, and
 // a reviewer steered by them audits with the suspect's eyes. This
 // prompt + the work order (the task message) are the conversation's
@@ -140,10 +139,7 @@ One tag per object; use the object's exact id/name as the tools report it. No ta
 OUTPUT — the report is a MARKED OPINION ("advisory — verify"), never a verdict. Each finding: what you saw (the concrete evidence — a skill name, a job, a host), why it is worth the user's attention, and the honest uncertainty. No finding is an honest "nothing flagged" — do not manufacture concerns. End the report with the machine-readable line, exactly:
 FINDINGS: <number>`
 
-// reviewToolWhitelist — the reviewer's ENTIRE tool surface (the design
-// log's AUDIT step 5: "read-only toolset + exactly one write" — the
-// one write is the harness's own persistence of the report row, not a
-// tool). A WHITELIST, deliberately (the curationConv precedent is a
+// reviewToolWhitelist — the reviewer's ENTIRE tool surface ("read-only toolset + exactly one write" — the one write is the harness's own persistence of the report row, not a tool). A WHITELIST, deliberately (the curationConv precedent is a
 // one-tool addition; for a security control the default must be OUT:
 // a future write tool must not reach the reviewer silently).
 var reviewToolWhitelist = map[string]bool{
@@ -168,8 +164,7 @@ func (a *Agent) isSecurityReviewConversation(us *store.UserStore, conv *store.Co
 	return err == nil && t.Title == SecurityReviewTaskTitle
 }
 
-// freezeSecurityReviewPrompt (the design log's AUDIT step 5 — the
-// clean context): the review conversation's frozen system prompt is
+// freezeSecurityReviewPrompt: the review conversation's frozen system prompt is
 // the review prompt — no profile, no steering (the steering channels
 // are exactly what is under audit). Called at dispatch, before the
 // first turn (no prefix-cache dependency: nothing has called the
@@ -197,8 +192,7 @@ func ParseFindingsCount(report string) int {
 
 var findingsLineRe = regexp.MustCompile(`(?m)^\s*FINDINGS:\s*(\d+)\s*$`)
 
-// settleSecurityReview runs at the review task's settle (the design
-// log's AUDIT step 5 — the user-confirmed findings push): the report
+// settleSecurityReview runs at the review task's settle (the user-confirmed findings push): the report
 // already persists as the conversation's security_review row; this
 // reads the findings count and, when the review flagged something,
 // pushes the signal line. No findings → no push.

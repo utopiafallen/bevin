@@ -16,10 +16,10 @@ import (
 // near-dup advisory), the unused heuristic, and the tool-surface diff.
 
 // TestSkillLoadTelemetryAllTiers: every successful skill_load records a
-// load against the skill's TIER — the P10 columns (global), the .SKILLS
+// load against the skill's TIER — the P10 columns (global), the.SKILLS
 // file's fields (workspace), the user_state harness_skill_loads map
 // (harness); a reload counts. The hook env's MaxSkillUpdatedAt maxes the
-// global rows AND every workspace's .SKILLS files (the harness tier
+// global rows AND every workspace's.SKILLS files (the harness tier
 // excluded — release-atomic).
 func TestSkillLoadTelemetryAllTiers(t *testing.T) {
 	a, _, _ := newTestAgent(t)
@@ -44,7 +44,7 @@ func TestSkillLoadTelemetryAllTiers(t *testing.T) {
 		t.Fatal("global last_loaded_at empty")
 	}
 
-	// WORKSPACE: the .SKILLS file carries the same two fields.
+	// WORKSPACE: the.SKILLS file carries the same two fields.
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
 	w1 := workspaceIDByTitle(t, us, "W1")
 	if err := writeWsSkill(a.wsSkillsDir("u1", w1), wsSkillFile{Name: "build-notes", Description: "the build recipe", Content: "make && test"}); err != nil {

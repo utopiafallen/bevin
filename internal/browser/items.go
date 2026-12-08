@@ -14,8 +14,7 @@ const (
 	itemTextCap = 500
 )
 
-// readItemsJS is the stateless item extractor (the design log's LAZY-LIST
-// TIER; collect reuses it with a higher cap): the matched VISIBLE
+// readItemsJS is the stateless item extractor (collect reuses it with a higher cap): the matched VISIBLE
 // elements, normalized text, the first href inside, SORTED BY BOUNDING
 // BOX (top, left) — visual order, not DOM order (on a virtualized grid
 // DOM order is an accident of render timing) — DEDUPED within the call by

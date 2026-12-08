@@ -12,7 +12,7 @@ import (
 // drives the real Llama provider against a REAL llama-server (with the fork's
 // cache-hit action). It SKIPs unless a server is listening on
 // 127.0.0.1:18092 with a SINGLE slot and --slot-save-path /tmp/e2e-slot-save
-// (e.g. ./bin/llama-server -m <model> --port 18092 --parallel 1 --no-ui
+// (e.g../bin/llama-server -m <model> --port 18092 --parallel 1 --no-ui
 // --jinja --slot-save-path /tmp/e2e-slot-save).
 //
 // It verifies the whole flow end to end: the cache-hit check runs on every
@@ -27,7 +27,7 @@ import (
 // a tiny fraction -> low match). Real bevin requests carry the full
 // conversation history, so the same reasoning applies there.
 //
-// Run manually: go test ./internal/provider/ -run TestE2ECacheHitIntegration -v
+// Run manually: go test./internal/provider/ -run TestE2ECacheHitIntegration -v
 func TestE2ECacheHitIntegration(t *testing.T) {
 	var longB = strings.Repeat("bravo ", 40) // ~160 tokens of B-specific text
 

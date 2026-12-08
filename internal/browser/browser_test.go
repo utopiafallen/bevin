@@ -88,7 +88,7 @@ func TestPerConversationBrowserState(t *testing.T) {
 	i := &Instance{port: port, convTab: map[string]string{}, convRead: map[string]map[int]elementRef{}}
 
 	// 1. The #N table is per-conversation: each conversation resolves its
-	//    OWN last read; a conversation that never read has no table.
+	// OWN last read; a conversation that never read has no table.
 	i.convRead["convA"] = map[int]elementRef{1: {N: 1, Role: "button", Name: "bank", Selector: "#bank", Tag: "BUTTON"}}
 	i.convRead["convB"] = map[int]elementRef{1: {N: 1, Role: "button", Name: "ad", Selector: "#ad", Tag: "BUTTON"}}
 	if e, ok := i.ElementByN("convA", 1); !ok || e.Selector != "#bank" {
@@ -119,8 +119,8 @@ func TestPerConversationBrowserState(t *testing.T) {
 	}
 
 	// 4. A pinned tab closed meanwhile (by another conversation, or by the
-	//    user watching the window) fails cleanly + unpins — not a raw CDP
-	//    error.
+	// user watching the window) fails cleanly + unpins — not a raw CDP
+	// error.
 	mu.Lock()
 	openTabs = nil
 	mu.Unlock()

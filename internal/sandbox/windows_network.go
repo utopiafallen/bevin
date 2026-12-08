@@ -16,7 +16,7 @@ import (
 //
 // A process-isolated (WCOW) container created with a plain HCS v2 document
 // and NO Networking field ends up with ZERO network adapters — not even
-// loopback (verified live, 2026-12-02: `ipconfig` in the container lists
+// loopback (verified live: `ipconfig` in the container lists
 // nothing; raw TCP to a hardcoded IP fails; DNS has no servers). HCS gives
 // the container process an empty HCN namespace by default, which is no
 // network at all.
@@ -43,7 +43,7 @@ const natSubnetPrefix = "172.68.0.0/16"
 // never takes it). It is the subnet's 0.0.0.0/0 route's NextHop; hcsshim's
 // Create() validates this client-side — a prefixed subnet without a
 // default route is a "no default gateway" error that breaks container
-// startup (the 2026-12-02 netfix).
+// startup (the netfix).
 const natGateway = "172.68.0.1"
 
 // natSchema pins the HNS V2 API schema on every object we create. This
@@ -54,7 +54,7 @@ const natGateway = "172.68.0.1"
 // "VirtualNetwork"). An object with a zero schema therefore silently
 // loses its entire spec: the NAT network is created with NO subnets, and
 // hcnCreateEndpoint on such a network dies with a bare
-// "Unspecified error (0x80004005)" E_FAIL (the 2026-12-03 live report).
+// "Unspecified error (0x80004005)" E_FAIL (the live report).
 // hcsshim's own NewNamespace already pins {2,0}; pin it on the network and
 // endpoint too (hcsshim's test suite does the same).
 var natSchema = hcn.SchemaVersion{Major: 2, Minor: 0}

@@ -5,13 +5,13 @@ import (
 	"time"
 )
 
-// Login rate limiting (security 2026-11-20): a brute force against /login
+// Login rate limiting (security): a brute force against /login
 // must not run unthrottled. Two independent fixed-window caps:
 //
-//   - per client IP: one attacker is bounded (even if they spread guesses
-//     across many handles);
-//   - per handle: one target account is bounded (even if the guesses come
-//     from many IPs).
+// - per client IP: one attacker is bounded (even if they spread guesses
+// across many handles);
+// - per handle: one target account is bounded (even if the guesses come
+// from many IPs).
 //
 // A SUCCESSFUL login resets that handle's counter, so a few legitimate
 // typos never lock a user out. In memory (a restart clears the counters)

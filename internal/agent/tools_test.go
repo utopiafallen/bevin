@@ -401,7 +401,7 @@ func TestExecuteToolCallUnknown(t *testing.T) {
 // default with its command surface — the model's first look at the tool is
 // its schema, and the command enum must match the executor's cases. The
 // security pin: NO evaluate / expression surface (model-controlled JS in
-// the page was removed 2026-11-19 — a prompt-injected page could route
+// the page was removed — a prompt-injected page could route
 // attacker code into the user's logged-in profile).
 func TestWebBrowserToolRegistered(t *testing.T) {
 	a, _, _ := newTestAgent(t)
@@ -426,7 +426,7 @@ func TestWebBrowserToolRegistered(t *testing.T) {
 // call as delta.tool_calls fragments. Before the stream decoder learned
 // them, a tool call arrived as an EMPTY reply (finish_reason "tool_calls",
 // no content) — the harness saw zero tool calls, ended the turn, and the
-// user got an empty bubble (the 2026-11-19 sephora.com conversation: the
+// user got an empty bubble (the sephora.com conversation: the
 // model's reasoning said it would open the site, nothing executed). This
 // drives a REAL streaming OpenAI provider (an SSE fake) through the full
 // turn: the first call streams a tool call, the harness must execute it
@@ -534,6 +534,6 @@ func TestTurnStreamExecutesToolCalls(t *testing.T) {
 
 // The #N target resolution (parse + the read-again hint on a stale id + the
 // raw-selector pass-through) moved to the browser package's ElementTarget
-// (2026-11-23, with the re-match) — it needs a live page for the full path,
+// (with the re-match) — it needs a live page for the full path,
 // so the live e2e pins it (the #N click after a DOM rearrange) instead of
 // a unit test on the parse alone.

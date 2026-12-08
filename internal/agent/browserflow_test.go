@@ -1,7 +1,7 @@
 package agent
 
-// The browser-flow coordinator (browserflow.go) — the harness side of the
-// design log's BROWSER FLOW section: the per-user lockout (one flow per
+// The browser-flow coordinator (browserflow.go) — the harness side: the
+// per-user lockout (one flow per
 // user, active across all of the user's conversations), the card row
 // (persisted, text-only payload), Finish's idempotency (first writer
 // wins — the timeout, a button, and a shutdown can all race), the

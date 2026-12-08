@@ -548,7 +548,7 @@ func TestDeleteConversation(t *testing.T) {
 	if len(hits) != 0 {
 		t.Fatalf("fts hits after delete = %+v, want none", hits)
 	}
-	// ...and the other conversation is intact.
+	//...and the other conversation is intact.
 	if _, err := s.GetConversation(other.ID); err != nil {
 		t.Fatalf("sibling conversation damaged: %v", err)
 	}
@@ -744,7 +744,7 @@ func TestWorkspaceDeleteCascade(t *testing.T) {
 }
 
 // TestConversationKVBackendTracking verifies the v12 kv_cache_backend column
-// (bevin-side explicit KV management, 2026-11-27): the base URL of the llama
+// (bevin-side explicit KV management): the base URL of the llama
 // backend that holds the conversation's KV cache file. New conversations
 // start untracked (empty), the holder is recorded and re-recorded by
 // SetConversationKVBackend ("" clears it), and unknown conversations give

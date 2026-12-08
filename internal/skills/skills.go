@@ -1,5 +1,4 @@
-// Package skills is the HARNESS SKILL SET (the design log's HARNESS SKILLS
-// section): the global skills the harness ships with the binary — the
+// Package skills is the HARNESS SKILL SET: the global skills the harness ships with the binary — the
 // versioned FLOOR of procedural knowledge, available to every conversation.
 //
 // The provenance is structural, not row metadata: a harness skill has NO
@@ -8,20 +7,20 @@
 // body from here, and the conversation's active set references it as
 // "harness:<name>". Consequences the design decided:
 //
-//   - READ-ONLY: the user's agent cannot create/edit/delete a harness skill
-//     (skill_create refuses the name; skill_edit / skill_delete refuse the
-//     tier). The agent's own skills are the live, adaptable layer that
-//     builds on the floor.
-//   - HIDE-ABLE, per user: the user can hide a harness skill on the Skills
-//     page (a user_state row of names) — hidden = not offered by
-//     skill_search; a skill already loaded stays loaded. Hiding is an
-//     offering choice, not an erasure (the body stays in the binary).
-//   - RELEASE-ATOMIC: the set updates with the build. A skill is a procedure
-//     over the tool surface, so it is versioned with the tools it calls;
-//     the build version is the skill version (no per-skill version string).
+// - READ-ONLY: the user's agent cannot create/edit/delete a harness skill
+// (skill_create refuses the name; skill_edit / skill_delete refuse the
+// tier). The agent's own skills are the live, adaptable layer that
+// builds on the floor.
+// - HIDE-ABLE, per user: the user can hide a harness skill on the Skills
+// page (a user_state row of names) — hidden = not offered by
+// skill_search; a skill already loaded stays loaded. Hiding is an
+// offering choice, not an erasure (the body stays in the binary).
+// - RELEASE-ATOMIC: the set updates with the build. A skill is a procedure
+// over the tool surface, so it is versioned with the tools it calls;
+// the build version is the skill version (no per-skill version string).
 //
 // The set is allowed to be EMPTY: a skill is withheld from the build while
-// it is still being iterated (research, 2026-11-29 — the mechanism ships,
+// it is still being iterated (the mechanism ships,
 // the skill comes back once it settles). The binary, the loader, the
 // search injection and the Skills page all treat an empty set as a normal
 // state ("no harness skills in this build yet"); the tests exercise the

@@ -810,7 +810,7 @@ func TestSendGateFailuresConsumeNothing(t *testing.T) {
 
 // ---- same-name users: the address and the tracking carry the identity ----
 //
-// User decision 2026-11-29: the sender's display name does NOT get
+// The sender's display name does NOT get
 // disambiguated (two same-named agents both sign "John Smith's bevin") —
 // the concern was the uniqueness of the MAILBOX ADDRESS and of the
 // server's user→email tracking. Both are structural: the handle is the

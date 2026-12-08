@@ -208,8 +208,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 		}
 		conv.FrozenSystemPrompt = fresh
 	}
-	// Re-render the skill block SNAPSHOT (design log: SKILL BLOCK
-	// SNAPSHOT) — this is the re-render point: the live re-read of the
+	// Re-render the skill block SNAPSHOT — this is the re-render point: the live re-read of the
 	// active set (AGENTS.md append included) is stored, so the "to"
 	// estimate below and every later request carry the fresh snapshot.
 	// The block's byte change rides this compaction's own re-encode —

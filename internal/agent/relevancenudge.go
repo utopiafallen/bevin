@@ -1,4 +1,4 @@
-// The relevance nudge (the design log's KNOWLEDGE CLASSES section): at turn
+// The relevance nudge: at turn
 // start, after the user message persists, the harness runs a GLOBAL search
 // over the raw latest user message — conversations (semantic, excluding this
 // conversation — its own recent turns are already in context), memories
@@ -211,7 +211,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	}
 	// THE MEMORY leg: the SHARED memory ranker (rankMemoriesScored — the
 	// search tool's own memory leg, recall's hybrid blend; this leg
-	// stopped re-deriving it inline 2026-12-07 — one memory ranker). The
+	// stopped re-deriving it inline — one memory ranker). The
 	// nudge's floor gates the COSINE part (it predates the blend — the
 	// gate stays apples-to-apples with raw query vs raw memory, no
 	// loosening); the hit's SCORE — and the leg's order — is the full

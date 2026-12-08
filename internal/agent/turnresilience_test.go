@@ -13,7 +13,7 @@ import (
 )
 
 // TestTurnFailureMarkerPersisted is the regression for the lost-final-line
-// bug (live 2026-12-02): when a turn's model call fails (a transient
+// bug: when a turn's model call fails (a transient
 // provider outage), the error used to reach only the server console and the
 // (possibly already gone) stream — the conversation showed the user message
 // and then SILENCE, indistinguishable from "still thinking". The marker row
@@ -85,7 +85,7 @@ func TestPersistTurnFailureSkipsTaskConversations(t *testing.T) {
 }
 
 // TestExecToolAdminDenied is the regression for the admin container
-// auto-creation (live 2026-12-02): the agent's exec tool called Ensure with
+// auto-creation: the agent's exec tool called Ensure with
 // no role check — the admin's skill-curation cron started the admin's
 // container at every server boot, though the admin "does not participate as
 // a regular user" (the rule the sandbox HTTP API already enforces). The tool
@@ -168,7 +168,7 @@ func (p *ctxGateProvider) callCount() int {
 }
 
 // TestTaskDeadlineSettlesStuckRun is the regression for the cron deadlock
-// (live 2026-12-02): a task whose turn parked somewhere unreachable (no
+// (a task whose turn parked somewhere unreachable (no
 // slot, no socket, zero CPU) never settled — the row stayed in-progress and
 // the task's cron job skipped every tick ("previous instance still running")
 // until a server restart. The run deadline cancels the task's ctx, which

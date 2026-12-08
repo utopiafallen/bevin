@@ -8,7 +8,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/config"
 )
 
-// TestValidAddress pins the address gate (security 2026-11-20): the To:
+// TestValidAddress pins the address gate (security): the To:
 // header is written verbatim into the sent message, so CRLF (and the other
 // header metacharacters) must never reach the store — a CRLF address would
 // inject arbitrary headers (Bcc/Cc/Subject) when bevin notifies the user.

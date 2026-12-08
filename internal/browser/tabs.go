@@ -153,14 +153,14 @@ func (i *Instance) CloseTab(ctx context.Context, convID, id string) (string, err
 
 // ResolveTab resolves a command's tab argument for the CALLING conversation
 // (the instance is shared by all of the user's conversations):
-//   - an explicit id is used as-is and PINS the conversation's working tab
-//     (an explicit choice is the conversation's own);
-//   - an empty id resolves to the conversation's working tab — the last tab
-//     IT opened or named — and errors when the conversation has none (a
-//     conversation never silently inherits another conversation's tab);
-//   - a pinned tab is verified live: one closed meanwhile (by another
-//     conversation, or by the user watching the window) is unpinned and
-//     reported as a clean error, not a raw CDP failure.
+// - an explicit id is used as-is and PINS the conversation's working tab
+// (an explicit choice is the conversation's own);
+// - an empty id resolves to the conversation's working tab — the last tab
+// IT opened or named — and errors when the conversation has none (a
+// conversation never silently inherits another conversation's tab);
+// - a pinned tab is verified live: one closed meanwhile (by another
+// conversation, or by the user watching the window) is unpinned and
+// reported as a clean error, not a raw CDP failure.
 func (i *Instance) ResolveTab(ctx context.Context, convID, id string) (string, error) {
 	pinned := false
 	i.mu.Lock()
@@ -366,8 +366,8 @@ func (i *Instance) waitForLoad(ctx context.Context, session string) error {
 
 // Wait polls until a selector is present + visible (or the timeout
 // passes). Returns how long it took. Selector-only: waitFor's expression
-// mode (model-controlled JS in the page) was removed 2026-11-19 —
-// security; the harness's own probes keep using Evaluate directly.
+// mode (model-controlled JS in the page) was removed — security; the
+// harness's own probes keep using Evaluate directly.
 func (i *Instance) Wait(ctx context.Context, tabID, selector string, timeout time.Duration) (bool, time.Duration, error) {
 	session, err := i.SessionFor(ctx, tabID)
 	if err != nil {
@@ -711,7 +711,7 @@ func (i *Instance) elementByText(ctx context.Context, session, tag, text string)
 // playwrightRedirect names the Playwright selector forms the model
 // writes by habit and redirects them to this tool's own vocabulary
 // (#N, a CSS selector, or the element's visible text). The tool does
-// NOT accept them (decided 2026-11-24): a working Playwright form would
+// NOT accept them: a working Playwright form would
 // teach the model to write more of them — the boundary is that this
 // tool is a legibility + robustness layer, not a second locator
 // language. One clear line instead of the raw querySelector
@@ -773,14 +773,14 @@ func selectorShapedKey(key string) bool {
 // ElementTarget resolves a click/type/select/fill target the way the
 // model gives it:
 //
-//   - a #N id from the CALLING conversation's last read (re-matched when
-//     the page re-rendered — ResolveRef);
-//   - a CSS selector (used exactly as given — a "#..." key that is not
-//     "#N" is an id selector);
-//   - last resort, a NAME (a label, a button's text, an input's
-//     placeholder: not a selector at all) re-matched by name alone
-//     across the page's visible INTERACTIVE elements — the fill
-//     contract, and what the model already writes successfully for fill.
+// - a #N id from the CALLING conversation's last read (re-matched when
+// the page re-rendered — ResolveRef);
+// - a CSS selector (used exactly as given — a "#..." key that is not
+// "#N" is an id selector);
+// - last resort, a NAME (a label, a button's text, an input's
+// placeholder: not a selector at all) re-matched by name alone
+// across the page's visible INTERACTIVE elements — the fill
+// contract, and what the model already writes successfully for fill.
 //
 // When the key is not valid CSS (it is the element's TEXT, not a
 // selector) and textRescue is set (click only), the text is matched

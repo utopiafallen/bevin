@@ -147,7 +147,7 @@ func (a *Agent) refreshWorkspaceFileMeta(handle, containerPath, dataDir string, 
 		log.Printf("edit_file metadata: %v", err)
 		return
 	}
-	// File content ingestion (the design log's KNOWLEDGE CLASSES section):
+	// File content ingestion:
 	// the agent's own write is the primary ingest point — chunk + embed +
 	// upsert the points now so the nudge's file leg and the workspace
 	// search see the change without waiting for the drift sweep.

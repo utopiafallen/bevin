@@ -13,7 +13,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// Workspace management tools (the design log's WORKSPACE TOOLS section):
+// Workspace management tools:
 // the agent manages workspace STATE the same way it manages the user's
 // environment — creating, editing, and deleting workspaces on the user's
 // behalf when asked. Workspaces are HOST-SIDE folders in the user's data
@@ -196,7 +196,7 @@ func (a *Agent) execWorkspaceCreate(ctx context.Context, handle string, args jso
 	}
 	id := store.NewID()
 	folder := filepath.Join(a.workspaceFolderRoot(handle), id)
-	// The folder first (with .SKILLS/ + .dni/), then the row — a row with a
+	// The folder first (with.SKILLS/ +.dni/), then the row — a row with a
 	// missing folder would 404 every file op, so the folder is the source
 	// of truth (the same order as the server's create endpoint).
 	if err := os.MkdirAll(filepath.Join(folder, ".SKILLS"), 0o700); err != nil {

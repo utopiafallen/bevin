@@ -16,7 +16,7 @@ import (
 
 // linuxBaseURL is the OS the per-user containers are created from: the
 // Ubuntu 26.04 LTS (resolute) cloud rootfs — the latest LTS server
-// release (user directive: track the latest Ubuntu LTS; a new bevin
+// release ( track the latest Ubuntu LTS; a new bevin
 // release bumps this pin when Canonical cuts a new one) — a minimal full
 // OS WITH systemd (systemd-nspawn --boot needs an init inside) — ~40 MB
 // compressed. The "current" alias is pinned: a stable URL Canonical keeps

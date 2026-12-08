@@ -1,5 +1,4 @@
-// The credential vault store (the design log's CREDENTIAL VAULT section,
-// server store migrations v6–v7). The vault holds the user-supplied
+// The credential vault store (server store migrations v6–v7). The vault holds the user-supplied
 // API/token-class secrets: one row per (user, name). The VALUE column is
 // ciphertext (AES-256-GCM under the server's vault key — see the
 // vault package); nothing in this file decrypts or renders a value

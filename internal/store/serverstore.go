@@ -90,7 +90,7 @@ func (s *ServerStore) migrate() error {
 // base (v1) DDL for server.db.
 var serverMigrations = []migration{
 	{
-		// v2 (2026-11-27): agent-mail identities (the AGENT MAIL design):
+		// v2: agent-mail identities (the AGENT MAIL design):
 		// each user's bevin has its own mailbox on the admin's mail
 		// provider. One row per user: the address + the SMTP/IMAP
 		// credentials bevin generated at provisioning (the provider API
@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS agent_mail_identities (
 `,
 	},
 	{
-		// v3 (2026-11-29): the S2 tool quota counter (GEO GROUNDING
+		// v3: the S2 tool quota counter (GEO GROUNDING
 		// design) — the persisted (provider, sku, period) call counts
 		// behind the fail-closed paid-tier boundary (the
 		// QuotaCount/QuotaInc methods live in serverstore_quota.go).
@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS tool_quota (
 `,
 	},
 	{
-		// v4 (2026-11-29): agent mail stage 3 (receive) — the
+		// v4: agent mail stage 3 (receive) — the
 		// receive loop's per-mailbox state on the identity row.
 		// imap_last_uid = the highest INBOX UID bevin has processed
 		// (the unprocessed set is UNSEEN UIDs above it; bevin never
@@ -159,7 +159,7 @@ ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DE
 `,
 	},
 	{
-		// v5 (2026-11-30): the S3 node registry (the BEVIN NODE
+		// v5: the S3 node registry (the BEVIN NODE
 		// design): paired bevin nodes — one machine per row, owned by
 		// ONE user. The DDL (nodeSchema) lives in
 		// serverstore_nodes.go with the Node type + methods.
@@ -167,8 +167,7 @@ ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DE
 		up:      nodeSchema,
 	},
 	{
-		// v6 (2026-12-02): the CREDENTIAL VAULT (the design log's
-		// CREDENTIAL VAULT section — the BROWSER FLOW open item):
+		// v6: the CREDENTIAL VAULT:
 		// user-supplied API/token-class secrets, one row per
 		// (user, name). The value column is CIPHERTEXT (AES-256-GCM
 		// under the server's vault key — the vault package); the
@@ -182,7 +181,7 @@ ALTER TABLE agent_mail_identities ADD COLUMN last_receive_error TEXT NOT NULL DE
 		up:      vaultSchema,
 	},
 	{
-		// v7 (2026-12-03): the CREDENTIAL VAULT's multi-entry ALLOWLIST
+		// v7: the CREDENTIAL VAULT's multi-entry ALLOWLIST
 		// (the v3.1 design): one `bindings` JSON-array column (an array
 		// of {kind, target, targets}) replaces the single
 		// kind/target/targets triple — a key may now list SEVERAL
@@ -201,7 +200,7 @@ UPDATE vault_entries SET bindings =
   || CASE WHEN targets IS NULL OR targets = '' THEN '[]' ELSE targets END || '}]';`,
 	},
 	{
-		// v8 (2026-12-07): the SECOND inbound watermark (the
+		// v8: the SECOND inbound watermark (the
 		// agent-mail routing fix). imap_last_uid becomes the READ mark
 		// — the highest UID fetched from the server (a transport fact,
 		// as before); the new imap_last_processed_uid is the highest

@@ -24,14 +24,14 @@ import (
 // OS-level wiring installed per container (all regenerated on every
 // ensure, derived from the data-dir state — never edited by hand):
 //
-//   - /var/lib/machines/<machine> → <data>/sandboxes/<handle>/rootfs
-//     (the standard image search path; the template unit finds the
-//     rootfs by machine name)
-//   - /etc/systemd/system/systemd-nspawn@<machine>.service.d/10-bevin.conf
-//     (a unit drop-in that pins the EXACT nspawn invocation — the distro
-//     template's defaults are not relied on; notably it clears the
-//     default --private-users, which would map the container's root to a
-//     foreign UID and break ownership of the bind-mounted data dir)
+// - /var/lib/machines/<machine> → <data>/sandboxes/<handle>/rootfs
+// (the standard image search path; the template unit finds the
+// rootfs by machine name)
+// - /etc/systemd/system/systemd-nspawn@<machine>.service.d/10-bevin.conf
+// (a unit drop-in that pins the EXACT nspawn invocation — the distro
+// template's defaults are not relied on; notably it clears the
+// default --private-users, which would map the container's root to a
+// foreign UID and break ownership of the bind-mounted data dir)
 const (
 	systemdMarker      = "/run/systemd/system" // systemd is PID 1 when this exists
 	defaultMachinesDir = "/var/lib/machines"   // standard container image search path
@@ -75,8 +75,8 @@ type linuxBackend struct {
 	// concurrency rule: the environment is the queue, not the model slot).
 	pty   *ptyRegistry
 	envMu *envLocks
-	// fs is the in-container file helper client (linux_fs.go — the
-	// design log's FILE HELPER section): ReadFile/WriteFileAtomic go
+	// fs is the in-container file helper client (linux_fs.go): ReadFile/WriteFileAtomic
+	// go
 	// through it instead of the per-op systemd-run + machinectl dance.
 	fs *fsState
 	// ptyReapMu/ptyReapAt throttle the orphan reap on the already-running
@@ -197,7 +197,7 @@ func (b *linuxBackend) Ensure(ctx context.Context, handle string) (Info, error) 
 	base := BaseRoot(b.dataDir)
 
 	// 1. The persistent rootfs, from the base template (a CoW snapshot
-	//    when the filesystem supports it, a plain copy otherwise).
+	// when the filesystem supports it, a plain copy otherwise).
 	if _, err := os.Stat(filepath.Join(rootfs, "etc", "os-release")); err != nil {
 		if _, err := os.Stat(filepath.Join(base, "etc", "os-release")); err != nil {
 			return Info{}, fmt.Errorf("base container image missing — run the setup wizard's sandbox step (it downloads a minimal OS)")
@@ -233,7 +233,7 @@ func (b *linuxBackend) Ensure(ctx context.Context, handle string) (Info, error) 
 	}
 
 	// 3. Networking: a stable per-container /24 (veth mode) + the
-	//    in-container systemd-networkd config.
+	// in-container systemd-networkd config.
 	mode := b.networkMode()
 	st := b.loadState(handle)
 	if mode == "veth" && st.Subnet == 0 {
@@ -257,8 +257,8 @@ func (b *linuxBackend) Ensure(ctx context.Context, handle string) (Info, error) 
 	}
 
 	// 4. OS-level service wiring (regenerated every ensure): the image
-	//    symlink + the unit drop-in pinning the exact invocation, then a
-	//    daemon-reload so systemd sees the drop-in.
+	// symlink + the unit drop-in pinning the exact invocation, then a
+	// daemon-reload so systemd sees the drop-in.
 	if err := os.MkdirAll(b.machinesDir, 0o755); err != nil {
 		return Info{}, err
 	}
@@ -277,7 +277,7 @@ func (b *linuxBackend) Ensure(ctx context.Context, handle string) (Info, error) 
 	}
 
 	// 5. Start the container as a systemd service instance and wait for
-	//    it to come up.
+	// it to come up.
 	if out, errb, code, err := b.run(ctx, "", "systemctl", "start", "systemd-nspawn@"+m); err != nil || code != 0 {
 		return Info{}, fmt.Errorf("starting the container service failed: %v (%s)", err, tail(append(append([]byte{}, out...), errb...)))
 	}
@@ -290,8 +290,8 @@ func (b *linuxBackend) Ensure(ctx context.Context, handle string) (Info, error) 
 	b.reapOrphanPty(ctx, handle, m)
 
 	// 6. Host side of the veth (it exists only while the container runs):
-	//    isolation first (no container→container, no container→host-LAN),
-	//    then the static address + NATed outbound (idempotent).
+	// isolation first (no container→container, no container→host-LAN),
+	// then the static address + NATed outbound (idempotent).
 	if mode == "veth" {
 		if err := b.setupHostIsolation(ctx); err != nil {
 			return Info{}, fmt.Errorf("container is up but network isolation setup failed: %w", err)
@@ -398,15 +398,15 @@ func (b *linuxBackend) setupHostNAT(ctx context.Context, m string, subnet int) e
 // FORWARD chain (global + idempotent, check-before-add — re-applied on
 // every ensure/restart like the NAT rule):
 //
-//  1. -s 10.42/16 -d 10.42/16 DROP: no inter-container traffic (this
-//     covers each host veth's gateway address 10.42.N.1 too — a container
-//     cannot reach the host over its own gateway).
-//  2. -s 10.42/16 -d <host-addr>/32 DROP for every IPv4 address the host
-//     currently carries (loopback + 10.42/16 excluded): a container cannot
-//     reach services on the host's LAN interfaces (SSH, file shares, bevin
-//     itself). The addresses are enumerated LIVE on every apply, so a
-//     changed LAN address is picked up at the next ensure/restart (a stale
-//     DROP for an old address is harmless).
+// 1. -s 10.42/16 -d 10.42/16 DROP: no inter-container traffic (this
+// covers each host veth's gateway address 10.42.N.1 too — a container
+// cannot reach the host over its own gateway).
+// 2. -s 10.42/16 -d <host-addr>/32 DROP for every IPv4 address the host
+// currently carries (loopback + 10.42/16 excluded): a container cannot
+// reach services on the host's LAN interfaces (SSH, file shares, bevin
+// itself). The addresses are enumerated LIVE on every apply, so a
+// changed LAN address is picked up at the next ensure/restart (a stale
+// DROP for an old address is harmless).
 //
 // Everything else from 10.42/16 is left alone: outbound internet rides the
 // MASQUERADE rule, and RETURN traffic (destination 10.42) never matches
@@ -716,8 +716,8 @@ func (b *linuxBackend) ReadFile(ctx context.Context, handle, path string) ([]byt
 // into place — a concurrent reader never observes a half-written file;
 // the parent directory is created when missing).
 //
-// Mechanism: the in-container file helper (linux_fs.go — the design log's
-// FILE HELPER section): the content goes over the unix socket in the
+// Mechanism: the in-container file helper (linux_fs.go): the content goes
+// over the unix socket in the
 // bind-mounted data dir as a framed raw-bytes message (no host temp file,
 // no copy-to, no capture file — the old path was 2-3 machine hops per
 // write). A helper that dies mid-op is replaced and the op retried once,

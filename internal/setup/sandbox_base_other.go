@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-// On platforms with no container backend (darwin, ...), the base image is
+// On platforms with no container backend (darwin,...), the base image is
 // meaningless: sandbox.Check reports the runtime unsupported and the
 // mandatory setup gate refuses finalize with that message — bevin targets
 // Linux + Windows, where the container runtime is a requirement.

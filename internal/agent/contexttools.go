@@ -14,8 +14,7 @@ import (
 // crosses the budget, but it is REACTIVE: a model that knows it is about
 // to ingest a large file (or that the topic is shifting) would otherwise
 // wait until the budget compaction truncates it mid-work. These tools make
-// the same machinery agent-driven (the design log's AGENT CONTEXT TOOLS
-// section). All failures are RESULTS back to the model, never a turn error.
+// the same machinery agent-driven. All failures are RESULTS back to the model, never a turn error.
 
 // ctxEmitKey carries the running turn's SSE writer (the provider.Chunk
 // sink) to the tool executors: compact_context passes it to the compaction
@@ -46,8 +45,7 @@ func registerContextTools(r *ToolRegistry, a *Agent) error {
 	}
 	return r.Register(Tool{
 		Name: "compact_context",
-		// The description carries the USAGE guidance (user directive,
-		// refined 2026-12-02 against anchoring): the read trigger is a
+		// The description carries the USAGE guidance: the read trigger is a
 		// HEADROOM COMPARISON, not a size label — "large" left to model
 		// judgement over-triggers (compaction costs a summarization call,
 		// folds lossily, and breaks the prefix), so the rule is "would it

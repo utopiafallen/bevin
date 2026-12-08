@@ -1,4 +1,4 @@
-// Package nodes is the server side of the BEVIN NODE design (2026-11-30):
+// Package nodes is the server side of the BEVIN NODE design:
 // the node registry's control plane — pairing (single-use 10-minute codes,
 // the OAuth state pattern), the server's Ed25519 identity, the connection
 // hub (one live session per node, per-node command serialization — the

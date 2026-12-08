@@ -1,6 +1,6 @@
 package server
 
-// The audit forensics endpoint (the design log's AUDIT step 3):
+// The audit forensics endpoint:
 // GET /api/conversations/{id}/raw returns EVERY row of the conversation
 // in seq order — the display filter bypassed (the checkin/system/tool
 // rows included). The chat's messages endpoint keeps its display filter
@@ -192,8 +192,7 @@ type rawMsg struct {
 	Seq     int64  `json:"seq"`
 }
 
-// TestAuditEgressEndpoint — the audit page's zone 1 data (the design
-// log's AUDIT step 4): the trail rows, newest first, with the page's
+// TestAuditEgressEndpoint — the audit page's zone 1 data: the trail rows, newest first, with the page's
 // filters; another user's trail is invisible (the per-user store
 // scoping); no session 401s.
 func TestAuditEgressEndpoint(t *testing.T) {
@@ -300,8 +299,7 @@ func TestAuditEgressEndpoint(t *testing.T) {
 	}
 }
 
-// TestAuditReviewEndpoint is the audit page's zone 2 data (the design
-// log's AUDIT step 5): no report yet = an empty body (the page's
+// TestAuditReviewEndpoint is the audit page's zone 2 data: no report yet = an empty body (the page's
 // placeholder); a report row = its text + the parsed findings count +
 // its conversation (the evidence link); per-user isolation (a report
 // is that user's row); no session = 401.

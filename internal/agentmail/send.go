@@ -382,7 +382,7 @@ func ConvIDFromHTML(html string) (string, bool) {
 // IDs in the chain (every ancestor above bevin's original) simply do
 // not match the "bevin-" prefix and the walk continues. Returns the
 // conv id and the source that found it (the receive log's
-// "routed ... via %s" — the forensic field).
+// "routed... via %s" — the forensic field).
 func ConvIDFromReplyChain(messageID, inReplyTo string, references []string) (convID, source string, ok bool) {
 	if id, ok := ConvIDFromMessage(messageID); ok {
 		return id, "message-id", true

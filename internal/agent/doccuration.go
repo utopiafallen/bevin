@@ -1,5 +1,4 @@
-// The recurring doc-curation task (the design log's KNOWLEDGE CLASSES
-// section) — cron BUILT-IN #3, mirroring the memory-curation (#1) and
+// The recurring doc-curation task — cron BUILT-IN #3, mirroring the memory-curation (#1) and
 // skill-curation (#2) built-ins: a 1-minute schedule whose hook
 // re-checks the working set (policy in the script), and whose task
 // action hands the pass its file list.
@@ -65,8 +64,8 @@ var docCurationHook = `def main(state):
 // docCurationDescriptionTemplate is the pass's work framing (the v1
 // rule: no per-task prompt override — the framing lives in the task
 // description). The file list rides the cron hook's context
-// ({{context.file_list}} — the engine's context binding, design log:
-// CRON). The curator works with the normal tool surface (read/edit_file/
+// ({{context.file_list}} — the engine's context binding). The curator works
+// with the normal tool surface (read/edit_file/
 // shell) — the files are container paths under the data dir.
 const docCurationDescriptionTemplate = "You are curating bevin's workspace documentation — a maintenance pass over the agent-created docs listed below, and NOTHING else (user docs never enter this list; a file not listed is off-limits).\n\n" +
 	"Files (workspaces live under the container's data dir at workspaces/<workspace_id>/):\n" +

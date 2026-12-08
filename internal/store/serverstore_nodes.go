@@ -1,4 +1,4 @@
-// S3 node registry (the BEVIN NODE design, 2026-11-30): a paired bevin node
+// S3 node registry: a paired bevin node
 // is a machine of one user's running the bevin-node binary. One row per
 // node: the owner handle, the display name (unique per user), the node's
 // Ed25519 PUBLIC key (the handshake proof target — the private key never

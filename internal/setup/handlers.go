@@ -174,7 +174,7 @@ func (h *Handler) advance(w http.ResponseWriter, r *http.Request) {
 		// The per-user container check is PART OF the server step (the
 		// mandatory gate — no opt-out): the step cannot advance until the
 		// OS runtime check succeeds AND the base image is provisioned
-		// (user decision 2026-11-18: a consistent hard gate — the step
+		// (a consistent hard gate — the step
 		// streams the download + extraction and unlocks on success). The
 		// wizard disables Next on exactly this state — a disabled button
 		// is the state the server rejects. Finalize re-checks both (the

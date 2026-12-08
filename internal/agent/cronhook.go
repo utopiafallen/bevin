@@ -19,7 +19,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The hook runner (design log: CRON — the hook language: Starlark).
+// The hook runner (CRON — the hook language: Starlark).
 //
 // A job's hook is a Starlark script — a strict subset of Python 3 — that
 // defines main(state) and returns a dict:
@@ -71,7 +71,7 @@ type hookEnv interface {
 	// detail}; an empty list (not None) when there is nothing.
 	EgressSince(sinceUnix, limit int64) ([]map[string]any, error)
 	// MaxSkillUpdatedAt — the newest user-skill updated_at as unix
-	// seconds (global rows + every workspace's .SKILLS files; the
+	// seconds (global rows + every workspace's.SKILLS files; the
 	// harness tier is release-atomic, excluded — the skill-curation
 	// hook's change trigger).
 	MaxSkillUpdatedAt() (int64, error)
@@ -422,7 +422,7 @@ func starlarkToGo(v starlark.Value) (any, error) {
 }
 
 // errHookTimeout is the sentinel for a hook that hit its wall-clock
-// timeout (the job's period — design log: a hook longer than the period
+// timeout (the job's period — a hook longer than the period
 // would delay the next instance, so it is skipped rather than allowed).
 var errHookTimeout = errors.New("hook timed out")
 
@@ -446,7 +446,7 @@ func (f *hookFailure) IsCompile() bool { return f.phase == "compile" }
 
 // evalHook runs a hook source with two bounds: a step budget (starlark-go's
 // built-in metering — a busy loop dies in a fraction of a second) and the
-// wall-clock timeout (the job's period — the design log's auto-scale rule).
+// wall-clock timeout (the job's period — the auto-scale rule).
 // The script runs on its own goroutine with its own Starlark thread; on
 // timeout the thread is CANCELED (starlark-go's Cancel is safe from any
 // goroutine; a hook blocked in a host builtin is bounded by that
@@ -557,7 +557,7 @@ type cronHookEnv struct {
 }
 
 // http bounds: the probe is a READ with a hard time + size cap (network in
-// a per-minute loop must be bounded — design log: CRON).
+// a per-minute loop must be bounded).
 const (
 	hookHTTPTimeout = 30 * time.Second
 	hookHTTPMaxBody = 1 << 20 // 1 MiB
@@ -669,7 +669,7 @@ func (e *cronHookEnv) TaskCount(state string) (int, error) {
 }
 
 // MaxSkillUpdatedAt (the skill-curation hook's change trigger): the
-// newest updated_at across the GLOBAL rows + every workspace's .SKILLS
+// newest updated_at across the GLOBAL rows + every workspace's.SKILLS
 // files (the harness tier is release-atomic — excluded; build changes
 // reach skills through the tool-surface diff). 0 = no user skill.
 func (e *cronHookEnv) MaxSkillUpdatedAt() (int64, error) {
@@ -705,7 +705,7 @@ func (e *cronHookEnv) MaxSkillUpdatedAt() (int64, error) {
 }
 
 // SkillCurationState assembles the skill-curation hook's state bundle
-// (the design log's SKILL SYSTEM section): the pending tool-surface
+//: the pending tool-surface
 // diff (null when none), the unused heuristic's key list (all three
 // tiers), and the current tool names (the pass's repair surface).
 func (e *cronHookEnv) SkillCurationState() (map[string]any, error) {

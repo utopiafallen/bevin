@@ -30,7 +30,7 @@ type fakeRun struct {
 	copyFrom map[string]string
 	// dataDir is what the fake needs to simulate `cp -a base rootfs`.
 	dataDir string
-	// showOutput is what `systemctl show ...` returns (the Stats test).
+	// showOutput is what `systemctl show...` returns (the Stats test).
 	showOutput string
 	// ipAddrOutput is what `ip -o -4 addr show` returns (the isolation
 	// test).
@@ -122,7 +122,7 @@ func (f *fakeRun) call(ctx context.Context, dir, name string, argv ...string) ([
 		}
 		return nil, nil, 0, nil
 	case "systemd-run":
-		// `systemd-run -M <m> --wait --unit <u> ... <prog> <args...>` —
+		// `systemd-run -M <m> --wait --unit <u>... <prog> <args...>` —
 		// the fake "machine" runs the program: the exec wrapper writes its
 		// output files (so copy-from can fetch them), and the file
 		// primitives' programs manipulate the fake fs.
@@ -369,8 +369,8 @@ func TestLinuxEnsureCreatesContainer(t *testing.T) {
 		t.Fatalf("networkd config = %s, want %q inside", net, want)
 	}
 	// 5. The unit drop-in pins the invocation (bind + veth + no private
-	//    users, NO settings files) — the exact line is what the container
-	//    runs with.
+	// users, NO settings files) — the exact line is what the container
+	// runs with.
 	dropIn, err := os.ReadFile(b.dropInPath("alice"))
 	if err != nil {
 		t.Fatalf("drop-in missing: %v", err)
@@ -384,7 +384,7 @@ func TestLinuxEnsureCreatesContainer(t *testing.T) {
 		"--boot",
 		"--settings=off", // settings files are ignored (a compromised
 		// container must not be able to re-privilege via its own
-		// .nspawn file on the next restart)
+		//.nspawn file on the next restart)
 	} {
 		if !strings.Contains(di, want) {
 			t.Fatalf("drop-in =\n%s\nmissing %q", di, want)
@@ -499,7 +499,7 @@ func TestLinuxHostIsolation(t *testing.T) {
 		}
 	}
 	// 3. No individual drop for loopback or the 10.42 range (loopback is
-	//    not forwarded; 10.42 is covered by the range rule).
+	// not forwarded; 10.42 is covered by the range rule).
 	if fake.hadCall("iptables", "127.0.0.1") {
 		t.Fatalf("loopback address must not get its own drop: %v", fake.calls)
 	}

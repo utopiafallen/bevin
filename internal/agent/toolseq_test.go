@@ -8,7 +8,7 @@ import (
 )
 
 // TestRowIdentityChunksCarryPersistedSeqs pins the multi-device sync's
-// dedupe contract (2026-12-06): every row the UI renders live learns its
+// dedupe contract: every row the UI renders live learns its
 // persisted seq at the moment the row is PERSISTED — not late, not
 // positionally. The old scheme tagged the turn's rows AFTER the turn, by
 // mapping on-screen rows onto the done event's seq array (user row =
@@ -19,16 +19,16 @@ import (
 // reply (the duplicate-tool-row class, worst after QUIC drops).
 //
 // The contract, per row type:
-//   - UserSeq chunk: the user row (persisted before the model loop).
-//   - ToolSeq on tool issue chunks: the carrier row's seq (persisted
-//     before the indicator is emitted); all parallel calls of one model
-//     reply share it (one persisted row carries N sidecar entries — the
-//     history render tags the bubble + all N tool rows with that one
-//     seq, the live rows must match or the dedupe check can't hold).
-//   - ReplySeq chunk: the final reply row (persisted when the final
-//     answer lands — the one row whose identity can only exist at the
-//     end; the server's done payload carries it as reply_seq and the UI
-//     tags the bubble it was streaming).
+// - UserSeq chunk: the user row (persisted before the model loop).
+// - ToolSeq on tool issue chunks: the carrier row's seq (persisted
+// before the indicator is emitted); all parallel calls of one model
+// reply share it (one persisted row carries N sidecar entries — the
+// history render tags the bubble + all N tool rows with that one
+// seq, the live rows must match or the dedupe check can't hold).
+// - ReplySeq chunk: the final reply row (persisted when the final
+// answer lands — the one row whose identity can only exist at the
+// end; the server's done payload carries it as reply_seq and the UI
+// tags the bubble it was streaming).
 func TestRowIdentityChunksCarryPersistedSeqs(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()

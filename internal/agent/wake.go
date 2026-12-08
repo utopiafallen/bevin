@@ -105,21 +105,21 @@ var _ = sync.Mutex{}
 // (execAgentMessage, the post-back settle) and a conversation's turn just
 // ending (wakeAfterTurn) — never from a timer. It schedules a wake turn
 // when, in order:
-//  1. the target has pending inbound agent messages (after the lazy
-//     expiry sweep — an expired pending is not woken), OR a wakeable
-//     message was delivered to it at send (the owed mark — the R1
-//     result's immediate delivery: the row is in history, not pending);
-//  2. some of them can WAKE this recipient type (the policy matrix: R1
-//     only result/question — a pending R1 result is a failure-mode
-//     leftover, woken the same way; R2 note/question/result; heartbeat
-//     NEVER wakes either type — a status ping buys nothing a wake turn
-//     could do with it);
-//  3. the target is IDLE (no in-flight turn — the single-flight guard;
-//     an R2 task-owned conversation additionally needs no queued task
-//     run: the run's own turn start delivers the same pending set);
-//  4. it is outside the 5-minute spacing (the loop guard — the
-//     deferral reuses the "stay pending for the next trigger" path);
-//  5. the user is under the per-user concurrent-wake cap.
+// 1. the target has pending inbound agent messages (after the lazy
+// expiry sweep — an expired pending is not woken), OR a wakeable
+// message was delivered to it at send (the owed mark — the R1
+// result's immediate delivery: the row is in history, not pending);
+// 2. some of them can WAKE this recipient type (the policy matrix: R1
+// only result/question — a pending R1 result is a failure-mode
+// leftover, woken the same way; R2 note/question/result; heartbeat
+// NEVER wakes either type — a status ping buys nothing a wake turn
+// could do with it);
+// 3. the target is IDLE (no in-flight turn — the single-flight guard;
+// an R2 task-owned conversation additionally needs no queued task
+// run: the run's own turn start delivers the same pending set);
+// 4. it is outside the 5-minute spacing (the loop guard — the
+// deferral reuses the "stay pending for the next trigger" path);
+// 5. the user is under the per-user concurrent-wake cap.
 //
 // Every deferral is SILENT and RECOVERABLE: the messages stay pending
 // (faded bubbles in the UI) and the next natural trigger — a send or a

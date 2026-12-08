@@ -10,13 +10,13 @@ import (
 	"time"
 )
 
-// The interactive (PTY) layer (the design log's WS2 section). A pty session
+// The interactive (PTY) layer. A pty session
 // runs a command in the user's environment on a pseudo-terminal (windows:
 // an HCS console) and exposes the wait-chain state the model needs to drive
 // it: is it running, blocked waiting for INPUT, blocked on something else,
 // or exited?
 //
-// The state contract (Refinement A of the design log): the model-facing
+// The state contract: the model-facing
 // bucket is active | waiting_input | waiting | exited. "waiting_input"
 // REQUIRES both the OS's blocked-on-stdin state and a prompt in the recent
 // output — the task agent (which sees the output) makes that call from the
@@ -217,10 +217,7 @@ func (r *ptyRegistry) list(handle string) []string {
 	return ids
 }
 
-// envLocks serializes environment-USE operations per user (the design
-// log's WS2 concurrency rule: the environment is the queue, not the model
-// slot — two conversations driving the same container at once would race
-// on the guest's locks (dpkg), its single session, and its state).
+// envLocks serializes environment-USE operations per user (the environment is the queue, not the model slot — two conversations driving the same container at once would race on the guest's locks (dpkg), its single session, and its state).
 // Exec/ExecIn take it too: an exec `apt install` must not start mid-pty-apt.
 type envLocks struct {
 	mu sync.Mutex

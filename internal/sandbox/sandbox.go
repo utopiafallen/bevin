@@ -36,7 +36,7 @@ import (
 )
 
 // ErrDisabled is returned by New on platforms with no container backend
-// (darwin, ...) — the sandbox API then answers 503.
+// (darwin,...) — the sandbox API then answers 503.
 var ErrDisabled = errors.New("sandbox: not supported on this platform")
 
 // ErrNotRunning is returned by Exec when the user's container is not up.
@@ -119,7 +119,7 @@ type Config struct {
 	MemoryMB int `toml:"memory_mb" json:"memory_mb"`
 	// DiskMB is the per-user disk usage cap in MiB (0 = no cap). It is
 	// enforced by the server's DiskMonitor + diskGate (host-side), not by
-	// the backends themselves — see the design log's disk cap section.
+	// the backends themselves.
 	DiskMB int `toml:"disk_mb" json:"disk_mb"`
 }
 
@@ -191,7 +191,7 @@ type Backend interface {
 	// storage (the user's data directory is untouched).
 	Remove(ctx context.Context, handle string) error
 
-	// --- The interactive (PTY) layer (the design log's WS2 section) ---
+	// --- The interactive (PTY) layer ---
 
 	// PtyStart starts an interactive session: the command runs in the
 	// user's environment on a pseudo-terminal (windows: an HCS console).
@@ -227,20 +227,20 @@ type Backend interface {
 // except the OS-level service wiring the linux backend installs):
 //
 //	<data>/sandboxes/
-//	  base/
-//	    root/         (linux) the base rootfs template
-//	    <layer>/      (windows) the extracted base image layers
-//	    base.json     (windows) the base layer list for the HCS config
-//	  <handle>/
-//	    state.json    per-user bookkeeping
-//	    rootfs/       (linux) the container's rootfs (persistent)
-//	    rwlayer/      (windows) the container's read-write layer
-//	<data>/users/<handle>/.bevin-pty/   (linux) the pty session state files
-//	  (inside the MAPPED data dir — the container sees it at /data/.bevin-pty;
-//	  the helper writes, the host reads directly)
-//	<data>/users/<handle>/.bevin-fs/    (linux) the file helper's socket
-//	  (inside the MAPPED data dir — the bind mount carries the socket into
-//	  the container, so the host dials it directly)
+//	 base/
+//	 root/ (linux) the base rootfs template
+//	 <layer>/ (windows) the extracted base image layers
+//	 base.json (windows) the base layer list for the HCS config
+//	 <handle>/
+//	 state.json per-user bookkeeping
+//	 rootfs/ (linux) the container's rootfs (persistent)
+//	 rwlayer/ (windows) the container's read-write layer
+//	<data>/users/<handle>/.bevin-pty/ (linux) the pty session state files
+//	 (inside the MAPPED data dir — the container sees it at /data/.bevin-pty;
+//	 the helper writes, the host reads directly)
+//	<data>/users/<handle>/.bevin-fs/ (linux) the file helper's socket
+//	 (inside the MAPPED data dir — the bind mount carries the socket into
+//	 the container, so the host dials it directly)
 func SandboxRoot(dataDir string) string {
 	return filepath.Join(dataDir, "sandboxes")
 }

@@ -10,7 +10,7 @@ import (
 )
 
 // The memory tools (remember / forget) + the search tool's memory leg
-// (rankMemories — recall was folded into search, 2026-11-27).
+// (rankMemories — recall was folded into search).
 
 func newTestConversation(t *testing.T, a *Agent, handle string) (string, *store.UserStore) {
 	t.Helper()

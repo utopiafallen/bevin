@@ -95,7 +95,7 @@ func TestTaskCanceledStateAndTransition(t *testing.T) {
 	if err := s.TransitionTask(task.ID, "in-progress", "canceled"); err == nil {
 		t.Fatal("transition from a stale state succeeded")
 	}
-	// ...while the real one succeeds.
+	//...while the real one succeeds.
 	if err := s.TransitionTask(task.ID, "todo", "in-progress"); err != nil {
 		t.Fatalf("todo->in-progress: %v", err)
 	}

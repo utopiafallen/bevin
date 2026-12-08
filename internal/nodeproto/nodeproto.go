@@ -1,5 +1,5 @@
 // Package nodeproto is the shared wire protocol between the bevin server and
-// a bevin node (the BEVIN NODE design, 2026-11-30): the frame types, the
+// a bevin node: the frame types, the
 // handshake signatures, and the capability names. Both binaries import it
 // (server: internal/nodes; node: internal/nodedaemon) — it is pure (no I/O)
 // and stays that way so the protocol is trivially reviewable.

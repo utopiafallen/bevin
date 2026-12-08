@@ -5,16 +5,16 @@ import (
 	"time"
 )
 
-// EGRESS EVENTS (the audit trail's capture seam — design log AUDIT,
-// step 2): one row per observed-or-declared outbound action. Two kinds,
+// EGRESS EVENTS (the audit trail's capture seam): one row per observed-or-declared
+// outbound action. Two kinds,
 // and the difference is load-bearing for the UI:
 //
-//   - "observed" — the harness SAW the request go out (a CDP network
-//     event, a provider call, a mail send, a vault entry resolved).
-//   - "declared" — the harness PARSED the intent from command text
-//     (exec/pty cannot observe the environment's socket layer in v1):
-//     hosts that the command text names. The audit page labels these
-//     declared, so the trail never overstates what it actually saw.
+// - "observed" — the harness SAW the request go out (a CDP network
+// event, a provider call, a mail send, a vault entry resolved).
+// - "declared" — the harness PARSED the intent from command text
+// (exec/pty cannot observe the environment's socket layer in v1):
+// hosts that the command text names. The audit page labels these
+// declared, so the trail never overstates what it actually saw.
 //
 // Rows are append-only and never deleted (the trail is evidence — an
 // edited trail is a false trail).
@@ -57,8 +57,7 @@ func (s *UserStore) ListEgressEvents(since time.Time, limit int) ([]EgressEvent,
 	return s.ListEgressEventsFiltered(EgressFilter{Since: since, Limit: limit})
 }
 
-// EgressFilter is the audit page's trail query (the design log's AUDIT
-// step 4): every axis optional (empty/zero = no filter on it).
+// EgressFilter is the audit page's trail query: every axis optional (empty/zero = no filter on it).
 type EgressFilter struct {
 	Lane   string // browser | web | mail | vault | exec | pty
 	Kind   string // observed | declared

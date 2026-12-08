@@ -9,8 +9,8 @@ import (
 	"github.com/utopiafallen/bevin/internal/fshelp"
 )
 
-// The file helper client (shared across platforms — the design log's FILE
-// HELPER section). One lazy per-handle connection to the in-container
+// The file helper client (shared across platforms). One lazy per-handle
+// connection to the in-container
 // bevin-fs helper: the backend's ReadFile/WriteFileAtomic go through it
 // instead of spawning a guest process per op. The platform supplies the
 // dial (windows: an HCS process whose stdio pipes carry the protocol;

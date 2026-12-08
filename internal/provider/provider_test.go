@@ -720,7 +720,7 @@ func TestOpenAIStreamAggregation(t *testing.T) {
 // name, concatenated arguments) in call-index order. Before this existed
 // the streaming path silently DROPPED every tool call: the model's call
 // arrived as an empty reply (finish_reason "tool_calls") and the harness's
-// tool loop never fired (the 2026-11-19 sephora.com failure).
+// tool loop never fired (the sephora.com failure).
 func TestOAIStreamToolCalls(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

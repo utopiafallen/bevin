@@ -77,8 +77,8 @@ func isHTMLBody(body []byte, contentType string) bool {
 // extractTarLayer extracts a registry image layer into destDir. A layer
 // is a tar, optionally gzip-compressed — detected by the gzip magic
 // bytes (0x1f 0x8b): MCR historically served windows layers UNCOMPRESSED
-// (tar), and now serves them as .tar.gzip (verified against the live
-// ltsc2025 image 2026-11-18), so both must work — the mediaType in the
+// (tar), and now serves them as.tar.gzip (verified against the live
+// ltsc2025 image), so both must work — the mediaType in the
 // manifest agrees, but the magic check is the robust signal.
 // fallbackDirs: previously extracted lower layer directories for
 // cross-layer hard links (see writeRootfsTarEntry).

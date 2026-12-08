@@ -1,10 +1,10 @@
 // Package store persists Bevin's local state in SQLite (pure-Go driver, no
 // cgo). There are two stores:
 //
-//   - ServerStore: server-level state in server.db (user registry S1,
-//     credentials, auth sessions).
-//   - UserStore: one user's learned state in users/<handle>/bevin.db
-//     (conversations, messages, memories, tasks, skills, workspaces, profile).
+// - ServerStore: server-level state in server.db (user registry S1,
+// credentials, auth sessions).
+// - UserStore: one user's learned state in users/<handle>/bevin.db
+// (conversations, messages, memories, tasks, skills, workspaces, profile).
 //
 // One SQLite file per user gives structural isolation. Both run in WAL mode
 // with short transactions (N parallel task loops + a foreground session write
@@ -70,19 +70,19 @@ func (s *UserStore) Close() error { return s.db.Close() }
 //
 // The two load-bearing settings under concurrent turns:
 //
-//   - busy_timeout: concurrent turns for the same user share one bevin.db; a
-//     writer that can't get the lock immediately waits (up to 10 s) instead of
-//     failing with SQLITE_BUSY.
-//   - _txlock=immediate: Begin() acquires the WRITE lock at transaction start
-//     instead of lazily at the first write. A deferred transaction that reads
-//     first (like AppendMessage's MAX(seq) probe) takes a read snapshot and
-//     then has to UPGRADE to a writer; if another connection is writing at
-//     that instant the upgrade fails with SQLITE_LOCKED — and busy_timeout
-//     does NOT retry that error. Immediate transactions serialize at BEGIN
-//     (where busy_timeout works) and never hit the upgrade window. Every
-//     Begin() in this package is a write transaction, so nothing pays for
-//     the write lock early; plain reads (Query/QueryRow) are autocommit and
-//     unaffected.
+// - busy_timeout: concurrent turns for the same user share one bevin.db; a
+// writer that can't get the lock immediately waits (up to 10 s) instead of
+// failing with SQLITE_BUSY.
+// - _txlock=immediate: Begin() acquires the WRITE lock at transaction start
+// instead of lazily at the first write. A deferred transaction that reads
+// first (like AppendMessage's MAX(seq) probe) takes a read snapshot and
+// then has to UPGRADE to a writer; if another connection is writing at
+// that instant the upgrade fails with SQLITE_LOCKED — and busy_timeout
+// does NOT retry that error. Immediate transactions serialize at BEGIN
+// (where busy_timeout works) and never hit the upgrade window. Every
+// Begin() in this package is a write transaction, so nothing pays for
+// the write lock early; plain reads (Query/QueryRow) are autocommit and
+// unaffected.
 func sqliteDSN(path string) string {
 	return path +
 		"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" +

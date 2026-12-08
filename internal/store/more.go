@@ -252,8 +252,7 @@ func (s *UserStore) SetSkillUpdatedAt(name, ts string) error {
 
 // DeleteSkill removes a global skill by name (its memory refs cascade via
 // the FK). ErrNotFound when no skill has the name. The user's delete is a
-// hard delete in v1 (the design log's SKILL SYSTEM section — the
-// zombie-skill guard is deferred).
+// hard delete in v1 (the zombie-skill guard is deferred).
 func (s *UserStore) DeleteSkill(name string) error {
 	res, err := s.db.Exec(`DELETE FROM skills WHERE name = ?`, name)
 	if err != nil {
@@ -266,7 +265,7 @@ func (s *UserStore) DeleteSkill(name string) error {
 }
 
 // RecordSkillLoad records one successful skill_load for a global skill
-// (the design log's SKILL SYSTEM load telemetry): the counter bumps and
+//: the counter bumps and
 // the last-load stamp is refreshed. ErrNotFound when no skill has the
 // name (callers record only loads they just resolved).
 func (s *UserStore) RecordSkillLoad(name string) error {
@@ -282,7 +281,7 @@ func (s *UserStore) RecordSkillLoad(name string) error {
 
 // MaxSkillUpdatedAt returns the newest global skill's updated_at as unix
 // seconds (0 when the user has no global skills): one half of the
-// skill-curation hook's change trigger (the workspace tier's .SKILLS
+// skill-curation hook's change trigger (the workspace tier's.SKILLS
 // files are maxed by the caller — see the agent's hook env).
 func (s *UserStore) MaxSkillUpdatedAt() (int64, error) {
 	var ts sql.NullString
@@ -412,7 +411,7 @@ func (s *UserStore) SetWorkspaceEmbedding(id string, emb []float32) error {
 
 // DeleteWorkspace removes the workspace (its file metadata rows cascade
 // via the FK) and clears the pointer on every conversation loaded into it
-// (a dangling pointer would 404 the .SKILLS read — the folder is the
+// (a dangling pointer would 404 the.SKILLS read — the folder is the
 // source of truth, the workspace-create precedent). Both halves run in one
 // transaction. The on-disk folder is the server's job (it owns the
 // filesystem); this is the database half of a delete.
@@ -645,16 +644,15 @@ func (s *UserStore) MarkDocCurated(wsid, relPath, at string) error {
 	return err
 }
 
-// AgentDocsDueForCuration is the doc-curation pass's working set (the
-// design log's KNOWLEDGE CLASSES section): the AGENT-created docs (source
+// AgentDocsDueForCuration is the doc-curation pass's working set: the AGENT-created docs (source
 // = 'agent' — provenance is frozen for the file's lifetime, user docs
 // never appear here) that are BOTH
 //
-//   - older than the grace window: mtime before graceCutoff (a doc being
-//     actively worked on gets a fresh window — the pass never touches a
-//     file modified within the last 2 weeks); AND
-//   - stale under the re-curation window: never curated, or
-//     last_curated_at before recurateCutoff (a curated doc waits 4 weeks).
+// - older than the grace window: mtime before graceCutoff (a doc being
+// actively worked on gets a fresh window — the pass never touches a
+// file modified within the last 2 weeks); AND
+// - stale under the re-curation window: never curated, or
+// last_curated_at before recurateCutoff (a curated doc waits 4 weeks).
 //
 // Newest first, capped — the cap bounds the pass even on the first run
 // over an accumulated corpus (the rest rolls forward pass by pass: each
@@ -734,7 +732,7 @@ func (s *UserStore) IndexedMessageCount() (int, error) {
 	return n, err
 }
 
-// DeleteWorkspaceFile removes a file's metadata (used on retraction into .dni).
+// DeleteWorkspaceFile removes a file's metadata (used on retraction into.dni).
 func (s *UserStore) DeleteWorkspaceFile(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM workspace_files WHERE id = ?`, id)
 	return err

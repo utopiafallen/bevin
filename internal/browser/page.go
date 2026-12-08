@@ -12,17 +12,17 @@ import (
 // a CLEAN rendering of the page — never raw HTML (raw HTML is 10-50x the
 // tokens of its readable content).
 //
-//   - default read = DETERMINISTIC clean (no LLM): readability-style main
-//     content → markdown, boilerplate stripped, PLUS a numbered
-//     interactive-elements list (a11y role + name + a server-side
-//     resolvable selector) so the agent can still act;
-//   - UNBOUNDED (user decision 2026-11-21 — the old 32,000-char budget
-//     made real pages unusable): read returns the WHOLE cleaned page, no
-//     truncation, no element cap. The only guard is the cleaner's MAX_NODES
-//     walk ceiling for pathological pages, and hitting it is REPORTED (a
-//     partial clean says so instead of silently truncating);
-//   - aux-model extraction (goal/oversize) is the follow-up tier: v1
-//     covers subtree scoping with the selector + slice pagination instead.
+// - default read = DETERMINISTIC clean (no LLM): readability-style main
+// content → markdown, boilerplate stripped, PLUS a numbered
+// interactive-elements list (a11y role + name + a server-side
+// resolvable selector) so the agent can still act;
+// - UNBOUNDED (the old 32,000-char budget made real pages unusable): read
+// returns the WHOLE cleaned page, no
+// truncation, no element cap. The only guard is the cleaner's MAX_NODES
+// walk ceiling for pathological pages, and hitting it is REPORTED (a
+// partial clean says so instead of silently truncating);
+// - aux-model extraction (goal/oversize) is the follow-up tier: v1
+// covers subtree scoping with the selector + slice pagination instead.
 
 // PageRead is one read's result.
 type PageRead struct {
@@ -38,8 +38,7 @@ type PageRead struct {
 	// so, it never silently truncates.
 	Aborted bool `json:"aborted"`
 	// The settle state (the read waits for readiness before extracting —
-	// the mid-render fix, design log LAZY-LIST TIER, redesigned
-	// 2026-11-23: a page still progressing is never cut off mid-load;
+	// the mid-render fix: a page still progressing is never cut off mid-load;
 	// the state says exactly what the wait found).
 	Settle SettleState `json:"settle"`
 	Took   time.Duration
@@ -65,8 +64,8 @@ var pageCleanerJS = `(() => {
   // Didomi, Cookiebot, Quantcast, Iubenda, StackPath) + any role=dialog/
   // alert box: their controls (Accept / Close / Manage Preferences) are
   // not page content — they padded the element table to 300+ entries on
-  // real dealer pages and distracted the reader. Heuristic by design
-  // (recorded, design log BROWSER-ROBUST): a site about cookies loses
+  // real dealer pages and distracted the reader. Heuristic by design:
+  // a site about cookies loses
   // its cookie buttons from the table, an acceptable price.
   const CONSENT = /onetrust|didomi|cookiebot|quantcast|iubenda|sp_message|consent/i;
   function inConsentBox(el) {
@@ -100,8 +99,8 @@ var pageCleanerJS = `(() => {
     return out;
   }
   // An input's VALUE must never reach the element table (a typed password
-  // would become agent text — the browser-flow invariant, design log
-  // BROWSER FLOW): password inputs surface the literal "password",
+  // would become agent text — the browser-flow invariant): password inputs
+  // surface the literal "password",
   // hidden/file inputs their type, other inputs (username, search boxes)
   // keep the value.
   function inputValue(el) {
@@ -265,7 +264,7 @@ var pageCleanerJS = `(() => {
 
 // Read returns the clean page model for the tab: it settles the page
 // FIRST (the mid-render fix — the content extracted is what the page
-// actually delivered, design log LAZY-LIST TIER), then the deterministic
+// actually delivered), then the deterministic
 // markdown (confined to selector when given — the drill-in path) + the
 // numbered interactive elements. The element table is remembered on the
 // instance keyed by the CALLING conversation (the #N ids of the

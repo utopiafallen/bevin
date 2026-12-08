@@ -30,24 +30,21 @@ type Conversation struct {
 	Purpose          string `json:"purpose"`
 	Topic            string `json:"topic"`
 	PurposeUpdatedAt string `json:"purpose_updated_at"`
-	// WorkspaceID: the workspace LOADED into this conversation (the design
-	// log's WORKSPACE LOADING section) — the pointer the conversation works
+	// WorkspaceID: the workspace LOADED into this conversation — the pointer the conversation works
 	// in. "" = no workspace. Loading is the pointer, not an event: its
 	// derived effects are the workspace-local skill availability and the
 	// search tool's default workspace scope.
 	WorkspaceID string `json:"workspace_id"`
-	// SkillSet: the conversation's ACTIVE SKILL SET (the design log's
-	// SKILL SYSTEM section) — the identifiers of the skills the
+	// SkillSet: the conversation's ACTIVE SKILL SET — the identifiers of the skills the
 	// conversation has loaded (a JSON array of "global:<name>" /
 	// "ws:<workspace>:<name>" keys, empty = none). IDENTIFIERS ONLY —
 	// the request's skill block is this set's RENDERED SNAPSHOT
-	// (SkillBlock below), re-rendered at compaction only (the design
-	// log's SKILL BLOCK SNAPSHOT section): a live per-request re-read
+	// (SkillBlock below), re-rendered at compaction only: a live per-request re-read
 	// would make the block's bytes a function of exogenous files — a
 	// skill edit session spanning K turns = K prefix re-encodes.
 	SkillSet string `json:"skill_set"`
 	// SkillBlock: the conversation's RENDERED skill block as a stored
-	// SNAPSHOT (the design log's SKILL BLOCK SNAPSHOT section). nil =
+	// SNAPSHOT. nil =
 	// a conversation created under this build, not yet rendered (serves
 	// "" — its loaded skills' content rides their load tool results
 	// until the first compaction promotes them into the block);
@@ -64,7 +61,7 @@ type Conversation struct {
 	// not yet rendered (the hint is not comparable).
 	SkillBlockAgentsHash *string `json:"skill_block_agents_hash,omitempty"`
 	// ArchivedAt: when the conversation was CLOSED into the chat list's
-	// archived section (the design log's CHAT ARCHIVE section) — nil =
+	// archived section — nil =
 	// active. Visibility only: an archived conversation keeps its
 	// messages and stays openable/sendable (a restore clears the stamp);
 	// only a DELETE destroys the history.
@@ -101,8 +98,7 @@ type Conversation struct {
 	// trigger (the loop guard — no cap, by design).
 	LastWakeAt string `json:"last_wake_at,omitempty"`
 
-	// Thread pointer (the design log's CHAT THREADS section — the v26
-	// migration): ParentConversationID nil = an ordinary conversation;
+	// Thread pointer: ParentConversationID nil = an ordinary conversation;
 	// set = the thread's parent (threads can't nest — the fork refuses a
 	// threaded parent). OriginMessageID is the id of the PARENT's row the
 	// thread forked from; OriginSeq is that row's seq in the thread's own
@@ -194,9 +190,7 @@ func (s *UserStore) DeleteConversation(id string) error {
 	if _, err := tx.Exec(`DELETE FROM messages WHERE conversation_id = ?`, id); err != nil {
 		return err
 	}
-	// The threads forked from this conversation die with it (the design
-	// log's CHAT THREADS cascade — deleting the parent deletes its
-	// threads; they are views of its history, not independent owners).
+	// The threads forked from this conversation die with it (they are views of its history, not independent owners).
 	if _, err := tx.Exec(`DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE parent_conversation_id = ?)`, id); err != nil {
 		return err
 	}
@@ -231,12 +225,10 @@ var ErrThreadTaskConversation = errors.New("task conversations can't be threaded
 var ErrThreadOrigin = errors.New("not a threadable message")
 
 // ErrThreadExists: the parent row already carries a thread (one thread
-// per message — the origin row's badge is the single entry point to it;
-// the 2026-12-04 thread tweaks).
+// per message — the origin row's badge is the single entry point to it).
 var ErrThreadExists = errors.New("this message already has a thread")
 
-// ForkConversation creates a THREAD (the design log's CHAT THREADS
-// section): a new conversation whose messages are a physical copy of the
+// ForkConversation creates a THREAD: a new conversation whose messages are a physical copy of the
 // parent's rows with seq <= origin (ALL roles — compaction markers,
 // check-ins, tool-carrying assistant rows; seq, content, reasoning,
 // signatures, models, and timestamps preserved, new row ids), the copied
@@ -291,7 +283,7 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 	if role != "user" && role != "assistant" {
 		return nil, 0, ErrThreadOrigin
 	}
-	// One thread per message (the 2026-12-04 thread tweaks): a second
+	// One thread per message: a second
 	// fork off the same parent row is refused — the badge on the origin
 	// row is the single entry point to its thread.
 	var existing int
@@ -351,7 +343,7 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 }
 
 // ThreadInfo is one thread forked from a conversation row (the parent
-// message's badge data — the design log's CHAT THREADS section): the
+// message's badge data): the
 // thread's id + its reply count (the thread's displayable rows strictly
 // AFTER the origin — a just-forked thread has 0, and the badge appears
 // with the thread's first reply).
@@ -762,8 +754,7 @@ func (s *UserStore) SetConversationReasoningEffort(id, effort string) error {
 	return nil
 }
 
-// SetConversationWorkspace points the conversation at a workspace (the
-// design log's WORKSPACE LOADING section — loading IS the pointer) or
+// SetConversationWorkspace points the conversation at a workspace or
 // clears the pointer ("" = no workspace). The value is validated by the
 // caller (a non-empty id must be one of the user's workspaces); the store
 // stores what it is told.
@@ -801,9 +792,7 @@ func (s *UserStore) SetConversationSkillSet(id string, keys []string) error {
 }
 
 // SetSkillBlockSnapshot stores the conversation's rendered skill-block
-// snapshot + the AGENTS.md hash at that render (the design log's SKILL
-// BLOCK SNAPSHOT section — the compaction's re-render point writes both;
-// the lazy pre-upgrade backfill writes both too).
+// snapshot + the AGENTS.md hash at that render (the lazy pre-upgrade backfill writes both too).
 func (s *UserStore) SetSkillBlockSnapshot(id, block, agentsHash string) error {
 	res, err := s.db.Exec(`UPDATE conversations SET skill_block = ?, skill_block_agents_hash = ? WHERE id = ?`, block, agentsHash, id)
 	if err != nil {
@@ -832,8 +821,7 @@ func ParseSkillSet(set string) []string {
 
 // SetFrozenSystemPrompt stores the conversation's frozen system prompt:
 // the base core + the user-profile section. The core never changes; the
-// profile section is re-baked at every compaction event (design log
-// 2026-11-25 "Profile in the system prompt"). It is the content of the
+// profile section is re-baked at every compaction event. It is the content of the
 // system message the request builder sends.
 func (s *UserStore) SetFrozenSystemPrompt(id, prompt string) error {
 	res, err := s.db.Exec(`UPDATE conversations SET frozen_system_prompt = ? WHERE id = ?`, prompt, id)

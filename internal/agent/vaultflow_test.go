@@ -1,7 +1,6 @@
 package agent
 
-// The vault flow's coordinator contract (the design log's CREDENTIAL
-// VAULT — the BROWSER FLOW's pattern): the card persists as a
+// The vault flow's coordinator contract: the card persists as a
 // displayable row (role vault_flow), settles IN PLACE on resolve (same
 // seq — an append would duplicate the row), the per-user index is
 // PENDING cards only (one card per user at a time), the timeout is the

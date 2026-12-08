@@ -1,5 +1,5 @@
 // devicetools_test.go — pins the agent-side contract of the six device
-// tools (the design log's BEVIN NODE section): the wire gate (offered
+// tools: the wire gate (offered
 // only while the user has a paired device — the web_search live-state
 // pattern), the stray-call contract (a structured result, never a panic
 // or a turn error), the argument pass-through (the node receives the
@@ -233,8 +233,7 @@ func TestDeviceScreenOutsideATurn(t *testing.T) {
 }
 
 // TestDeviceAppJobRegistration pins the job protocol's binding half
-// (the design log's job protocol; the server half — event → wake — is
-// pinned by nodes.TestJobWake): a device_app result carrying {job} is
+// (the server half — event → wake — is pinned by nodes.TestJobWake): a device_app result carrying {job} is
 // bound to the RUNNING conversation, so the connector's job-done push
 // wakes it. Best-effort by contract: no binder, no conversation in the
 // ctx, or no {job} in the result — none of these fails the call, none

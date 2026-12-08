@@ -28,9 +28,9 @@ const (
 )
 
 // SidecarManager handles sidecar provisioning with the safety invariants:
-//   - probe-first: if a sidecar is already installed + healthy, Ensure is a no-op.
-//   - forward-only: never deletes; stepping back / canceling leaves sidecars in place.
-//   - resumable: a partial download is not a broken install (HTTP Range resume).
+// - probe-first: if a sidecar is already installed + healthy, Ensure is a no-op.
+// - forward-only: never deletes; stepping back / canceling leaves sidecars in place.
+// - resumable: a partial download is not a broken install (HTTP Range resume).
 //
 // Probe and Install are injectable so the state machine + idempotency are testable
 // without a network. The default impl performs real HTTP probes and real downloads.
@@ -164,7 +164,7 @@ func (sm *SidecarManager) Supervise(ctx context.Context, cfg *config.ServerConfi
 }
 
 // loopbackPort returns the port of a loopback endpoint (127.0.0.1 / localhost /
-// ::1), or 0 if the endpoint is not loopback or has no port. It is used to
+//::1), or 0 if the endpoint is not loopback or has no port. It is used to
 // prefer a sidecar's existing port when re-launching (avoids port drift).
 func loopbackPort(endpoint string) int {
 	u, err := url.Parse(endpoint)

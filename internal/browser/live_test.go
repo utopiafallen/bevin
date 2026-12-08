@@ -34,8 +34,7 @@ func TestWebBrowserLive(t *testing.T) {
 	// (the type path), and a select (the select path).
 	// The long body: 2,500 paragraphs (~140k chars of markdown — far past
 	// the old 32k read budget): the read must come back WHOLE,
-	// untruncated (user decision 2026-11-21 — the budget made real pages
-	// unusable).
+	// untruncated (the budget made real pages unusable).
 	var longBody strings.Builder
 	for n := 1; n <= 2500; n++ {
 		fmt.Fprintf(&longBody, "<p>LONGPAGE-%04d — some body text that makes the page long.</p>\n", n)
@@ -361,8 +360,7 @@ func TestWebBrowserLive(t *testing.T) {
 	defer inst2.Close()
 }
 
-// TestWebBrowserLazyListLive is the LAZY-LIST TIER acceptance (design
-// log): a list that appends its items after an ASYNC fetch when scrolled
+// TestWebBrowserLazyListLive is the LAZY-LIST TIER acceptance: a list that appends its items after an ASYNC fetch when scrolled
 // near the bottom. Pins: settle-before-extract (the first read after a
 // scroll includes the async-appended items — the mid-render case that
 // caused the original failure), readItems' visual order + in-call dedup,
@@ -590,8 +588,7 @@ for (let n = 1; n <= 20; n++) render(n);
 	}
 }
 
-// TestWebBrowserCollectLive (design log BROWSER-ROBUST batch 2,
-// 2026-11-23): collect is the TASK-SHAPED lazy-list command — one call
+// TestWebBrowserCollectLive: collect is the TASK-SHAPED lazy-list command — one call
 // does the scroll+settle+extract+dedupe loop that the model used to do
 // itself (the car-research transcript: 15+ scroll/readItems pairs to
 // gather one list). Same lazy page as TestWebBrowserLazyListLive: the
@@ -724,11 +721,10 @@ for (let n = 1; n <= 20; n++) render(n);
 	t.Logf("collect: %d items (stop: %s, %d fetches)", len(cr.Items), cr.Stop, f)
 }
 
-// TestWebBrowserSelectorVocabLive (design log BROWSER-ROBUST batch 3,
-// 2026-11-24 — the car-research redo's failures): the model writes
+// TestWebBrowserSelectorVocabLive (the car-research redo's failures): the model writes
 // Playwright selector forms by habit (button:has-text("See Inventory")
 // came straight back as a querySelector SyntaxError) and clicks controls
-// a page renders as plain divs. Decision 2026-11-24: the tool does NOT
+// a page renders as plain divs. The tool does NOT
 // accept the Playwright forms (a working form would teach the model to
 // write more — recreating Playwright's surface); it answers with one
 // line pointing at the tool's own vocabulary (#N, CSS, the element's
@@ -907,8 +903,7 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	}
 }
 
-// TestWebBrowserReadSelectorRetryLive (design log BROWSER-ROBUST batch 3,
-// 2026-11-24 — the car-research redo's failure): a read with a selector
+// TestWebBrowserReadSelectorRetryLive (the car-research redo's failure): a read with a selector
 // right after a navigate hit "selector not found" because the SPA's
 // content was still rendering — the model paid a second call to find out.
 // Pins: a not-found read WAITS (bounded 5 s) and re-extracts once — a

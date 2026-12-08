@@ -1,7 +1,6 @@
 package server
 
-// The credential vault's HTTP surface (the design log's CREDENTIAL
-// VAULT): the user's own endpoints (list = metadata only, add = the
+// The credential vault's HTTP surface: the user's own endpoints (list = metadata only, add = the
 // form's value goes endpoint → ciphertext store, reveal = the owner's
 // mask→show, delete) and the vault_set card's endpoints (complete =
 // the harness's save — the value never touches the agent; cancel = the
@@ -373,8 +372,8 @@ func TestVaultCardExpiredSelfHeal(t *testing.T) {
 // TestVaultFlowMalformedConvID pins the malformed-id diagnostic: a
 // client that stringifies a missing conversation id ("null") gets a 400
 // that names the problem, not the "card not found" 404 that would send
-// the user (or the log) hunting for a nonexistent card. (The 2026-12-03
-// client bug: buildVaultCard rendered the form before its callers
+// the user (or the log) hunting for a nonexistent card. (The client bug:
+// buildVaultCard rendered the form before its callers
 // tagged the row with data-conv — every card's Save posted to
 // /api/conversations/null/….)
 func TestVaultFlowMalformedConvID(t *testing.T) {

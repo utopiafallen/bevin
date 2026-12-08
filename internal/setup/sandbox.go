@@ -2,14 +2,14 @@ package setup
 
 // First-time-setup support for the per-user sandbox (containers):
 //
-//   - the OS container runtime check (the HCS service + hypervisor on
-//     Windows; systemd + systemd-nspawn on Linux) — the user's directive:
-//     the check runs during first-time setup and the user is prompted to
-//     enable the runtime for their OS BEFORE setup is allowed to proceed;
-//   - the base container image provisioning (a minimal OS the per-user
-//     containers are created from — linux: an Ubuntu rootfs; windows: a
-//     servercore image), streamed by the display-only server step like
-//     the sidecars step streams its sidecars.
+// - the OS container runtime check (the HCS service + hypervisor on
+// Windows; systemd + systemd-nspawn on Linux) — the user's directive:
+// the check runs during first-time setup and the user is prompted to
+// enable the runtime for their OS BEFORE setup is allowed to proceed;
+// - the base container image provisioning (a minimal OS the per-user
+// containers are created from — linux: an Ubuntu rootfs; windows: a
+// servercore image), streamed by the display-only server step like
+// the sidecars step streams its sidecars.
 //
 // Finalize gates on the sandbox (server-side enforcement of the wizard
 // prompt): per-user containers are MANDATORY (no opt-out — user
@@ -190,9 +190,8 @@ func (m *Manager) WaitForSandboxBase(ctx context.Context) error {
 // re-submits). It is enforced at the SERVER step (advance) and again at
 // Finalize (the backstop). The step's OTHER half — the base image —
 // gates on baseState() == "ready" (see the advance handler); the step
-// streams the download and unlocks when extraction succeeds (user
-// decision 2026-11-18: a consistent hard gate — the step cannot be left
-// while the container image is missing).
+// streams the download and unlocks when extraction succeeds (a consistent
+// hard gate — the step cannot be left while the container image is missing).
 func SandboxGateError(rt sandbox.Runtime) error {
 	return fmt.Errorf("the OS container runtime is not ready: %s — enable it (see the instructions on the server step) and try again", rt.Detail)
 }

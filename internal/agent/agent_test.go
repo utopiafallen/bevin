@@ -153,7 +153,7 @@ var _ = fmt.Sprintf
 // the final reply row) — while an empty row WITHOUT tool calls is a
 // genuine empty reply and must stay in the history (the UI renders it as
 // "(empty reply)") — otherwise the user's question looks unanswered after
-// a page reload (2026-11-19: the blanket empty-row filter made the
+// a page reload (the blanket empty-row filter made the
 // streamed-tool-call era's empty replies vanish from restored chat logs).
 func TestConversationMessagesEmptyReply(t *testing.T) {
 	a, _, _ := newTestAgent(t)
@@ -309,7 +309,7 @@ func TestCreateConversationModelAndEffort(t *testing.T) {
 	if _, err := a.CreateConversation(context.Background(), "u1", "bad-effort", "m2", "ultra"); err == nil || !strings.Contains(err.Error(), "low, medium, xhigh") {
 		t.Fatalf("bad effort err = %v, want a rejection naming the supported levels", err)
 	}
-	// ... and so is an effort for a model that takes none.
+	//... and so is an effort for a model that takes none.
 	if _, err := a.CreateConversation(context.Background(), "u1", "bad-effort-2", "m1", "low"); err == nil {
 		t.Fatal("an effort for a model that takes none should fail")
 	}

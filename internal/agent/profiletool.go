@@ -21,7 +21,7 @@ const (
 	profileMaxKey   = 40  // a profile key is a label (preferences, work, ...)
 	profileMaxValue = 200 // a profile entry is a distilled note, not a fact dump
 	// profileMaxKeys bounds the profile's TOTAL size. The profile is
-	// injected into every system prompt (design log 2026-11-25), so
+	// injected into every system prompt, so
 	// "a handful of small notes" is a hard invariant, not just curation
 	// discipline: worst case 40 keys × (40 + 2 + 200) chars ≈ 10k chars
 	// ≈ 2.5k tokens.

@@ -12,7 +12,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/vault"
 )
 
-// exec (the design log's AGENT SANDBOX TOOL section): the blocking one-shot
+// exec: the blocking one-shot
 // command in the user's persistent per-user environment. The environment's
 // shell interprets the command (arbitrary code is the point — bevin does
 // not sanitize it); the environment is AUTO-ENSURED on first use (isolation
@@ -104,7 +104,7 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	if _, err := bk.Ensure(ctx, handle); err != nil {
 		return "the user's environment could not be started: " + err.Error(), nil
 	}
-	// Egress audit (the design log's AUDIT step 2, exec lane): the
+	// Egress audit: the
 	// DECLARED hosts of the command text — the environment's socket
 	// layer is not observable in v1, so the trail records what the
 	// command names, labeled declared. PRE-substitution by construction

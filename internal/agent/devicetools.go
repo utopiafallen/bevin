@@ -1,15 +1,15 @@
-// devicetools.go — the device tools (the BEVIN NODE design, 2026-11-30):
+// devicetools.go — the device tools:
 // the agent's surface over the user's paired machines. The machine is the
 // remote half — it drives creative apps (Blender, a game engine) the bevin
 // host would overload — and the agent reaches it through six tools:
 //
-//	devices          the user's devices (names, online, caps, presence)
-//	device_launch    launch a saved shortcut on a device
-//	device_app       invoke an app connector's capability on a device
-//	device_screen    capture a device's display (native resolution — no
-//	                 downscaling; the capture lands in the turn's image
-//	                 set, so image_analyze can analyze it)
-//	device_file      read/write/list files on a device (allowlisted dirs)
+//	devices the user's devices (names, online, caps, presence)
+//	device_launch launch a saved shortcut on a device
+//	device_app invoke an app connector's capability on a device
+//	device_screen capture a device's display (native resolution — no
+//	 downscaling; the capture lands in the turn's image
+//	 set, so image_analyze can analyze it)
+//	device_file read/write/list files on a device (allowlisted dirs)
 //	device_shortcuts list/add/remove launch shortcuts on a device
 //
 // The agent package stays store-free (the SendAgentMail seam pattern): the
@@ -43,8 +43,8 @@ type NodeBridge struct {
 	// image fields itself).
 	Call func(ctx context.Context, handle, device, cap string, args json.RawMessage, timeout time.Duration) (json.RawMessage, error)
 	// RegisterJob binds a connector job to the conversation that issued
-	// it (a device_app result carrying {job} — the design log's job
-	// protocol: the connector pushes job-done to the node, and the
+	// it (a device_app result carrying {job}: the connector pushes job-done
+	// to the node, and the
 	// server wakes this conversation by (node, job)). Optional: nil =
 	// no wake, the job stays pollable.
 	RegisterJob func(ctx context.Context, handle, device, job, convID string) error
@@ -196,7 +196,7 @@ func deviceCallArgs(v any) json.RawMessage {
 // bridgeOnly validates the NodeBridge installation BEFORE argument
 // parsing (the per-executor pre-check). The device name is validated
 // AFTER the parse — via requireNode — because the name only exists in
-// the parsed args (the old pre-parse requireNode("", ...) failed every
+// the parsed args (the old pre-parse requireNode("",...) failed every
 // call with "device name is required" before the args were ever read).
 func (a *Agent) bridgeOnly() (*NodeBridge, error) {
 	b := a.nodeBridge()
@@ -277,7 +277,7 @@ func (a *Agent) toolDeviceApp(ctx context.Context, handle string, args json.RawM
 }
 
 // registerDeviceJob binds a connector job to the running conversation
-// (the design log's job protocol): the connector pushes job-done to the
+//: the connector pushes job-done to the
 // node's event port, and the server wakes this conversation by (node,
 // job). Best-effort by contract — no bridge binder, no conversation in
 // the ctx, no {job} in the result, or a registration failure: the job

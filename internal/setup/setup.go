@@ -52,12 +52,12 @@ var sandboxCheckRuntime = sandbox.Check
 // ServerAnswers is the wizard's server step: the public base URI (the one
 // server-level value the admin must supply — bevin cannot know its own
 // public address behind the reverse proxy). Every system-generated link
-// (the OAuth redirect, password-reset emails, ...) derives from it.
+// (the OAuth redirect, password-reset emails,...) derives from it.
 type ServerAnswers struct {
 	BaseURI string `json:"base_uri"`
 }
 
-// handleRe is a conservative handle pattern (lowercase alnum + - _ .).
+// handleRe is a conservative handle pattern (lowercase alnum + - _.).
 var handleRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,31}$`)
 
 // ValidHandle reports whether s is a valid bevin handle (the same pattern the

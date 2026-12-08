@@ -24,7 +24,7 @@
 // desired set — however the provider finds that cheapest); (2) bevin-chosen
 // static credentials that authenticate over standard SMTP and IMAP as the
 // mailbox itself. Providers whose mailboxes authenticate by OAuth/app-
-// password token are OUT OF SCOPE BY DESIGN (user decision, 2026-11-28):
+// password token are OUT OF SCOPE BY DESIGN:
 // token renewal flows are impractical in a long-running service that acts
 // autonomously — the agent sends mail unattended, and a token expiry with
 // no user present to consent through a browser is a silent failure, not a

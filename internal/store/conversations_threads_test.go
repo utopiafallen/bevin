@@ -5,8 +5,7 @@ import (
 	"testing"
 )
 
-// TestForkConversation — a thread is a forked conversation (the design
-// log's CHAT THREADS section): the copied prefix (seq <= origin, ALL
+// TestForkConversation — a thread is a forked conversation: the copied prefix (seq <= origin, ALL
 // roles, seq/content/reasoning preserved, new row ids), the copied tool
 // calls + attachments (new ids, the attachment's rel_path kept — the
 // shared on-disk files), the inherited fields (model, effort, workspace,

@@ -32,8 +32,7 @@ func (f *fakeCounter) Inc(sku, period string) error {
 }
 
 // RunConformance is the ONE conformance suite every Provider
-// implementation must pass (the design log's GEO GROUNDING section,
-// point 3): the neutral functional scenarios — capabilities, geocode,
+// implementation must pass: the neutral functional scenarios — capabilities, geocode,
 // reverse (when claimed), nearby (when claimed), route (when claimed).
 // Each provider's test file builds its provider against its own
 // httptest fake (the vendor's grounded response shapes) and calls this;

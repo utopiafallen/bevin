@@ -14,26 +14,26 @@ package setup
 // VHDX scratch (the blank.vhdx diff copy) overlaid on it by the UnionFS
 // minifilter. The provisioned base is therefore:
 //
-//	<base>/cim-layers/<id>.cim    each layer's CIM + region/objectid
-//	<base>/<id>/                  each layer's non-CIM files
-//	                               (Hives/, UtilityVM/, layout)
-//	<base>/scratch-template/      blank-base.vhdx + blank.vhdx
-//	<base>/base.json              identity + the layer/cim paths
+//	<base>/cim-layers/<id>.cim each layer's CIM + region/objectid
+//	<base>/<id>/ each layer's non-CIM files
+//	 (Hives/, UtilityVM/, layout)
+//	<base>/scratch-template/ blank-base.vhdx + blank.vhdx
+//	<base>/base.json identity + the layer/cim paths
 //
-// Registry protocol notes (verified against live MCR 2026-11-18):
-//   - MCR serves the public image ANONYMOUSLY (manifest + blob 200
-//     without auth). The client still follows a 401 +
-//     WWW-Authenticate: Bearer challenge by fetching an anonymous token
-//     from the named realm — the standard registry v2 flow — in case the
-//     registry (or a future image source) requires it.
-//   - The old eager token URL (/oauth2/token?service=...) is DEAD: MCR's
-//     edge now answers it with the registry's HTML discovery portal
-//     (HTTP 200, content-type text/html), which made the token parse
-//     fail with "invalid character '<' looking for beginning of value".
-//     Never hardcode a token URL — only follow the 401 challenge.
-//   - The layers are GZIP-COMPRESSED (mediaType
-//     ...rootfs.diff.tar.gzip; MCR used to serve them uncompressed).
-//     importCimLayer detects gzip by magic.
+// Registry protocol notes (verified against live MCR):
+// - MCR serves the public image ANONYMOUSLY (manifest + blob 200
+// without auth). The client still follows a 401 +
+// WWW-Authenticate: Bearer challenge by fetching an anonymous token
+// from the named realm — the standard registry v2 flow — in case the
+// registry (or a future image source) requires it.
+// - The old eager token URL (/oauth2/token?service=...) is DEAD: MCR's
+// edge now answers it with the registry's HTML discovery portal
+// (HTTP 200, content-type text/html), which made the token parse
+// fail with "invalid character '<' looking for beginning of value".
+// Never hardcode a token URL — only follow the 401 challenge.
+// - The layers are GZIP-COMPRESSED (mediaType
+//...rootfs.diff.tar.gzip; MCR used to serve them uncompressed).
+// importCimLayer detects gzip by magic.
 //
 // NOTE: this path is type-checked by cross-compilation + the shared
 // pieces are unit-tested on linux, but the CIM import + scratch VHD
@@ -69,11 +69,11 @@ import (
 const (
 	winBaseRegistry = "https://mcr.microsoft.com"
 	winBaseImage    = "windows/servercore"
-	// winBaseTag is a Windows Server LTSC line (user directive: track the
+	// winBaseTag is a Windows Server LTSC line ( track the
 	// latest LTSC; a new bevin release bumps this when Microsoft cuts a
 	// new one).
 	//
-	// NOTE (2026-11-29, live-host investigation): Microsoft has re-cut ALL
+	// NOTE (live-host investigation): Microsoft has re-cut ALL
 	// current servercore tags (ltsc2025, ltsc2022, ltsc2019/1809, 20H2,
 	// per-build tags) to the NEW file-based image format (layer top =
 	// Files/ + UtilityVM/Files + Hives/ registry deltas; the UVM is built
@@ -162,7 +162,7 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return err
 	}
-	// One-time cleanup: a 2026-11-29 path bug wrote the scratch template
+	// One-time cleanup: a path bug wrote the scratch template
 	// into a doubly-nested sandboxes/sandboxes/base/scratch-template the
 	// readers never saw. The correct-path template replaces it — drop the
 	// stray tree (a 10 GiB base VHD + its diff) so it doesn't linger.
@@ -294,7 +294,7 @@ func provisionSandboxBase(ctx context.Context, dataDir string, progress func(fra
 		// a CIM FORKED from its parent — the fork chain is what presents
 		// the whole rootfs stack when the TOP CIM is mounted). The layer
 		// dir keeps the non-CIM files (Hives/, UtilityVM/, the layout
-		// marker); the .cim + its region/objectid files live in the
+		// marker); the.cim + its region/objectid files live in the
 		// shared cim-layers dir (a CimFS requirement: all of a layer's
 		// CIM files sit together). The parent lists are highest-first
 		// (the immediate parent first), the API's order.
@@ -379,15 +379,14 @@ func ensureScratchTemplate(ctx context.Context, baseDir string) error {
 	// filepath.Dir(baseDir) to ScratchTemplateDir, which re-joins
 	// sandboxes/base and wrote the template into a doubly-nested
 	// sandboxes/sandboxes/base/scratch-template the readers never saw —
-	// the 'base image missing or stale' loop that could never end,
-	// live host 2026-12-02.)
+	// the 'base image missing or stale' loop that could never end).
 	tplDir := filepath.Join(baseDir, "scratch-template")
 	if scratchTemplateReady(baseDir) {
 		// A present template can still be BROKEN: the diff VHD bakes
 		// in the base VHD's path at creation (go-winio's CreateDiffVhd
 		// stores it as the parent location hint), so a template built
-		// at a different path — the 2026-12-02 nested-path bug wrote
-		// it under sandboxes/sandboxes/base/ and the manual recovery
+		// at a different path — the nested-path bug wrote it under
+		// sandboxes/sandboxes/base/ and the manual recovery
 		// moved it — has a dangling hint and copies of it cannot
 		// activate. A marker recording where the pair was built
 		// catches a move; a missing marker (an older build or a manual
@@ -414,7 +413,7 @@ func ensureScratchTemplate(ctx context.Context, baseDir string) error {
 	// A failed run leaves no partial template behind — cleanup on the
 	// error paths ONLY: a defer would run on the success return too and
 	// delete the template the run just created (which is exactly what
-	// the live host hit 2026-12-02: every re-provisioner pass created
+	// the live host hit: every re-provisioner pass created
 	// the 10 GiB base + diff, deleted both, and SandboxBaseReady could
 	// never return true — the "base image missing or stale" loop that
 	// never ended).
@@ -540,7 +539,7 @@ func templateProbeable(tplDir string) bool {
 }
 
 // layerImported reports whether a layer's CIM import is COMPLETE (the
-// resume check: the completion marker AND the .cim file on disk — a
+// resume check: the completion marker AND the.cim file on disk — a
 // marker without the CIM is a crashed/legacy state).
 func layerImported(baseDir, id, cimPath string) bool {
 	if !hasLayerComplete(baseDir, id) {
@@ -553,7 +552,7 @@ func layerImported(baseDir, id, cimPath string) bool {
 // importCimLayer imports a (possibly gzip-compressed) layer blob to a
 // CIM via the public hcsshim import (the same one the containerd cimfs
 // differ uses). layerPath receives the non-CIM files (Hives/,
-// UtilityVM/, layout); cimPath is the .cim file — its region + objectid
+// UtilityVM/, layout); cimPath is the.cim file — its region + objectid
 // files land beside it (the shared cim-layers dir).
 func importCimLayer(ctx context.Context, blob, layerPath, cimPath string, parentLayerPaths, parentLayerCimPaths []string) error {
 	f, err := os.Open(blob)
@@ -735,7 +734,7 @@ func registryGet(ctx context.Context, path string, accepts ...string) ([]byte, e
 }
 
 // registryDownload streams a registry blob to dest (the same
-// .part-then-rename atomicity as the plain downloader).
+//.part-then-rename atomicity as the plain downloader).
 func registryDownload(ctx context.Context, path, dest string, progress func(frac float64, detail string)) error {
 	resp, err := registryDo(ctx, path, nil)
 	if err != nil {

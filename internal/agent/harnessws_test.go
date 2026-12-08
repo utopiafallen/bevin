@@ -94,7 +94,7 @@ func TestEnsureHarnessWorkspace(t *testing.T) {
 	if string(after) != edited {
 		t.Error("the seed overwrote the user's edit")
 	}
-	// ...and a deleted doc comes back (the doc is part of the build).
+	//...and a deleted doc comes back (the doc is part of the build).
 	if err := os.Remove(docPath); err != nil {
 		t.Fatal(err)
 	}

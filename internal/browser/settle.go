@@ -14,7 +14,7 @@ import (
 // time-derived: a page is stable when nothing is in flight (the
 // Network-domain counter) AND no DOM mutation has landed for the quiet
 // window. The two ABANDON conditions replace the old 5s-from-start hard
-// cap (removed 2026-11-23 — it cut off pages still mid-load, which is why
+// cap (removed — it cut off pages still mid-load, which is why
 // 17 of 21 reads in the first research session were partial snapshots):
 // neither fires while the page is still progressing.
 //
@@ -35,13 +35,13 @@ const (
 // SettleState is the outcome of a settle wait. Three final states, three
 // wordings — the tool never leaves the model guessing what it got:
 //
-//	SettleSettled  the ready indicator fired (network idle + DOM quiet) —
-//	              the content is what the page delivered;
-//	SettleStalled  the DOM is stable but the network is still busy — the
-//	              content is what it's going to be (more may only arrive
-//	              on interaction);
+//	SettleSettled the ready indicator fired (network idle + DOM quiet) —
+//	 the content is what the page delivered;
+//	SettleStalled the DOM is stable but the network is still busy — the
+//	 content is what it's going to be (more may only arrive
+//	 on interaction);
 //	SettleChurning the page never went quiet — the content is a
-//	              SNAPSHOT; a later read may differ.
+//	 SNAPSHOT; a later read may differ.
 type SettleState int
 
 const (
@@ -56,7 +56,7 @@ const (
 // identity plumbing needed) and reports {t: the last mutation's
 // performance.now, now: the current performance.now}. The window global
 // carries INSTRUMENTATION ONLY (a timestamp) — never page content (the
-// stateless boundary, design log "LAZY-LIST TIER"). The observer watches
+// stateless boundary). The observer watches
 // childList + characterData (true content): attribute-only churn (class
 // toggles, style updates) deliberately does NOT restart the quiet window
 // — attribute animation would keep a settling page unsettled forever.
@@ -113,7 +113,7 @@ func (i *Instance) netCounterFor(session string) *netCounter {
 }
 
 // EgressEvent is one OBSERVED outbound request from the user's dedicated
-// browser (the audit trail's browser lane — design log AUDIT): the CDP
+// browser (the audit trail's browser lane): the CDP
 // Network.requestWillBeSent event, as this package's flat CDP client
 // already reads it (the settle counter is the same stream's first
 // consumer; the egress sink is the second — the AUDIT spec's "the CDP

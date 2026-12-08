@@ -294,8 +294,7 @@ func (a *App) nodeDeviceCall(ctx context.Context, handle, device, cap string, ar
 	return res.Result, nil
 }
 
-// nodeRegisterJob is the agent bridge's job binding (the design log's
-// job protocol): a device_app result carrying {job} binds (node, job)
+// nodeRegisterJob is the agent bridge's job binding: a device_app result carrying {job} binds (node, job)
 // to the conversation that issued it — the connector's job-done push
 // (the node's event port → WS → the hub's routeJob) wakes that
 // conversation later. Best-effort by contract: an unresolvable device

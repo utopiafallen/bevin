@@ -13,7 +13,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/vault"
 )
 
-// The pty split (the design log's WS2 + WS3 reshape):
+// The pty split:
 //
 //	interactive_exec (the USER agent) — spawns an immediate one-shot JOB
 //	whose task action is "run <cmd>, interact with its prompts, report
@@ -27,14 +27,14 @@ import (
 //	TASK agent) — the pty session surface. A session is a command on a
 //	real terminal in the user's environment:
 //
-//	START  env_pty_start {command, cwd?}  → a session id + the first
-//	                                              output (the prompt, if any)
-//	READ   env_pty_wait {session, timeout?} → the new output + the state:
-//	                                              running | waiting_input |
-//	                                              waiting | exited(+code)
-//	TYPE   env_pty_input {session, text}   → the model's answer to a prompt
-//	END    env_pty_close {session}         → the exit code (cleanup or
-//	                                              abandonment)
+//	START env_pty_start {command, cwd?} → a session id + the first
+//	 output (the prompt, if any)
+//	READ env_pty_wait {session, timeout?} → the new output + the state:
+//	 running | waiting_input |
+//	 waiting | exited(+code)
+//	TYPE env_pty_input {session, text} → the model's answer to a prompt
+//	END env_pty_close {session} → the exit code (cleanup or
+//	 abandonment)
 //
 // The contract (from the design): the pty loop inside the user's live
 // turn would hold the model slot for minutes with the user watching a
@@ -445,7 +445,7 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	// session record keeps the ORIGINAL command (references in place —
 	// the substituted values are never stored) as the input-time
 	// binding context.
-	// Egress audit (the design log's AUDIT step 2, pty lane): the
+	// Egress audit: the
 	// DECLARED hosts of the launch command (same pre-substitution
 	// contract as the exec seam — pa.Command is the original text).
 	a.recordDeclaredEgressConv(handle, convID, "pty", pa.Command)
@@ -541,18 +541,18 @@ func (a *Agent) execPtyInput(ctx context.Context, handle string, args json.RawMe
 	// they reach the terminal, in one of two modes (the session's
 	// program decides):
 	//
-	//   - an interactive SHELL session: the input IS command text (the
-	//     typed line is a command line) — the full command semantics:
-	//     the binding is checked against the line itself, quoting
-	//     applied (Resolve);
-	//   - an APPLICATION session: the input is DATA (a prompt answer) —
-	//     the value is inserted RAW (no quoting: the program reads
-	//     data, not command text) and the allowlist is checked
-	//     against the session's LAUNCH COMMAND — the program that owns
-	//     the terminal must be what it covers (ResolveData). A bare
-	//     shell session therefore satisfies no application binding:
-	//     the exfil path (type a bound token into a generic shell) is
-	//     refused.
+	// - an interactive SHELL session: the input IS command text (the
+	// typed line is a command line) — the full command semantics:
+	// the binding is checked against the line itself, quoting
+	// applied (Resolve);
+	// - an APPLICATION session: the input is DATA (a prompt answer) —
+	// the value is inserted RAW (no quoting: the program reads
+	// data, not command text) and the allowlist is checked
+	// against the session's LAUNCH COMMAND — the program that owns
+	// the terminal must be what it covers (ResolveData). A bare
+	// shell session therefore satisfies no application binding:
+	// the exfil path (type a bound token into a generic shell) is
+	// refused.
 	//
 	// A refusal sends NOTHING (the reference stays literal in the
 	// result — the model sees the refusal and can fix it).

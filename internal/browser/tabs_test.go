@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestAllowedBrowseURL pins the scheme gate (security fix 2026-11-20):
+// TestAllowedBrowseURL pins the scheme gate (security fix):
 // only http/https (and about:blank) may reach the browser — file:// would
 // read arbitrary local files into the model's context, data: and friends
 // can execute or smuggle content.
@@ -49,7 +49,7 @@ func TestAllowedBrowseURL(t *testing.T) {
 }
 
 // TestPlaywrightRedirect pins the REJECTION of the Playwright selector
-// forms the model writes by habit (decided 2026-11-24: accepting them
+// forms the model writes by habit (accepting them
 // would teach the model to write more — the tool's own vocabulary is
 // #N, CSS, or the element's text). The observed car-research failure:
 // button:has-text("See Inventory") died as a raw querySelector

@@ -6,7 +6,7 @@ import (
 )
 
 // Attachment is one P20 row — the metadata half of a chat message's
-// attachment (IMAGE PERSISTENCE, the design log's BEVIN NODE section).
+// attachment (IMAGE PERSISTENCE).
 // kind "image": the bytes live on disk under the user's attachments dir
 // (rel_path, relative to it) — the P12 pattern (disk holds the bytes, the
 // DB holds the metadata). kind "location": the record IS the row (the

@@ -2,8 +2,8 @@ package store
 
 import "testing"
 
-// TestSetUserEmailRejectsInjection pins the store-level backstop (security
-// 2026-11-20): an address that fails email.ValidAddress (CRLF header
+// TestSetUserEmailRejectsInjection pins the store-level backstop (security):
+// an address that fails email.ValidAddress (CRLF header
 // injection, a missing/doubled @, spaces, control chars) is rejected before
 // it reaches the DB. Every HTTP entry point validates too (400) — this is
 // the last line for current and future writers.

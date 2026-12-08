@@ -1,5 +1,4 @@
-// Package vault is bevin's credential vault for the API/token class (the
-// design log's CREDENTIAL VAULT section — the BROWSER FLOW open item):
+// Package vault is bevin's credential vault for the API/token class:
 // user-supplied programmatic secrets (a git PAT, an API key, a deploy
 // key), stored encrypted at rest and usable by the agent ONLY through
 // harness-driven substitution at exec time. The model names the secret;
@@ -7,23 +6,21 @@
 //
 // The two invariants the whole package is shaped around:
 //
-//  1. THE VALUE NEVER BECOMES AGENT TEXT. No list, result, error, or log
-//     line in this package may carry a secret value: errors name the
-//     ENTRY (name + binding), never the value; the substitution rewrites
-//     the command before it runs and the resolved value rides the
-//     process environment, not any returned string.
-//  2. BINDING IS AN ALLOWLIST. Every entry is bound to a domain, a
-//     service, or a binary. A substitution is refused unless the command
-//     that carries the reference actually INVOLVES the bound target — and
-//     for a binary binding the binary must be the EXECUTION TARGET of
-//     that command (its first token, not an argument somewhere). A
-//     manipulated model can therefore not take the user's GitHub PAT and
-//     curl it to another host: the harness refuses the substitution.
+// 1. THE VALUE NEVER BECOMES AGENT TEXT. No list, result, error, or log
+// line in this package may carry a secret value: errors name the
+// ENTRY (name + binding), never the value; the substitution rewrites
+// the command before it runs and the resolved value rides the
+// process environment, not any returned string.
+// 2. BINDING IS AN ALLOWLIST. Every entry is bound to a domain, a
+// service, or a binary. A substitution is refused unless the command
+// that carries the reference actually INVOLVES the bound target — and
+// for a binary binding the binary must be the EXECUTION TARGET of
+// that command (its first token, not an argument somewhere). A
+// manipulated model can therefore not take the user's GitHub PAT and
+// curl it to another host: the harness refuses the substitution.
 //
 // Crypto: AES-256-GCM under a server key file (32 random bytes, 0o600,
-// created at first use). No OS keychain (the design log's rationale:
-// bevin's run modes — WSL, an elevated .bat, a service — do not survive
-// an OS keychain uniformly, and the sandbox is cgo-free).
+// created at first use). No OS keychain (bevin's run modes — WSL, an elevated.bat, a service — do not survive an OS keychain uniformly, and the sandbox is cgo-free).
 package vault
 
 import (
@@ -243,7 +240,7 @@ type segment struct {
 }
 
 // splitSegments splits a command line at the UNQUOTED operators both
-// container shells separate commands with: ; & | ( || and && are the
+// container shells separate commands with:; & | ( || and && are the
 // same separator for this purpose) and newlines. Subshell parens also
 // split — the inside is checked as its own simple-command text.
 func splitSegments(line string) []segment {
@@ -549,10 +546,7 @@ type RedactPair struct {
 }
 
 // RedactText replaces every occurrence of a known value in text with
-// the entry's key-name marker "[REDACTED:NAME]" (the design log's
-// CREDENTIAL VAULT: the model knows the NAMES from vault_list, it
-// must not see the VALUES — a redaction that names the entry is
-// actionable, a bare [redacted] is not). The scan is exact-substring
+// the entry's key-name marker "[REDACTED:NAME]" (the model knows the NAMES from vault_list, it must not see the VALUES — a redaction that names the entry is actionable, a bare [redacted] is not). The scan is exact-substring
 // and case-sensitive (a token is not a word — no tokenization).
 // Longest values are replaced first (a shorter value that is a
 // substring of a longer one must not claim the match). changed is

@@ -9,7 +9,7 @@ import (
 // TestIsNotFoundHCS — the live-instance regression: the user's container
 // was stuck "absent" forever because HCS reports a missing compute system
 // as "A virtual machine or container with the specified identifier does
-// not exist." (wrapped: "hcs::OpenComputeSystem bevin-xin: ...") — a
+// not exist." (wrapped: "hcs::OpenComputeSystem bevin-xin:...") — a
 // phrasing the old isNotFound didn't recognize. Ensure's reattach lookup
 // therefore reported "looking up the container failed" instead of falling
 // through to the create path, so the container could never be created.
@@ -61,7 +61,7 @@ func TestIsAlreadyRunningStopped(t *testing.T) {
 
 // TestIsAlreadyRunningInvalidState — Start on a RUNNING system is HCS's
 // INVALID_STATE (0xC0370105), whose observed message contains neither
-// "already" nor "running"; missing it (live, 2026-11-30) made every
+// "already" nor "running"; missing it made every
 // sandbox operation after the first fail.
 func TestIsAlreadyRunningInvalidState(t *testing.T) {
 	if !isAlreadyRunning(errors.New("hcs::System::Start: failure in a Windows system call: The requested virtual machine or container operation is not valid in the current state. (0xc0370105)")) {
@@ -73,8 +73,8 @@ func TestIsAlreadyRunningInvalidState(t *testing.T) {
 }
 
 // TestIsOperationPending — the string fallback for the accepted-in-the-
-// background result (the distinctive part of HCS's observed phrasing,
-// live 2026-11-30; "operation" alone is too generic).
+// background result (the distinctive part of HCS's observed phrasing;
+// "operation" alone is too generic).
 func TestIsOperationPending(t *testing.T) {
 	if isOperationPending(nil) {
 		t.Fatal("isOperationPending(nil) = true, want false")

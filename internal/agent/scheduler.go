@@ -15,7 +15,7 @@
 // slots in it, the extras wait FIFO. There is NO server-wide cap on total
 // concurrency; the per-model sum is the only bound.
 //
-// Tier 2 (cooperative yield, 2026-11-27): a RUNNING job may yield its slot
+// Tier 2 (cooperative yield): a RUNNING job may yield its slot
 // between steps — the conversation turn does this after each completed tool
 // batch (its transcript is durable through the batch) when other work is
 // waiting in the pool. Yield releases the slot, re-queues the SAME job at
@@ -27,7 +27,7 @@
 // freezing gates NEW work (a frozen user's queued turns wait), never work
 // already in flight — a turn that crosses the disk cap mid-run finishes
 // (it re-acquires its slot at the next yield) exactly as it did before the
-// yield existed. See the design log's TIER 2 section.
+// yield existed.
 package agent
 
 import (

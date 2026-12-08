@@ -12,8 +12,7 @@
 //
 // Provider implementations must pass the conformance suite
 // (RunConformance, conformance_test.go): a provider that passes it is
-// swappable by config alone (the design log's GEO GROUNDING section,
-// 2026-11-29).
+// swappable by config alone.
 package geo
 
 import (
@@ -93,7 +92,7 @@ type RouteResult struct {
 }
 
 // QuotaState is one provider's verdict for a call about to be made (the
-// fail-closed quota enforcement — user directive 2026-11-29: each
+// fail-closed quota enforcement — each
 // provider tracks its own throttling/limit requirements and a call close
 // to a usage limit or one that would cross into a paid tier FAILS the
 // operation — the refusal is a tool result the model relays, never a

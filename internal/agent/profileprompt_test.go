@@ -10,8 +10,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/prompt"
 )
 
-// TestConversationCreationBakesProfile pins the creation-time bake (design
-// log 2026-11-25 "Profile in the system prompt"): a new conversation's
+// TestConversationCreationBakesProfile pins the creation-time bake: a new conversation's
 // frozen system prompt is the base core + the user's CURRENT profile
 // section, so a new conversation knows the user from message one.
 func TestConversationCreationBakesProfile(t *testing.T) {
@@ -140,8 +139,7 @@ func TestCompactionRebakesProfile(t *testing.T) {
 	}
 }
 
-// TestSetProfileKeyCountCap pins the hard key-count bound (design log
-// 2026-11-25): the profile is injected into every system prompt, so
+// TestSetProfileKeyCountCap pins the hard key-count bound: the profile is injected into every system prompt, so
 // "a handful of small notes" is enforced — a NEW key is refused at the
 // cap, an upsert of an existing key is never refused.
 func TestSetProfileKeyCountCap(t *testing.T) {

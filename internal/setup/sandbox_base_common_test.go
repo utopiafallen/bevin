@@ -15,7 +15,7 @@ import (
 
 // makeLayerTar returns the bytes of a small layer tar (a directory, a
 // file, a symlink) — plain or gzip-compressed, the two encodings MCR
-// has served (uncompressed historically, .tar.gzip since the 2026 edge
+// has served (uncompressed historically,.tar.gzip since the 2026 edge
 // migration — see sandbox_base_windows.go).
 func makeLayerTar(t *testing.T, compressed bool) []byte {
 	t.Helper()

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// The security review's report seam (the design log's AUDIT step 5): the
+// The security review's report seam: the
 // report is the review conversation's final reply, persisted under
 // role=security_review — a first-class row the model's context never
 // sees (the reviewer never reads its own prior reports: a steered

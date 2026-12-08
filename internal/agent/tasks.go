@@ -1,6 +1,4 @@
-// The minimal task system (the design log's TASKS section; tier 2 of the
-// execution model, built on the same per-model slot pools as interactive
-// turns).
+// The minimal task system (tier 2 of the execution model, built on the same per-model slot pools as interactive turns).
 //
 // A task is a user-level unit of work the AGENT works done: it owns a
 // normal conversation (regular system prompt, full tool surface) and runs
@@ -100,7 +98,7 @@ func (ts *taskSystem) takeTerminalIntent(convID string) (terminalIntent, bool) {
 }
 
 // spawnTask is the substrate's task-creation method — PRIVATE by design
-// (the design log's JOBS fold): "task" is an execution substrate, not a
+//: "task" is an execution substrate, not a
 // user/agent-facing concept, and the ONLY creation path into it is a
 // cron job's task action (the interactive_exec tool routes through an
 // immediate one-shot job — ptytools.go). A completed task's final reply
@@ -256,8 +254,8 @@ func (ts *taskSystem) resolveTaskModel(task *store.Task) string {
 
 // taskRunDeadline bounds a background task's run. A task stuck somewhere
 // unreachable (a lost scheduler wakeup, a hung connection) that never
-// settles holds its cron job's skip-while-running gate FOREVER (live
-// 2026-12-02: a task whose turn parked with no slot, no socket and zero
+// settles holds its cron job's skip-while-running gate FOREVER (a task
+// whose turn parked with no slot, no socket and zero
 // CPU deadlocked its cron job's gate until a server restart). The deadline
 // cancels the run's ctx, which settles it (canceled — a terminal state)
 // wherever it is parked: a yield, a model call, a tool. Interactive turns
@@ -311,8 +309,8 @@ func (ts *taskSystem) run(handle, taskID string) {
 		_ = us.TransitionTask(taskID, "in-progress", "blocked")
 	}
 	convID := ""
-	// Settle-release (KV hygiene v2, 2026-12-05 — supersedes the old
-	// system-owned exclusion): a SYSTEM task's owned conversation SAVES its
+	// Settle-release (KV hygiene v2 — supersedes the old system-owned
+	// exclusion): a SYSTEM task's owned conversation SAVES its
 	// KV cache like any other (normal management for the run's life — a
 	// re-run after a boot reset can resume from it), but when the task
 	// SETTLES to a terminal state the cache entries are deleted
@@ -361,8 +359,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 		}
 		convID = id
 	}
-	// The security review's clean context (the design log's AUDIT
-	// step 5): the conversation's frozen system prompt is OVERWRITTEN
+	// The security review's clean context: the conversation's frozen system prompt is OVERWRITTEN
 	// with the review prompt before the first turn — no user profile,
 	// no steering (the steering channels are exactly what is under
 	// audit; a reviewer steered by them audits with the suspect's
@@ -378,17 +375,14 @@ func (ts *taskSystem) run(handle, taskID string) {
 	// (even on the error/cancel paths, so a failed run's report never
 	// leaks into a later re-run).
 	intent, hasIntent := ts.takeTerminalIntent(convID)
-	// Job framing (the design log's JOBS rule — "task" is not a
-	// user-facing concept): the push and the origin summary name the JOB
+	// Job framing ("task" is not a user-facing concept): the push and the origin summary name the JOB
 	// that spawned the run; the fallback (a task with no cron origin —
 	// shouldn't happen post-fold) keeps the task's title.
 	jobID, jobName := "", task.Title
 	if job, ok := a.JobForTask(handle, taskID); ok {
 		jobID, jobName = job.ID, job.Name
 	}
-	// The task's pty sessions are bound to the task (the design log's
-	// WS2 contract: task end → the sessions go — a cancel is exactly the
-	// standard task op). Runs on every settle path; best-effort.
+	// The task's pty sessions are bound to the task (task end → the sessions go — a cancel is exactly the standard task op). Runs on every settle path; best-effort.
 	a.closeTaskPtySessions(handle, convID)
 
 	switch {
@@ -419,8 +413,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 		if hasIntent {
 			state = intent.state
 		}
-		// The security review's findings push (the design log's AUDIT
-		// step 5 — user-confirmed): the report already persists as the
+		// The security review's findings push: the report already persists as the
 		// conversation's security_review row; when it flagged findings,
 		// push the signal line (no findings → no push — the page is
 		// the surface, the push is the signal).
@@ -437,7 +430,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 		// a RESULT agent message — with state (a deleted/closed origin gets
 		// a BOUNCED row, the audit survives: no more silent loss) and a
 		// marked delivery row (never again an unmarked assistant row — the
-		// 2026-12-04 incident: the sender's own verification search found no
+		// the sender's own verification search found no
 		// trace of "its" result). The task's own conversation keeps the
 		// full reply either way (the "conversation = full log" design).
 		//
@@ -492,8 +485,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 			}
 		}
 		_ = us.TransitionTask(taskID, "in-progress", state)
-		// The doc-curation pass's settlement (the design log's
-		// KNOWLEDGE CLASSES section): a DONE pass inspected every file
+		// The doc-curation pass's settlement: a DONE pass inspected every file
 		// in its fire-time working set (edited ones and judged-fine
 		// ones alike) — stamp them, re-arming the 4-week window.
 		// Blocked/canceled never reaches here (the stash stays; the
@@ -502,8 +494,8 @@ func (ts *taskSystem) run(handle, taskID string) {
 			a.settleDocCuration(handle, us)
 		}
 		// Web push (the PWA stage 2): the "Job 'X' is done / is
-		// blocked" notification (job-framed — the design log's JOBS
-		// rule). The summary is the report note (when blocked, that IS
+		// blocked" notification (job-framed — the JOBS rule). The summary is
+		// the report note (when blocked, that IS
 		// the reason), else the final reply — the framing and the
 		// first-line truncation happen in the server's fan-out.
 		if a.NotifyTaskTerminal != nil {
@@ -521,7 +513,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 	// this settle) — wakes now, for every terminal outcome. A no-op
 	// when nothing is pending or within spacing (maybeWake's checks).
 	a.tasks.maybeWake(handle, convID)
-	// The board's live update (design log: JOBS): the job's run just
+	// The board's live update: the job's run just
 	// settled — the "running" pill goes. (A stopped run settles here
 	// too, so the stop button's effect reaches the board.)
 	if jobID != "" {

@@ -7,7 +7,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The TOOL SURFACE DIFF (the design log's SKILL SYSTEM section): the
+// The TOOL SURFACE DIFF: the
 // signal that the build's tool names moved since the user store last
 // saw them — a skill that references a removed tool is now stale, and
 // the skill-curation pass repairs it.

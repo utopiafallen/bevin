@@ -21,7 +21,7 @@ const (
 	roleSummary   = "summary"
 	// roleCheckin is the no-progress check-in: a PERSISTENT, neutral,
 	// tail-appended harness instruction that REQUIRES the model to call
-	// report_progress (the design log's no-progress section). It is a stored
+	// report_progress. It is a stored
 	// transcript row (so the model sees the trigger when it responds — a
 	// one-shot removed check-in would leave the model's % declaration dangling
 	// with no visible cause) and is IN the model's request (modelFacingRole
@@ -31,8 +31,7 @@ const (
 	// CHANGE). It is filtered from the UI (like summary/tool rows) — it is a
 	// harness instruction, not user content.
 	roleCheckin = "checkin"
-	// roleSecurityReview is the security review's REPORT ROW (the
-	// design log's AUDIT step 5): the reviewer's final reply,
+	// roleSecurityReview is the security review's REPORT ROW: the reviewer's final reply,
 	// persisted under its own role so (a) the model's context never
 	// sees it (modelFacingRole below EXCLUDES it — a review that read
 	// its own prior reports would audit with the suspect's eyes) and
@@ -50,7 +49,7 @@ const (
 	// is added at wire time from the row's delivery fields; the stored
 	// content stays CLEAN). It is admitted to model requests exactly
 	// like the check-in (a harness injection, NEVER an assistant row —
-	// the 2026-12-04 post-back incident: an unmarked assistant row reads
+	// an unmarked assistant row reads
 	// as the model's own earlier speech and defeats the verification
 	// search). It is a DISPLAYED row (the bubble), unlike the check-in.
 	// The wire framing carries the reply ADDRESS (am_from_conversation)

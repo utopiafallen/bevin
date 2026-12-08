@@ -22,8 +22,7 @@ import (
 // like the memory tools.
 //
 // Named user_data_search (not bare "search") so the model never conflates
-// it with web_search or reads it as an umbrella over web + user data —
-// user directive, 2026-11-27.
+// it with web_search or reads it as an umbrella over web + user data.
 
 const (
 	// searchToolMaxSnippet caps a conversation hit's content in the result
@@ -81,8 +80,7 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 	if q == "" {
 		return "user_data_search needs a query (\"q\").", nil
 	}
-	// The conversation's loaded workspace is the DEFAULT file scope (the
-	// design log's WORKSPACE LOADING section) — an explicit "workspace"
+	// The conversation's loaded workspace is the DEFAULT file scope — an explicit "workspace"
 	// arg still overrides; no loaded workspace = today's behavior (no
 	// file leg).
 	if p.Workspace == "" {

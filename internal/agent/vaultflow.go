@@ -1,19 +1,18 @@
-// The credential vault (design log CREDENTIAL VAULT — the BROWSER FLOW's
-// open item, strengthened into the v2 design): the user's programmatic
+// The credential vault (the BROWSER FLOW's open item, strengthened into the v2 design): the user's programmatic
 // credentials (git PATs, API keys, deploy tokens) live in a SERVER-SIDE
 // vault (server.db v6, AES-256-GCM under a 0o600 key — the store and key
 // plumbing are the server package's; this file is the AGENT's surface).
 //
 // The model's surface is WRITE-ONLY and value-free:
 //
-//   - vault_list — the entries' NAMES/LABELS/BOUNDINGS (never values);
-//   - vault_set  — the BLOCKING card (the pattern below): the model
-//     prefills name/label/kind/target/targets and the user types the
-//     value into the card's form. The harness saves it on Complete —
-//     the value NEVER enters chat, never becomes a tool result, never
-//     reaches the model. Cancel / 10-minute timeout = graceful failure
-//     results;
-//   - vault_delete — removes an entry (the user's delete button too).
+// - vault_list — the entries' NAMES/LABELS/BOUNDINGS (never values);
+// - vault_set — the BLOCKING card (the pattern below): the model
+// prefills name/label/kind/target/targets and the user types the
+// value into the card's form. The harness saves it on Complete —
+// the value NEVER enters chat, never becomes a tool result, never
+// reaches the model. Cancel / 10-minute timeout = graceful failure
+// results;
+// - vault_delete — removes an entry (the user's delete button too).
 //
 // There is no vault_get: the model has no read path to a value at all.
 // A value reaches a command only by the model writing an `@vault:NAME`

@@ -70,17 +70,16 @@ type ServerConfig struct {
 }
 
 // Tools is the admin's tool-level settings (server.toml [tools]): per-tool
-// configuration for the agent's tools (v1: web_search — see the design log's
-// "TOOLS ADMIN PANEL + web_search (Exa)" section; geo — the GEO GROUNDING
-// section). The admin's Tools page on the dashboard edits this area; future
+// configuration for the agent's tools (v1: web_search; geo). The admin's
+// Tools page on the dashboard edits this area; future
 // tool settings live here too.
 type Tools struct {
 	WebSearch WebSearch `toml:"web_search" json:"web_search"`
 	Geo       Geo       `toml:"geo" json:"geo"`
 }
 
-// Geo is the geo tools' settings (server.toml [tools.geo], the design log's
-// GEO GROUNDING section): ONE maps provider behind the four geo tools
+// Geo is the geo tools' settings (server.toml [tools.geo]): ONE maps
+// provider behind the four geo tools
 // (geocode, reverse_geocode, nearby_places, route). The provider seam is
 // internal/geo; v1 providers: "google" (keyed — Google Maps Platform) and
 // "nominatim" (keyless — the public OSM Nominatim endpoint, or a
@@ -123,7 +122,7 @@ func (g Geo) Configured() bool {
 // POST https://api.exa.ai/search, Bearer API key). Enabled=false (the
 // default) = the tool is NOT offered to the model: web searches then happen
 // by the agent opening a search-engine tab in web_browser (the model is
-// told so in the per-turn web_browser description — see the design log).
+// told so in the per-turn web_browser description).
 // The API key is a secret (server.toml is written 0600); the admin API never
 // returns it (only has_api_key) and a blank key on save keeps the stored one
 // (the email-password / OAuth-secret masked pattern).
@@ -199,8 +198,7 @@ type Sandbox struct {
 	// GROWTH OVER a baseline captured at creation (the base OS image does
 	// not count). Enforced by a host-side periodic check (the DiskMonitor)
 	// + a server-side diskGate (a frozen user is blocked from work and the
-	// UI redirects to the disk cleanup page) — see the design log's
-	// "PER-CONTAINER RESOURCE LIMITS + DISK USAGE CAP" section.
+	// UI redirects to the disk cleanup page).
 	DiskMB int `toml:"disk_mb" json:"disk_mb"`
 }
 
@@ -276,7 +274,7 @@ type Model struct {
 	Slots       int    `toml:"slots" json:"slots"`
 	// Profile is the model's MODEL PROFILE (internal/profile): the named
 	// bundle of harness behavior applied while this model runs (what it gets
-	// back of its own reasoning, how its context is framed/compacted, ...).
+	// back of its own reasoning, how its context is framed/compacted,...).
 	// Blank = general (Validate self-heals — pre-existing configs have no
 	// profile field; the flat-v1 rule, no migrations). A SET unknown name is
 	// a loud config error (a typo silently changing harness behavior must
@@ -698,7 +696,7 @@ func (c *ServerConfig) Validate() error {
 			return errors.New("tools.web_search.api_key: an Exa API key is required when web search is enabled")
 		}
 	}
-	// geo (the design log's GEO GROUNDING section): the four geo tools'
+	// geo: the four geo tools'
 	// single maps provider. When ENABLED it requires a known provider
 	// ("google" | "nominatim") and, for the keyed one, a non-blank API
 	// key — a typo'd provider or a missing key would otherwise break the
@@ -721,7 +719,7 @@ func (c *ServerConfig) Validate() error {
 			return fmt.Errorf("tools.geo.provider: unknown provider %q when geo is enabled (this build knows: google, nominatim)", c.Tools.Geo.Provider)
 		}
 	}
-	// Sandbox: per-user containers are not optional (user directive) —
+	// Sandbox: per-user containers are not optional —
 	// canonicalize Enabled to true at load (a pre-mandatory config's
 	// enabled=false, the old setup opt-out, is turned on), then loud
 	// validation of the values (a typo in the network mode must not
@@ -896,7 +894,7 @@ func ResolveProfileName(where, name string) (string, error) {
 }
 
 // assignModelIDs fills any missing internal model IDs, deterministically
-// derived from model_id with a collision suffix (m, m-2, m-3, ...) so two
+// derived from model_id with a collision suffix (m, m-2, m-3,...) so two
 // entries can never collapse onto one slot pool.
 func assignModelIDs(models []Model) {
 	seen := map[string]bool{}
@@ -922,17 +920,17 @@ func assignModelIDs(models []Model) {
 // trusted from a stored file — and the agent re-derives it at (re)load as a
 // defense against configs that skipped validation:
 //
-//   - an aux model that EXACTLY matches an existing main model — same
-//     provider, base URL, and model id (the same upstream model behind the
-//     same endpoint; the API key is an auth detail, not identity) — reuses
-//     THAT MAIN MODEL'S pool (its internal id). Its perception requests then
-//     share that model's execution slots with its conversations — the same
-//     physical capacity, one bound. Two matching main models (the same
-//     endpoint listed twice) resolve to the FIRST in catalog order.
-//   - an unmatched aux model gets its OWN pool under a derived id: "aux-" +
-//     ModelIDSlug(model_id), collision-suffixed (aux-v, aux-v-2, ...) against
-//     the main ids and the earlier aux entries, so it can never collapse
-//     onto a main model's pool or a sibling aux's.
+// - an aux model that EXACTLY matches an existing main model — same
+// provider, base URL, and model id (the same upstream model behind the
+// same endpoint; the API key is an auth detail, not identity) — reuses
+// THAT MAIN MODEL'S pool (its internal id). Its perception requests then
+// share that model's execution slots with its conversations — the same
+// physical capacity, one bound. Two matching main models (the same
+// endpoint listed twice) resolve to the FIRST in catalog order.
+// - an unmatched aux model gets its OWN pool under a derived id: "aux-" +
+// ModelIDSlug(model_id), collision-suffixed (aux-v, aux-v-2,...) against
+// the main ids and the earlier aux entries, so it can never collapse
+// onto a main model's pool or a sibling aux's.
 //
 // Matched or not, the result is deterministic for a given config.
 func AssignAuxPoolIDs(c *ServerConfig) {
@@ -961,7 +959,7 @@ func AssignAuxPoolIDs(c *ServerConfig) {
 }
 
 // DefaultDataDir is the server binary's own directory (cross-platform: works
-// for a Windows .exe and a Linux ELF alike).
+// for a Windows.exe and a Linux ELF alike).
 func DefaultDataDir() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {

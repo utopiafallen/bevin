@@ -243,7 +243,7 @@ func (d *Daemon) connect(ctx context.Context) error {
 		return err
 	}
 	// 4. the server's proof — verified against the PINNED key (a fake or
-	//    re-keyed server is refused here: a stale pin means re-pairing).
+	// re-keyed server is refused here: a stale pin means re-pairing).
 	auf, err := readJSON[nodeproto.Authed](c, handshakeTimeout)
 	if err != nil {
 		return fmt.Errorf("authed: %w", err)

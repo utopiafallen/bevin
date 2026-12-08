@@ -11,8 +11,8 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The recurring skill-curation task (cron built-in #2, the design log's
-// SKILL SYSTEM section): the built-in's row, the hook's trigger matrix,
+// The recurring skill-curation task (cron built-in #2): the built-in's row,
+// the hook's trigger matrix,
 // the engine end to end (change trigger + watermark, the tool-surface
 // diff's consumption on DONE vs retention on BLOCKED, the spawn guard),
 // and the task conversation's tool surface.
@@ -380,7 +380,7 @@ func TestSkillCurationConsumesToolSurfaceDiff(t *testing.T) {
 		if _, ok, err := us.GetUserState(store.UserStateKeyToolSurfaceChanged); err != nil || ok {
 			t.Fatalf("pending diff survived the done pass (ok=%v, err=%v)", ok, err)
 		}
-		// ...and nothing re-fires (no triggers left).
+		//...and nothing re-fires (no triggers left).
 		if list := skillCurationTasks(t, a, "u1"); len(list) != 1 {
 			t.Fatalf("%d passes after consumption, want 1", len(list))
 		}
@@ -413,7 +413,7 @@ func TestSkillCurationConsumesToolSurfaceDiff(t *testing.T) {
 		if err := json.Unmarshal([]byte(v), &d); err != nil || len(d.Removed) != 1 {
 			t.Fatalf("retained diff = %q (err %v), want the original", v, err)
 		}
-		// ...and the re-fire lands (a fresh attempt over the same signal).
+		//...and the re-fire lands (a fresh attempt over the same signal).
 		second := waitForSkillCuration(t, a, "u1")
 		if second.ID == task.ID {
 			t.Fatal("the re-fire returned the blocked task")

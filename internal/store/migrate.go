@@ -51,7 +51,7 @@ CREATE INDEX IF NOT EXISTS idx_am_to ON agent_messages(to_conversation, delivere
 `,
 	},
 	{
-		// v4 (2026-11-20): tasks.origin_conversation_id — the conversation
+		// v4: tasks.origin_conversation_id — the conversation
 		// a task was created from (the minimal task system, tier 2): its
 		// completion summary is posted there (the audit trail). NULL = a
 		// harness task with no origin (the summary stays in the task's own
@@ -62,7 +62,7 @@ ALTER TABLE tasks ADD COLUMN origin_conversation_id TEXT REFERENCES conversation
 `,
 	},
 	{
-		// v5 (2026-11-21): task model targeting + the curation range (the
+		// v5: task model targeting + the curation range (the
 		// CURATION TASK design). tasks.model = an EXPLICIT model target
 		// (the task model rule: no explicit target → any available main
 		// model, resolved at dispatch; the origin never implies one).
@@ -78,7 +78,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 `,
 	},
 	{
-		// v6 (2026-11-24): the context-compaction marker. The summary row
+		// v6: the context-compaction marker. The summary row
 		// (role=summary) IS the compaction event; these two columns carry the
 		// prompt size in tokens before (compacted_from) and after
 		// (compacted_to) the compaction so the UI can render a persistent
@@ -91,16 +91,16 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v7 (2026-11-26): per-user explicit state — small key/value rows
+		// v7: per-user explicit state — small key/value rows
 		// for facts about the USER (not a conversation) that must not
 		// depend on any conversation's existence. Onboarding completion
 		// lives here: the "Meet Bevin" conversation is a payload the user
 		// may delete, and the agent.toml flag is a separate file that can
 		// drift from this store. The state row is the source of truth, in
 		// the same DB as the payload it describes. Keys in use:
-		//   onboarding_complete   = "1"
-		//   onboarding_conversation = the seeded conversation id
-		//                             ("" = complete, conversation deleted)
+		// onboarding_complete = "1"
+		// onboarding_conversation = the seeded conversation id
+		// ("" = complete, conversation deleted)
 		version: 7,
 		up: `
 		CREATE TABLE IF NOT EXISTS user_state (
@@ -110,7 +110,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v8 (2026-11-26): web-push subscriptions (the PWA stage 2). One
+		// v8: web-push subscriptions (the PWA stage 2). One
 		// row per subscribed DEVICE — the per-user store is already
 		// per-user, so no handle column. The subscription IS the delivery
 		// gate (there is no separate "notifications on" flag): a device
@@ -130,8 +130,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v9 (2026-11-27): tasks.owner — the task-ownership axis (the
-		// design log's Refinement B): user|system, ALWAYS set explicitly
+		// v9: tasks.owner — the task-ownership axis: user|system, ALWAYS set explicitly
 		// at creation. The user's board shows user-owned tasks only
 		// (system hidden); v1 has no user task-creation path (the board
 		// is a stub) so EVERY v1 task is system — the agent's only
@@ -143,9 +142,8 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v10 (2026-11-27): conversations.workspace_id — the workspace
-		// LOADED into the conversation (the design log's WORKSPACE
-		// LOADING section): the pointer the conversation works in. Empty =
+		// v10: conversations.workspace_id — the workspace
+		// LOADED into the conversation: the pointer the conversation works in. Empty =
 		// no workspace. Loading IS the pointer — no runtime event; its
 		// derived effects are the workspace-local skill availability and
 		// the search tool's default workspace scope.
@@ -155,12 +153,12 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v11 (2026-11-27): conversations.skill_set — the conversation's
-		// ACTIVE SKILL SET (the design log's SKILL SYSTEM section): the
+		// v11: conversations.skill_set — the conversation's
+		// ACTIVE SKILL SET: the
 		// identifiers of the loaded skills (a JSON array of
 		// "global:<name>" / "ws:<workspace>:<name>" keys, empty = none).
 		// The request's skill block is REBUILT from these identifiers on
-		// every request (the content re-read from the store / .SKILLS
+		// every request (the content re-read from the store /.SKILLS
 		// file), so the loaded context survives a bevin restart — the set
 		// is state, not a runtime handle (the user's amendment: the
 		// identifiers are trackable, so the block is rebuildable). The
@@ -172,10 +170,9 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v12 (2026-11-28): conversations.kv_cache_backend — the base URL of
+		// v12: conversations.kv_cache_backend — the base URL of
 		// the llama backend that holds this conversation's KV cache file
-		// (bevin-side explicit KV management; design log: TIER 2 COOPERATIVE
-		// YIELD + BEVIN-SIDE KV SAVE-RULE SIMPLIFICATION). The file
+		// (bevin-side explicit KV management). The file
 		// (cache_conv_<id>.bin) lives on the backend that last saved it;
 		// model resolution (a display name served by several providers)
 		// prefers a provider on the holder, so the conversation's next
@@ -188,8 +185,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v13 (2026-11-28): the cron system (design log: CRON — SCHEDULED
-		// JOBS WITH DETERMINISTIC HOOKS). cron_jobs: a scheduled job =
+		// v13: the cron system (CRON — SCHEDULED JOBS WITH DETERMINISTIC HOOKS). cron_jobs: a scheduled job =
 		// schedule (interval cadence) + hook (a Starlark script that
 		// observes and decides, returning {fire, context, reason}) +
 		// action (task | notify | log). Clock values are unix seconds
@@ -236,9 +232,8 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v14 (2026-11-30): cron_runs.output — the command action's
-		// captured (capped) stdout+stderr (design log: CRON COMMAND
-		// ACTION). The run history carries "what the check saw": the
+		// v14: cron_runs.output — the command action's
+		// captured (capped) stdout+stderr. The run history carries "what the check saw": the
 		// board's run detail and the agent's cron_show render it. '' =
 		// no captured output (a non-command row, a command that
 		// produced none, or a hard error before any output).
@@ -248,9 +243,9 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v15 (2026-11-30): attachments — the disk-backed half of a chat
-		// message's attachments (IMAGE PERSISTENCE, the design log's BEVIN
-		// NODE section). The user's attached image BYTES live on disk
+		// v15: attachments — the disk-backed half of a chat
+		// message's attachments (IMAGE PERSISTENCE). The user's attached
+		// image BYTES live on disk
 		// under the user's data dir (users/<handle>/attachments/
 		// <conv-id>/<seq>-<ord>.<ext>); this row is the DB half (the P12
 		// pattern — disk holds the bytes, the DB holds the metadata).
@@ -287,8 +282,8 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v16 (2026-12-01): conversations.archived_at — the chat list's
-		// ARCHIVE (the design log's CHAT ARCHIVE section): a closed
+		// v16: conversations.archived_at — the chat list's
+		// ARCHIVE: a closed
 		// conversation (the list row's × on an ACTIVE row) moves to the
 		// list's archived section instead of being deleted. NULL =
 		// active; the timestamp = when it was closed (the section's
@@ -303,11 +298,10 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v17 (2026-12-02): skills load tracking (the design log's
-		// SKILL SYSTEM section): per-skill LOAD TELEMETRY for the
+		// v17: skills load tracking: per-skill LOAD TELEMETRY for the
 		// global tier — load_count (total successful skill_loads) +
 		// last_loaded_at (the most recent one; '' = never loaded). The
-		// workspace tier carries the same two fields in its .SKILLS
+		// workspace tier carries the same two fields in its.SKILLS
 		// files, the harness tier (release-atomic — no store row) in
 		// the user_state harness_skill_loads map. The skill-curation
 		// pass's unused heuristic reads these.
@@ -318,8 +312,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v18 (2026-12-02): workspace_files mtime + last_curated_at (the
-		// design log's KNOWLEDGE CLASSES section): mtime is the file's
+		// v18: workspace_files mtime + last_curated_at: mtime is the file's
 		// LAST MODIFICATION (RFC3339, set at index time and refreshed on
 		// drift) — the doc-curation grace window measures from it (a doc
 		// being actively worked on gets a fresh window); last_curated_at
@@ -333,7 +326,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v19 (2026-12-03): conversations.last_usage_tokens — the
+		// v19: conversations.last_usage_tokens — the
 		// API-reported total tokens of the conversation's last model call
 		// on its current context (0 = none yet). The context-usage
 		// surfaces (the context_usage tool, the web bar's seed) read it
@@ -346,8 +339,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v20 (2026-12-03): skill-block snapshot (the design log's
-		// SKILL BLOCK SNAPSHOT + WORKSPACE AGENTS.md section). skill_block
+		// v20: skill-block snapshot. skill_block
 		// is the conversation's RENDERED skill block as a STORED
 		// SNAPSHOT, re-rendered at COMPACTION ONLY (compaction is the
 		// single re-render point in steady state — a live per-turn
@@ -373,7 +365,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v21 (2026-12-03): conversations.purpose_turns — the
+		// v21: conversations.purpose_turns — the
 		// purpose-nudge cadence counter (user turns since the last
 		// set_purpose) moved from the agent's in-memory roster state to
 		// the conversation row: a restart no longer grants the
@@ -385,8 +377,8 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v22 (2026-12-04): cron_jobs.depends_on_job_id — one-shot
-		// dependencies (the design log's CRON DEPENDENCIES section): an
+		// v22: cron_jobs.depends_on_job_id — one-shot
+		// dependencies: an
 		// `at` job can wait for another one-shot job's COMPLETION before
 		// firing, so the agent can wire task graphs from one-shot jobs
 		// (upstream task done -> downstream task fires; the graph is
@@ -402,8 +394,8 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		`,
 	},
 	{
-		// v23 (2026-12-04): cron_jobs.depends_on_jobs — the dependency
-		// SET (design log: CRON DEPENDENCIES, multi-edge follow-up):
+		// v23: cron_jobs.depends_on_jobs — the dependency
+		// SET (CRON DEPENDENCIES, multi-edge follow-up):
 		// the single v22 edge becomes a JSON array of job IDs (the
 		// conversations.skill_set pattern — a JSON array of identifiers
 		// owned by the agent layer, never the UI), so a job may wait on
@@ -423,7 +415,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v24 (2026-12-04): conversations.nudge_seen — the relevance
+		// v24: conversations.nudge_seen — the relevance
 		// nudge's dedupe tracker (the hit keys already surfaced to this
 		// conversation) moved from the agent's in-memory roster state to
 		// the conversation row: a restart no longer re-nudges what the
@@ -440,7 +432,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 				`,
 	},
 	{
-		// v25 (2026-12-04): agent messaging v2 — the unified transport
+		// v25: agent messaging v2 — the unified transport
 		// (one table, one lifecycle, one addressing convention, one
 		// delivery channel).
 		//
@@ -478,7 +470,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		//
 		// messages_fts gains from_display as an indexed column ("bevin
 		// from conversation X" must be searchable — the verification
-		// search that fooled the agent on 2026-12-04 finds post-backs
+		// search that fooled the agent finds post-backs
 		// unambiguously): an external-content FTS5 table cannot grow a
 		// column, so it is dropped, recreated with the wider column set,
 		// re-attached with its triggers, and rebuilt from the content
@@ -531,8 +523,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 				`,
 	},
 	{
-		// v25 (2026-12-04): conversation threads (the design log's CHAT
-		// THREADS section): a thread is a FORKED conversation — its rows
+		// v25: conversation threads: a thread is a FORKED conversation — its rows
 		// are a physical copy of the parent's seq 0..origin (all roles,
 		// new row ids), after which it behaves like any conversation.
 		// parent_conversation_id: NULL = an ordinary conversation; the
@@ -558,7 +549,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			`,
 	},
 	{
-		// v27: the egress audit trail (the design log's AUDIT step 2) —
+		// v27: the egress audit trail —
 		// one append-only row per observed/declared outbound action
 		// (internal/store/egress.go). The audit page (steps 3-5) reads
 		// it; the lane hooks write it.

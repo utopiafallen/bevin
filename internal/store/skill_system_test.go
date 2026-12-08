@@ -5,11 +5,10 @@ import (
 	"testing"
 )
 
-// The skill system's store half (the design log's SKILL SYSTEM +
-// WORKSPACE LOADING sections): the v10 conversations.workspace_id
+// The skill system's store half: the v10 conversations.workspace_id
 // pointer (its default, the setter, the unknown-conversation 404), the
 // workspace-delete pointer cascade (a dangling pointer would 404 the
-// .SKILLS read), and the global-skill hard delete.
+//.SKILLS read), and the global-skill hard delete.
 
 func TestConversationWorkspacePointer(t *testing.T) {
 	s := openTestStore(t)

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// The helper's matrix (the design log's WS2 section): a real pty round-trip
+// The helper's matrix: a real pty round-trip
 // (output → ring, the wait-chain's waiting_input bucket, input file → pty,
 // exit + the shell-convention exit code), pipe mode (the exec-semantics
 // diagnostic path), the ring wrap (the 64 KB budget), and the SIGTERM kill
@@ -230,7 +230,7 @@ func childPID(t *testing.T, parent int) int {
 		if err != nil {
 			continue
 		}
-		// stat: "pid (comm) state ppid ..." — comm may contain spaces.
+		// stat: "pid (comm) state ppid..." — comm may contain spaces.
 		open := strings.Index(string(data), "(")
 		closeIdx := strings.LastIndex(string(data), ")")
 		if open < 0 || closeIdx < 0 {
@@ -261,7 +261,7 @@ func pidAlive(pid int) bool {
 }
 
 // TestClassifySyscallFile: the wait-chain parser on synthetic
-// /proc/<pid>/syscall contents (the format: "<syscall-number> <arg0> ..."
+// /proc/<pid>/syscall contents (the format: "<syscall-number> <arg0>..."
 // — for read/write, arg0 is the fd).
 func TestClassifySyscallFile(t *testing.T) {
 	cases := []struct {

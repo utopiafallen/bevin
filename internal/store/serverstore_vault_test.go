@@ -1,7 +1,7 @@
 package store
 
-// The credential vault's store contract (server store migrations v6–v7 —
-// the design log's CREDENTIAL VAULT): CRUD on the user's entries
+// The credential vault's store contract (server store migrations v6–v7):
+// CRUD on the user's entries
 // (ciphertext in, ciphertext out — the store never decrypts), rotation
 // (a re-save replaces the value, keeps created_at, moves updated_at),
 // the multi-entry allowlist (v7: the bindings column — one or more

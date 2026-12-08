@@ -16,10 +16,10 @@ import (
 // provisioner end-to-end against cloud-images.ubuntu.com (~40 MB
 // download — env-gated so it is skipped in normal runs):
 //
-//   - run 1: fresh — fetches the published digest, downloads the
-//     archive, verifies it, extracts it, and KEEPS the verified archive.
-//   - the base root is deleted (the archive is kept).
-//   - run 2: must REUSE the verified archive — no re-download.
+// - run 1: fresh — fetches the published digest, downloads the
+// archive, verifies it, extracts it, and KEEPS the verified archive.
+// - the base root is deleted (the archive is kept).
+// - run 2: must REUSE the verified archive — no re-download.
 func TestProvisionSandboxBaseLiveReuse(t *testing.T) {
 	if os.Getenv("BEVIN_E2E_BASE") == "" {
 		t.Skip("set BEVIN_E2E_BASE=1 to run the live base download test (~40 MB)")

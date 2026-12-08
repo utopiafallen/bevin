@@ -11,8 +11,8 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The recurring doc-curation task (cron built-in #3, the design log's
-// KNOWLEDGE CLASSES section): the built-in's row, the hook's working-set
+// The recurring doc-curation task (cron built-in #3): the built-in's row, the
+// hook's working-set
 // re-check, and the engine end to end (fire → stash → DONE settle stamps
 // every file + consumes the stash → the 4-week window re-arms; a blocked
 // pass retains the stash and re-fires).
@@ -316,7 +316,7 @@ func TestDocCurationBlockedRetainsStash(t *testing.T) {
 	if v, ok, _ := us.GetUserState(store.UserStateKeyDocCurationWorkSet); !ok || !strings.Contains(v, "old.md") {
 		t.Fatalf("the blocked pass consumed the stash (ok=%v, v=%q)", ok, v)
 	}
-	// ...and the next tick re-fires (a fresh attempt).
+	//...and the next tick re-fires (a fresh attempt).
 	forceCronTick(t, a, "u1")
 	second := waitForDocCuration(t, a, "u1")
 	if second.ID == task.ID {

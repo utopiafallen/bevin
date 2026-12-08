@@ -29,13 +29,13 @@ import (
 //
 //	<data>/users/<handle>/workspaces/<id>/
 //
-// created with a .SKILLS/ subfolder (per-workspace agent skills) and a
-// .dni/ (Do Not Index — the opt-out from search/ingestion). Because the
+// created with a.SKILLS/ subfolder (per-workspace agent skills) and a
+//.dni/ (Do Not Index — the opt-out from search/ingestion). Because the
 // user's environment maps their data dir into it (/data on linux,
 // C:\data on windows), the workspace shows up inside the user's
 // environment at <data dir>/workspaces/<id>: it is the user's persistent
 // working state. There is deliberately NO user-facing execution
-// surface (user directive): the AGENT manages the user's environment —
+// surface: the AGENT manages the user's environment —
 // ensuring it and running commands in workspaces via the sandbox
 // backend's ExecIn — and the user focuses on workspace state.
 //
@@ -218,8 +218,8 @@ func joinSafe(base, rel string) (string, error) {
 // base, resolving symlinks (the lexical checks above cannot see a link
 // inside the workspace pointing anywhere — os.Open/os.Create would follow
 // it). The file target must not BE a symlink, and the deepest existing
-// ancestor must resolve to at or under the resolved root (security
-// 2026-11-20; the agent's file tools keep the mirror copy,
+// ancestor must resolve to at or under the resolved root (security;
+// the agent's file tools keep the mirror copy,
 // fileResolveInside).
 func resolveInside(base, abs string) error {
 	realBase, err := filepath.EvalSymlinks(base)
@@ -283,8 +283,8 @@ func (a *App) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": out})
 }
 
-// POST /api/workspaces — create a workspace: the folder (with .SKILLS/
-// and .dni/) first, then the metadata row (a row with a missing folder
+// POST /api/workspaces — create a workspace: the folder (with.SKILLS/
+// and.dni/) first, then the metadata row (a row with a missing folder
 // would 404 on every file op, so the folder is the source of truth).
 // Body: {"title": "...", "description": "..."}.
 func (a *App) createWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -507,7 +507,7 @@ func (a *App) uploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasher := sha256.New()
-	// The caps are enforced MID-STREAM (security 2026-11-20): the declared
+	// The caps are enforced MID-STREAM (security): the declared
 	// ContentLength check at the top is only the fast path — a chunked
 	// request has none, so without this the copy could write unbounded
 	// bytes to disk. The per-file cap stops the source reader; the budget
@@ -739,7 +739,7 @@ func (a *App) newWorkspaceFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 // Note: there is deliberately NO user-facing "run a command in the
-// workspace" endpoint (user directive): the AGENT is the one that
+// workspace" endpoint: the AGENT is the one that
 // manages the user's environment (ensuring it + running commands in a
 // workspace via the sandbox backend's ExecIn) — the user focuses on
 // workspace STATE (the files here), not on execution details. The

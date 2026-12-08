@@ -2,17 +2,17 @@
 // plan's WS5): the server launches a DEDICATED, VISIBLE desktop browser per
 // user and drives it over CDP.
 //
-//   - dedicated --user-data-dir profile under the user's bevin data dir —
-//     NEVER the user's own browser profile (isolation + clean state; the
-//     user can still log in inside the visible profile, and the logins
-//     persist across server restarts);
-//   - a visible window: the user watches the agent browse, can log in, can
-//     step in — the "real desktop browser" transparency property;
-//   - loopback CDP endpoint: --remote-debugging-port=0, the actual port
-//     discovered from the profile dir's DevToolsActivePort file (no listen
-//     race);
-//   - one CDP endpoint per user ⇒ no cross-user tab contention; the user's
-//     own browser is never touched.
+// - dedicated --user-data-dir profile under the user's bevin data dir —
+// NEVER the user's own browser profile (isolation + clean state; the
+// user can still log in inside the visible profile, and the logins
+// persist across server restarts);
+// - a visible window: the user watches the agent browse, can log in, can
+// step in — the "real desktop browser" transparency property;
+// - loopback CDP endpoint: --remote-debugging-port=0, the actual port
+// discovered from the profile dir's DevToolsActivePort file (no listen
+// race);
+// - one CDP endpoint per user ⇒ no cross-user tab contention; the user's
+// own browser is never touched.
 //
 // Instances are lazy (the user's first web_browser call) and live for the
 // server's lifetime; Manager.Close kills them all (server shutdown).
@@ -43,7 +43,7 @@ type Manager struct {
 	mu        sync.Mutex
 	instances map[string]*Instance // by user handle
 	// egressSink reports each user's OBSERVED browser requests to the
-	// audit trail (the design log's AUDIT browser lane) — the agent wires
+	// audit trail — the agent wires
 	// it once at construction, before the first ForUser (see
 	// SetEgressSink). Guarded by mu.
 	egressSink func(handle string, ev EgressEvent)

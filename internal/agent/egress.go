@@ -1,22 +1,22 @@
 package agent
 
-// EGRESS CAPTURE (the audit trail's agent-side seam — design log AUDIT,
-// step 2): every lane's hook funnels into recordEgress, which appends one
+// EGRESS CAPTURE (the audit trail's agent-side seam): every lane's hook
+// funnels into recordEgress, which appends one
 // row to the per-user egress_events table. The rules:
 //
-//   - BEST-EFFORT: a capture failure must never fail or delay the action
-//     being audited (the trail is observability, not a gate — the user's
-//     standing instruction). Failures log to the operator surface only.
-//   - NAMES/METADATA ONLY: nothing secret may reach a row. The declared
-//     scan runs on the PRE-substitution command text (after vault
-//     resolution the text holds secret VALUES); the vault lane records
-//     entry NAMES and the target command's first word, never the command
-//     body; the mail lane records the recipient + subject (the user's
-//     own outbound intent — visible to the user, never to the model).
-//   - OBSERVED vs DECLARED: observed = the harness saw the request (a CDP
-//     event, a provider call, a send, a resolution); declared = hosts
-//     parsed from command text (exec/pty cannot see the environment's
-//     socket layer in v1 — the audit page labels the distinction).
+// - BEST-EFFORT: a capture failure must never fail or delay the action
+// being audited (the trail is observability, not a gate — the user's
+// standing instruction). Failures log to the operator surface only.
+// - NAMES/METADATA ONLY: nothing secret may reach a row. The declared
+// scan runs on the PRE-substitution command text (after vault
+// resolution the text holds secret VALUES); the vault lane records
+// entry NAMES and the target command's first word, never the command
+// body; the mail lane records the recipient + subject (the user's
+// own outbound intent — visible to the user, never to the model).
+// - OBSERVED vs DECLARED: observed = the harness saw the request (a CDP
+// event, a provider call, a send, a resolution); declared = hosts
+// parsed from command text (exec/pty cannot see the environment's
+// socket layer in v1 — the audit page labels the distinction).
 
 import (
 	"context"
@@ -119,7 +119,7 @@ func (a *Agent) recordVaultEgressConv(handle, convID, command string, entries []
 // certainty within a declared lane: the text literally names the target).
 var urlLikeRE = regexp.MustCompile(`(?:https?|ftp)://[^\s"'` + "`" + `]+`)
 
-// ipLikeRE finds IPv4 literals (optionally :port) — the no-TLD hosts.
+// ipLikeRE finds IPv4 literals (optionally:port) — the no-TLD hosts.
 var ipLikeRE = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 
 // domainLikeRE finds bare domains as standalone tokens (>= 2 labels;
@@ -177,7 +177,7 @@ func declaredHosts(command string) []string {
 		}
 	}
 	for _, m := range ipLikeRE.FindAllString(command, -1) {
-		// The regex tolerates a :port — the host is the address part.
+		// The regex tolerates a:port — the host is the address part.
 		if i := strings.LastIndex(m, ":"); i >= 0 {
 			m = m[:i]
 		}
@@ -187,7 +187,7 @@ func declaredHosts(command string) []string {
 		tok := m[1]
 		// Context that disqualifies a token: a PATH element (prev / or
 		// the Windows path backslash), or a longer dotted run it is a
-		// tail of (prev .). An @ prefix does NOT disqualify — in
+		// tail of (prev.). An @ prefix does NOT disqualify — in
 		// user@host.example and a@b.com the domain IS the host (the
 		// local part never matches: the regex needs >= 2 labels and a
 		// real TLD-ish tail).

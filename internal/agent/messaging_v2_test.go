@@ -136,8 +136,7 @@ func findAgentMsgRow(t *testing.T, us *store.UserStore, convID, sub string) *sto
 // text and the identity line; and — the origin being idle — a wake is
 // scheduled: the origin's next model call IS the wake turn, and its
 // built request carries the framed result as a user-role message with
-// the R1 "user may be away" trigger line. [the 2026-12-04 incident,
-// regression-locked]
+// the R1 "user may be away" trigger line. [regression-locked]
 func TestAgentMsgPostBackWakesOrigin(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -200,7 +199,7 @@ func TestAgentMsgPostBackWakesOrigin(t *testing.T) {
 		t.Fatalf("queue row = %+v, want delivered with the consuming-row ref", q)
 	}
 	// FTS finds both the clean text and the identity line (the
-	// verification search that fooled the agent on 2026-12-04). The
+	// verification search that fooled the agent). The
 	// store's contract: callers sanitize (SanitizeFTSQuery — the raw
 	// line's ":" would be parsed as an FTS5 column qualifier).
 	for _, needle := range []string{"ships on Fridays", "bevin from conversation task: nightly review"} {

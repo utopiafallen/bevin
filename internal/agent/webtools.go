@@ -17,7 +17,7 @@ import (
 // search-engine tabs when it is not). The registry entry itself never
 // carries the note (it is per-instance state, not part of the tool).
 //
-// BREVITY CONTRACT (user directive 2026-11-19): the whole wire tool surface
+// BREVITY CONTRACT: the whole wire tool surface
 // must stay small (the descriptions ride every system prompt). The
 // description must still stand ALONE (the WS4 test — the model uses the
 // tool from the description alone): trim padding, never the behavior. Arg
@@ -40,7 +40,7 @@ Workflow: openTab/navigate → read → act with #N → read again after each ac
 
 // webBrowserWireDescription is the web_browser description for ONE turn's
 // wire request: the base + the search note matching this instance's
-// web_search state (user directive: when web_search is off, the agent
+// web_search state ( when web_search is off, the agent
 // searches the web by opening a search-engine tab here — the model needs
 // the pointer to act on it).
 func webBrowserWireDescription(wsEnabled bool) string {
@@ -54,9 +54,9 @@ func webBrowserWireDescription(wsEnabled bool) string {
 // tool, a single `command` arg over a fixed surface (openTab, navigate,
 // read, readItems, collect, scroll, click, type, select, waitFor,
 // listTabs, closeTab). NO model-controlled JS execution (the evaluate
-// command and waitFor's expression mode were removed 2026-11-19 — a
-// prompt-injected page could route attacker code into the user's
-// logged-in profile; design log "evaluate REMOVED"). It is registered
+// command and waitFor's expression mode were removed — a prompt-injected
+// page could route attacker code into the user's logged-in profile). It is
+// registered
 // unconditionally — a host without a desktop browser reports the tool as
 // UNAVAILABLE at use time (the neutral wording; the user is the one who
 // installs a browser), which the model relays to the user.
@@ -65,8 +65,7 @@ func webBrowserWireDescription(wsEnabled bool) string {
 // browser is handed to them (a pending request_user_browser flow, ANY of
 // the user's conversations), every web_browser call — reads INCLUDED —
 // is refused at the harness, so the model has zero observation of the
-// login page (the design log's BROWSER FLOW invariant; the check sits in
-// the executor, not the description — the model cannot route around it).
+// login page (the check sits in the executor, not the description — the model cannot route around it).
 func registerWebBrowser(r *ToolRegistry, bm *browser.Manager, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "web_browser",
@@ -123,7 +122,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 		if err := json.Unmarshal(args, &a); err != nil {
 			return fmt.Sprintf("invalid arguments: %v — the only required field is \"command\" (one of openTab, navigate, read, readItems, collect, scroll, click, type, select, fill, waitFor, listTabs, closeTab).", err), nil
 		}
-		// The browser-flow lockout (the design log's BROWSER FLOW): while
+		// The browser-flow lockout: while
 		// the user's browser is handed to the USER (a pending flow from
 		// ANY of the user's conversations), every web_browser call —
 		// reads INCLUDED — is refused at the harness: the model has zero

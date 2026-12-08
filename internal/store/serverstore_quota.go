@@ -5,8 +5,7 @@ import (
 	"errors"
 )
 
-// S2 tool quota counter (the design log's GEO GROUNDING section,
-// 2026-11-29): the persisted (provider, sku, period) call counts behind
+// S2 tool quota counter: the persisted (provider, sku, period) call counts behind
 // the fail-closed paid-tier boundary. The geo tools refuse the first
 // call that would be BILLED (no API call, no bill), warn past 90% of
 // the provider's free cap, and the counts live here — server.db, not

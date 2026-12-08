@@ -1,4 +1,4 @@
-// bevin-node is the node half of the BEVIN NODE design (2026-11-30): the
+// bevin-node is the node half of the BEVIN NODE design: the
 // per-machine daemon that pairs with a bevin server (one-time code),
 // maintains the outbound WS session (mutual Ed25519, replay-immune), and
 // serves the machine's capabilities (status, launch, app connectors,

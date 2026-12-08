@@ -1,15 +1,13 @@
 package browser
 
-// task.go — the TASK-SHAPED commands (design log BROWSER-ROBUST batch 2,
-// 2026-11-23): operations organized around the agent's tasks, one call
+// task.go — the TASK-SHAPED commands: operations organized around the agent's tasks, one call
 // each, one report of what happened and HOW IT STOPPED. They are the
 // boundary test against replicating a browser-automation framework:
 // task-shaped (not mechanism-shaped), no state across calls (the whole
 // loop is one call — the stateless boundary is per-CALL, not per-session),
 // bounded work that always ends in a report. What they deliberately are
 // NOT: a Playwright — no persistent locators/collections, no network
-// layer, no synthetic contexts, no unbounded waits (see the design log's
-// BROWSER TOOL BOUNDARY invariants).
+// layer, no synthetic contexts, no unbounded waits.
 
 import (
 	"context"

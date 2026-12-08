@@ -16,8 +16,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/fshelp"
 )
 
-// The linux file-helper transport (the design log's FILE HELPER
-// section): a LONG-LIVED helper unit in the container (bevin-fs.service
+// The linux file-helper transport: a LONG-LIVED helper unit in the container (bevin-fs.service
 // — one per container, not one per op) listening on a unix socket in
 // the bind-mounted data dir (/data/.bevin-fs.sock — the host sees the
 // same socket file through the bind and dials it directly: no D-Bus

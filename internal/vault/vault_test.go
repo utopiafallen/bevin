@@ -178,7 +178,7 @@ func TestBinaryBindingPipe(t *testing.T) {
 
 func TestDomainBinding(t *testing.T) {
 	b := Binding{Kind: KindDomain, Target: "api.exa.ai"}
-	// The host after :// — the common case (subdomain of the bound host
+	// The host after:// — the common case (subdomain of the bound host
 	// also passes: binding api.example.com covers api.api.example.com?
 	// NO — only the bound host itself or a SUBDOMAIN of it:
 	// "api.exa.ai" matches "api.exa.ai" and "x.api.exa.ai").

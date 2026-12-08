@@ -1,13 +1,12 @@
-// bevin-fs is the in-container file I/O helper (the design log's FILE
-// HELPER section). It runs INSIDE the user's container and serves the
+// bevin-fs is the in-container file I/O helper. It runs INSIDE the user's container and serves the
 // fshelp protocol on one of two channels:
 //
 //	windows: stdin/stdout (the bevin server holds the HCS process's
-//	        pipes; EOF on stdin ends the helper — the server's death is
-//	        its cleanup, so a bevin restart orphans nothing)
-//	linux:   a unix socket in the bind-mounted data dir
-//	        (--sock /data/.bevin-fs.sock — the host sees the same socket
-//	        file via the bind and dials it directly)
+//	 pipes; EOF on stdin ends the helper — the server's death is
+//	 its cleanup, so a bevin restart orphans nothing)
+//	linux: a unix socket in the bind-mounted data dir
+//	 (--sock /data/.bevin-fs.sock — the host sees the same socket
+//	 file via the bind and dials it directly)
 //
 // It is EMBEDDED in the bevin server binary (internal/fsbin — the
 // single-binary deploy: nothing is shipped next to the server) and

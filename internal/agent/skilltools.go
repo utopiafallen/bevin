@@ -19,10 +19,10 @@ import (
 
 // ---- skill file layout (workspace tier) ----
 //
-// A workspace-local skill is one JSON file in the workspace's .SKILLS
+// A workspace-local skill is one JSON file in the workspace's.SKILLS
 // folder, mirroring the global (P10) row's fields: name, description,
 // content, created_at, updated_at + the load telemetry (load_count /
-// last_loaded_at — the design log's SKILL SYSTEM section; omitempty so
+// last_loaded_at; omitempty so
 // files written before the fields exist parse clean). The file name is
 // the slug of the name (a collision between two different names gets a
 // numeric suffix).
@@ -87,12 +87,12 @@ func wsSkillNameAt(path string) string {
 	return f.Name
 }
 
-// wsSkillsDir is a workspace's .SKILLS folder in the user's data dir.
+// wsSkillsDir is a workspace's.SKILLS folder in the user's data dir.
 func (a *Agent) wsSkillsDir(handle, workspaceID string) string {
 	return filepath.Join(a.workspaceFolderRoot(handle), workspaceID, ".SKILLS")
 }
 
-// listWsSkills reads every skill file in a .SKILLS folder (corrupt or
+// listWsSkills reads every skill file in a.SKILLS folder (corrupt or
 // unreadable files are skipped — a bad file must not blind the healthy
 // ones).
 func listWsSkills(skillsDir string) []wsSkillFile {
@@ -140,14 +140,14 @@ func wsSkillExists(skillsDir, name string) bool {
 
 // ---- per-conversation active skill set (STORE-BACKED) ----
 //
-// The design log's SKILL SYSTEM section: a loaded skill joins the
-// conversation's ACTIVE SET; its content is re-injected into every request
+// A loaded skill joins the conversation's ACTIVE SET; its content is
+// re-injected into every request
 // until skill_unload drops it (or the conversation's workspace pointer
 // changes, evicting that workspace's skills). The set is the conversation
 // row's skill_set column (v11): IDENTIFIERS only — "global:<name>" or
 // "ws:<workspaceID>:<name>". The request's block is rebuilt from the
 // stored identifiers on every request (the content re-read from the store
-// / .SKILLS file), so the loaded context survives a bevin restart: the
+// /.SKILLS file), so the loaded context survives a bevin restart: the
 // set is state, not a runtime handle.
 
 // activeSkillKeys is the conversation's stored active set (sorted).
@@ -275,7 +275,7 @@ func (a *Agent) skillContentByKey(us *store.UserStore, handle, loadedWS, key str
 }
 
 // activeSkillBlock returns the conversation's ACTIVE SKILL BLOCK — a
-// STORED SNAPSHOT (the design log's SKILL BLOCK SNAPSHOT section), not a
+// STORED SNAPSHOT, not a
 // live re-read: the re-render happens only at compaction
 // (reRenderSkillBlock), and load/unload never re-render (a load's content
 // rides its tool result; an unload's invalidation rides its tool result —
@@ -331,8 +331,7 @@ const skillBlockMigrateSentinel = "__MIGRATE__"
 // stored set (sorted), plus — while the harness CODE skill is in the
 // active set and the loaded workspace has the file — the workspace
 // root's AGENTS.md appended at the tail of that skill's section, with
-// the post-edit compaction guidance (the design log's SKILL BLOCK
-// SNAPSHOT section). Returns the rendered text ("" = nothing resolvable)
+// the post-edit compaction guidance. Returns the rendered text ("" = nothing resolvable)
 // + the AGENTS.md content hash at this render ("" = no append) + the
 // resolvable keys (the pruned set — unresolvable keys drop here, the
 // old serve-path self-heal moved to the render point).
@@ -739,7 +738,7 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 	} else {
 		tierNote = "(no workspace is loaded in this conversation — no workspace skills are available; the global + harness skills are)"
 	}
-	// The harness tier (the design log's HARNESS SKILLS section): the
+	// The harness tier: the
 	// skills the build ships — read-only, always available, hide-able per
 	// user (hidden = not offered here; the flag lives in user_state).
 	hidden := a.hiddenHarnessNames(handle)
@@ -827,10 +826,10 @@ func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawM
 	return head + "\n\n" + f.Description + "\n\n" + f.Content, nil
 }
 
-// ---- load telemetry (the design log's SKILL SYSTEM section) ----
+// ---- load telemetry ----
 
 // recordSkillLoad records one successful load against the skill's TIER:
-// the P10 columns (global), the .SKILLS file's fields (workspace), the
+// the P10 columns (global), the.SKILLS file's fields (workspace), the
 // user_state harness_skill_loads map (harness — release-atomic, no store
 // row). Best-effort: telemetry must not fail the load (the unused
 // heuristic degrades gracefully on a missing stamp).
@@ -950,7 +949,7 @@ func keyTierLabel(key string) string {
 }
 
 // hiddenHarnessNames returns the harness skill names this user hid on the
-// Skills page (the design log's HARNESS SKILLS section): a per-user
+// Skills page: a per-user
 // user_state row holding a JSON array of names. Hidden = not offered by
 // skill_search; a skill already in the conversation's active set stays
 // loaded (the body is in the binary regardless — hiding is an offering
@@ -978,7 +977,7 @@ func (a *Agent) hiddenHarnessNames(handle string) map[string]bool {
 // ---- the create-time near-dup gate (advisory) ----
 
 // skillCandidatesForCreate is the near-dup candidate set for a create
-// (the design log's SKILL SYSTEM write gate): the target tier's existing
+//: the target tier's existing
 // skills + the harness names (same tier + the floor).
 func (a *Agent) skillCandidatesForCreate(us *store.UserStore, handle, tier, wsID string) []wsSkillFile {
 	var out []wsSkillFile
@@ -1064,7 +1063,7 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 	if content == "" {
 		return "content is required", nil
 	}
-	// The SIZE CAP (the design log's SKILL SYSTEM write gate).
+	// The SIZE CAP.
 	if len(content) > skillContentMaxBytes {
 		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory (user facts) or a workspace doc (domain knowledge)", len(content), skillContentMaxBytes), nil
 	}
@@ -1097,7 +1096,7 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 			tier = "workspace"
 		}
 	}
-	// The NEAR-DUP gate (the design log's SKILL SYSTEM write gate):
+	// The NEAR-DUP gate:
 	// ADVISORY only — surfaced in the create result, never a refusal
 	// (the remember near-dup pattern; the curation pass performs the
 	// actual merge).
@@ -1160,7 +1159,7 @@ func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawM
 	if ca.Description != "" && len(ca.Description) > 500 {
 		return "description is too long (<=500 chars)", nil
 	}
-	// The SIZE CAP (the design log's SKILL SYSTEM write gate).
+	// The SIZE CAP.
 	if ca.Content != "" && len(ca.Content) > skillContentMaxBytes {
 		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory (user facts) or a workspace doc (domain knowledge)", len(ca.Content), skillContentMaxBytes), nil
 	}

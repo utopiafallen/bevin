@@ -1,4 +1,4 @@
-// The workspaces search leg (the design log's KNOWLEDGE CLASSES section):
+// The workspaces search leg:
 // user_data_search gains a WORKSPACES leg — title + description, HYBRID
 // (lexical containment + Go-side semantic scoring over the handful of
 // rows, the memories precedent: score in Go, no Qdrant for this leg). The

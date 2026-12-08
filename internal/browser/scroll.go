@@ -69,7 +69,7 @@ type ScrollResult struct {
 }
 
 // Scroll moves the tab's page (or its inner scroll container) by whole
-// viewports and settles it (the design log's LAZY-LIST TIER): one viewport
+// viewports and settles it: one viewport
 // by default — the model never chooses a pixel distance, and the settle
 // after the move is what lets the next read trust what it sees.
 func (i *Instance) Scroll(ctx context.Context, tabID, direction string, viewports int) (*ScrollResult, error) {
@@ -105,8 +105,7 @@ func (i *Instance) Scroll(ctx context.Context, tabID, direction string, viewport
 		}
 		return nil, fmt.Errorf("%s", raw.Error)
 	}
-	// Trigger grace (the design log's LAZY-LIST TIER, "trigger grace"
-	// note): the viewport change may TRIGGER lazy work (a scroll listener
+	// Trigger grace: the viewport change may TRIGGER lazy work (a scroll listener
 	// firing a fetch) whose first network event lands after a bare settle
 	// has already declared stability — settle would return with nothing
 	// to observe (no mutation yet, nothing in flight yet) and the next
@@ -117,7 +116,7 @@ func (i *Instance) Scroll(ctx context.Context, tabID, direction string, viewport
 	// the quiet window runs. Deliberately scoped to the scroll command
 	// — it is the one place the harness KNOWS the viewport moved (there
 	// is no model-controlled JS scroll path anymore — evaluate was
-	// removed 2026-11-19; the nudge covers its old job on a
+	// removed; the nudge covers its old job on a
 	// multi-viewport scroll command).
 	graceDeadline := time.Now().Add(triggerGrace)
 	for i.netCounterFor(session).count() == 0 {
@@ -162,8 +161,7 @@ func ScrollReport(sr *ScrollResult) string {
 	return out
 }
 
-// LargeScrollNudge is the one-line seatbelt (the design log's LAZY-LIST
-// TIER): appended when a single scroll move covered more than two
+// LargeScrollNudge is the one-line seatbelt: appended when a single scroll move covered more than two
 // viewport heights — the move that skips un-rendered lazy content (and
 // the unmounting of a virtualized list). One line, no capability removed.
 const LargeScrollNudge = "moved more than two viewports at once on a page that may have lazy content — content between the start and end positions may not have rendered; step one viewport at a time instead."

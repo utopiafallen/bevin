@@ -31,7 +31,7 @@ func listProcs(filter string) []nodeproto.Proc {
 		if err != nil {
 			continue
 		}
-		// stat: "pid (comm) state ..." — comm may contain spaces, so take
+		// stat: "pid (comm) state..." — comm may contain spaces, so take
 		// the text between the first space and the LAST ')'.
 		s := string(b)
 		lt := strings.IndexByte(s, ' ')

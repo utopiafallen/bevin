@@ -178,7 +178,7 @@ func serveBrandingAsset(mux *http.ServeMux, sub fs.FS, pattern, file, contentTyp
 }
 
 // displayHost picks a connectable host for operator-facing URLs. Bound to all
-// interfaces (0.0.0.0 / ::) → the machine's real network IP (what other hosts
+// interfaces (0.0.0.0 /::) → the machine's real network IP (what other hosts
 // use to reach this server); a specific bind → that address. Falls back to
 // 127.0.0.1 if no outbound IP is detectable.
 func displayHost(bind string) string {

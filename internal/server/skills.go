@@ -1,9 +1,8 @@
 package server
 
-// The user side of the SKILL SYSTEM (the design log's SKILL SYSTEM
-// section): the AGENT authors skills; the user REVIEWs and DELETEs them —
+// The user side of the SKILL SYSTEM: the AGENT authors skills; the user REVIEWs and DELETEs them —
 // never creates or edits. Global skills are store rows; workspace-local
-// skills are .SKILLS/ files in the workspace folder (the disk is the
+// skills are.SKILLS/ files in the workspace folder (the disk is the
 // source of truth, exactly like the workspace files — the listing reads
 // the files, the delete removes one).
 
@@ -47,8 +46,7 @@ func (a *App) listSkills(w http.ResponseWriter, r *http.Request) {
 	for _, s := range sks {
 		out = append(out, skillWire{Name: s.Name, Description: s.Description, Content: s.Content, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt})
 	}
-	// The harness skills this build ships (the design log's HARNESS SKILLS
-	// section): read-only, listed with each user's hidden flag — the hide
+	// The harness skills this build ships: read-only, listed with each user's hidden flag — the hide
 	// state the Skills page toggles (POST /api/skills/harness).
 	harness := make([]harnessWire, 0, len(skills.All()))
 	hidden := a.hiddenHarnessNames(us)
@@ -133,7 +131,7 @@ func (a *App) setHarnessSkillHidden(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /api/skills?name=... — hard-delete a global skill (the user's
 // only write on skills; the agent re-creates what it needs in a later
-// conversation — the deferred zombie-skill guard, design log).
+// conversation — the deferred zombie-skill guard).
 func (a *App) deleteSkill(w http.ResponseWriter, r *http.Request) {
 	_, us, ok := a.workspaceStore(w, r)
 	if !ok {
@@ -163,7 +161,7 @@ func (a *App) deleteSkill(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// wsSkillFileWire is the on-disk .SKILLS/ file shape — the P10 fields
+// wsSkillFileWire is the on-disk.SKILLS/ file shape — the P10 fields
 // (name/description/content/created_at/updated_at), one file per skill.
 type wsSkillFileWire struct {
 	Name        string `json:"name"`
@@ -173,7 +171,7 @@ type wsSkillFileWire struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// listWsSkillFiles reads a workspace's .SKILLS/ folder from disk (sorted;
+// listWsSkillFiles reads a workspace's.SKILLS/ folder from disk (sorted;
 // unreadable or malformed files are skipped, mirroring the agent's reader).
 func listWsSkillFiles(folder string) []wsSkillFileWire {
 	matches, _ := filepath.Glob(filepath.Join(folder, ".SKILLS", "*.json"))
@@ -194,7 +192,7 @@ func listWsSkillFiles(folder string) []wsSkillFileWire {
 }
 
 // wsSkillEntry is one workspace-local skill in the aggregate listing —
-// the .SKILLS/ file's fields plus the WORKSPACE it belongs to (the skills
+// the.SKILLS/ file's fields plus the WORKSPACE it belongs to (the skills
 // page's second list carries a workspace column).
 type wsSkillEntry struct {
 	WorkspaceID    string `json:"workspace_id"`
@@ -238,7 +236,7 @@ func (a *App) allWorkspaceSkills(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"skills": out})
 }
 
-// DELETE /api/workspaces/{id}/skills?name=... — remove one .SKILLS/ file
+// DELETE /api/workspaces/{id}/skills?name=... — remove one.SKILLS/ file
 // (matched by the skill's NAME field, not the slug — the file name is an
 // implementation detail the user never sees).
 func (a *App) deleteWorkspaceSkill(w http.ResponseWriter, r *http.Request) {

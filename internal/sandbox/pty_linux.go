@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// The linux pty backend (the design log's WS2 section). A session is the
+// The linux pty backend. A session is the
 // bevin-pty helper (cmd/bevin-pty) running in the container as a transient
 // unit: the helper owns the pty, the ring, the input-file pump, and the
 // wait-chain classification; the host talks to it ONLY through the two
@@ -102,7 +102,7 @@ func (b *linuxBackend) reapOrphanPtyThrottled(ctx context.Context, handle string
 	b.reapOrphanPty(ctx, handle, b.machineName(handle))
 }
 
-// PtyStart starts an interactive session (the design log's WS2 section).
+// PtyStart starts an interactive session.
 func (b *linuxBackend) PtyStart(ctx context.Context, handle, command, cwd string, cols, rows int) (string, error) {
 	// The environment-use lock (one use of the environment at a time per
 	// user — the WS2 rule: sessions and execs of the same user serialize).

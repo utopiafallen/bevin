@@ -7,8 +7,7 @@ package browser
 // the way Chrome does: the command must ride the cast's session and pass
 // back the frame identifier, or it's a dead ack), its lifecycle (one per
 // instance, stop is idempotent, restart works), and the input relay's
-// whitelist (a refused method must not reach the wire — the XSS boundary
-// of the design log's BROWSER FLOW section).
+// whitelist (a refused method must not reach the wire — the XSS boundary).
 
 import (
 	"bytes"

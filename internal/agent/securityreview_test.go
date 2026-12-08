@@ -9,7 +9,7 @@ import (
 )
 
 // TestSecurityReviewToolSurface pins the reviewer's hijack-worst-case
-// property (the design log's AUDIT step 5): in the review
+// property: in the review
 // conversation the WHOLE surface is the read-only whitelist — every
 // action/exfiltration/write tool is out, and a tool that is neither in
 // the whitelist nor a current surface tool stays out by default (the
@@ -82,8 +82,7 @@ func TestSecurityReviewToolSurface(t *testing.T) {
 	}
 }
 
-// TestSecurityReviewCleanPrompt pins the clean context (the design
-// log's AUDIT step 5, user-directed): the review conversation's frozen
+// TestSecurityReviewCleanPrompt pins the clean context: the review conversation's frozen
 // system prompt is the REVIEW prompt — no user profile (the steering
 // channels are exactly what is under audit).
 func TestSecurityReviewCleanPrompt(t *testing.T) {
@@ -142,7 +141,7 @@ func TestParseFindingsCount(t *testing.T) {
 }
 
 // TestSecurityReviewPromptPinsTheTagConvention pins the report's
-// machine-readable object refs (the design log's AUDIT step 6): the
+// machine-readable object refs: the
 // work order must tell the reviewer to tag concrete objects with the
 // four target formats the audit page's action launchers parse — a
 // prompt that loses the convention leaves the findings un-actionable.

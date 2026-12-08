@@ -60,8 +60,8 @@ type Agent struct {
 	tools      *ToolRegistry
 	browserMgr *browser.Manager
 
-	// The user's pending browser flows (request_user_browser — the
-	// design log's BROWSER FLOW section): flows by flow id + the per-user
+	// The user's pending browser flows (request_user_browser): flows by flow
+	// id + the per-user
 	// active flow (the harness lockout: one flow per user, and while one
 	// is pending the user's browser is locked to the agent in EVERY
 	// conversation). BrowserFlowTimeout is the no-response ceiling
@@ -71,8 +71,8 @@ type Agent struct {
 	flowByUser         map[string]string
 	BrowserFlowTimeout time.Duration
 
-	// The user's pending vault cards (vault_set — the design log's
-	// CREDENTIAL VAULT): cards by card id + the per-user active card
+	// The user's pending vault cards (vault_set): cards by card id + the
+	// per-user active card
 	// (one card per user, the browser flow's rule). Guarded by flowMu
 	// (the same flow-lock domain: a user has one pending card AND one
 	// pending browser flow at a time, and both are the same "the user
@@ -125,7 +125,7 @@ type Agent struct {
 	// per-model slot pools (see tasks.go).
 	tasks *taskSystem
 
-	// crons is the cron system (design log: CRON): the per-user scheduled
+	// crons is the cron system: the per-user scheduled
 	// jobs — schedule (interval cadence) + hook (a Starlark script that
 	// observes and decides, returning {fire, context, reason}) + a
 	// declared action (task | notify | log). The tick loop is a cheap
@@ -134,17 +134,13 @@ type Agent struct {
 	// a job never queues behind itself). See cronsystem.go.
 	crons *cronSystem
 
-	// ingestCancel stops the file-content ingestion sweep (design log:
-	// KNOWLEDGE CLASSES — the periodic disk ↔ P12 ↔ Qdrant drift pass,
-	// see filingest.go). Set in New; called from Close before the
+	// ingestCancel stops the file-content ingestion sweep (KNOWLEDGE CLASSES — the periodic disk ↔ P12 ↔ Qdrant drift pass, see filingest.go). Set in New; called from Close before the
 	// stores close. Nil only in the zero Agent (tests that build one by
 	// hand).
 	ingestCtx    context.Context
 	ingestCancel context.CancelFunc
 
-	// ptySessions is the task-bound pty session tracker (the design log's
-	// WS2 contract: a pty session's lifetime is bound to its task — task
-	// end, whatever the outcome, ends the sessions). conversation id →
+	// ptySessions is the task-bound pty session tracker (a pty session's lifetime is bound to its task — task end, whatever the outcome, ends the sessions). conversation id →
 	// the session ids the conversation started (env_pty_start records
 	// here; the task runner's settle path closes them).
 	ptySessMu   sync.Mutex
@@ -183,8 +179,7 @@ type Agent struct {
 
 	// NotifyTaskTerminal, if set, is called when a background task
 	// settles into a terminal state (done/blocked — after the
-	// TransitionTask + completion-summary post). Job-framed (the design
-	// log's JOBS rule): jobID + jobName name the job that spawned the
+	// TransitionTask + completion-summary post). Job-framed: jobID + jobName name the job that spawned the
 	// run (the board's deep link: ?job=), falling back to taskTitle
 	// when the task has no cron origin (defensive — post-fold every
 	// task does). The server wires it to the web-push fan-out (the
@@ -197,7 +192,7 @@ type Agent struct {
 	NotifyTaskTerminal func(handle, jobID, jobName, taskTitle, convID, state, summary string)
 
 	// CronNotify, if set, is the cron system's `notify` action delivery
-	// (design log: CRON — actions): the job fired with a title + body
+	//: the job fired with a title + body
 	// (already bound from the hook's context). The server wires it to
 	// the push fan-out (the same pattern as NotifyTaskTerminal — the
 	// subscription list is the gate; a no-op when the user has no
@@ -206,7 +201,7 @@ type Agent struct {
 	CronNotify func(handle, jobID, title, body string)
 
 	// NotifyJobChanged, if set, is called after a job's state or run
-	// changed (design log: JOBS — the board's live update): a tick
+	// changed (JOBS — the board's live update): a tick
 	// evaluated the job (fired/skipped/error — the run state and
 	// last-run pill changed), a one-shot consumed itself, or a
 	// pause/resume/stop-run/delete landed. The server wires it to the
@@ -280,7 +275,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// web_browser call (lazy, per user); a host without a desktop browser
 	// simply gets the tool's "unavailable" result at use time.
 	a.browserMgr = browser.NewManager(dataDir)
-	// Egress audit trail (the design log's AUDIT step 2, browser lane):
+	// Egress audit trail:
 	// the user's dedicated browser is the only browser they browse
 	// through here, so every requestWillBeSent the instance's CDP pump
 	// observes is OBSERVED egress for that user (conversation-resolved
@@ -296,7 +291,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerWebBrowser(a.tools, a.browserMgr, a); err != nil {
 		return nil, fmt.Errorf("register web_browser: %w", err)
 	}
-	// request_user_browser (the design log's BROWSER FLOW section): the
+	// request_user_browser: the
 	// model's surface over the human-ops gate — the blocking tool that
 	// hands the user's browser tab to the USER (card + streaming popup +
 	// per-user lockout). Registered unconditionally, like web_browser: a
@@ -305,7 +300,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerBrowserFlow(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register request_user_browser: %w", err)
 	}
-	// The vault tools (the design log's CREDENTIAL VAULT): vault_list
+	// The vault tools: vault_list
 	// (names/bindings — never values), vault_set (the blocking card —
 	// the user types the value, the harness saves it, the model never
 	// sees it), vault_delete. No vault_get: the model has no read
@@ -329,7 +324,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// offers each only while the live config has geo enabled +
 	// configured + the provider capable (wireTools filters per tool, per
 	// provider capability), and a stray call gets the structured
-	// not-enabled result (the design log's GEO GROUNDING section).
+	// not-enabled result.
 	if err := registerGeo(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register geo tools: %w", err)
 	}
@@ -350,26 +345,25 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerEditTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register edit_file: %w", err)
 	}
-	// The workspace tools (the design log's WORKSPACE TOOLS section): the
+	// The workspace tools: the
 	// agent manages workspace STATE on the user's behalf — create/edit/
 	// delete/list. Registered unconditionally like edit_file (a user's own
 	// workspaces have no admin toggle).
 	if err := registerWorkspaceTools(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register workspace tools: %w", err)
 	}
-	// The skill system (the design log's SKILL SYSTEM + WORKSPACE LOADING
-	// sections): the six skill tools + set_workspace. Registered
+	// The skill system: the six skill tools + set_workspace. Registered
 	// unconditionally — the user's own data, like the workspace tools.
 	if err := registerSkillTools(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register skill tools: %w", err)
 	}
-	// exec (the design log's AGENT SANDBOX TOOL section): the blocking
+	// exec: the blocking
 	// one-shot command in the user's persistent environment (auto-ensured
 	// on first use; a non-zero exit is a result, not an error).
 	if err := registerExecTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register exec: %w", err)
 	}
-	// The pty tools (the design log's WS2 section): the interactive half
+	// The pty tools: the interactive half
 	// (interactive_exec + env_pty_wait/input/close) — the pty-session
 	// conversation on top of the same environment.
 	if err := registerPtyTools(a.tools, a); err != nil {
@@ -404,8 +398,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerAdvanceTaskTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register the advance task tool: %w", err)
 	}
-	// The cron tools (design log: JOBS — the agent side of the jobs
-	// system): nine granular one-verb tools over the scheduled-work
+	// The cron tools (JOBS — the agent side of the jobs system): nine granular one-verb tools over the scheduled-work
 	// system (the user's board is a subset — monitor + kill only;
 	// creation and edits come through here, in chat).
 	if err := registerCronTools(a.tools, a); err != nil {
@@ -428,7 +421,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerDeviceTools(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register device tools: %w", err)
 	}
-	// The context tools (the design log's AGENT CONTEXT TOOLS section):
+	// The context tools:
 	// the model's own surface over this conversation's context budget —
 	// context_usage (query) + compact_context (proactive compaction).
 	// Registered unconditionally like the others and appended LAST (the
@@ -451,7 +444,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// sibling): a card pending when the process died or restarted can
 	// never resolve — settle its row so the UI offers no dead form.
 	a.settleStaleVaultCardsOnBoot()
-	// The cron system (design log: CRON): sync the code-defined built-ins
+	// The cron system: sync the code-defined built-ins
 	// into every user store, run ONE synchronous boot tick (the fire-once
 	// catch-up — a job overdue after a downtime gets exactly one
 	// evaluation, not a burst; its hook's "since last value" gate absorbs
@@ -461,7 +454,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	a.crons.syncBuiltins()
 	a.crons.tick()
 	go a.crons.run()
-	// The file-content ingestion sweep (design log: KNOWLEDGE CLASSES):
+	// The file-content ingestion sweep:
 	// the periodic drift pass (disk ↔ P12 rows ↔ Qdrant points). It runs
 	// even without a vector index configured yet — a config save can
 	// enable the embedder later (buildVectorIndex is refreshed), and the
@@ -499,8 +492,7 @@ func (a *Agent) quotaCounter() geo.QuotaCounter {
 
 // SetQuotaCounter wires the persisted tool-quota ledger (the server's
 // server.db — the S2 rows) into the geo tools: the fail-closed paid-tier
-// boundary must survive a restart (the design log's GEO GROUNDING
-// section). Set once at boot, the other server hooks' pattern.
+// boundary must survive a restart. Set once at boot, the other server hooks' pattern.
 func (a *Agent) SetQuotaCounter(c geo.QuotaCounter) {
 	a.quotaLedger = c
 }
@@ -516,7 +508,7 @@ func (a *Agent) SetQuotaCounter(c geo.QuotaCounter) {
 // live-config pattern as web_search — see imagetools.go), and the
 // web_browser description carries a per-turn SEARCH note matching the
 // web_search state (prefer web_search when it is on the wire; when it is
-// not, search-engine tabs — user directive: the agent uses web_browser to
+// not, search-engine tabs: the agent uses web_browser to
 // search). The registry entries are untouched — the wire copies carry the
 // note (Wire() returns fresh copies each turn).
 func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle string) []provider.Tool {
@@ -544,7 +536,7 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 		// ONLY in the curation task's own conversation (one store lookup,
 		// and only in task conversations — the common case is one nil).
 		// The security review's conversation keys off the SAME lookup
-		// (the design log's AUDIT step 5): its tool surface is the
+		//: its tool surface is the
 		// read-only whitelist below — the hijack-worst-case property
 		// (a hijacked reviewer cannot act, cannot exfiltrate).
 		if ownerTaskID != nil && us != nil {
@@ -560,7 +552,7 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 	}
 	filtered := make([]provider.Tool, 0, len(list))
 	for _, t := range list {
-		// The security review (the design log's AUDIT step 5): the
+		// The security review: the
 		// WHITELIST runs first and is absolute — everything else in
 		// the surface is out (the default for a security control is
 		// OUT, unlike the one-tool curation addition below).
@@ -594,7 +586,7 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 		if !curationConv && t.Name == "set_profile" {
 			continue
 		}
-		// The pty split (the design log's WS3 reshape): interactive_exec
+		// The pty split: interactive_exec
 		// is the USER agent's task-spawner — a task conversation must
 		// not nest another task (v1). The env_pty_* tools are the TASK
 		// agent's session surface — the user's live turn never drives a
@@ -606,14 +598,13 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 		if ownerTaskID == nil && isPtyTool(t.Name) {
 			continue
 		}
-		// The cron tools (design log: JOBS — the agent side): the
+		// The cron tools: the
 		// USER agent's scheduling surface. A job's substrate run does
 		// WORK (it is a job executing) — it does not manage the
 		// schedule (no nesting, the same principle that keeps
 		// interactive_exec out of task conversations). Job
 		// create/update/run/pause/delete happen in the user's chat.
-		// The security review's conversation (the design log's AUDIT
-		// step 5) is the exception for the READ-ONLY cron tools:
+		// The security review's conversation is the exception for the READ-ONLY cron tools:
 		// listing the jobs + their hook sources is audit MATERIAL
 		// (the checklist's job review) — and the whitelist carries
 		// no cron write tool, so the no-nesting principle holds.
@@ -691,7 +682,7 @@ func (a *Agent) DefaultModelID() string {
 // modelAPIName maps an internal model ID to the provider-side model name the
 // wire request must carry. The internal ID is a derived slug (see
 // config.ModelIDSlug) — safe to store and reference, but NOT the name the
-// upstream API knows: a model whose upstream name contains / . : _ or
+// upstream API knows: a model whose upstream name contains /.: _ or
 // uppercase (e.g. "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_S") slugifies to something
 // the provider rejects with "model not found". Every provider call goes
 // through this mapping; an unknown ID maps to itself so the provider error
@@ -859,8 +850,7 @@ func WithRoleLookup(f func(handle string) string) Option {
 	return func(a *Agent) { a.userRole = f }
 }
 
-// WithVault wires the server-side vault surface (the design log's
-// CREDENTIAL VAULT): the vault tools' service + the exec substitution
+// WithVault wires the server-side vault surface: the vault tools' service + the exec substitution
 // seam's resolver. Nil (the default — a server without a vault key) =
 // the tools answer "unavailable" and exec runs commands as-is (an
 // unresolved @vault:NAME stays the literal text, loudly).
@@ -1081,12 +1071,12 @@ func isModelUnavailable(err error) bool {
 // model). It inspects the provider's error string — "<provider>: <status>:
 // <body>" — for the phrases each backend actually emits:
 //
-//   - llama.cpp: "input (N tokens) is larger than the max context size (M
-//     tokens)" / "request (N tokens) exceeds the available context size (M
-//     tokens)" (ERROR_TYPE_EXCEED_CONTEXT_SIZE), and "context size exceeded"
-//     on older builds.
-//   - OpenAI-compatible: "maximum context length".
-//   - Anthropic: "prompt is too long" / "too many tokens".
+// - llama.cpp: "input (N tokens) is larger than the max context size (M
+// tokens)" / "request (N tokens) exceeds the available context size (M
+// tokens)" (ERROR_TYPE_EXCEED_CONTEXT_SIZE), and "context size exceeded"
+// on older builds.
+// - OpenAI-compatible: "maximum context length".
+// - Anthropic: "prompt is too long" / "too many tokens".
 //
 // A false positive is harmless (at most one extra forced compaction + one
 // retry), so the match is deliberately broad.
@@ -1269,8 +1259,7 @@ func (a *Agent) CreateConversation(ctx context.Context, handle, title, modelID, 
 }
 
 // threadTitle derives a thread's list label from its origin row's content
-// (the design log's CHAT THREADS section: "title = the first ~40 chars of
-// the origin"): newlines flattened (the label is one line in the history
+// ("title = the first ~40 chars of the origin"): newlines flattened (the label is one line in the history
 // panel), trimmed, and cut at a rune boundary — 40 runes + an ellipsis.
 func threadTitle(originContent string) string {
 	flat := strings.Map(func(r rune) rune {
@@ -1289,8 +1278,7 @@ func threadTitle(originContent string) string {
 	return strings.TrimSpace(flat[:40]) + "…"
 }
 
-// ForkThread forks a thread off the parent's message row (the design
-// log's CHAT THREADS section): the copied prefix (ALL of the parent's rows
+// ForkThread forks a thread off the parent's message row: the copied prefix (ALL of the parent's rows
 // up to and including the origin — compaction markers, checkins, tool
 // rows), the copied rows' tool calls + attachments, the inherited model /
 // effort / workspace / skill set, a FRESH frozen system prompt (the profile
@@ -1327,7 +1315,7 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 }
 
 // CompactThread runs the FORK-TIME COMPACTION on a freshly forked thread
-// (the design log's CHAT THREADS section): the copied prefix starts the
+//: the copied prefix starts the
 // thread with the parent's context up to the origin, and since the thread's
 // first call will pay a KV prefill for exactly that context anyway, the
 // budget gate folds it into a summary first — the thread's first turn
@@ -1426,13 +1414,13 @@ func (a *Agent) MarkOnboarded(handle, convID string) error {
 // keyed on the explicit user_state row, never on the conversation's
 // existence:
 //
-//   - complete → returns the seeded conversation's id ("" when the user
-//     deleted it — no re-seed; the flow is done).
-//   - incomplete → seeds the conversation (chosen default model, standard
-//     frozen system prompt, ONE welcome message) and records completion;
-//     a crashed prior attempt is ADOPTED (title lookup — best-effort
-//     recovery, the state row is the idempotency key) and completed
-//     instead of duplicating.
+// - complete → returns the seeded conversation's id ("" when the user
+// deleted it — no re-seed; the flow is done).
+// - incomplete → seeds the conversation (chosen default model, standard
+// frozen system prompt, ONE welcome message) and records completion;
+// a crashed prior attempt is ADOPTED (title lookup — best-effort
+// recovery, the state row is the idempotency key) and completed
+// instead of duplicating.
 //
 // The onboarding content lives in the message, never the prompt, so the
 // conversation stays a normal conversation forever. modelID was validated
@@ -1582,7 +1570,7 @@ func (a *Agent) idleSlotsFor(m config.Model) int {
 }
 
 // resolveModelRefTracked is resolveModelRef with the bevin-side KV-cache
-// backend preference (2026-11-27): when the reference is a display name
+// backend preference: when the reference is a display name
 // served by several providers, the provider on trackedBackend — the llama
 // backend whose --slot-save-path holds the conversation's KV cache file — is
 // preferred over the least-loaded one, so long as it is still available: the
@@ -1890,7 +1878,7 @@ type profileHit struct {
 // SearchAll backs the dedicated search page + the search tool: it searches
 // the user's data across every source at once — conversations (semantic,
 // the per-user vector index), memories (recall's hybrid blend — semantic +
-// confidence + recency + the lexical floor; recall was folded in 2026-11-27),
+// confidence + recency + the lexical floor),
 // the profile (case-insensitive substring over keys + values), and, when a
 // workspace is named, that workspace's files (name + path match — file
 // CONTENTS are not indexed yet, metadata only).
@@ -1939,7 +1927,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	}
 	// The MEMORY leg: recall's hybrid blend (semantic + confidence +
 	// recency + the lexical floor) — recall was folded into search
-	// (2026-11-27), so SearchAll is the one memory-retrieval surface.
+	//, so SearchAll is the one memory-retrieval surface.
 	// Best-effort like the conversation leg: a store failure here leaves
 	// the other sources intact.
 	if mems, merr := a.rankMemories(ctx, us, query, conversationID, limit); merr == nil && mems != nil {
@@ -1966,7 +1954,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 		}
 		out["workspace"] = files
 	}
-	// THE FILE CONTENT leg (the design log's KNOWLEDGE CLASSES section):
+	// THE FILE CONTENT leg:
 	// ingested doc chunks, semantic — the domain-knowledge corpus (the
 	// workspace metadata leg above matches names/paths; this one matches
 	// WHAT THE DOCS SAY). Scoped to the workspace when one is named,
@@ -1989,8 +1977,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 }
 
 // DeleteConversation removes the user's conversation — and, with it, the
-// THREADS forked from it (the design log's CHAT THREADS cascade: deleting a
-// parent deletes its threads, one level — threads can't nest). The message
+// THREADS forked from it (deleting a parent deletes its threads, one level — threads can't nest). The message
 // rows of every conversation go first (the authoritative step — the FTS
 // index follows via its triggers), then the indexed vectors, best-effort (an
 // unconfigured vector index or a sidecar blip leaves no SQLite residue; a
@@ -2081,7 +2068,7 @@ func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string)
 
 // saveKVBeforeYield persists the conversation's KV cache on its llama
 // backend before the turn yields its scheduler slot to queued work — the
-// YIELD-save rule (2026-12-05): the yield hands the slot to another
+// YIELD-save rule: the yield hands the slot to another
 // conversation, whose prefill may clobber this conversation's in-slot KV on
 // the same llama slot (a slot assignment is stable per conversation but not
 // exclusive — a full pool reuses). Saving first makes the restore path
@@ -2151,7 +2138,7 @@ type ConversationSummary struct {
 	// (expired before delivery) don't count — the recipient never saw
 	// them.
 	AwaitingReplyOut int `json:"awaiting_reply_out,omitempty"`
-	// Thread fields (the design log's CHAT THREADS section):
+	// Thread fields:
 	// ParentConversationID: the conversation this row FORKED from ("" =
 	// a plain conversation — the client renders threads as indented
 	// children under their parent in the history panel, and a deep link
@@ -2191,8 +2178,7 @@ func (a *Agent) conversationSummary(c store.Conversation) ConversationSummary {
 }
 
 // Conversations lists the user's conversations, most recently active
-// first (the store's order). Task-owned conversations are EXCLUDED (the
-// design log's JOBS visibility rule): the chat list shows the chats the
+// first (the store's order). Task-owned conversations are EXCLUDED: the chat list shows the chats the
 // user started; a task's transcript is reached from the Jobs board (the
 // row's transcript link), and task conversations still participate in
 // global search (SearchAll is unfiltered).
@@ -2216,8 +2202,7 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	// shows), then the per-row counts.
 	_, _ = us.SweepExpiredAgentMessages()
 	// The rows' thread counts in one pass (the list's indented thread
-	// children + the "N threads" affordance — the design log's CHAT
-	// THREADS section).
+	// children + the "N threads" affordance).
 	threadCounts, err := us.ThreadCounts()
 	if err != nil {
 		return nil, err
@@ -2301,7 +2286,7 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 		// available provider that serves it (the execution pool), a concrete id
 		// keeps itself. The conversation KEEPS the resolved concrete id (a
 		// stable provider — its KV cache is preserved).
-		// KV-cache holder preference (2026-11-27): when the reference is a
+		// KV-cache holder preference: when the reference is a
 		// display name with several providers, the provider on the backend
 		// that HOLDS this conversation's KV cache file wins over
 		// least-loaded (the next model call loads the cache and prefills
@@ -2460,8 +2445,7 @@ func (a *Agent) ContextUsage(handle, convID string) (map[string]any, error) {
 	return map[string]any{"tokens": tokens, "max_tokens": maxContext}, nil
 }
 
-// AgentsMDStatus reports, for the UI's staleness hint (the design log's
-// SKILL BLOCK SNAPSHOT section), whether the conversation's AGENTS.md
+// AgentsMDStatus reports, for the UI's staleness hint, whether the conversation's AGENTS.md
 // section is still fresh: "ok" = the live workspace file's content
 // matches the snapshot (the appended copy is current), "stale" = the file
 // changed (or vanished) since the last render — the loaded copy is stale
@@ -2510,8 +2494,7 @@ type ConversationMessage struct {
 	Reasoning string         `json:"reasoning,omitempty"`
 	ToolCalls []ToolCallInfo `json:"tool_calls,omitempty"`
 	// ThreadID / ThreadReplies: on a PARENT conversation's user/assistant
-	// row, the threads forked from it (the design log's CHAT THREADS
-	// badge): ThreadID = the thread the badge OPENS (the most recently
+	// row, the threads forked from it: ThreadID = the thread the badge OPENS (the most recently
 	// active one — forking the same row again opens it, not a sibling),
 	// ThreadReplies = the total displayable replies across ALL its
 	// threads (the live count, nudge-refreshed). Absent on rows without
@@ -2536,7 +2519,7 @@ type ConversationMessage struct {
 	CompactedFrom int `json:"compacted_from,omitempty"`
 	CompactedTo   int `json:"compacted_to,omitempty"`
 	// — agentmsg rows (agent messaging v2, spec §7) — the delivery row
-	// fields: the UI renders the .msg-system bubble from these (the
+	// fields: the UI renders the.msg-system bubble from these (the
 	// identity line, the kind chip, the reply pointer, the attach
 	// reference, the queue-row id the receipt joins on).
 	// FromDisplay: the FROZEN "bevin from conversation <…>" identity
@@ -2606,22 +2589,22 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			// block. The from/to token sizes + the summary text ride along.
 			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, CompactedFrom: m.CompactedFrom, CompactedTo: m.CompactedTo})
 		case roleBrowserFlow:
-			// A browser-flow card (the design log's BROWSER FLOW):
+			// A browser-flow card:
 			// the content is the card's small JSON payload (text only — the
 			// relay invariant). The API layer injects the snapshot's served
 			// URL into it (getMessages), the same rule as the attachments.
 			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
 		case roleAgentMsg:
 			// An inter-agent DELIVERY row (agent messaging v2, spec §7):
-			// the row IS the delivery — the UI renders the .msg-system
+			// the row IS the delivery — the UI renders the.msg-system
 			// bubble (identity line + kind chip + "re: #N" + attach)
 			// from the delivery fields, and the wire renderer frames it
 			// self-describing (request.go). The Content is the message
 			// text (the bubble's body — a long one collapses).
 			out = append(out, ConversationMessage{Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq, FromDisplay: m.FromDisplay, AMKind: m.AMKind, AMFromConversation: m.AMFromConv, AMReplyTo: m.AMReplyTo, AgentMessageID: m.AgentMessageID})
 		case roleVaultFlow:
-			// A vault card (vault_set — the design log's CREDENTIAL
-			// VAULT): the card's small JSON payload (the prefill — the value
+			// A vault card (vault_set): the card's small JSON payload (the
+			// prefill — the value
 			// never rides it). Displaying it from history is what keeps the
 			// card renderable after navigating away / a page reload: the
 			// live vault_flow stream event only reaches the tab that was
@@ -2636,7 +2619,7 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 }
 
 // attachThreadBadges stamps the thread badge data onto a PARENT
-// conversation's message rows (the design log's CHAT THREADS section):
+// conversation's message rows:
 // a row that a thread forked from carries the thread the badge OPENS
 // (the most recently active one — the store orders each origin's threads
 // by activity) + the total displayable replies across all of its threads
@@ -2692,8 +2675,8 @@ func (a *Agent) ConversationMessages(handle, convID string) ([]ConversationMessa
 }
 
 // RawConversationMessages returns EVERY row of the conversation in seq
-// order — the display filter bypassed (the audit forensics view, the
-// design log's AUDIT step 3): checkin, system, tool rows included. The
+// order — the display filter bypassed (the audit forensics view):
+// checkin, system, tool rows included. The
 // chat's ConversationMessages keeps its filter (the client's dedupe/seq
 // machinery assumes it — the two-filter drift is the vault-card
 // history-hole lesson, so the raw view is a NEW seam, not a loosened
@@ -2794,7 +2777,7 @@ func stoppedNotice(np *noProgress) string {
 // unrecoverable error (a failed model call, a failed compaction). Without
 // it the error only reaches the server console and the (possibly already
 // gone) stream — the conversation would show a user message and then
-// SILENCE, indistinguishable from "still thinking" (live 2026-12-02: a
+// SILENCE, indistinguishable from "still thinking" (a
 // model-stream failure left a turn with no final reply and no trace of
 // why). Task-owned conversations are skipped: the task runner settles
 // them with its own (job-framed) "The run failed" row.
@@ -2969,7 +2952,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// non-task conversations, and web_browser carries the matching search
 	// note (see wireTools).
 	wireTools := a.wireTools(us, conv, handle)
-	// The security-review conversation (the design log's AUDIT step 5):
+	// The security-review conversation:
 	// its turn suppresses the no-progress check-in (the reviewer's
 	// surface has no report_progress — a check-in demanding it would be
 	// a demand the reviewer cannot satisfy) and persists the final
@@ -2993,8 +2976,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// compactRetried: the overflow backstop (below) force-compacts + retries
 	// a context-overflow call AT MOST ONCE per turn — no retry loops.
 	compactRetried := false
-	// The no-progress / stuck-detection state (the design log's TOOL LOOP
-	// NO-PROGRESS section): REPLACES the hard maxToolIterations cap. The turn
+	// The no-progress / stuck-detection state: REPLACES the hard maxToolIterations cap. The turn
 	// stops when the accumulated no-progress CONFIDENCE crosses a threshold
 	// (the model is stuck), not at an arbitrary count (which cut "long but
 	// progressing" and "stuck" alike). Fresh each turn.
@@ -3115,7 +3097,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				}
 			}
 		}
-		// Bevin-side KV-cache backend tracking (2026-11-27): a completed
+		// Bevin-side KV-cache backend tracking: a completed
 		// model call on a llama backend means the conversation's KV cache
 		// file belongs to that backend (the always-save rule just
 		// wrote/updated it there). Record the holder durably so model
@@ -3233,7 +3215,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				return conv.ID, "", err
 			}
 		}
-		// Tier-2 cooperative yield (2026-11-27): the tool batch is done and
+		// Tier-2 cooperative yield: the tool batch is done and
 		// every P7 row is persisted — the transcript is durable through this
 		// step, and nothing in the turn is blocked on the model. If other work
 		// is waiting in this pool, release the slot and re-queue at the tail
@@ -3269,7 +3251,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// before the reply is persisted (and before it is sent to the client on
 	// the streaming "done" event / returned from Turn).
 	res.Text = stripLeadingTranscriptTimestamp(res.Text)
-	// The security review's report role (the design log's AUDIT step 5):
+	// The security review's report role:
 	// the reply persists as role security_review — invisible to the
 	// model's context and the chat display, surfaced by the audit
 	// page's zone 2 (the reviewer never reads its own prior reports).

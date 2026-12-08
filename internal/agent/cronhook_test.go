@@ -146,7 +146,7 @@ func hasPathPrefix(p, root string) bool {
 
 // TestEvalHookFireAndContext pins the happy path: a hook that reads
 // capabilities, filters, and returns fire + context — the bug-tracker
-// shape from the design log. The context arrives as Go values ready for
+// shape. The context arrives as Go values ready for
 // JSON + the action binding.
 func TestEvalHookFireAndContext(t *testing.T) {
 	env := &stubHookEnv{nowVal: 1000, maxMemID: 25, watermark: 10}

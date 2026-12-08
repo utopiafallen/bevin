@@ -10,7 +10,7 @@ import (
 )
 
 // TestAdminConfigMasksModelKeys pins the masked-secret pattern for the
-// model/aux API keys (security 2026-11-20): the admin config read returns
+// model/aux API keys (security): the admin config read returns
 // has_api_key, never the key itself; a blank key on save keeps the stored
 // one (the UI's "leave blank to keep" contract), a provided key replaces it,
 // and an aux key carries over only when provider+base+model are unchanged.

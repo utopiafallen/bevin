@@ -254,7 +254,7 @@ func TestDownloadResumable(t *testing.T) {
 		t.Fatalf("content mismatch: %q", got)
 	}
 
-	// Resume from a partial .part.
+	// Resume from a partial.part.
 	dir := t.TempDir()
 	dest2 := filepath.Join(dir, "f.bin")
 	if err := os.WriteFile(dest2+".part", []byte("hello wo"), 0o644); err != nil {
@@ -319,7 +319,7 @@ func TestLoadFromConfigAndFinalizeEdit(t *testing.T) {
 }
 
 // TestFinalizeSandboxGate — the mandatory per-user container gate (no
-// opt-out — user directive): without a ready OS container runtime,
+// opt-out): without a ready OS container runtime,
 // finalize is refused with the remediation; with one (pinned), it
 // completes and saves [sandbox] enabled.
 func TestFinalizeSandboxGate(t *testing.T) {
@@ -348,7 +348,7 @@ func TestFinalizeSandboxGate(t *testing.T) {
 }
 
 // TestAdvanceServerGatedOnSandboxRuntime — the mandatory container check
-// is PART OF the server step (user directive): advancing from it is
+// is PART OF the server step: advancing from it is
 // refused until the OS runtime check succeeds — the server-side
 // enforcement of the wizard's Next gate (a disabled button is exactly
 // the state the server rejects).

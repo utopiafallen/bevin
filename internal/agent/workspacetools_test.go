@@ -11,8 +11,8 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The workspace tools (the design log's WORKSPACE TOOLS section): the matrix
-// is create (folder + .SKILLS/ + .dni/ + the row, trimmed + capped
+// The workspace tools: the matrix
+// is create (folder +.SKILLS/ +.dni/ + the row, trimmed + capped
 // validation, the disk-frozen refusal), edit (the description — the only
 // user-adjustable metadata in v1 — plus the not-found + cap results),
 // delete (folder + row + the wired re-check), list (empty + content), and
@@ -43,8 +43,8 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 		t.Fatalf("empty list = %s", out)
 	}
 
-	// create: trimmed title + description; the folder (with .SKILLS/ +
-	// .dni/) must exist before the row does.
+	// create: trimmed title + description; the folder (with.SKILLS/ +
+	//.dni/) must exist before the row does.
 	out = wsToolRun(t, a, a.execWorkspaceCreate, handle, `{"title":"  Proj  ","description":"  the thing  "}`)
 	if !strings.Contains(out, "created workspace") {
 		t.Fatalf("create = %s", out)

@@ -171,7 +171,7 @@ type Chunk struct {
 	ToolSeq     *int
 
 	// Harness-level ROW IDENTITY (the multi-device sync's dedupe
-	// contract, 2026-12-06): a row's persisted seq is known the moment
+	// contract): a row's persisted seq is known the moment
 	// it is PERSISTED — the UI tags its live row at render time, and a
 	// row rendered live is never re-rendered by the sync pull (the
 	// duplicate-message class died on late/positional tagging). UserSeq:

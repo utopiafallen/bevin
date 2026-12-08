@@ -210,7 +210,7 @@ func TestEmailAddressEndpoint(t *testing.T) {
 	}
 
 	// A CRLF in the address (header injection into the notification's To:
-	// header) is rejected with a 400, not stored (security 2026-11-20).
+	// header) is rejected with a 400, not stored (security).
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequest(http.MethodPut, "/api/email", map[string]string{"email": "evil@example.com\r\nBcc: leak@evil.com"}))
 	if w.Code != http.StatusBadRequest {
@@ -778,9 +778,9 @@ func TestConversationManagement(t *testing.T) {
 		t.Fatalf("renamed = %+v, want title 'renamed' still on m2", up.Conversation)
 	}
 
-	// The workspace pointer (the design log's WORKSPACE LOADING section):
+	// The workspace pointer:
 	// an existing workspace sets it, a bad id is a 400 (the row would 404
-	// the .SKILLS read — it is validated, not stored), and "" clears it.
+	// the.SKILLS read — it is validated, not stored), and "" clears it.
 	wsRec := httptest.NewRecorder()
 	a.ServeHTTP(wsRec, newRequestAs(http.MethodPost, "/api/workspaces", "tok-bob", map[string]any{"title": "W"}))
 	if wsRec.Code != http.StatusCreated {
@@ -931,8 +931,7 @@ func TestConversationManagement(t *testing.T) {
 	}
 }
 
-// TestConversationArchive — the chat list's archive (the design log's CHAT
-// ARCHIVE section): PATCH archived=true closes a conversation into the
+// TestConversationArchive — the chat list's archive: PATCH archived=true closes a conversation into the
 // list's archived section (a timestamped stamp — it stays listed,
 // readable, and sendable: visibility only), archived=false restores it,
 // and DELETE stays the history-destroying path (it works on archived
@@ -1195,7 +1194,7 @@ func TestCreateConversationWithModelAndEffort(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "low, medium, xhigh") {
 		t.Fatalf("bad effort body = %s, want the supported levels named", w.Body.String())
 	}
-	// ... and an effort for a model that takes none.
+	//... and an effort for a model that takes none.
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob",
 		map[string]any{"title": "bad-effort-2", "model_id": "m1", "reasoning_effort": "low"}))

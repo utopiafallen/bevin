@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestLinkSonames — the llama.cpp release tarball ships only full-version .so
+// TestLinkSonames — the llama.cpp release tarball ships only full-version.so
 // files (libllama-common.so.0.9.0) while the binaries link against the
 // unversioned sonames (libllama-common.so.0); without the links the binary
 // dies at exec with "error while loading shared libraries".

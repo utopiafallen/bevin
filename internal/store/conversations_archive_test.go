@@ -4,8 +4,7 @@ import (
 	"testing"
 )
 
-// TestConversationArchive — the chat list's archive (the design log's CHAT
-// ARCHIVE section): closing a conversation stamps archived_at, restoring
+// TestConversationArchive — the chat list's archive: closing a conversation stamps archived_at, restoring
 // clears it, and archiving is visibility only (the messages, and the rest
 // of the row, are untouched). Unknown conversations are ErrNotFound.
 func TestConversationArchive(t *testing.T) {
@@ -137,7 +136,7 @@ func TestConversationStats(t *testing.T) {
 	if one.MessageCount != 2 || one.MaxDisplaySeq != 2 {
 		t.Fatalf("single busy stats = %+v, want {2 2}", one)
 	}
-	// ...and the empty watermark (-1, not 0) for a conversation with no
+	//...and the empty watermark (-1, not 0) for a conversation with no
 	// display rows at all.
 	empty, err := s.CreateConversation("empty", "m1")
 	if err != nil {

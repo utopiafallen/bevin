@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// TestSafeRelPathColon pins the NTFS ADS gate (security 2026-11-20): on
+// TestSafeRelPathColon pins the NTFS ADS gate (security): on
 // Windows a colon in a path targets an alternate data stream (content
 // invisible to listings, retrievable by name) — rejected. On other OSes a
 // colon is a legal filename character — allowed. The existing escapes are
@@ -83,7 +83,7 @@ func createBobWorkspace(t *testing.T, a *App, title string) (string, string) {
 }
 
 // assertNoUploadLeftovers verifies a rejected upload left neither the
-// target file nor a .upload temp behind.
+// target file nor a.upload temp behind.
 func assertNoUploadLeftovers(t *testing.T, folder, name string) {
 	t.Helper()
 	target := filepath.Join(folder, name)
@@ -104,7 +104,7 @@ func assertNoUploadLeftovers(t *testing.T, folder, name string) {
 // TestUploadChunkedEnforcesFileCap — the per-file cap holds for a CHUNKED
 // upload (no declared Content-Length): the old check only looked at
 // r.ContentLength, which is -1 here, so the cap now comes from the
-// mid-stream LimitReader (security 2026-11-20).
+// mid-stream LimitReader (security).
 func TestUploadChunkedEnforcesFileCap(t *testing.T) {
 	a, _, _ := twoModelApp(t)
 	oldCap := wsMaxUploadBytes

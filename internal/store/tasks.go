@@ -12,8 +12,8 @@ type Task struct {
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	State       string `json:"state"`
-	// Owner is the task-ownership axis (v9; the design log's Refinement
-	// B): "user" or "system". ALWAYS set explicitly at creation; the
+	// Owner is the task-ownership axis (v9): "user" or "system". ALWAYS set
+	// explicitly at creation; the
 	// user's board shows user-owned tasks only (system hidden). Every
 	// v1 task is system (the agent's only task-creation tool is
 	// interactive_exec; there is no user task-creation path yet).

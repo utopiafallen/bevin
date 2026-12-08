@@ -6,8 +6,7 @@ import (
 	"fmt"
 )
 
-// registerReportProgress registers the progress-declaration tool (the design
-// log's no-progress section). It is a NO-OP / OBSERVATION tool: it changes
+// registerReportProgress registers the progress-declaration tool. It is a NO-OP / OBSERVATION tool: it changes
 // nothing in the world. The model calls it to report its honest estimated
 // completion % + its next step. The harness reads the % (from the call's args)
 // for the confidence accumulator (the L2 / progress signal), and the UI can

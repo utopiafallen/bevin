@@ -5,7 +5,7 @@
 // migration path; only new conversations get the new text). The one part
 // that refreshes is the user-profile section: it is baked in at creation
 // from the user's current profile and re-baked at every compaction event
-// (design log 2026-11-25 "Profile in the system prompt") — the core bytes
+// — the core bytes
 // are untouched, so the refresh is a trailing-section swap that a
 // content-matched KV cache proxy rides for free (the compaction already
 // breaks the prefix).
@@ -63,7 +63,7 @@ const (
 // model simply sees its own earlier thinking in the channel it produced it in.
 //
 // coreKnowledge is the KNOWLEDGE CLASSES policy as a routing table —
-// the 2026-12-07 merge of coreMemory + coreSkills: the taxonomy split
+// the merge of coreMemory + coreSkills: the taxonomy split
 // across two constants gave each a boundary defense; merged, the
 // routing is the boundary. Non-exhaustive example parentheticals
 // dropped (they over-anchor — a model pattern-matches the listed
@@ -77,13 +77,12 @@ const (
 // the prompt, never in tool descriptions): it is base behavior for every
 // profile — act with tools rather than narrating intent, claim only what
 // was observed or checked, prefer grounding over trained memory (recall is
-// a hypothesis, not evidence — the 2026-12-06 grounding clause), never
+// a hypothesis, not evidence), never
 // present invented output as real, and review one's own work before
-// finishing (the review-verify loop; design log 2026-12-01 "Base prompt —
-// the work standard").
+// finishing (the review-verify loop — the work standard).
 //
 // The credential standard (coreVault) is the same split for the vault
-// (design log's CREDENTIAL VAULT — v3; condensed 2026-12-05): any
+//: any
 // credential ENCOUNTERED — pasted into chat or found while working
 // (a file, output, a repo) — is never used, repeated, or written; it
 // goes through vault_set (the card, which is itself the user prompt)
@@ -91,7 +90,7 @@ const (
 // the guarantees (run-time substitution, result redaction,
 // pasted-plaintext removal from history). This is the ONLY place the
 // advice lives: the vault tools' descriptions used to repeat the
-// paste-rule (2026-12-05 dedupe) — descriptions carry mechanics only.
+// paste-rule — descriptions carry mechanics only.
 const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreKnowledge
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core

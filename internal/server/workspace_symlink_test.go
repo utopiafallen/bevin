@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-// TestResolveInside pins the workspace symlink re-check (security
-// 2026-11-20): the lexical checks (safeRelPath + joinSafe) can't see a link
+// TestResolveInside pins the workspace symlink re-check (security):
+// the lexical checks (safeRelPath + joinSafe) can't see a link
 // inside the workspace pointing anywhere — a symlinked file target, or a
 // symlinked ancestor that resolves outside the root, must be refused; clean
 // paths (existing or to-be-created) pass.
@@ -58,7 +58,7 @@ func TestResolveInside(t *testing.T) {
 
 // TestWorkspaceSymlinkHTTP — the endpoints refuse symlink escapes end to
 // end: a download through a symlinked file, and an upload into a symlinked
-// directory (security 2026-11-20).
+// directory (security).
 func TestWorkspaceSymlinkHTTP(t *testing.T) {
 	a, _, _ := twoModelApp(t)
 	wsID, folder := createBobWorkspace(t, a, "symlink")

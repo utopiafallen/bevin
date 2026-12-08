@@ -37,7 +37,7 @@ func TestWizardServerStepSandboxGate(t *testing.T) {
 	if !strings.Contains(s, "case \"server\": {") || !strings.Contains(s, "S.sandboxStatus && S.sandboxStatus.runtime") {
 		t.Fatalf("stepReady no longer gates the server step on the container runtime check")
 	}
-	// renderServer shows the sandbox section ...
+	// renderServer shows the sandbox section...
 	i, j := strings.Index(s, "function renderServer()"), strings.Index(s, "function renderAdmin()")
 	if i < 0 || j < 0 || j < i {
 		t.Fatal("cannot locate renderServer/renderAdmin in the wizard")
@@ -45,7 +45,7 @@ func TestWizardServerStepSandboxGate(t *testing.T) {
 	if !strings.Contains(s[i:j], "renderSandboxSection()") {
 		t.Fatal("renderServer no longer shows the per-user container (sandbox) section")
 	}
-	// ... and the sidecars step no longer does.
+	//... and the sidecars step no longer does.
 	k, l := strings.Index(s, "function renderSidecars()"), strings.Index(s, "function renderSandboxSection()")
 	if k < 0 || l < 0 || l < k {
 		t.Fatal("cannot locate renderSidecars/renderSandboxSection in the wizard")

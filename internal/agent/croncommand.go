@@ -1,33 +1,32 @@
-// The cron `command` action (design log: CRON COMMAND ACTION — the
-// deterministic check): the job's action runs a FIXED command in the
+// The cron `command` action (CRON COMMAND ACTION — the deterministic check): the job's action runs a FIXED command in the
 // user's environment instead of a model turn — the same execution path
 // as the exec tool (sandbox backend, auto-ensure, same isolation), so
 // cron gains a deterministic trigger, not a new capability.
 //
 // Safe by construction:
-//   - the command is FIXED AT CREATION (named command line, cwd,
-//     timeout — never assembled at fire time). The hook may gate the
-//     fire and its context may feed the downstream task, but the
-//     command itself is a known artifact declared when the job was
-//     armed (audited, visible on the board); probe output is data fed
-//     to the filter logic, never instructions.
-//   - the run is ASYNC (its own goroutine): a five-minute check must
-//     never hold the tick loop (every other job on the server waits on
-//     it). The in-flight mark (the "" mark = a command in flight) makes
-//     skip-while-running cover the whole command window.
-//   - ephemeral, job-scoped: no conversation terminal state is
-//     inherited; declared cwd, bounded timeout (the backend's 5-minute
-//     exec cap), captured + size-capped output.
+// - the command is FIXED AT CREATION (named command line, cwd,
+// timeout — never assembled at fire time). The hook may gate the
+// fire and its context may feed the downstream task, but the
+// command itself is a known artifact declared when the job was
+// armed (audited, visible on the board); probe output is data fed
+// to the filter logic, never instructions.
+// - the run is ASYNC (its own goroutine): a five-minute check must
+// never hold the tick loop (every other job on the server waits on
+// it). The in-flight mark (the "" mark = a command in flight) makes
+// skip-while-running cover the whole command window.
+// - ephemeral, job-scoped: no conversation terminal state is
+// inherited; declared cwd, bounded timeout (the backend's 5-minute
+// exec cap), captured + size-capped output.
 //
 // Output policy (what the free deterministic run earns — the economics:
 // run the command for free, spend a model task only on a delta):
 //
-//	log    — append the captured output to a file in the user's data
-//	         dir (default; the archive)
+//	log — append the captured output to a file in the user's data
+//	 dir (default; the archive)
 //	notify — web-push the output (a digest of "what the check saw")
-//	task   — spawn a model task ONLY when the script signals
-//	         "something's here" (the default signal: non-empty output);
-//	         the captured output rides the task's prompt verbatim.
+//	task — spawn a model task ONLY when the script signals
+//	 "something's here" (the default signal: non-empty output);
+//	 the captured output rides the task's prompt verbatim.
 //
 // The audit row stays open from fire and is closed by the run's own
 // goroutine at command exit (status + reason + captured output + the

@@ -22,19 +22,19 @@ import (
 // (the caller's reattach/destroy step must treat it as a clean miss, not
 // a failure). The phrasings:
 //
-//   - "cannot find the process" / "The system cannot find the file" — the
-//     native win32 ERROR_FILE_NOT_FOUND family (the hcsshim plumbing)
-//   - "not found" — the generic hcsshim wrap
-//   - "identifier does not exist" — HCS's OWN message for a missing
-//     compute system: "A virtual machine or container with the specified
-//     identifier does not exist." (observed live: hcs::OpenComputeSystem
-//     bevin-<handle>). The match is on "identifier" (not a bare
-//     "does not exist" — that would also swallow unrelated phrasings,
-//     e.g. a service lookup failure). Missing this one (2026-11-28,
-//     user's live instance) made Ensure's reattach lookup report
-//     "looking up the container failed" for a container that simply was
-//     never created — so the create path was unreachable and the
-//     container stayed absent forever.
+// - "cannot find the process" / "The system cannot find the file" — the
+// native win32 ERROR_FILE_NOT_FOUND family (the hcsshim plumbing)
+// - "not found" — the generic hcsshim wrap
+// - "identifier does not exist" — HCS's OWN message for a missing
+// compute system: "A virtual machine or container with the specified
+// identifier does not exist." (observed live: hcs::OpenComputeSystem
+// bevin-<handle>). The match is on "identifier" (not a bare
+// "does not exist" — that would also swallow unrelated phrasings,
+// e.g. a service lookup failure). Missing this one (the user's live
+// instance) made Ensure's reattach lookup report
+// "looking up the container failed" for a container that simply was
+// never created — so the create path was unreachable and the
+// container stayed absent forever.
 func isNotFound(err error) bool {
 	if err == nil {
 		return false
@@ -54,8 +54,8 @@ func isAlreadyRunning(err error) bool {
 	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "already") || strings.Contains(s, "running") ||
-		// The observed HCS message for Start on a RUNNING system (live,
-		// 2026-11-30, the meal-tracking chat): INVALID_STATE 0xC0370105
+		// The observed HCS message for Start on a RUNNING system (the
+		// meal-tracking chat): INVALID_STATE 0xC0370105
 		// — "The requested virtual machine or container operation is not
 		// valid in the current state." — which contains neither
 		// "already" nor "running". Missing it made the SECOND sandbox
@@ -76,8 +76,8 @@ func isAlreadyStopped(err error) bool {
 
 // isOperationPending reports whether a Shutdown/Terminate was ACCEPTED and
 // is running in the background (a success — the caller's subsequent
-// wait collects the completion). The observed HCS phrasing (live,
-// 2026-11-30, the admin-environment remove): "The call to start an
+// wait collects the completion). The observed HCS phrasing (the
+// admin-environment remove): "The call to start an
 // asynchronous operation succeeded and the operation is performed in the
 // background." The match is on "asynchronous operation succeeded" — the
 // distinctive part; "operation" alone is too generic.

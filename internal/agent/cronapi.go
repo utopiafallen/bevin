@@ -1,5 +1,4 @@
-// The agent- and user-facing job surface (design log: JOBS — the
-// agent-facing tools + the board). "Task" is an execution substrate,
+// The agent- and user-facing job surface (JOBS — the agent-facing tools + the board). "Task" is an execution substrate,
 // not a user/agent-facing concept: the only concept both sides share is
 // the JOB (schedule + hook + action), and the only creation path into
 // the substrate is a job's task action (SpawnTask is private; the
@@ -204,8 +203,7 @@ func (a *Agent) DeleteJob(ctx context.Context, handle, jobID string) error {
 }
 
 // JobForTask returns the job that spawned a task (its newest run row) —
-// the settle path's job framing for pushes (design log: JOBS — the push
-// says "Job X finished", not "Task Y finished"). (nil, false) when the
+// the settle path's job framing for pushes (JOBS — the push says "Job X finished", not "Task Y finished"). (nil, false) when the
 // task has no cron origin (defensive: post-fold every task has one).
 func (a *Agent) JobForTask(handle, taskID string) (*store.CronJob, bool) {
 	if a.crons == nil {

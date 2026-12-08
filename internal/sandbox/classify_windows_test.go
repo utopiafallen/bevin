@@ -20,7 +20,7 @@ func (w hcsWrap) Unwrap() error { return w.err }
 // TestNotFoundTyped — the typed path is locale-independent: it matches
 // the HRESULT code, not the host-localized message text.
 func TestNotFoundTyped(t *testing.T) {
-	// The live failure (2026-11-28): a wrapped 0xC037010E.
+	// The live failure: a wrapped 0xC037010E.
 	if !notFound(hcsWrap{syscall.Errno(0xC037010E)}) {
 		t.Fatal("wrapped compute-system-does-not-exist (0xC037010E): notFound = false, want true")
 	}
@@ -65,7 +65,7 @@ func TestOperationPending(t *testing.T) {
 	if !operationPending(syscall.Errno(0xC0370103)) {
 		t.Fatal("bare operation-pending (0xC0370103): operationPending = false, want true (the operation was ACCEPTED)")
 	}
-	// The live failure (2026-11-30, the admin-environment remove):
+	// The live failure (the admin-environment remove):
 	// hcsshim's ContainerError wrap — no Unwrap to the sentinel, only the
 	// English phrasing survives.
 	opaque := fmt.Errorf("hcsshim::ComputeSystem::Terminate: failure in a Windows system call: The call to start an asynchronous operation succeeded and the operation is performed in the background. (0xc0370103)")
@@ -88,7 +88,7 @@ func TestAlreadyRunningTyped(t *testing.T) {
 	if !alreadyRunning(syscall.Errno(0xC0370105)) {
 		t.Fatal("bare invalid-state (0xC0370105): alreadyRunning = false, want true")
 	}
-	// The live failure (2026-11-30, exec #2 of the meal-tracking chat):
+	// The live failure (exec #2 of the meal-tracking chat):
 	// the SystemError wrap — only the English phrasing survives.
 	wrapped := fmt.Errorf("hcs::System::Start bevin-xin: failure in a Windows system call: The requested virtual machine or container operation is not valid in the current state. (0xc0370105)")
 	if !alreadyRunning(wrapped) {

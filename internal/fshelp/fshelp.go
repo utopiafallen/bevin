@@ -1,6 +1,6 @@
 // Package fshelp is the bevin-fs helper's protocol and server logic —
 // the contract between the bevin server (host) and the in-container file
-// I/O helper (the design log's FILE HELPER section). One frame shape for
+// I/O helper. One frame shape for
 // both directions:
 //
 //	[tag u8][pathLen u32 BE][path][dataLen u64 BE][data][msgLen u32 BE][msg]

@@ -18,8 +18,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/fshelp"
 )
 
-// The windows file-helper transport (the design log's FILE HELPER
-// section): a LONG-LIVED helper process in the container (created like
+// The windows file-helper transport: a LONG-LIVED helper process in the container (created like
 // the keepalive — one per container, not one per op) whose stdio pipes
 // carry the fshelp protocol. The per-op PowerShell spawn is gone with it:
 // the interpreter cold start (~530 ms per op, the measured bottleneck of
@@ -42,8 +41,7 @@ import (
 // KERNEL, not the file namespace: the container's C:\ is its own union
 // filesystem (base image + scratch), so the host's C:\Windows\Temp is
 // INVISIBLE in the container — the first deploy shipped the helper
-// there and CreateProcess died with 0x2 (the design log's FILE HELPER
-// section). A few-MB one-time cost against the user's disk cap (swept
+// there and CreateProcess died with 0x2. A few-MB one-time cost against the user's disk cap (swept
 // per dial, removed on Remove).
 func (b *windowsBackend) fsHelperDir(handle string) string {
 	return filepath.Join(UserDataDir(b.dataDir, handle), ".bevin-fs")
@@ -77,8 +75,7 @@ func (b *windowsBackend) dialFS(ctx context.Context, handle string, _ bool) (fsC
 	if err != nil {
 		return nil, err
 	}
-	// The helper comes from the SERVER'S EMBED (the design log's FILE
-	// HELPER section — single-binary deploy): the same static bevin-fs
+	// The helper comes from the SERVER'S EMBED: the same static bevin-fs
 	// that cmd/bevin-fs builds, carried inside this bevin binary and
 	// written to the MAPPED data dir here at helper start — visible in
 	// the container at C:\data\.bevin-fs (the host's C: is not).

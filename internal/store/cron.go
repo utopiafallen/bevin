@@ -10,8 +10,7 @@ import (
 	"time"
 )
 
-// The cron system (design log: CRON — SCHEDULED JOBS WITH DETERMINISTIC
-// HOOKS): per-user scheduled jobs, each a schedule (interval cadence) + a
+// The cron system (CRON — SCHEDULED JOBS WITH DETERMINISTIC HOOKS): per-user scheduled jobs, each a schedule (interval cadence) + a
 // hook (a Starlark script that observes and decides — returning
 // {fire, context, reason}) + a declared action (task | notify | log |
 // command — the command action runs a fixed command in the user's
@@ -45,8 +44,7 @@ type CronJob struct {
 	ActionConfig string `json:"action_config"`
 	// DependsOnJobs is the one-shot dependency SET (v22 single edge,
 	// v23 array): a JSON array of job IDs ("[]" / "" = none) the job
-	// waits for, all COMPLETED, before it fires (design log: CRON
-	// DEPENDENCIES). Settable on `at` jobs only, one edge per target,
+	// waits for, all COMPLETED, before it fires. Settable on `at` jobs only, one edge per target,
 	// acyclic (diamonds allowed) — the restrictions live in the agent
 	// layer (the store stays dumb; a hand-written row with dependencies
 	// is inert for interval jobs: the engine gates on one-shot
@@ -108,7 +106,7 @@ func scanCronJob(rs interface{ Scan(...any) error }, j *CronJob) error {
 // CronPeriod parses a job's schedule into its duration. v1 kind: interval
 // with a Go-duration value ("30s", "5m", "2h") plus a day unit ("1d" —
 // Go's ParseDuration has no "d", so an integral N+"d" expands to N*24h).
-// The cron-expression kind is a v2 follow-up (design log: CRON).
+// The cron-expression kind is a v2 follow-up.
 func CronPeriod(kind, value string) (time.Duration, error) {
 	if kind != "interval" {
 		return 0, fmt.Errorf("unknown cron schedule kind %q (v1: interval)", kind)

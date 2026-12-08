@@ -95,8 +95,7 @@ func TestSearchAllScopes(t *testing.T) {
 	if _, ok := out["conversations_scope"]; ok {
 		t.Fatal("conversations_scope in the response, want it gone (the dropdown uses /api/conversations)")
 	}
-	// The WORKSPACES search leg (the design log's KNOWLEDGE CLASSES
-	// section): ranked title/description matches. Empty here (the test
+	// The WORKSPACES search leg: ranked title/description matches. Empty here (the test
 	// agent has no embedder and "zephyr" matches no fixture title).
 	if got := anySlice[workspaceHit](out["workspaces"]); len(got) != 0 {
 		t.Fatalf("unscoped workspaces = %v, want empty (no title/description match)", got)

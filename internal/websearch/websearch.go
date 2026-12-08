@@ -1,6 +1,6 @@
 // Package websearch is the search backend for the agent's web_search tool.
 //
-// The tool (internal/agent) is PROVIDER-AGNOSTIC by design (user directive):
+// The tool (internal/agent) is PROVIDER-AGNOSTIC by design:
 // it reads the admin's provider choice + settings from the live config,
 // resolves a Provider here, and formats the provider-neutral results — no
 // vendor's API shape leaks into the tool. Adding a search provider = a new

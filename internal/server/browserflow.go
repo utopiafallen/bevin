@@ -1,6 +1,6 @@
 package server
 
-// The browser flow's HTTP surface (the design log's BROWSER FLOW): the
+// The browser flow's HTTP surface: the
 // card's static preview (snapshot), the streaming popup (the frame
 // stream + the input relay), and the card's buttons (complete/cancel).
 // Auth = chatGate (the owner's own conversations); the endpoints re-check

@@ -67,7 +67,7 @@ func Detect() (Detection, error) {
 }
 
 // isExecutable reports whether p is a regular file with an executable bit
-// (a WSL-mounted Windows .exe presents the full 111 mode).
+// (a WSL-mounted Windows.exe presents the full 111 mode).
 func isExecutable(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0

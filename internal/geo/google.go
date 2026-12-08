@@ -14,19 +14,18 @@ import (
 	"time"
 )
 
-// Google Maps Platform contract (grounded 2026-11-29 — API grounding
-// block, design log's GEO GROUNDING section):
+// Google Maps Platform contract (API grounding block):
 //
-//	geocode: GET  {geocode}/v4/geocode/address/{URL-encoded address}
-//	reverse: GET  {geocode}/v4/geocode/location/{LAT},{LON}
-//	nearby:  POST {places}/v1/places:searchText
-//	          (X-Goog-FieldMask REQUIRED — omit = error; the Pro field set
-//	          — displayName is Pro in BOTH search and details, which is why
-//	          v1 is a single Pro search call; rating is Enterprise and
-//	          stays out)
-//	route:   POST {routes}/directions/v2:computeRoutes
-//	          (X-Goog-FieldMask REQUIRED; mask routes.duration,
-//	          routes.distanceMeters — the summary, no polyline)
+//	geocode: GET {geocode}/v4/geocode/address/{URL-encoded address}
+//	reverse: GET {geocode}/v4/geocode/location/{LAT},{LON}
+//	nearby: POST {places}/v1/places:searchText
+//	 (X-Goog-FieldMask REQUIRED — omit = error; the Pro field set
+//	 — displayName is Pro in BOTH search and details, which is why
+//	 v1 is a single Pro search call; rating is Enterprise and
+//	 stays out)
+//	route: POST {routes}/directions/v2:computeRoutes
+//	 (X-Goog-FieldMask REQUIRED; mask routes.duration,
+//	 routes.distanceMeters — the summary, no polyline)
 //
 // Auth: the X-Goog-Api-Key header (the ?key= query param also works; the
 // header is the docs' recommended form). Config.BaseURL, when set,
@@ -60,7 +59,7 @@ type googleProvider struct {
 	// In-memory fallback ledger (used only when cfg.Counter is nil —
 	// tests and any server that hasn't wired the ServerStore counter;
 	// the production wiring persists the counts so the paid boundary
-	// survives a restart — the design log's fail-closed design).
+	// survives a restart — the fail-closed design).
 	memMu    sync.Mutex
 	memCount map[string]int
 }
@@ -106,9 +105,9 @@ func (p *googleProvider) host(family string) string {
 	}
 }
 
-// googleSKU is one tool's billing SKU (the pricing page's free caps,
-// updated 2026-11-17: Geocoding 10k/mo, Text Search Pro 5k/mo, Compute
-// Routes Essentials 10k/mo). key is the counter row's sku; label rides
+// googleSKU is one tool's billing SKU (the pricing page's free caps:
+// Geocoding 10k/mo, Text Search Pro 5k/mo, Compute Routes Essentials 10k/mo).
+// key is the counter row's sku; label rides
 // in the user-facing quota text.
 type googleSKU struct {
 	key   string
@@ -400,7 +399,7 @@ func (p *googleProvider) Nearby(ctx context.Context, query string, at Point, rad
 
 // flexInt64 decodes a proto3 int64 JSON value: the Routes API docs show
 // distanceMeters as a number, but proto3 int64 may serialize as a
-// string — accept both (the grounding note, design log).
+// string — accept both (the grounding note).
 type flexInt64 int64
 
 func (f *flexInt64) UnmarshalJSON(b []byte) error {

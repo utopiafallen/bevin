@@ -1,5 +1,4 @@
-// The recurring memory-curation task (the design log's CURATION TASK
-// section): growth-triggered, closed-range, the user profile's sole
+// The recurring memory-curation task: growth-triggered, closed-range, the user profile's sole
 // writer.
 //
 // Mid-turn remember is the CAPTURE path (opportunistic, in-context);
@@ -7,7 +6,7 @@
 // standard on what has accumulated, and distills the curated store into
 // the user profile as its final step.
 //
-// The trigger is a CRON job (design log: CRON — Built-in #1): a
+// The trigger is a CRON job: a
 // 1-minute schedule whose hook re-checks the growth past the watermark
 // (threshold in the hook source — policy in the script) + the
 // curation_active guard, and whose task action bounds mem_start/mem_end
@@ -30,7 +29,7 @@ const CurationTaskTitle = "memory curation"
 // description; the capture policy itself is the one sentence in the
 // system prompt). The closed memory range rides the cron hook's context
 // ({{context.mem_start}} / {{context.mem_end}} — the engine's context
-// binding, design log: CRON).
+// binding).
 const curationDescriptionTemplate = "You are curating the user's memory store — reviewing what the model has saved, not capturing anything new.\n\n" +
 	"Review the memories with ids from {{context.mem_start}} to {{context.mem_end}} (INCLUSIVE) — nothing outside that range. The store may grow while you work; memories outside the range belong to a later pass, so do not chase them.\n\n" +
 	"For each memory, judge from the STATEMENT ALONE (you have no access to the conversations it came from): does it pass the memory policy in your system prompt — a fact that deepens your understanding of the user, or durable world state likely to hold for the short term? Trivia, one-off task context, stale or contradicted facts: forget them (the store supersession handles it — nothing is ever deleted). Two memories that are really one fact: consolidate them by supersede. Do NOT add new memories — capturing is the mid-turn remember's job, not this pass's.\n\n" +

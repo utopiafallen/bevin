@@ -1,7 +1,7 @@
 // vectorIndex embeds conversation messages into the user's Qdrant
 // collection so conversation history is searchable semantically.
 //
-// The split (user directive): the per-user SQLite store keeps the
+// The split: the per-user SQLite store keeps the
 // authoritative ordered transcript (the P3 messages), but it carries NO
 // vectors and does no similarity math — conversation history grows over a
 // long time, so the searchable representation lives in the per-user vector
@@ -33,7 +33,7 @@ import (
 
 const (
 	// The conversation index stores the embedder's FULL native output (the
-	// local embeddinggemma-2 returns 768-dim) — user directive: conversation
+	// local embeddinggemma-2 returns 768-dim) — conversation
 	// history is a small per-user corpus, so there is no reason to MRL-
 	// truncate it (the 512-dim MRL storage remains the design for the large
 	// workspace-file corpus, where point size matters at scale). The
@@ -67,7 +67,7 @@ type SearchHit struct {
 }
 
 // FileHit is one semantically-matched workspace-file chunk (the file
-// content leg — the design log's KNOWLEDGE CLASSES section). The point's
+// content leg). The point's
 // payload carries the file's identity (workspace + path) and the chunk
 // text; the score is the raw cosine (the nudge's per-leg threshold
 // applies to it directly).
@@ -82,7 +82,7 @@ type FileHit struct {
 
 const (
 	// fileEmbedRuneBudget: the FILE chunk budget — the embedder's FULL
-	// window (the user's directive: 8k-token chunks, the embedding
+	// window ( 8k-token chunks, the embedding
 	// model's 8192-token window). Runes, not bytes/4: the gemma-family
 	// tokenizer maps ~1:1 or less from rune to token, so the rune count
 	// is an upper bound on the token count (the same proxy the

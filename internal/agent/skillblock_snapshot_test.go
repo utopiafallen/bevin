@@ -13,7 +13,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/provider"
 )
 
-// The SKILL BLOCK SNAPSHOT section (design log, 2026-12-03): the skill
+// The SKILL BLOCK SNAPSHOT section: the skill
 // block a conversation carries is a STORED SNAPSHOT rendered at the
 // compaction (the only re-render point) — load and unload never
 // re-render (their tool results carry the content / the invalidation),

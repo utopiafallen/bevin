@@ -331,7 +331,7 @@ func TestConfigVersioning(t *testing.T) {
 	dir := t.TempDir()
 	// A config with no "version" key is at-or-below the current version:
 	// accepted as-is, and stamped with the current version on save. (No
-	// migration steps exist — user directive: no live data worth migrating.)
+	// migration steps exist — no live data worth migrating.)
 	v0 := `[auth]
 mode = "internal"
 session_secret = "deadbeef"
@@ -816,7 +816,7 @@ func TestAssignAuxPoolIDs(t *testing.T) {
 	if got := c.Aux[0].PoolID; got != "aux-vision-27b" {
 		t.Fatalf("aux after main removal = %q, want aux-vision-27b (its own pool)", got)
 	}
-	// ...and a newly ADDED exact match pulls the aux into the main's pool.
+	//...and a newly ADDED exact match pulls the aux into the main's pool.
 	c.Models = append(c.Models, Model{ID: "m1", Provider: "llama", BaseURL: "http://127.0.0.1:8081/v1", ModelID: "vision-27b", Slots: 2, Enabled: true})
 	if err := c.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)

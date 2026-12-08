@@ -1,5 +1,4 @@
-// Package docs carries the HARNESS DOCS (the design log's KNOWLEDGE
-// CLASSES section): the harness-shipped reference docs, embedded in the
+// Package docs carries the HARNESS DOCS: the harness-shipped reference docs, embedded in the
 // binary and seeded into each user's reserved harness workspace at boot
 // (the agent's ensureHarnessWorkspace) so the docs are indexed and
 // immediately searchable. The tool descriptions point at them: the pointer

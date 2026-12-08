@@ -19,46 +19,46 @@ import (
 // The API facts this client is written against, VERIFIED against a live
 // instance (and the current master's json_api.php / route tests):
 //
-//   - auth: the X-API-Key header; 401 = key rejected, 403 = read-only
-//     key on a write route (or insufficient access).
-//   - write answers are a JSON ARRAY with one VERDICT OBJECT per
-//     addressed object: {"type": success|error|danger, "msg": <key or
-//     [key, ...placeholders]>, "log": [...]}. The handlers echo the
-//     session's return list, so even a single-item add/edit/delete is
-//     wrapped in an array (some older builds answer a bare object —
-//     callWrite accepts both).
-//   - add/mailbox takes a FLAT object (local_part, domain, name,
-//     password, password2, quota, active, tags, ...); the response never
-//     returns a password — bevin generates and owns the credentials.
-//   - edit/mailbox takes {"items": [address], "attr": {...}}; attr
-//     supports password/password2 (the credential-regeneration path).
-//   - delete/mailbox takes a BARE JSON ARRAY of addresses: the API
-//     json-decodes the WHOLE body into the username list (a
-//     {"items": [...]} wrapper object is misparsed — each "address"
-//     becomes an array, fails the email validation, and answers
-//     access_denied).
-//   - a delete of a MISSING mailbox has NO not_found verdict: the
-//     handler's object-access check fails on the non-existent address
-//     and answers ONE danger verdict "access_denied". Idempotency is
-//     therefore established from the list, not the delete's msg.
-//   - get/mailbox/all lists mailboxes as [{username, domain, ...}] —
-//     each entry is a FULL mailbox-details object (the API loops
-//     mailbox_details per box), so the box's `tags` ride along (a
-//     string array; the key is absent when the box has no tags) — or
-//     "​{}" when nothing is listed. The bundled openapi documents
-//     only /all/{domain}, but the bare /all is the route the API's own
-//     route test covers ("walks all domains") and the live API serves.
-//   - get/mailbox/{address} (the FULL local@domain as the route
-//     argument) answers the single mailbox-details object (tags
-//     included); a missing box answers without a tags field. Used for
-//     the tags read the create-race recovery needs (the box is not in
-//     the pass's list snapshot).
-//   - tags live in a SEPARATE table (tags_mailbox, one row per
-//     tag_name); add/mailbox's `tags` array is written there. The
-//     bevin tag is bevin's ownership mark (see bevinTag).
-//   - get/domain/{name} for an EXISTING domain answers the single domain
-//     object — the name lives in "domain_name" (NOT "address"); an
-//     UNKNOWN domain answers "{}" (HTTP 200).
+// - auth: the X-API-Key header; 401 = key rejected, 403 = read-only
+// key on a write route (or insufficient access).
+// - write answers are a JSON ARRAY with one VERDICT OBJECT per
+// addressed object: {"type": success|error|danger, "msg": <key or
+// [key,...placeholders]>, "log": [...]}. The handlers echo the
+// session's return list, so even a single-item add/edit/delete is
+// wrapped in an array (some older builds answer a bare object —
+// callWrite accepts both).
+// - add/mailbox takes a FLAT object (local_part, domain, name,
+// password, password2, quota, active, tags,...); the response never
+// returns a password — bevin generates and owns the credentials.
+// - edit/mailbox takes {"items": [address], "attr": {...}}; attr
+// supports password/password2 (the credential-regeneration path).
+// - delete/mailbox takes a BARE JSON ARRAY of addresses: the API
+// json-decodes the WHOLE body into the username list (a
+// {"items": [...]} wrapper object is misparsed — each "address"
+// becomes an array, fails the email validation, and answers
+// access_denied).
+// - a delete of a MISSING mailbox has NO not_found verdict: the
+// handler's object-access check fails on the non-existent address
+// and answers ONE danger verdict "access_denied". Idempotency is
+// therefore established from the list, not the delete's msg.
+// - get/mailbox/all lists mailboxes as [{username, domain,...}] —
+// each entry is a FULL mailbox-details object (the API loops
+// mailbox_details per box), so the box's `tags` ride along (a
+// string array; the key is absent when the box has no tags) — or
+// "​{}" when nothing is listed. The bundled openapi documents
+// only /all/{domain}, but the bare /all is the route the API's own
+// route test covers ("walks all domains") and the live API serves.
+// - get/mailbox/{address} (the FULL local@domain as the route
+// argument) answers the single mailbox-details object (tags
+// included); a missing box answers without a tags field. Used for
+// the tags read the create-race recovery needs (the box is not in
+// the pass's list snapshot).
+// - tags live in a SEPARATE table (tags_mailbox, one row per
+// tag_name); add/mailbox's `tags` array is written there. The
+// bevin tag is bevin's ownership mark (see bevinTag).
+// - get/domain/{name} for an EXISTING domain answers the single domain
+// object — the name lives in "domain_name" (NOT "address"); an
+// UNKNOWN domain answers "{}" (HTTP 200).
 type Mailcow struct {
 	cfg  config.AgentMail
 	http *http.Client
@@ -133,8 +133,8 @@ func (m *Mailcow) ensureOne(ctx context.Context, d Desired, snapshot map[string]
 	local := localPart(m.cfg.LocalPartTemplate, ref.Handle)
 	address := local + "@" + m.cfg.Domain
 	// The mailbox display name: the user's display name, plain (blank →
-	// the handle). It is NOT disambiguated on collision (user decision
-	// 2026-11-29): uniqueness lives in the address (the handle is the
+	// the handle). It is NOT disambiguated on collision: uniqueness lives in
+	// the address (the handle is the
 	// local part) and in bevin's handle-keyed identity rows.
 	name := ref.DisplayName
 	if name == "" {

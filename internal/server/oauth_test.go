@@ -355,7 +355,7 @@ func TestAdminUsersAPI(t *testing.T) {
 	a, srv, _ := oauthApp(t, map[string]any{"sub": "auth0|abc", "preferred_username": "alice"})
 	// Provision one oauth user.
 	_, _ = doOAuthRoundTrip(t, a)
-	// ... and create an internal one.
+	//... and create an internal one.
 	if _, err := srv.CreateUser("bob", "Bob", "user"); err != nil {
 		t.Fatal(err)
 	}

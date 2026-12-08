@@ -1,38 +1,38 @@
 package agent
 
-// The browser flow (design log BROWSER FLOW): when the page the agent is
+// The browser flow: when the page the agent is
 // on is behind a HUMAN-ONLY gate (a login form, a 2FA / one-time code, a
 // CAPTCHA, an account-verification challenge), the model calls
 // request_user_browser — a BLOCKING tool that hands the conversation's
 // browser tab to the USER:
 //
-//   - the web UI renders a special chat CARD (a persisted browser_flow
-//     message row) with a STATIC preview snapshot of the tab, taken at
-//     request time — before the user types anything, so it carries no
-//     credential;
-//   - the user opens the card's streaming popup (a live CDP screencast of
-//     the tab + input relay) and operates the page directly;
-//   - Complete / Cancel on the card (or the 10-minute timeout) resolve
-//     the flow: the tool returns a TEXT result, the browser unlocks.
+// - the web UI renders a special chat CARD (a persisted browser_flow
+// message row) with a STATIC preview snapshot of the tab, taken at
+// request time — before the user types anything, so it carries no
+// credential;
+// - the user opens the card's streaming popup (a live CDP screencast of
+// the tab + input relay) and operates the page directly;
+// - Complete / Cancel on the card (or the 10-minute timeout) resolve
+// the flow: the tool returns a TEXT result, the browser unlocks.
 //
 // The invariants the whole design is shaped around:
 //
-//  1. WHAT THE USER TYPES NEVER BECOMES AGENT TEXT. The popup's input
-//     travels only the browser package's filtered relay (screencast
-//     frames in, whitelisted Input.* out — no Runtime.evaluate, no
-//     network domain, no target management). No tool result, no context,
-//     no store row, no summary ever carries a typed value.
-//  2. PER-USER LOCKOUT, HARNESS-ENFORCED: while a flow is pending, the
-//     user's browser is locked for the agent ACROSS ALL CONVERSATIONS —
-//     every web_browser call (input AND reads) is refused. The agent has
-//     zero observation of the login. One flow per user at a time; a
-//     second request fails fast.
-//  3. ONE CLOCK: popup lifetime == tool-call lifetime == lockout
-//     lifetime. No take/give-control gestures.
-//  4. NO PIXELS ON COMPLETE: the completion result is text only
-//     ("the user completed the flow") — never a screenshot (a post-login
-//     page may expose a show-password field). The agent verifies with a
-//     text read and re-invokes the tool if a gate remains.
+// 1. WHAT THE USER TYPES NEVER BECOMES AGENT TEXT. The popup's input
+// travels only the browser package's filtered relay (screencast
+// frames in, whitelisted Input.* out — no Runtime.evaluate, no
+// network domain, no target management). No tool result, no context,
+// no store row, no summary ever carries a typed value.
+// 2. PER-USER LOCKOUT, HARNESS-ENFORCED: while a flow is pending, the
+// user's browser is locked for the agent ACROSS ALL CONVERSATIONS —
+// every web_browser call (input AND reads) is refused. The agent has
+// zero observation of the login. One flow per user at a time; a
+// second request fails fast.
+// 3. ONE CLOCK: popup lifetime == tool-call lifetime == lockout
+// lifetime. No take/give-control gestures.
+// 4. NO PIXELS ON COMPLETE: the completion result is text only
+// ("the user completed the flow") — never a screenshot (a post-login
+// page may expose a show-password field). The agent verifies with a
+// text read and re-invokes the tool if a gate remains.
 //
 // All failures are RESULTS back to the model, never a turn error.
 
@@ -104,8 +104,7 @@ type FlowFrame struct {
 // handler closes with a status event).
 var ErrFlowResolved = errors.New("browser flow resolved")
 
-// Flow is the server-facing surface of a pending browser flow (the
-// design log's BROWSER FLOW section): the HTTP endpoints (snapshot, the
+// Flow is the server-facing surface of a pending browser flow: the HTTP endpoints (snapshot, the
 // streaming popup, the input relay, the card's buttons) drive the flow
 // through this. The concrete type stays in the agent package; the server
 // never touches a flow's internals.

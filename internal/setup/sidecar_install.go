@@ -202,7 +202,7 @@ func downloadResumable(ctx context.Context, url, dest string, kind, fileLabel st
 
 // ---- archive extraction ----
 
-// extractTarGz extracts a .tar.gz into destDir and returns the top-level entry
+// extractTarGz extracts a.tar.gz into destDir and returns the top-level entry
 // name (if a single root dir exists).
 func extractTarGz(archive, destDir string) (string, error) {
 	f, err := os.Open(archive)
@@ -432,7 +432,7 @@ func installLlamaServer(ctx context.Context, dataDir string, preferredPort int) 
 	if err := os.MkdirAll(models, 0o755); err != nil {
 		return "", err
 	}
-	// Binary: the release tarball's .so libraries are versioned-only (no
+	// Binary: the release tarball's.so libraries are versioned-only (no
 	// unversioned soname links, no rpath in the build), so the loader needs
 	// both the links (linkSonames) and the dir on LD_LIBRARY_PATH
 	// (launchDaemon) — otherwise the binary dies at exec.
@@ -503,7 +503,7 @@ func installFFmpeg(ctx context.Context, dataDir string) (string, error) {
 		return p, nil
 	}
 	if runtime.GOOS != "windows" {
-		// Linux: a static build is a .tar.xz (needs an xz extractor, not
+		// Linux: a static build is a.tar.xz (needs an xz extractor, not
 		// bundled). ffmpeg is a normal system dependency — ask for it.
 		return "", fmt.Errorf("ffmpeg not found on PATH and no bundled Linux build; install ffmpeg or pass its path in the wizard")
 	}
@@ -535,7 +535,7 @@ func installFFmpeg(ctx context.Context, dataDir string) (string, error) {
 // linkSonames creates the unversioned soname symlinks the ELF loader needs
 // (libllama-common.so.0 -> libllama-common.so.0.9.0) for trees of versioned
 // shared libraries. The llama.cpp release tarball ships ONLY the full-version
-// .so files while its binaries link against the unversioned sonames (and the
+//.so files while its binaries link against the unversioned sonames (and the
 // release builds have no rpath), so without these links the binary dies at
 // exec with "error while loading shared libraries". Idempotent + no-op for
 // non-Linux and for directories without the pattern.
@@ -625,7 +625,7 @@ func launchDaemon(ctx context.Context, bin string, dataDir, name string, args ..
 	}
 	c := exec.Command(bin, args...)
 	if runtime.GOOS == "linux" {
-		// Release tarballs ship their .so libraries next to the binary
+		// Release tarballs ship their.so libraries next to the binary
 		// (versioned names; the unversioned soname links are added by
 		// linkSonames) and the builds carry no rpath, so the loader needs
 		// the binary's own directory.

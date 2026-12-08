@@ -102,7 +102,7 @@ func TestLoginRateLimitResetOnSuccess(t *testing.T) {
 			t.Fatalf("post-reset attempt %d: code = %d, want 401", i+1, w.Code)
 		}
 	}
-	// ...and the one past the cap throttles.
+	//...and the one past the cap throttles.
 	if w := postLogin(t, a, "10.4.9.9", "carol", "wrong"); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("post-reset attempt %d: code = %d, want 429", defaultLoginLimit+1, w.Code)
 	}

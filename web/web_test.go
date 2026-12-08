@@ -206,7 +206,7 @@ func TestStreamRetryWiring(t *testing.T) {
 // instead of rendering the summary row a second time (the "duplicate
 // message around compaction" report — the marker had no data-seq, so the
 // post-turn sync re-rendered the stored summary row beside the live one).
-// Since the row-identity architecture (2026-12-06) the marker's seq comes
+// Since the row-identity architecture the marker's seq comes
 // ONLY from the event (or the pull's adoption) — the done-time positional
 // tagger is gone, and this test pins its absence so the skip-class
 // regression cannot sneak back.
@@ -370,8 +370,7 @@ func TestPwaPushWiring(t *testing.T) {
 	}
 }
 
-// TestForensicsWiring pins the audit forensics view's wiring (the
-// design log's AUDIT step 3): the page section, the showPage case, the
+// TestForensicsWiring pins the audit forensics view's wiring: the page section, the showPage case, the
 // raw endpoint fetch, the deep link, the chat affordance, and the
 // NON-INTERACTIVITY pin (the view's section carries no inputs — a
 // security property: a view of the record, not a control surface).
@@ -431,8 +430,7 @@ func TestForensicsWiring(t *testing.T) {
 	}
 }
 
-// TestAuditPageWiring pins the audit page's wiring (the design log's
-// AUDIT steps 4-5): the rail entry, the page section, the zone 1
+// TestAuditPageWiring pins the audit page's wiring: the rail entry, the page section, the zone 1
 // filters, the egress endpoint fetch, the DECLARED label (the kind is
 // load-bearing), the row-to-forensics click-through, and the zone 2
 // review rendering (the marked-opinion meta line + the report
@@ -485,7 +483,7 @@ func TestAuditPageWiring(t *testing.T) {
 }
 
 // TestWorkspacePageWiring pins the master-detail workspace browser
-// (the 2026-12-07 rework — the user found the old single-page layout
+// (the rework — the user found the old single-page layout
 // confusing: the workspace list and the selected workspace's contents
 // sat on one page with no clear relationship, and uploading to a
 // subfolder meant TYPING a path next to the Upload button). The new
@@ -596,7 +594,7 @@ func TestWorkspacePageWiring(t *testing.T) {
 		// active row = the accent left-bar.
 		`border-bottom: 1px solid var(--border);`,
 		`border-left-color: var(--accent);`,
-		// The modal's [hidden] override: .confirm-overlay sets
+		// The modal's [hidden] override:.confirm-overlay sets
 		// display:flex, which beats the UA's [hidden] rule (author
 		// over UA) — without this explicit override the modal would
 		// never actually hide.
@@ -613,7 +611,7 @@ func TestWorkspacePageWiring(t *testing.T) {
 // so while they're active, input to the chat list pane should be
 // blocked so the user doesn't accidentally trigger a bunch of
 // operations"). The shape: a JS convListLocked flag (the same-frame
-// guard — CSS only takes effect on the next paint) + the .panel-busy
+// guard — CSS only takes effect on the next paint) + the.panel-busy
 // class on #panel, which app.css renders inert AND dimmed (the dim is
 // the "wait a second" feedback) with the panel head kept live. The
 // lock must wrap the slow ops: archive, restore, and delete — and be
@@ -639,7 +637,7 @@ func TestChatListBusyLock(t *testing.T) {
 		"var convListLocked = false;",
 		`$("panel").classList.toggle("panel-busy", on);`,
 		// The archive (active rows' ×) locks, guards, and releases on
-		// every path (patchConv resolves true/false — its .then always
+		// every path (patchConv resolves true/false — its.then always
 		// fires, so the unlock is unconditional there).
 		"if (convListLocked) return; // an op is already in flight",
 		`patchConv(c.id, { archived: true }).then(function (ok) {

@@ -78,8 +78,7 @@ type App struct {
 	// disabled in the config, or unsupported on this platform). Guarded
 	// by cfgMu (rebuilt on a config save when the [sandbox] area changes).
 	sandboxBk sandbox.Backend
-	// vaultSvc is the credential vault's service (the design log's
-	// CREDENTIAL VAULT): the user's programmatic secrets, server.db v6
+	// vaultSvc is the credential vault's service: the user's programmatic secrets, server.db v6
 	// under a 0o600 key in the data dir. nil = the vault is unavailable
 	// (no key — the endpoints 503, the agent's tools answer
 	// "unavailable", the exec substitution seam leaves refs
@@ -154,7 +153,7 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 		}
 		return u.Role
 	}
-	// The credential vault (the design log's CREDENTIAL VAULT): the key
+	// The credential vault: the key
 	// lives in the data dir (0o600), the rows in server.db v6. A
 	// missing/corrupt key = the vault is UNAVAILABLE (v1's rule: a
 	// clear state, never a plaintext fallback, never a silent re-key)
@@ -195,8 +194,8 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.NotifyConversation = func(handle, convID string) {
 		a.events.broadcast(handle, event{Type: "conversation", ConversationID: convID})
 	}
-	// Web push (the PWA stage 2, job-framed — the design log's JOBS
-	// rule): a job's run settled into a terminal state (done/blocked —
+	// Web push (the PWA stage 2, job-framed — the JOBS rule): a job's run
+	// settled into a terminal state (done/blocked —
 	// fired from the task runner's settle point, alongside the
 	// completion-summary post). The title names the JOB that spawned
 	// the run (the board's deep link: ?job= — the SW prefers job_id);
@@ -210,7 +209,7 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 		}
 		a.pushSend(handle, "Job \u201c"+name+"\u201d is "+state, firstLineOf(summary, 120), convID, deep, "job")
 	}
-	// The cron system's `notify` action (design log: CRON — actions): a
+	// The cron system's `notify` action: a
 	// fired job's title + body (already bound from the hook's context)
 	// over the SAME fan-out as the run-terminal pushes — the
 	// subscription list is the gate (a no-op when the user has no
@@ -219,7 +218,7 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.CronNotify = func(handle, jobID, title, body string) {
 		a.pushSend(handle, title, firstLineOf(body, 120), "", jobID, "job")
 	}
-	// The board's live update (design log: JOBS): a job's state or run
+	// The board's live update: a job's state or run
 	// changed (a tick evaluated it, a one-shot consumed itself, a
 	// pause/resume/stop-run/delete landed) — the event hub's "job"
 	// nudge; the board re-pulls its list on it (nudge-then-pull).
@@ -298,7 +297,7 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.startAgentMailLoop(amCtx)
 	// The BEVIN NODE control plane: the user's paired machines (the
 	// remote halves that drive the heavy creative apps on the user's
-	// own hardware — the design log's BEVIN NODE section). The service
+	// own hardware). The service
 	// is unconditional (a server without paired users simply never
 	// writes its key file); the agent bridge + the job wake ride the
 	// same seams as agent mail (the agent stays store-free).
@@ -376,7 +375,7 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/conversations/{id}/threads", a.chatGate(a.createThread))
 	mux.HandleFunc("GET /api/conversations/search", a.chatGate(a.searchConversations))
 	mux.HandleFunc("GET /api/search", a.chatGate(a.searchAll))
-	// Jobs (the board — design log: JOBS): the user-facing surface of
+	// Jobs (the board): the user-facing surface of
 	// the scheduled-work system. Monitor + kill only: there is no
 	// creation endpoint — creation and edits go through the agent's
 	// cron tools (the user says what they want in chat).
@@ -387,12 +386,12 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/jobs/{id}/stop-run", a.chatGate(a.stopJobRun))
 	mux.HandleFunc("DELETE /api/jobs/{id}", a.chatGate(a.deleteJob))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", a.chatGate(a.getMessages))
-	// The audit forensics view (the design log's AUDIT): EVERY row of the
+	// The audit forensics view: EVERY row of the
 	// conversation in seq order — the display filter bypassed. A NEW
 	// endpoint: the chat's messages endpoint above keeps its filter (the
 	// client's dedupe/seq machinery assumes it).
 	mux.HandleFunc("GET /api/conversations/{id}/raw", a.chatGate(a.getRawMessages))
-	// The audit page (the design log's AUDIT): the egress trail (zone
+	// The audit page: the egress trail (zone
 	// 1, step 4) + the security review's report (zone 2, step 5).
 	mux.HandleFunc("GET /api/audit/egress", a.chatGate(a.getAuditEgress))
 	mux.HandleFunc("GET /api/audit/review", a.chatGate(a.getAuditReview))
@@ -401,7 +400,7 @@ func (a *App) routes() {
 	// turn is running.
 	mux.HandleFunc("GET /api/conversations/{id}/stream", a.chatGate(a.attachTurnStream))
 	mux.HandleFunc("GET /api/conversations/{id}/attachments/{att}", a.chatGate(a.getAttachment))
-	// The browser-flow surface (the design log's BROWSER FLOW): the card's
+	// The browser-flow surface: the card's
 	// static preview, the streaming popup (frame stream + input relay),
 	// and the card's buttons (complete/cancel). chatGate: the owner's own
 	// conversations; the flow endpoints re-check the flow's user +
@@ -411,7 +410,7 @@ func (a *App) routes() {
 	mux.HandleFunc("GET /api/conversations/{id}/browser-flows/{flow}/stream", a.chatGate(a.streamBrowserFlow))
 	mux.HandleFunc("POST /api/conversations/{id}/browser-flows/{flow}/input", a.chatGate(a.postBrowserFlowInput))
 	mux.HandleFunc("POST /api/conversations/{id}/browser-flows/{flow}/finish", a.chatGate(a.postBrowserFlowFinish))
-	// The credential vault (the design log's CREDENTIAL VAULT): the
+	// The credential vault: the
 	// user's own surface (the vault section in the side nav) — the
 	// entry list (metadata only), the add form (the card's form,
 	// reused), mask→show reveal, delete, the audit trail — and the
@@ -920,8 +919,7 @@ func (a *App) getConversation(w http.ResponseWriter, r *http.Request) {
 	if ctxErr != nil {
 		ctxUsage = map[string]any{"tokens": 0, "max_tokens": 0}
 	}
-	// The AGENTS.md staleness hint (the design log's SKILL BLOCK SNAPSHOT
-	// section): "none" | "ok" | "stale" — the UI shows a hint only for
+	// The AGENTS.md staleness hint: "none" | "ok" | "stale" — the UI shows a hint only for
 	// "stale" (the workspace file changed outside the agent since the
 	// last render; a compaction refreshes the loaded copy).
 	ctxUsage["agents_md"] = a.ag.AgentsMDStatus(u.Handle, r.PathValue("id"))
@@ -950,7 +948,7 @@ func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.WorkspaceID != nil && *req.WorkspaceID != "" {
 		// The pointer names a real workspace or clears ("") — a dangling
-		// pointer would 404 the .SKILLS read (WORKSPACE LOADING section).
+		// pointer would 404 the.SKILLS read (WORKSPACE LOADING section).
 		if us, err := a.ag.UserStoreFor(u.Handle); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
 			return
@@ -1112,8 +1110,7 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore, "pending_agent_messages": pending})
 }
 
-// getRawMessages is the audit forensics view's data source (the design
-// log's AUDIT step 3): every row of the conversation in seq order, the
+// getRawMessages is the audit forensics view's data source: every row of the conversation in seq order, the
 // display filter bypassed — the checkin/system/tool rows included (the
 // "what the model was actually told" gap, closed by display: the rows
 // already persist, this only shows them). Read-only by contract: nothing
@@ -1133,7 +1130,7 @@ func (a *App) getRawMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 // getAttachment serves one stored attachment's bytes (the disk half of P20 —
-// IMAGE PERSISTENCE, the design log's BEVIN NODE section): the web UI
+// IMAGE PERSISTENCE): the web UI
 // renders the restored image grid on history reload from it. Auth + scoping
 // are the messages route's (chatGate: the owner's own conversations only) —
 // the attachment must exist, its message must belong to the named
@@ -1265,15 +1262,15 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// ── Jobs (the board — design log: JOBS) ─────────────────────────────
+// ── Jobs (the board) ─────────────────────────────
 //
 // The user-facing surface of the scheduled-work system. The board is a
 // monitor and kill switch: these endpoints cover exactly the board's
 // buttons (pause / resume / stop-run / delete) — nothing more. There
 // is no creation or edit endpoint: creation and edits go through the
 // agent's cron tools (the user says what they want in chat), which
-// keeps the design log's symmetry rule (the UI never exposes
-// something the agent can't).
+// keeps the symmetry rule (the UI never exposes something the agent
+// can't).
 
 func (a *App) listJobs(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
@@ -1401,8 +1398,7 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 // streamKeepalive is the chat stream's keepalive cadence (a var, not a
-// const, so the test can shorten it). The design log's stream idiom for
-// this endpoint: a keepalive comment every 15s.
+// const, so the test can shorten it): a keepalive comment every 15s.
 var streamKeepalive = 15 * time.Second
 
 // sendMessageStream streams a chat turn as SSE (text/event-stream). Each text
@@ -1420,8 +1416,8 @@ var streamKeepalive = 15 * time.Second
 // sendMessage remains for clients that don't want incremental updates.
 // While the turn waits (a queued scheduler slot, the model's prefill, a
 // long tool) the stream would otherwise sit SILENT — a silent stream looks
-// dead to the middle boxes, so a keepalive comment (streamKeepalive, the
-// design log's stream idiom; the nudge channel does the same) keeps the
+// dead to the middle boxes, so a keepalive comment (streamKeepalive; the
+// nudge channel does the same) keeps the
 // connection breathing through reverse-proxy and carrier idle timeouts,
 // and the browser's "Thinking…" view alive until the first token or the
 // done event.
@@ -1621,7 +1617,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			// the reply).
 			return nil
 		}
-		// The browser-flow card (the design log's BROWSER FLOW): the
+		// The browser-flow card: the
 		// streaming tab renders the card the moment the flow is issued
 		// (phase "pending") and settles it IN PLACE on the same row when
 		// it resolves (completed/cancelled/timeout/closed — the seq is
@@ -1642,8 +1638,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			})
 			return nil
 		}
-		// The credential-vault card (the design log's CREDENTIAL
-		// VAULT): the streaming tab renders the card (the input form —
+		// The credential-vault card: the streaming tab renders the card (the input form —
 		// the prefill + the value field) the moment vault_set is
 		// issued (phase "pending") and settles it IN PLACE when the
 		// card resolves (completed/cancelled/timeout/closed — the seq
@@ -1809,7 +1804,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	// delays the response, and it is a no-op when push is off or the
 	// user has no subscribed devices.
 	a.pushTurnDone(u.Handle, convID, reply)
-	// The thread badge nudge (the design log's CHAT THREADS): a turn in a
+	// The thread badge nudge: a turn in a
 	// THREAD leaves the parent's origin-row badge one send stale — nudge
 	// the parent (the client re-pulls the parent's newest rows and updates
 	// the rendered badges in place). A no-op for plain conversations (one
@@ -1818,7 +1813,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // threadParentNudge broadcasts a "thread" nudge to the conversation a given
-// conversation FORKED FROM (the design log's CHAT THREADS): when convID is
+// conversation FORKED FROM: when convID is
 // a thread, the parent's origin-row badge (the live reply count) is stale —
 // the client re-pulls the parent's newest rows and updates the rendered
 // badges in place, and syncs its list (the thread's row label / reply
@@ -1836,8 +1831,7 @@ func (a *App) threadParentNudge(handle, convID string) {
 	a.events.broadcast(handle, event{Type: "thread", ConversationID: *conv.ParentConversationID, Seq: conv.OriginSeq})
 }
 
-// createThread forks a thread off a conversation row (the design log's
-// CHAT THREADS section): POST /api/conversations/{id}/threads {message_id}.
+// createThread forks a thread off a conversation row: POST /api/conversations/{id}/threads {message_id}.
 // The response is an SSE stream — "created" (the new thread's id + origin
 // seq: the client opens the pane at that point and loads the thread's
 // history), then the fork-time compaction events (only when the copied
@@ -1896,7 +1890,7 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only user or assistant messages can be threaded"})
 		return
 	}
-	// One thread per message (the 2026-12-04 thread tweaks): a row that
+	// One thread per message: a row that
 	// already carries a thread gets a 409 — its badge is the entry point
 	// to it. (The store re-checks inside the fork's transaction; this is
 	// the clean-code half, like the pre-checks above.)

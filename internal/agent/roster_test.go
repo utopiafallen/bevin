@@ -627,7 +627,7 @@ func TestRosterPresenceOnly(t *testing.T) {
 	if !strings.Contains(ci, "(went idle)") || strings.Contains(ci, "no longer exists") {
 		t.Fatalf("the idle departure must be announced as went-idle: %q", ci)
 	}
-	// ...and not re-announced on the next turn (still absent, nothing new).
+	//...and not re-announced on the next turn (still absent, nothing new).
 	before := countCheckins(t, us, ca.ID)
 	if _, _, err := a.Turn(ctx, "u1", ca.ID, "hi again 3", nil, nil); err != nil {
 		t.Fatal(err)

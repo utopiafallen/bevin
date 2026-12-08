@@ -56,7 +56,7 @@ func TestTurnStreamerLifecycle(t *testing.T) {
 	// The bubble fills with reasoning (no content yet)...
 	ts.publish(conv, "message", map[string]any{"reasoning": "let me", "delta": ""})
 	ts.publish(conv, "message", map[string]any{"reasoning": " think", "delta": ""})
-	// ...and a late viewer attaches: its snapshot carries exactly what
+	//...and a late viewer attaches: its snapshot carries exactly what
 	// the store does NOT have yet (the in-flight bubble).
 	ch2, cancel2, r2, x2, ok2 := ts.attach(conv)
 	if !ok2 || r2 != "let me think" || x2 != "" {
@@ -257,7 +257,7 @@ func TestAttachTurnStream(t *testing.T) {
 		t.Fatalf("attach before the turn: status = %d, want 409", r0.StatusCode)
 	}
 	r0.Body.Close()
-	// ...and a foreign conversation is a 404 (the store is per-user —
+	//...and a foreign conversation is a 404 (the store is per-user —
 	// bob's conversation is invisible to alice).
 	rx, err := streamReq(http.MethodGet, "/api/conversations/"+convID+"/stream", "tok-alice")
 	if err != nil {

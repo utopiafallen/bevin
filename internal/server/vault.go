@@ -1,5 +1,4 @@
-// The credential vault's HTTP surface + service (the design log's
-// CREDENTIAL VAULT section — the BROWSER FLOW's open item). The
+// The credential vault's HTTP surface + service. The
 // vaultService implements the agent's VaultService (the tools' backend +
 // the exec substitution seam's resolver); the endpoints are the user's
 // own surface (the vault section in the side nav): the entry list

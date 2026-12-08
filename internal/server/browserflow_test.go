@@ -1,6 +1,6 @@
 package server
 
-// The browser-flow's HTTP surface (the design log's BROWSER FLOW): the
+// The browser-flow's HTTP surface: the
 // history contract (the browser_flow card row is a displayable role, and
 // the snapshot's SERVED URL is injected by the API layer — the agent/store
 // stay URL-free, the same rule as the attachments) and the dead-flow

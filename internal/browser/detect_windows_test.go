@@ -13,7 +13,7 @@ import (
 // existence is the test. A regression to the unix-style Mode()&0o111
 // check made the standard-path detection find NOTHING on a Windows host
 // with Edge installed — every probe went through this one predicate
-// (2026-11-19, the live box reported "no supported desktop browser" while
+// (the live box reported "no supported desktop browser" while
 // msedge.exe sat at the standard path).
 func TestIsExecutableWindows(t *testing.T) {
 	exe, err := os.Executable()

@@ -11,11 +11,10 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The skill system (the design log's SKILL SYSTEM + WORKSPACE LOADING
-// sections): the six skill tools + set_workspace — search over the two
+// The skill system: the six skill tools + set_workspace — search over the two
 // tiers (global always, workspace-local while loaded), load/unload as the
 // per-conversation active set (content re-injected into the request),
-// create/edit/delete (the disk-freeze gate, the ws .SKILLS file layout),
+// create/edit/delete (the disk-freeze gate, the ws.SKILLS file layout),
 // the workspace pointer (set/clear/report, the switch eviction rule), and
 // the search tool's default file scope (the loaded workspace).
 
@@ -108,8 +107,7 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 	if len(keys) != 1 || keys[0] != "ws:"+w1+":build-notes" {
 		t.Fatalf("active keys = %v", keys)
 	}
-	// The loaded skill's block is a stored SNAPSHOT (design log: SKILL
-	// BLOCK SNAPSHOT): it is rendered at the render point (the
+	// The loaded skill's block is a stored SNAPSHOT: it is rendered at the render point (the
 	// compaction), not at load — the load's tool result already carried
 	// the content. Render here, then assert the served block. (The
 	// block floats at the HEAD of every request's message list — see
@@ -209,7 +207,7 @@ func TestSkillCreateEditDelete(t *testing.T) {
 	}
 
 	// create: the default tier flips to WORKSPACE-LOCAL once a workspace is
-	// loaded; the file lands in .SKILLS with the mirrored fields.
+	// loaded; the file lands in.SKILLS with the mirrored fields.
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
 	w1 := workspaceIDByTitle(t, us, "W1")
 	skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"`+w1+`"}`)
@@ -444,7 +442,7 @@ func TestSkillSetSurvivesRestart(t *testing.T) {
 	if keys := a2.activeSkillKeys("u1", convID); len(keys) != 2 {
 		t.Fatalf("restarted agent's keys = %v (want the two loaded)", keys)
 	}
-	// Snapshot semantics (design log: SKILL BLOCK SNAPSHOT): for a
+	// Snapshot semantics: for a
 	// conversation created under this build the block renders at the
 	// render point (the compaction), not on load — what survived the
 	// restart is the SET, and the render re-reads the sources (a skill
@@ -521,8 +519,8 @@ func TestSkillBlockPrunesUnresolvable(t *testing.T) {
 	}
 }
 
-// TestHarnessSkills — the design log's HARNESS SKILLS section: the harness
-// tier — the skills the build ships (the embedded set): search offers them
+// TestHarnessSkills — the harness tier — the skills the build ships (the
+// embedded set): search offers them
 // with the tier marker (always available, no workspace needed), load pulls
 // the body from the BUILD (active-set key "harness:<name>"), create/edit/
 // delete refuse the name (the reservation / read-only), and a hidden
@@ -552,7 +550,7 @@ func TestHarnessSkills(t *testing.T) {
 	if keys := a.activeSkillKeys("u1", convID); len(keys) != 1 || keys[0] != "harness:research" {
 		t.Fatalf("active keys = %v (want [harness:research])", keys)
 	}
-	// The block is a stored SNAPSHOT (design log: SKILL BLOCK SNAPSHOT):
+	// The block is a stored SNAPSHOT:
 	// it renders at the render point, re-reading the body from the BUILD
 	// (never a store row) — the design's release-atomic update: what the
 	// build ships is what loads.
@@ -592,7 +590,7 @@ func TestHarnessSkills(t *testing.T) {
 	if strings.Contains(out, "[harness] research") {
 		t.Fatalf("hidden harness skill still offered: %s", out)
 	}
-	// ...but an explicit load still works (hiding is an offering choice,
+	//...but an explicit load still works (hiding is an offering choice,
 	// not an erasure), and unload clears it.
 	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"research","tier":"harness"}`)
 	if !strings.Contains(out, "loaded skill") && !strings.Contains(out, "was already loaded") {

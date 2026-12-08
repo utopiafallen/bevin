@@ -1,22 +1,22 @@
-// File content ingestion (the design log's KNOWLEDGE CLASSES section):
+// File content ingestion:
 // workspace docs live in the user's Qdrant collection as embedded chunks
 // (the file CONTENT leg — search and the relevance nudge see doc content,
 // not just names/paths).
 //
 // Two ingest points:
 //
-//   - THE AGENT WRITE PATH: an edit_file that lands in a workspace
-//     upserts the P12 row and ingests the content immediately (the model
-//     is mid-turn — the next turn's nudge/search should already see it).
-//   - THE DRIFT SWEEP: a periodic best-effort pass over every workspace
-//     (disk is the source of truth — files the agent wrote with exec
-//     have no P12 row at all, and files the user changed on the host
-//     drifted): new doc files gain rows (source='agent' — the container
-//     has no user-facing execution surface, so an on-disk file not
-//     created through the upload API is agent-made; the upload API
-//     records source='user' itself) and get ingested, drifted files are
-//     re-ingested (stale chunk points cleared first), gone files lose
-//     their rows + points, un-ingested rows get ingested.
+// - THE AGENT WRITE PATH: an edit_file that lands in a workspace
+// upserts the P12 row and ingests the content immediately (the model
+// is mid-turn — the next turn's nudge/search should already see it).
+// - THE DRIFT SWEEP: a periodic best-effort pass over every workspace
+// (disk is the source of truth — files the agent wrote with exec
+// have no P12 row at all, and files the user changed on the host
+// drifted): new doc files gain rows (source='agent' — the container
+// has no user-facing execution surface, so an on-disk file not
+// created through the upload API is agent-made; the upload API
+// records source='user' itself) and get ingested, drifted files are
+// re-ingested (stale chunk points cleared first), gone files lose
+// their rows + points, un-ingested rows get ingested.
 //
 // Everything is best-effort by design (the vector index's contract): an
 // embed or upsert failure is logged and the sweep continues (a chat turn
@@ -112,9 +112,9 @@ var errIngestWalkAborted = fmt.Errorf("walk aborted (entry cap)")
 
 // reconcileWorkspaceFiles walks one workspace's folder against its P12
 // rows and ingests the delta (budgeted: *ingested is the pass-wide
-// counter). Hidden entries (dot-prefixed) are skipped whole: .SKILLS is
+// counter). Hidden entries (dot-prefixed) are skipped whole:.SKILLS is
 // the skills system's own surface (its JSON files are skills, not docs),
-// .dni is the user's search opt-out.
+//.dni is the user's search opt-out.
 func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore, handle string, ws store.Workspace, ingested *int) (int, error) {
 	if ws.FolderPath == "" || a.vec == nil {
 		return 0, nil
@@ -233,7 +233,7 @@ func (a *Agent) reconcileWorkspaceFiles(ctx context.Context, us *store.UserStore
 	if err != nil && err != errIngestWalkAborted {
 		return localIngested, err
 	}
-	// Rows whose file is gone (and not hidden — a move into .dni keeps
+	// Rows whose file is gone (and not hidden — a move into.dni keeps
 	// its row until the retraction flow deletes it): delete row + points.
 	for rel, r := range byPath {
 		if onDisk[rel] || strings.Contains(rel, "/.") {

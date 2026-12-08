@@ -13,15 +13,14 @@ import (
 	"time"
 )
 
-// Nominatim contract (grounded 2026-11-29 — API grounding block, design
-// log's GEO GROUNDING section):
+// Nominatim contract (API grounding block):
 //
 //	geocode: GET {base}/search?q=…&format=jsonv2&limit=N
-//	          (format=jsonv2 REQUIRED on the public endpoint — a bare
-//	          /search forwards to the web UI)
+//	 (format=jsonv2 REQUIRED on the public endpoint — a bare
+//	 /search forwards to the web UI)
 //	reverse: GET {base}/reverse?lat=..&lon=..&format=jsonv2
-//	          (exactly one result, or an error where there is no OSM
-//	          coverage)
+//	 (exactly one result, or an error where there is no OSM
+//	 coverage)
 //
 // 1 request/second hard rate (the token bucket below — a rate, not a
 // quota, so nothing persists); a descriptive User-Agent is required; no
@@ -94,8 +93,8 @@ func (p *nominatimProvider) CheckQuota(tool string) QuotaInfo {
 }
 
 // Nearby is not served (Nominatim has no POI-search-with-radius
-// service — its /search is a text query. The design log's Open/TBD
-// "Overpass keyless nearby" is the follow-up that would claim this
+// service — its /search is a text query. The "Overpass keyless nearby"
+// follow-up would claim this
 // capability; until then the wire filter keeps the tool off the model
 // and this path is unreachable — the error is the honest failure if it
 // is ever called anyway).

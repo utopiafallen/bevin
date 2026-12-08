@@ -171,7 +171,7 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) (*FetchResult
 	c := &imapClient{conn: conn, r: bufio.NewReader(conn), ctx: ctx}
 	defer c.conn.Close()
 
-	// The greeting: an untagged "* OK ..." line (a "* BYE" is a refusal).
+	// The greeting: an untagged "* OK..." line (a "* BYE" is a refusal).
 	if line, _, _, err := c.readLine(); err != nil {
 		return nil, fmt.Errorf("agent mail: greeting from %s: %w", addr, err)
 	} else if !strings.HasPrefix(line, "* OK") && !strings.HasPrefix(line, "* PREAUTH") {

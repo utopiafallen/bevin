@@ -13,9 +13,9 @@ import (
 	"github.com/utopiafallen/bevin/internal/geo"
 )
 
-// The geo tools (the design log's GEO GROUNDING section, 2026-11-29):
+// The geo tools:
 // four STANDALONE tools — geocode, reverse_geocode, nearby_places, route.
-// One job each, few arguments (the user's directive: one tool with many
+// One job each, few arguments ( one tool with many
 // complex arguments will trip up a model, especially a small one — bevin
 // serves local models over the llama.cpp provider). The provider seam is
 // internal/geo (v1: google | nominatim); these executors are

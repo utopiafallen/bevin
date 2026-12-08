@@ -30,7 +30,7 @@ func uploadRequest(target, dir, name, content string) *http.Request {
 }
 
 // TestWorkspaceLifecycle — the workspace API end to end (as bob):
-// create (folder + .SKILLS + .dni on disk), list, upload (flat + into a
+// create (folder +.SKILLS +.dni on disk), list, upload (flat + into a
 // subdirectory), file listing from disk, download, delete a file, run
 // (503 — sandboxing is off in the test config), delete the workspace
 // (folder + rows), 404 afterwards. Path traversal is rejected at every
@@ -40,8 +40,8 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	bob := "tok-bob"
 
 	// 1. The list starts with only the reserved harness workspace
-	//    (boot-seeded by ensureHarnessWorkspace; the test's own
-	//    workspace is created and deleted around it).
+	// (boot-seeded by ensureHarnessWorkspace; the test's own
+	// workspace is created and deleted around it).
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/workspaces", bob, nil))
 	if w.Code != http.StatusOK {
@@ -83,7 +83,7 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	if wsID == "" {
 		t.Fatal("no workspace id in the create response")
 	}
-	// The folder exists with the .SKILLS + .dni subfolders.
+	// The folder exists with the.SKILLS +.dni subfolders.
 	base := created.Workspace.FolderPath
 	for _, sub := range []string{".SKILLS", ".dni"} {
 		st, err := os.Stat(filepath.Join(base, sub))
@@ -146,7 +146,7 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	}
 
 	// 6. The listing now shows both files + the subdirectory, with the
-	//    right total size.
+	// right total size.
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/workspaces/"+wsID+"/files", bob, nil))
 	if w.Code != http.StatusOK {
@@ -206,7 +206,7 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	}
 
 	// 9. Delete the subdir file (then a raw fetch of it 404s), then the
-	//    directory (everything beneath a directory goes too).
+	// directory (everything beneath a directory goes too).
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/workspaces/"+wsID+"/files?path=docs/reports/q3.txt", bob, nil))
 	if w.Code != http.StatusOK {
@@ -227,11 +227,11 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	}
 
 	// 10. Run: the user-facing "run in workspace" endpoint is GONE (user
-	//     directive — the agent manages the user's environment, the user
-	//     focuses on workspace state): the route no longer exists. The
-	//     mux answers 405 (the path is claimed by the GET / SPA
-	//     catch-all, the method is not) or 404 — either proves the
-	//     endpoint is gone.
+	// directive — the agent manages the user's environment, the user
+	// focuses on workspace state): the route no longer exists. The
+	// mux answers 405 (the path is claimed by the GET / SPA
+	// catch-all, the method is not) or 404 — either proves the
+	// endpoint is gone.
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/workspaces/"+wsID+"/run", bob, map[string]string{"command": "echo hi"}))
 	if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
@@ -259,8 +259,8 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	}
 
 	// 12. The list is back to just the reserved harness workspace
-	//     (the test's workspace is deleted; the harness one is
-	//     boot-seeded and out of the test's scope).
+	// (the test's workspace is deleted; the harness one is
+	// boot-seeded and out of the test's scope).
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/workspaces", bob, nil))
 	if w.Code != http.StatusOK {
@@ -289,8 +289,7 @@ func hasDescription(list []struct {
 	return false
 }
 
-// TestWorkspacePatchDescription — the edit mirror's user half (the design
-// log's WORKSPACE TOOLS section): PATCH /api/workspaces/{id} edits the
+// TestWorkspacePatchDescription — the edit mirror's user half: PATCH /api/workspaces/{id} edits the
 // description (the v1 user-adjustable metadata) with the SAME validation as
 // the agent's workspace_edit tool — trimmed, capped at 500, absent field
 // unchanged, 404 on an unknown id.

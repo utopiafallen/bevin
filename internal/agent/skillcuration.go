@@ -1,5 +1,4 @@
-// The recurring skill-curation task (the design log's SKILL SYSTEM
-// section) — cron BUILT-IN #2, mirroring the memory-curation built-in
+// The recurring skill-curation task — cron BUILT-IN #2, mirroring the memory-curation built-in
 // #1: a 1-minute schedule whose hook re-checks the triggers (policy in
 // the script), and whose task action bounds the pass's context.
 //
@@ -16,9 +15,8 @@
 // timestamp of the max skill updated_at (there is no per-skill id
 // range; mem_start is always 0) — plus a 24h SETTLE WINDOW: the newest
 // change must be at least skillCurationUpdateGrace old before it
-// triggers (a just-edited skill is in active iteration — the user's
-// 2026-12-03 directive; the doc curation's 2-week grace is the same
-// shape). A DONE pass advances
+// triggers (a just-edited skill is in active iteration; the doc curation's
+// 2-week grace is the same shape). A DONE pass advances
 // CurationWatermark("skill curation"); blocked/canceled does not (the
 // next tick re-fires = the retry covers the range). Trigger (b) is the
 // pending tool-surface diff (toolsurface.go — consumed when this pass
@@ -34,8 +32,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The SKILL SYSTEM tunables (the design log's SKILL SYSTEM section —
-// the user's starting values, explicitly tunable):
+// The SKILL SYSTEM tunables (the user's starting values, explicitly tunable):
 const (
 	// skillUnusedMinLoads: a skill with fewer total loads is "unused"
 	// (the 5-load half of the user's starting heuristic).
@@ -48,7 +45,7 @@ const (
 	skillCurationPeriod = 30 * 24 * time.Hour
 	// skillCurationUpdateGrace: the settle window on the change trigger
 	// — a skill's newest change must be this old before it fires the
-	// pass (the user's 2026-12-03 directive: skills are curated only
+	// pass ( skills are curated only
 	// once >24h has elapsed since the last update; a just-edited skill
 	// is in active iteration — the doc curation's 2-week grace is the
 	// same shape).
@@ -119,10 +116,10 @@ var skillCurationHook = `def main(state):
 // rule: no per-task prompt override — the framing lives in the task
 // description). The closed scope + the tool-surface lists + the unused
 // keys ride the cron hook's context ({{context.x}} — the engine's
-// context binding, design log: CRON). The curator fetches the skills
+// context binding). The curator fetches the skills
 // itself via the normal skill tools (default user tools — no wire
 // grant needed). The taxonomy clause enforces the KNOWLEDGE CLASSES
-// design in the skill's direction (2026-12-02, reconciled 2026-12-03):
+// design in the skill's direction:
 // a bundle of facts is the wrong class — user facts go to memory,
 // domain knowledge to a workspace doc — never both to memory as the
 // pre-reconciliation text said.

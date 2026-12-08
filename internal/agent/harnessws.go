@@ -11,7 +11,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// The HARNESS WORKSPACE (the design log's KNOWLEDGE CLASSES section): a
+// The HARNESS WORKSPACE: a
 // reserved per-user workspace carrying the harness-shipped docs, seeded at
 // boot (the per-user builtin sync — startup and first open) so the docs
 // are indexed and immediately searchable. The tool descriptions point at

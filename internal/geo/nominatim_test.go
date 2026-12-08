@@ -14,7 +14,7 @@ type nominatimFakeHeaders struct {
 }
 
 // newNominatimFake builds the httptest fake of the Nominatim endpoints
-// (the grounded jsonv2 shapes — the API grounding block, design log).
+// (the grounded jsonv2 shapes — the API grounding block).
 func newNominatimFake(h *nominatimFakeHeaders) *httptest.Server {
 	write := func(w http.ResponseWriter, body string) {
 		w.Header().Set("Content-Type", "application/json")

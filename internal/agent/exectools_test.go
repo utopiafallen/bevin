@@ -10,7 +10,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/sandbox"
 )
 
-// exec (the design log's AGENT SANDBOX TOOL section): the matrix — the
+// exec: the matrix — the
 // auto-ensure ordering (Ensure before ExecIn), the default/capped timeout,
 // the cwd validation, the result format (exit + stdout + stderr; a non-zero
 // exit is a RESULT), the 64 KB output tail, and the failure results

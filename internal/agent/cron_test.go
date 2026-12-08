@@ -181,7 +181,7 @@ func TestCronHookErrorRetriesAtOwnCadence(t *testing.T) {
 }
 
 // TestCronTaskContextBinding: the hook's context binds into the task action
-// per the design log's binding rule — {{context.path}} textual
+// per the binding rule — {{context.path}} textual
 // substitution in the description (the filtered bug list rides the prompt
 // verbatim, zero gathering turns) and context.<path> VALUE binding for the
 // closed memory range.

@@ -89,7 +89,7 @@ func forceCronTick(t *testing.T, a *Agent, handle string) {
 
 // TestCurationSpawnsAtThreshold: 9 new memories do not earn a pass; the 10th
 // does (observed at the next cron tick — the trigger is no longer instant,
-// the <=1 m latency is the design log's accepted change). The task carries
+// the <=1 m latency is accepted). The task carries
 // the CLOSED [1,10] range (the first run backfills from watermark 0), no
 // explicit model (any available main model), and — once done — its end
 // becomes the watermark: 5 more memories (growth 5 < 10) do not spawn a
@@ -200,7 +200,7 @@ func TestCurationBlockedSpawnsAgain(t *testing.T) {
 }
 
 // TestCurationCronGuardAndRepass pins the cron trigger's accepted semantic
-// change (design log: CRON — Built-in #1). The old instant trigger excluded
+// change. The old instant trigger excluded
 // the curator's OWN writes from re-triggering the same pass; under tick
 // polling that exclusion becomes the curation_active guard + the threshold:
 // (1) WHILE a pass is running, the curator's writes do not re-trigger it;
@@ -384,7 +384,7 @@ func TestSetProfileScoping(t *testing.T) {
 	if p, err := us.GetProfile(); err != nil || len(p) != 0 {
 		t.Fatalf("profile after refused writes = %v (err %v), want empty", p, err)
 	}
-	// ...and accepted in the curation conversation (the sole writer).
+	//...and accepted in the curation conversation (the sole writer).
 	res, err = tool.Execute(context.WithValue(context.Background(), ctxConversationKey, taskConvID), "u1", args)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)

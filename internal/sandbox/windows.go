@@ -36,14 +36,14 @@ import (
 // process-isolated ones — the top CIM layer mounted read-only, a
 // per-container VHDX scratch overlaid on it by the UnionFS minifilter:
 //
-//   - the read-only base: each image layer imported to a CIM at setup
-//     (provisioned under <data>/sandboxes/base/, recorded in base.json);
-//     the layers are FORKED from their parents at import, so the TOP CIM
-//     presents the whole rootfs stack on its own
-//   - the per-container RW scratch (<data>/sandboxes/<handle>/scratch):
-//     a copy of the provisioned blank.vhdx diff VHD — apps the user
-//     installs land in it and survive container + bevin restarts
-//   - a mapped directory: the user's data dir → C:\data in the container
+// - the read-only base: each image layer imported to a CIM at setup
+// (provisioned under <data>/sandboxes/base/, recorded in base.json);
+// the layers are FORKED from their parents at import, so the TOP CIM
+// presents the whole rootfs stack on its own
+// - the per-container RW scratch (<data>/sandboxes/<handle>/scratch):
+// a copy of the provisioned blank.vhdx diff VHD — apps the user
+// installs land in it and survive container + bevin restarts
+// - a mapped directory: the user's data dir → C:\data in the container
 //
 // NOTE: process isolation means no virtual-machine kernel boundary
 // between the container and the host (unlike the older Hyper-V isolated
@@ -110,8 +110,8 @@ type windowsBackend struct {
 	ptySessions map[string]*winPtySession
 	keepalives  map[string]hcsshim.Process
 	envMu       *envLocks
-	// fs is the in-container file helper client (windows_fs.go — the
-	// design log's FILE HELPER section): ReadFile/WriteFileAtomic go
+	// fs is the in-container file helper client (windows_fs.go): ReadFile/WriteFileAtomic
+	// go
 	// through it instead of spawning a PowerShell per op.
 	fs *fsState
 }
@@ -543,16 +543,16 @@ func (b *windowsBackend) rootfsFor(handle string) (*cimRootfs, error) {
 // recreating them, because every artifact is keyed by the container's
 // deterministic GUID):
 //
-//  1. the per-container scratch: a copy of the provisioned blank.vhdx
-//     diff VHD, in its wclayer layer folder;
-//  2. activating it attaches the VHDX — the layer's mount path is a
-//     \\?\Volume{GUID} (the UnionFS filter and the HCS VolumePath both
-//     require that shape — a folder is not enough);
-//  3. the TOP CIM mounted read-only (its fork chain presents the whole
-//     rootfs stack — no runtime layer merge);
-//  4. the UnionFS minifilter over the scratch volume, composing the CIM's
-//     Files tree (RO) under the scratch (RW);
-//  5. a sanity check that the composed rootfs actually came up.
+// 1. the per-container scratch: a copy of the provisioned blank.vhdx
+// diff VHD, in its wclayer layer folder;
+// 2. activating it attaches the VHDX — the layer's mount path is a
+// \\?\Volume{GUID} (the UnionFS filter and the HCS VolumePath both
+// require that shape — a folder is not enough);
+// 3. the TOP CIM mounted read-only (its fork chain presents the whole
+// rootfs stack — no runtime layer merge);
+// 4. the UnionFS minifilter over the scratch volume, composing the CIM's
+// Files tree (RO) under the scratch (RW);
+// 5. a sanity check that the composed rootfs actually came up.
 func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRootfs, error) {
 	base, err := b.loadBase()
 	if err != nil {
@@ -624,7 +624,7 @@ func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRo
 		// VOLUME ITSELF — re-attaching to it keeps answering
 		// already-exists under any CIM identity and any rotated
 		// volume GUID, while a FRESH scratch volume from the same
-		// template attaches cleanly (live host 2026-12-02: the
+		// template attaches cleanly (the live host: the
 		// volume's content/registration survived HCS's GC of a
 		// destroyed compute system — a state the reference flow
 		// (containerd) never reaches, because it attaches a fresh
@@ -749,13 +749,13 @@ func (b *windowsBackend) teardownRootFS(rfs *cimRootfs) {
 // proven to run CIM containers on this build — the v1 schema's Layers
 // field rejects a CIM volume there):
 //
-//   - Storage.Path   = the scratch volume (the UnionFS view: the top
-//     CIM read-only + the per-container VHDX writable) — the container
-//     root;
-//   - Storage.Layers = the mounted top CIM volume (layer ID = the
-//     volume's own GUID);
-//   - no HvPartition / HvRuntime / UtilityVM — there is no virtual
-//     machine (that is what "process-isolated" means).
+// - Storage.Path = the scratch volume (the UnionFS view: the top
+// CIM read-only + the per-container VHDX writable) — the container
+// root;
+// - Storage.Layers = the mounted top CIM volume (layer ID = the
+// volume's own GUID);
+// - no HvPartition / HvRuntime / UtilityVM — there is no virtual
+// machine (that is what "process-isolated" means).
 func (b *windowsBackend) buildConfig(ctx context.Context, handle string) (string, error) {
 	rfs, err := b.setupRootFS(ctx, handle)
 	if err != nil {
@@ -921,13 +921,13 @@ type hcsv2ComputeSystem struct {
 // runOperation pattern, internal/hcs/v2/operation.go — verified against
 // the live host: NULL is rejected with E_INVALIDARG):
 //
-//	op := HcsCreateOperation(0, 0)
+//	op:= HcsCreateOperation(0, 0)
 //	HcsCreateComputeSystem(id, doc, op, nil, &system)
-//	  sync failure  -> HcsGetOperationResult(op) carries the detailed
-//	                    HCS error document
-//	  sync success  -> HcsWaitForOperationResult(op, timeout) blocks
-//	                   until the operation completes (and reports
-//	                   asynchronous failures)
+//	 sync failure -> HcsGetOperationResult(op) carries the detailed
+//	 HCS error document
+//	 sync success -> HcsWaitForOperationResult(op, timeout) blocks
+//	 until the operation completes (and reports
+//	 asynchronous failures)
 //	HcsCloseOperation(op)
 //
 // The returned system handle is not needed: the container is opened by
@@ -1100,8 +1100,8 @@ func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string
 	// strips its outer pair when the command has no embedded quotes of
 	// its own (cmd's "exactly two quote characters" rule); with
 	// embedded quotes the wrapper quotes survive and the whole command
-	// is re-parsed mangled (observed live, 2026-11-30, the meal-tracking
-	// chat: `echo "hello from environment"; python3 --version ...`
+	// is re-parsed mangled (observed live, the meal-tracking
+	// chat: `echo "hello from environment"; python3 --version...`
 	// echoed the entire line instead of running the second command).
 	// A command that is a quoted program path ("C:\Program Files\x.exe"
 	// arg) still works: cmd's built-in rule strips that pair itself.
@@ -1225,7 +1225,7 @@ func (b *windowsBackend) ReadFile(ctx context.Context, handle, path string) ([]b
 // — the user's target is <100 ms), and the HCS stdin pipe does not
 // reliably deliver end-of-stream after a host close, which wedged the
 // first script's ReadToEnd() for the full 60 s deadline (the >60 s write
-// bug, root-caused 2026-12-04). A long-lived helper with a framed
+// bug, root-caused). A long-lived helper with a framed
 // protocol has neither cost: the process is started once per container,
 // and the frames never wait for EOF.
 //

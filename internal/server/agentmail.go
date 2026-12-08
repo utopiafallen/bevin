@@ -268,22 +268,22 @@ func (a *App) adminAgentMailTest(w http.ResponseWriter, r *http.Request) {
 // because the shared resource is the DOMAIN's sending reputation (all
 // users' agent mailboxes sit in one domain), not any single mailbox:
 //
-//   - SERIALIZATION — the lock is held across the whole SMTP session:
-//     exactly one send is in flight at a time, ever. A single assistant
-//     message can request up to 10 tool calls, and a user's conversations
-//     (and other users') run in parallel — without the gate those would
-//     be concurrent SMTP sessions from one domain, the exact traffic
-//     shape that gets a domain flagged as a spam bot.
-//   - SPACING — at least SendIntervalSeconds between two completed
-//     sends (domain-wide), so a burst leaves the domain as a paced
-//     stream, not a flood.
-//   - RECIPIENT COOLDOWN — a repeat send to the same recipient within
-//     RecipientCooldownSeconds is throttled (a structured result to the
-//     model, no SMTP) — the anti-repeat-spam guard.
-//   - CONVERSATION BUDGET — at most SendCapPerWindow successful sends
-//     per conversation within the sliding SendWindowSeconds window — the
-//     runaway guard (a looping task conversation gets a budget and a
-//     "stop and report to the user" result).
+// - SERIALIZATION — the lock is held across the whole SMTP session:
+// exactly one send is in flight at a time, ever. A single assistant
+// message can request up to 10 tool calls, and a user's conversations
+// (and other users') run in parallel — without the gate those would
+// be concurrent SMTP sessions from one domain, the exact traffic
+// shape that gets a domain flagged as a spam bot.
+// - SPACING — at least SendIntervalSeconds between two completed
+// sends (domain-wide), so a burst leaves the domain as a paced
+// stream, not a flood.
+// - RECIPIENT COOLDOWN — a repeat send to the same recipient within
+// RecipientCooldownSeconds is throttled (a structured result to the
+// model, no SMTP) — the anti-repeat-spam guard.
+// - CONVERSATION BUDGET — at most SendCapPerWindow successful sends
+// per conversation within the sliding SendWindowSeconds window — the
+// runaway guard (a looping task conversation gets a budget and a
+// "stop and report to the user" result).
 //
 // Only SUCCESSFUL sends advance the gate state (a failure or a rejection
 // consumes nothing — a transient SMTP error stays retryable, a rejected
@@ -477,7 +477,7 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 
 // displayNameOrHandle falls back to the handle for a blank display name
 // (the From name is "<display>'s bevin"). The display name stays PLAIN
-// even when two users share it (user decision 2026-11-29): uniqueness
+// even when two users share it: uniqueness
 // lives in the address (the handle is the local part) and in bevin's
 // handle-keyed identity rows — not in the visible name.
 func displayNameOrHandle(display, handle string) string {
@@ -777,7 +777,7 @@ func mailWakeText(m agentmail.Inbound) string {
 }
 
 // attachmentSummary renders the attachment list compactly ("name
-// (image/png, 15.5 KB), ...").
+// (image/png, 15.5 KB),...").
 func attachmentSummary(atts []agentmail.Attachment) string {
 	parts := make([]string, 0, len(atts))
 	for _, a := range atts {

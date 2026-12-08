@@ -6,8 +6,7 @@ import (
 	"hash/fnv"
 )
 
-// noProgress is the per-turn no-progress / stuck-detection state (the design
-// log's "TOOL LOOP — NO-PROGRESS / STUCK-DETECTION" section). It REPLACES the
+// noProgress is the per-turn no-progress / stuck-detection state. It REPLACES the
 // hard maxToolIterations cap: instead of cutting a turn at an arbitrary
 // count (which conflated "long but progressing" with "stuck" and cut both),
 // it accumulates a CONFIDENCE score from cheap deterministic signals — L0
@@ -56,8 +55,7 @@ type npRec struct {
 	resultKey string
 }
 
-// npCfg are the detection + confidence parameters (the design log's starting
-// values). The DETECTION params (N, W, K) are admin-configurable — they define
+// npCfg are the detection + confidence parameters. The DETECTION params (N, W, K) are admin-configurable — they define
 // WHAT COUNTS as no-progress, which is work-specific. The CONFIDENCE params
 // (weights, decay, threshold) start as named internal constants — they are the
 // harness's risk model, a design decision rather than a per-deployment dial
@@ -76,7 +74,7 @@ type npCfg struct {
 	Threshold float64 // the turn stops when confidence >= Threshold
 }
 
-// defaultNPCfg is the v1 starting point (the design log's "Starting values"):
+// defaultNPCfg is the v1 starting point:
 // threshold 0.9; decay 0.7/clean-iteration; w_L0 = w_L1 = 0.25 (EQUAL, low-ish
 // — a harmless no-op like re-reading an already-read file should add a little
 // confidence that decays away, not escalate); N 5, W 10, K 5. Tune live.
@@ -285,12 +283,12 @@ func (np *noProgress) settle(iter int) (stop, checkin bool) {
 // threshold anyway. Consecutive = "ongoing non-progress," which is what the
 // stop is for.
 //
-//   - L0: the last N action calls are ALL the same call (tool + canonical
-//     args) — the model is repeating the same request. (Same args, different
-//     results — a flapping/loading tool — still fires: it's the same request.)
-//   - L1: the last K action calls ALL returned the same result — "the world
-//     isn't changing." (Different args, same result — clicking different
-//     things but the page not moving — still fires.)
+// - L0: the last N action calls are ALL the same call (tool + canonical
+// args) — the model is repeating the same request. (Same args, different
+// results — a flapping/loading tool — still fires: it's the same request.)
+// - L1: the last K action calls ALL returned the same result — "the world
+// isn't changing." (Different args, same result — clicking different
+// things but the page not moving — still fires.)
 //
 // The known v1 gap: an ALTERNATING loop (click→read→click→read, page
 // unchanged) breaks the consecutive run, so neither fires on it; it is still

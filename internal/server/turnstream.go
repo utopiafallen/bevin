@@ -17,8 +17,7 @@ import (
 // stream was aborted with it), or a second tab / device that never had
 // the turn.
 //
-// The persisted conversation stays the source of truth (the design log's
-// stream idiom): the fan-out carries only what the store does not have
+// The persisted conversation stays the source of truth: the fan-out carries only what the store does not have
 // yet — the in-flight BUBBLE (the reasoning + text accumulated since the
 // last tool call) and the live events from the attach point on. A viewer
 // that attaches late reconciles the rest from the store (the usual

@@ -212,7 +212,7 @@ func (l *Llama) assignSlotLocked(sc *slotCache, convID string, numSlots int) int
 }
 
 // noteTurnCompletion records a completed model call for a pinned conversation
-// and saves its KV cache — the ALWAYS-save rule (2026-11-27): the
+// and saves its KV cache — the ALWAYS-save rule: the
 // conversation's on-disk cache is kept current through EVERY completed
 // assistant message, so a later load — after an eviction, a slot switch, a
 // process restart, or an interleaved conversation — restores the full prefix
@@ -260,7 +260,7 @@ func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) {
 
 // SaveConversationCache saves the conversation's pinned slot's KV cache to
 // disk NOW (POST /slots/{slot}?action=save) — the YIELD-save rule
-// (2026-12-05): when a conversation is about to yield its scheduler slot to
+//: when a conversation is about to yield its scheduler slot to
 // queued work, its in-slot KV is persisted BEFORE the handoff, so a clobber
 // by the next conversation on the same llama slot (or a server restart in
 // the gap) loses nothing — the restore path (prepareSlotCache) brings the

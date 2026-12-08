@@ -151,7 +151,7 @@ func TestTaskSettleReleasesKVCache(t *testing.T) {
 	if n := countKV(got, "save"); n < 1 {
 		t.Fatalf("the run must save the conversation's cache, calls = %+v", got)
 	}
-	// ...and the settle DELETED it immediately. The release defer runs
+	//...and the settle DELETED it immediately. The release defer runs
 	// after the state flip — poll so the check can't race the run's
 	// return.
 	deadline = time.Now().Add(5 * time.Second)
@@ -393,7 +393,7 @@ func TestTurnYieldSavesKVCache(t *testing.T) {
 }
 
 // TestSystemOwnedConversationKeepsKVCache verifies KV hygiene v2
-// (2026-12-05, supersedes the 2026-12-02 exclusion): a conversation owned by
+// (supersedes the earlier exclusion): a conversation owned by
 // a SYSTEM task is cache-managed like any other — its model calls carry the
 // conversation id (the provider pins the slot and saves the cache under the
 // conversation's key) and the KV-cache holder is recorded. The new
@@ -452,7 +452,7 @@ func TestSystemOwnedConversationKeepsKVCache(t *testing.T) {
 }
 
 // TestArchiveConversationReleasesKVCache verifies the KV-CACHE HYGIENE
-// release (2026-12-02): archiving a conversation deletes its slot cache
+// release: archiving a conversation deletes its slot cache
 // entries on every llama provider (the same cleanup the conversation
 // delete runs — the pinned slot's in-memory KV + the on-disk
 // cache_conv_<id>.bin, via the slot API's delete action) and clears the

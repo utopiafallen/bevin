@@ -155,7 +155,7 @@ func isSummarizeRequest(req provider.ChatRequest) bool {
 // TestTurnUsesProviderModelName — the conversation stores the INTERNAL model
 // id (a slug derived from the upstream name), but every wire request must
 // carry the VERBATIM upstream model name. A model whose upstream name
-// contains / . : _ or uppercase (e.g. a llama.cpp GGUF ref like
+// contains /.: _ or uppercase (e.g. a llama.cpp GGUF ref like
 // "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_S") slugifies to a different string —
 // sending the slug made the provider answer "model not found" on the first
 // real chat. The summarization (compaction) call is checked too: it is a

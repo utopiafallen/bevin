@@ -1,6 +1,6 @@
 package server
 
-// The audit page's data endpoints (the design log's AUDIT, steps 4-5).
+// The audit page's data endpoints.
 // All read-only, all chatGate (the user's own data; admins are refused
 // — their sessions carry no per-user store). No new write APIs (the
 // design decision): the remediation actions launch EXISTING endpoints.

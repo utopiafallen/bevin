@@ -14,7 +14,7 @@ import (
 )
 
 // TestChatAttachmentPersistence pins the IMAGE PERSISTENCE contract end to
-// end (the BEVIN NODE section of the design log): a send with an image + a
+// end: a send with an image + a
 // shared location stores the image bytes under the user's data dir (the
 // per-conversation directory, the exact bytes), the history endpoint
 // returns the P20 attachments (with their served URLs), the attachment
