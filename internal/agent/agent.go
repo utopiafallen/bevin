@@ -3228,6 +3228,26 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				return conv.ID, "", err
 			}
 		}
+		// The relevance nudge, model-loop edition: the just-persisted
+		// assistant row (the narration) pre-searched at the ASSISTANT
+		// floor — higher than the turn-start user-message floor, because
+		// the model's own text is already in context and only strong
+		// cross-data matches are worth the hint. A tail-appended,
+		// UI-hidden roleCheckin row: the next iteration re-reads the
+		// history, so it rides the NEXT call in this same turn. Delta-only
+		// against the same persisted tracker the turn-start nudge keeps
+		// (a hit the user nudge already surfaced is not re-nudged).
+		// Best-effort: a search or tracker blip is a missed hint, never a
+		// failed turn (the row append is a plain store write, fatal like
+		// every other in-loop persist).
+		if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, nudgeThresholdAssistant); nudgeLine != "" {
+			if _, err := us.AppendMessage(convID, roleCheckin, nudgeLine, "", "", nil); err != nil {
+				return conv.ID, "", err
+			}
+			if len(nudgeKeys) > 0 {
+				_ = us.AddConversationNudgeSeen(convID, nudgeKeys)
+			}
+		}
 		// Tier-2 cooperative yield: the tool batch is done and
 		// every P7 row is persisted — the transcript is durable through this
 		// step, and nothing in the turn is blocked on the model. If other work
@@ -3285,6 +3305,21 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 	}
 	a.indexMessage(ctx, handle, assistantMsg, conv.Title)
+	// The relevance nudge, final-reply edition: the reply itself
+	// pre-searched at the ASSISTANT floor (same rationale as the
+	// model-loop edition — the reply is the turn's last assistant
+	// message, and a strong cross-data match in its own text is worth
+	// the hint). The row rides into the NEXT turn's context (this one
+	// is over); delta-only against the same persisted tracker. Best-
+	// effort as the model-loop edition.
+	if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, nudgeThresholdAssistant); nudgeLine != "" {
+		if _, err := us.AppendMessage(convID, roleCheckin, nudgeLine, "", "", nil); err != nil {
+			return conv.ID, "", err
+		}
+		if len(nudgeKeys) > 0 {
+			_ = us.AddConversationNudgeSeen(convID, nudgeKeys)
+		}
+	}
 	// Post-compact: if the prompt (now including the reply) exceeds the
 	// budget, compact the older turns so the next call fits. Use the LARGER
 	// of the char/4 estimate (of the now-persisted reply) and the real

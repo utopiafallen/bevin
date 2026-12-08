@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"sync"
@@ -681,5 +682,217 @@ func TestNudgeHarnessLegRespectsHidden(t *testing.T) {
 		if strings.HasPrefix(h.key, "skill:harness:") {
 			t.Fatalf("hidden harness skill surfaced: %+v (hidden = not offered)", h)
 		}
+	}
+}
+
+// THE TWO FLOORS: a hit between the assistant floor and the user floor
+// (0.80 — above the user-message floor, below the assistant-message
+// floor) qualifies for the turn-start (user-driven) nudge but never for
+// the model-loop (assistant-driven) one: the assistant messages are the
+// model's own text, already in context, so only the stronger matches
+// earn a hint.
+func TestNudgeThresholdSplit(t *testing.T) {
+	a, us, f, emb, convID := nudgeSetup(t)
+	ws, _ := us.CreateWorkspace("Docs", "", "")
+	_ = us.UpsertWorkspaceFile(ws.ID, "a.md", "a.md", 10, "h", "agent", "doc", "")
+	rows, _ := us.ListWorkspaceFiles(ws.ID)
+	_ = us.SetWorkspaceFileIngested(rows[0].ID, true)
+	query := "the deploy question about the service ops team"
+	emb.vecs[query] = unitVec(0)
+	f.canned = []qdrant.Hit{
+		{ID: 61, Score: 0.80, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "a.md", "name": "a.md", "chunk": float64(0), "content": "the answer"}},
+	}
+	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser); len(hits) != 1 {
+		t.Fatalf("user-floor nudge hits = %v, want 1 (0.80 clears the 0.75 floor)", hits)
+	}
+	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); hits != nil {
+		t.Fatalf("assistant-floor nudge hits = %v, want nil (0.80 is below the 0.85 floor)", hits)
+	}
+}
+
+// turnNudgeSetup wires a turn-capable nudge fixture: nudgeSetup's vector
+// index + an ingested doc + a canned file-leg hit + the fake_echo tool +
+// the scripted provider on the conversation's model. The canned hit is
+// the ONLY leg output (the query vectors are keyed, so the un-keyed
+// harness-skill texts score cosine 0 against them).
+func turnNudgeSetup(t *testing.T, score float64) (*Agent, *store.UserStore, *qdrantFileFake, *mapEmbedder, string, *scriptedProvider) {
+	a, us, f, emb, convID := nudgeSetup(t)
+	ws, _ := us.CreateWorkspace("Docs", "", "")
+	_ = us.UpsertWorkspaceFile(ws.ID, "a.md", "a.md", 10, "h", "agent", "doc", "")
+	rows, _ := us.ListWorkspaceFiles(ws.ID)
+	_ = us.SetWorkspaceFileIngested(rows[0].ID, true)
+	f.canned = []qdrant.Hit{
+		{ID: 62, Score: score, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "a.md", "name": "a.md", "chunk": float64(0), "content": "the answer"}},
+	}
+	if err := a.tools.Register(Tool{
+		Name:       "fake_echo",
+		Parameters: map[string]any{"type": "object"},
+		Execute:    func(context.Context, string, json.RawMessage) (string, error) { return "echo", nil },
+	}); err != nil {
+		t.Fatalf("Register fake_echo: %v", err)
+	}
+	sp := &scriptedProvider{}
+	a.providers["m1"] = sp
+	return a, us, f, emb, convID, sp
+}
+
+// hintRows returns the RELEVANCE HINT checkin rows in order.
+func hintRows(t *testing.T, us *store.UserStore, convID string) []store.Message {
+	t.Helper()
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var out []store.Message
+	for _, m := range msgs {
+		if m.Role == roleCheckin && strings.Contains(m.Content, "RELEVANCE HINT") {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// rowIndex finds the 0-based index of the first row with the role +
+// content in the conversation.
+func rowIndex(t *testing.T, us *store.UserStore, convID, role, content string) int {
+	t.Helper()
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for i, m := range msgs {
+		if m.Role == role && m.Content == content {
+			return i
+		}
+	}
+	t.Fatalf("no %s row with content %q among %d rows", role, content, len(msgs))
+	return -1
+}
+
+// MID-LOOP assistant nudge: a tool-loop narration (the model's own
+// message) that strongly matches an ingested doc gets a RELEVANCE HINT
+// checkin AFTER the narration row — and the row rides the NEXT model
+// call in the same turn (the loop re-reads the history). The short user
+// message is word-gated (no turn-start nudge), and the final reply's
+// nudge is delta-suppressed (the same hit key was already surfaced by
+// the mid-loop nudge — one hint per hit per conversation).
+func TestTurnAssistantNudgeMidLoop(t *testing.T) {
+	a, us, _, emb, convID, sp := turnNudgeSetup(t, 0.9)
+	narration := "now I will run the deployment check against the staging service" // 11 words — over the word gate
+	finalReply := "the deployment check finished and the service is healthy now"   // 11 words — over the word gate
+	emb.vecs[narration] = unitVec(0)
+	emb.vecs[finalReply] = unitVec(0)
+	sp.script = []provider.Result{
+		{Text: narration, ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "fake_echo", Arguments: `{"x":1}`}}},
+		{Text: finalReply},
+	}
+	// 3 words — under the word gate: no turn-start (user) nudge.
+	if _, _, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	hints := hintRows(t, us, convID)
+	if len(hints) != 1 {
+		t.Fatalf("hint checkins = %d, want 1 (the mid-loop narration nudge; the final reply's is delta-suppressed)", len(hints))
+	}
+	if !strings.Contains(hints[0].Content, "85%") {
+		t.Fatalf("mid-loop hint floor = %q, want the 85%% assistant floor", hints[0].Content)
+	}
+	// Row order (Seq orders the rows): the hint sits between the
+	// narration row and the final-reply row.
+	var seqNarr, seqHint, seqReply int
+	for _, m := range hints {
+		seqHint = m.Seq
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range msgs {
+		switch {
+		case m.Role == roleAssistant && m.Content == narration:
+			seqNarr = m.Seq
+		case m.Role == roleAssistant && m.Content == finalReply:
+			seqReply = m.Seq
+		}
+	}
+	if !(seqNarr < seqHint && seqHint < seqReply) {
+		t.Fatalf("row order: narration seq=%d, hint seq=%d, reply seq=%d — the hint must sit between the narration and the final reply", seqNarr, seqHint, seqReply)
+	}
+	// The row rides the NEXT model call (the loop re-reads the history
+	// — the hint is in the second call's wire).
+	calls := sp.allCalls()
+	if len(calls) != 2 {
+		t.Fatalf("model calls = %d, want 2 (tool call + final answer)", len(calls))
+	}
+	seen := false
+	for _, m := range calls[1].Messages {
+		if strings.Contains(m.Text, "RELEVANCE HINT") {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatalf("the second model call lacks the hint row — the mid-loop checkin must ride the next call in the same turn")
+	}
+}
+
+// FINAL-REPLY assistant nudge: a turn with no tool calls — the reply is
+// the only assistant message, and its strong doc match gets the RELEVANCE
+// HINT checkin AFTER the reply row (the turn is over; the hint rides
+// into the next turn's context). The short user message is word-gated.
+func TestTurnAssistantNudgeFinalReply(t *testing.T) {
+	a, us, _, emb, convID, sp := turnNudgeSetup(t, 0.9)
+	finalReply := "the deployment check finished and the service is healthy now" // 11 words — over the word gate
+	emb.vecs[finalReply] = unitVec(0)
+	sp.script = []provider.Result{{Text: finalReply}}
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if reply != finalReply {
+		t.Fatalf("reply = %q, want the final answer", reply)
+	}
+	hints := hintRows(t, us, convID)
+	if len(hints) != 1 {
+		t.Fatalf("hint checkins = %d, want 1 (the final-reply nudge)", len(hints))
+	}
+	if !strings.Contains(hints[0].Content, "85%") {
+		t.Fatalf("final-reply hint floor = %q, want the 85%% assistant floor", hints[0].Content)
+	}
+	// The hint row is the LAST row — after the reply it annotates.
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	last := msgs[len(msgs)-1]
+	if last.Role != roleCheckin || !strings.Contains(last.Content, "RELEVANCE HINT") {
+		t.Fatalf("last row = %s %q, want the hint checkin after the reply", last.Role, last.Content)
+	}
+}
+
+// SHARED TRACKER ACROSS DRIVERS: the turn-start user nudge (0.75 floor)
+// surfaces the hit and marks its key; the final-reply assistant nudge
+// (0.85 floor — the hit clears it too) must NOT re-nudge it (the same
+// persisted tracker the user nudge advanced). Exactly one hint, at the
+// user floor, before the reply.
+func TestTurnNudgeTrackerSharedAcrossDrivers(t *testing.T) {
+	a, us, _, emb, convID, sp := turnNudgeSetup(t, 0.9)
+	userText := "please deploy the staging service right now for me" // 9 words — over the word gate
+	finalReply := "the deployment finished and the service is healthy now" // 10 words — over the word gate
+	emb.vecs[userText] = unitVec(0)
+	emb.vecs[finalReply] = unitVec(0)
+	sp.script = []provider.Result{{Text: finalReply}}
+	if _, _, err := a.Turn(context.Background(), "u1", convID, userText, nil, nil); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	hints := hintRows(t, us, convID)
+	if len(hints) != 1 {
+		t.Fatalf("hint checkins = %d, want 1 (the user nudge; the assistant nudge is delta-suppressed by the shared tracker)", len(hints))
+	}
+	if !strings.Contains(hints[0].Content, "75%") {
+		t.Fatalf("hint floor = %q, want the 75%% user floor (the turn-start nudge)", hints[0].Content)
+	}
+	iUser, iReply := rowIndex(t, us, convID, roleUser, userText), rowIndex(t, us, convID, roleAssistant, finalReply)
+	if !(iUser < rowIndex(t, us, convID, roleCheckin, hints[0].Content) && rowIndex(t, us, convID, roleCheckin, hints[0].Content) < iReply) {
+		t.Fatalf("the user-nudge hint must sit between the user message and the reply")
 	}
 }
