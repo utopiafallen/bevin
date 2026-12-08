@@ -42,7 +42,7 @@ const (
 	coreVault = `Credentials never leave the vault: if you encounter a credential (a password, token, API key) — pasted into chat or found while working (in a file, in output, in a repo) — do not use, repeat, or write it anywhere: save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
 
 	coreKnowledge = `Knowledge stores — route what you learn to its store:
-- About the user or their world → remember, one self-contained sentence per fact.
+- About the user or their world → remember, one self-contained sentence per fact — route by the fact's subject, not who voiced it: a tenet or convention of a project, even when the user said it, is project knowledge → the workspace markdown; remember holds the user themselves.
 - How a project, system, or domain works, including its conventions → plain markdown in the relevant workspace (create one if none matches); user_data_search finds it.
 - A procedure you repeat → a skill: skill_search before building or reusing a tool-like capability, and author one once a non-trivial procedure is worked out. The harness ships method skills for whole kinds of work — skill_search for the matching one before editing source files in a project, or building or testing one; the skill states when its protocol does not apply.
 - One-off task context and tool results → context only: use them in the answer, then let them go.`
