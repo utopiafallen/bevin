@@ -16,12 +16,17 @@ package agentmail
 // never sends anonymously (a relay that refuses the agent's credentials is
 // a misconfiguration to surface, not a fallback to plaintext-anonymous).
 //
-// The conversation routing stamp (so stage 3 can route a reply back to the
-// conversation that sent the mail): the Message-ID carries the
+// The conversation routing stamp (so stage 3 can route a reply back to
+// the conversation that sent the mail): the Message-ID carries the
 // conversation id (primary), and the HTML part carries an HTML comment
-// (fallback — some relays rewrite Message-IDs, none strip HTML comments).
-// The stamp format is the stage-3 parser's contract; both directions are
-// unit-tested against each other here.
+// (fallback — some relays rewrite Message-IDs). Neither survives every
+// relay: Gmail rewrites the REPLY's own Message-ID and strips the comment
+// from the QUOTED ORIGINAL, which is why stage 3's routing also reads the
+// RFC 5322 thread headers (In-Reply-To / References — see
+// ConvIDFromReplyChain); the headers name the stamped original and are
+// metadata a relay does not rewrite. The stamp format is the stage-3
+// parser's contract; both directions are unit-tested against each other
+// here.
 
 import (
 	"context"
@@ -322,7 +327,9 @@ func ConvIDFromMessage(mid string) (string, bool) {
 }
 
 // ConvCommentPrefix is the HTML-comment fallback stamp (appended to the
-// HTML part). Some relays rewrite Message-IDs; none strip HTML comments.
+// HTML part). Some relays rewrite Message-IDs; others strip HTML comments
+// from QUOTED ORIGINALS (Gmail) — which is why the thread headers are the
+// routing's real workhorse and this comment is a tertiary fallback.
 const ConvCommentPrefix = "<!-- bevin-conv:"
 
 // WithConversationStamp appends the fallback comment to the HTML part when
@@ -355,6 +362,40 @@ func ConvIDFromHTML(html string) (string, bool) {
 		return "", false
 	}
 	return rest, true
+}
+
+// ConvIDFromReplyChain routes a reply to its conversation through the
+// RFC 5322 thread headers — the source the two legacy paths miss on a
+// real reply: the sender's client generates the reply's OWN Message-ID
+// (never stamped, so ConvIDFromMessage on the reply fails), and relays
+// like Gmail strip the bevin-conv comment from the QUOTED ORIGINAL (so
+// ConvIDFromHTML on the reply's HTML fails — the live incident that
+// dropped a reply with an image attachment). The thread headers
+// (In-Reply-To, References) are metadata the relay cannot rewrite: they
+// name the message the user is answering, which carries bevin's stamp.
+//
+// Precedence: the reply's own Message-ID first (bevin's stamps ride
+// there when a relay preserved them), then In-Reply-To (the direct
+// parent), then the References chain NEWEST-FIRST (the chain is
+// oldest→newest; the parent is its last element, and In-Reply-To is a
+// redundant restatement of it — hence tried before the walk). Foreign
+// IDs in the chain (every ancestor above bevin's original) simply do
+// not match the "bevin-" prefix and the walk continues. Returns the
+// conv id and the source that found it (the receive log's
+// "routed ... via %s" — the forensic field).
+func ConvIDFromReplyChain(messageID, inReplyTo string, references []string) (convID, source string, ok bool) {
+	if id, ok := ConvIDFromMessage(messageID); ok {
+		return id, "message-id", true
+	}
+	if id, ok := ConvIDFromMessage(inReplyTo); ok {
+		return id, "in-reply-to", true
+	}
+	for i := len(references) - 1; i >= 0; i-- {
+		if id, ok := ConvIDFromMessage(references[i]); ok {
+			return id, fmt.Sprintf("references[%d]", i), true
+		}
+	}
+	return "", "", false
 }
 
 // ---- markdown → HTML (goldmark, the approved renderer) ----

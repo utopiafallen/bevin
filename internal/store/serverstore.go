@@ -200,6 +200,34 @@ UPDATE vault_entries SET bindings =
   '[{"kind":"' || kind || '","target":"' || replace(target, '\', '\\') || '","targets":'
   || CASE WHEN targets IS NULL OR targets = '' THEN '[]' ELSE targets END || '}]';`,
 	},
+	{
+		// v8 (2026-12-07): the SECOND inbound watermark (the
+		// agent-mail routing fix). imap_last_uid becomes the READ mark
+		// — the highest UID fetched from the server (a transport fact,
+		// as before); the new imap_last_processed_uid is the highest
+		// UID bevin ACTED on (routed+woken, or definitively skipped as
+		// malformed/empty). Mail between the two marks is the chase
+		// window: the receive pass re-examines it every pass (bounded
+		// by a cap) until it routes, so a reply an earlier pass failed
+		// to route is retried instead of being advanced past and
+		// silently lost (the live incident: Gmail stripped the
+		// bevin-conv comment from a quoted original AND nested the
+		// parts, the reply looked "unstamped", and the single
+		// watermark advanced over it forever). Backfill: existing rows
+		// start with NO divergence — history is known-handled, and
+		// chasing it would re-wake every old message.
+		version: 8,
+		up: `
+ALTER TABLE agent_mail_identities
+  ADD COLUMN imap_last_processed_uid INTEGER NOT NULL DEFAULT 0;
+UPDATE agent_mail_identities SET imap_last_processed_uid = imap_last_uid;
+CREATE TABLE IF NOT EXISTS agent_mail_seen (
+  handle       TEXT NOT NULL,
+  message_id   TEXT NOT NULL,
+  processed_at TEXT NOT NULL,
+  PRIMARY KEY (handle, message_id)
+);`,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.
@@ -212,19 +240,29 @@ type AgentMailIdentity struct {
 	CreatedAt   string `json:"created_at"`
 	LastMailAt  string `json:"last_mail_at"`
 	LastError   string `json:"last_error"`
-	// The receive path's per-mailbox state (stage 3). ImapLastUID is the
-	// highest UID bevin has processed in the mailbox's INBOX (the
-	// unprocessed set is UNSEEN UIDs above it — bevin never sets flags,
-	// so the server-side UNSEEN set is the union of everything unread,
-	// and the UID watermark is what keeps a restart from reprocessing).
-	// LastInboundAt = the last message that woke a conversation (admin
-	// UI recency); LastReceiveError is the receive loop's per-user
-	// failure note (a SEPARATE column from last_error — the reconciler
-	// clears its own note on every healthy pass and must not clear the
-	// receive loop's).
-	ImapLastUID      int    `json:"-"`
-	LastInboundAt    string `json:"last_inbound_at"`
-	LastReceiveError string `json:"last_receive_error"`
+	// The receive path's per-mailbox state (stage 3). The TWO inbound
+	// watermarks (v8): ImapLastUID is the highest UID READ from the
+	// mailbox's INBOX (a transport fact — every pass advances it over
+	// everything it fetched); ImapLastProcessedUID is the highest UID
+	// at which bevin ACTED on everything below it — a routing miss or
+	// an unparseable payload BLOCKS the mark (the message stays in the
+	// chase window), and a routed message is recorded in
+	// agent_mail_seen so the window's re-fetch cannot wake it twice.
+	// The gap between the marks is the chase window: the pass
+	// re-examines UNSEEN UIDs above the PROCESSED mark (capped), so a
+	// message an earlier pass failed to route is retried every pass
+	// instead of advanced past and silently lost. bevin never sets
+	// flags, so the server-side UNSEEN set is the union of everything
+	// unread, and the watermarks are what keep a restart from
+	// reprocessing. LastInboundAt = the last message that woke a
+	// conversation (admin UI recency); LastReceiveError is the receive
+	// loop's per-user failure note (a SEPARATE column from last_error
+	// — the reconciler clears its own note on every healthy pass and
+	// must not clear the receive loop's).
+	ImapLastUID          int    `json:"-"`
+	ImapLastProcessedUID int    `json:"-"`
+	LastInboundAt        string `json:"last_inbound_at"`
+	LastReceiveError     string `json:"last_receive_error"`
 }
 
 // GetAgentMailIdentity returns the user's agent-mail identity, or (nil, nil)
@@ -233,10 +271,10 @@ func (s *ServerStore) GetAgentMailIdentity(handle string) (*AgentMailIdentity, e
 	m := &AgentMailIdentity{}
 	err := s.db.QueryRow(
 		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error,
-		        imap_last_uid, last_inbound_at, last_receive_error
+		        imap_last_uid, imap_last_processed_uid, last_inbound_at, last_receive_error
 		 FROM agent_mail_identities WHERE handle = ?`,
 		handle).Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError,
-		&m.ImapLastUID, &m.LastInboundAt, &m.LastReceiveError)
+		&m.ImapLastUID, &m.ImapLastProcessedUID, &m.LastInboundAt, &m.LastReceiveError)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -257,8 +295,8 @@ func (s *ServerStore) GetAgentMailIdentity(handle string) (*AgentMailIdentity, e
 // it and a re-provisioning must not reset the receive watermark.
 func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
 	_, err := s.db.Exec(
-		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error, imap_last_uid, last_inbound_at, last_receive_error)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO agent_mail_identities (handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error, imap_last_uid, imap_last_processed_uid, last_inbound_at, last_receive_error)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(handle) DO UPDATE SET
 			address = excluded.address,
 			display_name = excluded.display_name,
@@ -267,7 +305,7 @@ func (s *ServerStore) PutAgentMailIdentity(m *AgentMailIdentity) error {
 			last_mail_at = excluded.last_mail_at,
 			last_error = ''`,
 		m.Handle, m.Address, m.DisplayName, m.SmtpPass, m.ImapPass, m.CreatedAt, m.LastMailAt, m.LastError,
-		m.ImapLastUID, m.LastInboundAt, m.LastReceiveError)
+		m.ImapLastUID, m.ImapLastProcessedUID, m.LastInboundAt, m.LastReceiveError)
 	return err
 }
 
@@ -283,7 +321,7 @@ func (s *ServerStore) DeleteAgentMailIdentity(handle string) error {
 func (s *ServerStore) ListAgentMailIdentities() ([]*AgentMailIdentity, error) {
 	rows, err := s.db.Query(
 		`SELECT handle, address, display_name, smtp_pass, imap_pass, created_at, last_mail_at, last_error,
-		        imap_last_uid, last_inbound_at, last_receive_error
+		        imap_last_uid, imap_last_processed_uid, last_inbound_at, last_receive_error
 		 FROM agent_mail_identities ORDER BY handle`)
 	if err != nil {
 		return nil, err
@@ -293,7 +331,7 @@ func (s *ServerStore) ListAgentMailIdentities() ([]*AgentMailIdentity, error) {
 	for rows.Next() {
 		m := &AgentMailIdentity{}
 		if err := rows.Scan(&m.Handle, &m.Address, &m.DisplayName, &m.SmtpPass, &m.ImapPass, &m.CreatedAt, &m.LastMailAt, &m.LastError,
-			&m.ImapLastUID, &m.LastInboundAt, &m.LastReceiveError); err != nil {
+			&m.ImapLastUID, &m.ImapLastProcessedUID, &m.LastInboundAt, &m.LastReceiveError); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -332,19 +370,59 @@ func (s *ServerStore) SetAgentMailLastMail(handle, at string) error {
 }
 
 // SetAgentMailInbound records the receive path's per-mailbox state after a
-// pass: the processed-UID watermark (advances monotonically — a lower value
-// is ignored, so a pass that saw fewer messages can never roll the watermark
-// back), the last-inbound stamp (set only when a message actually woke a
-// conversation — at == "" preserves the stored value), and the receive
-// failure note ("" clears it — a healthy pass heals the note).
-func (s *ServerStore) SetAgentMailInbound(handle string, lastUID int, at, receiveErr string) error {
+// pass. BOTH watermarks advance monotonically (MAX — a lower value is
+// ignored, so a pass that saw fewer messages can never roll a mark back):
+// the READ mark (imap_last_uid) over everything the pass fetched, and the
+// PROCESSED mark (imap_last_processed_uid) only over what bevin acted on
+// (routed+woken, or definitively skipped as malformed/empty — a routing
+// MISS is the caller's judgment call and deliberately does not advance the
+// processed mark, which is what keeps the message in the chase window).
+// The last-inbound stamp is set only when a message actually woke a
+// conversation (at == "" preserves the stored value), and the receive
+// failure note is recorded/cleared as passed ("" clears it — a healthy
+// pass heals the note).
+func (s *ServerStore) SetAgentMailInbound(handle string, lastReadUID, lastProcessedUID int, at, receiveErr string) error {
 	_, err := s.db.Exec(
 		`UPDATE agent_mail_identities SET
 			imap_last_uid = MAX(imap_last_uid, ?),
+			imap_last_processed_uid = MAX(imap_last_processed_uid, ?),
 			last_inbound_at = CASE WHEN ? != '' THEN ? ELSE last_inbound_at END,
 			last_receive_error = ?
 		 WHERE handle = ?`,
-		lastUID, at, at, receiveErr, handle)
+		lastReadUID, lastProcessedUID, at, at, receiveErr, handle)
+	return err
+}
+
+// IsAgentMailSeen reports whether bevin already PROCESSED this exact
+// message for the handle (the v8 re-fetch idempotency): the chase
+// window re-fetches the UIDs between the two watermarks on every
+// pass, and a message that already routed must not wake its
+// conversation a second time. The message id rides as received
+// (angle brackets and all — a relay's rewrite of it is precisely what
+// the routing chain copes with; the dedupe is exact-match by design,
+// so a rewritten id wakes once under the new id, as a fresh delivery).
+func (s *ServerStore) IsAgentMailSeen(handle, messageID string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM agent_mail_seen WHERE handle = ? AND message_id = ?`,
+		handle, messageID).Scan(&n)
+	return n > 0, err
+}
+
+// MarkAgentMailSeen records the processed message (see IsAgentMailSeen)
+// and trims the table to the last 2000 per handle — it is a dedupe
+// window, not an archive (a message that old and still arriving again
+// is a redelivery worth waking on).
+func (s *ServerStore) MarkAgentMailSeen(handle, messageID, at string) error {
+	if _, err := s.db.Exec(
+		`INSERT INTO agent_mail_seen (handle, message_id, processed_at) VALUES (?,?,?)
+		 ON CONFLICT(handle, message_id) DO UPDATE SET processed_at = excluded.processed_at`,
+		handle, messageID, at); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(
+		`DELETE FROM agent_mail_seen WHERE handle = ? AND rowid NOT IN
+		 (SELECT rowid FROM agent_mail_seen WHERE handle = ? ORDER BY processed_at DESC, message_id DESC LIMIT 2000)`,
+		handle, handle)
 	return err
 }
 

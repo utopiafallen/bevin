@@ -253,10 +253,11 @@ func stampedMultipartMessage() string {
 func TestFetchInboxHappyPath(t *testing.T) {
 	f := startFakeIMAP(t, map[string]string{"dave@example.test": "secret-pw"},
 		map[uint32]string{1: stampedMultipartMessage(), 2: plainUnstampedMessage()}, false)
-	msgs, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	msgs := res.Messages
 	if len(msgs) != 2 || msgs[0].UID != 1 || msgs[1].UID != 2 {
 		t.Fatalf("want UIDs [1 2] ascending, got %+v", msgs)
 	}
@@ -305,10 +306,11 @@ func TestFetchInboxSTARTTLSUpgrade(t *testing.T) {
 		map[uint32]string{1: plainUnstampedMessage()}, true)
 	tlsConfigOverride = &tls.Config{RootCAs: f.certPool}
 	defer func() { tlsConfigOverride = nil }()
-	msgs, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	msgs := res.Messages
 	if len(msgs) != 1 || msgs[0].UID != 1 {
 		t.Fatalf("the STARTTLS-upgraded session must fetch the mail: %+v", msgs)
 	}
@@ -324,12 +326,12 @@ func TestFetchInboxPlainRelayTolerated(t *testing.T) {
 	// (logged by the client) and still fetches.
 	f := startFakeIMAP(t, map[string]string{"dave@example.test": "secret-pw"},
 		map[uint32]string{1: plainUnstampedMessage()}, false)
-	msgs, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 {
-		t.Fatalf("plain relay: %+v", msgs)
+	if res == nil || len(res.Messages) != 1 {
+		t.Fatalf("plain relay: %+v", res)
 	}
 }
 
@@ -348,10 +350,11 @@ func TestFetchInboxSinceUID(t *testing.T) {
 	// the SEARCH, not fetched and discarded.
 	f := startFakeIMAP(t, map[string]string{"dave@example.test": "secret-pw"},
 		map[uint32]string{1: stampedMultipartMessage(), 2: plainUnstampedMessage()}, false)
-	msgs, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 1)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
+	msgs := res.Messages
 	if len(msgs) != 1 || msgs[0].UID != 2 {
 		t.Fatalf("watermark fetch: want only UID 2, got %+v", msgs)
 	}
@@ -380,24 +383,35 @@ func TestFetchInboxSinceUID(t *testing.T) {
 
 func TestFetchInboxEmptyInbox(t *testing.T) {
 	f := startFakeIMAP(t, map[string]string{"dave@example.test": "secret-pw"}, nil, false)
-	msgs, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
-	if err != nil || msgs != nil {
-		t.Fatalf("an empty inbox is (nil, nil), got (%+v, %v)", msgs, err)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
+	if err != nil || res != nil {
+		t.Fatalf("an empty inbox is (nil, nil), got (%+v, %v)", res, err)
 	}
 }
 
 func TestFetchInboxMalformedSkipped(t *testing.T) {
-	// A message with no header/body separator is logged + skipped (its
-	// UID still advances the caller's watermark), the healthy one parses.
+	// A message with no header/body separator is logged + reported as
+	// Unparseable (it BLOCKS the caller's processed mark — the chase
+	// window re-examines it on the next pass; the chase cap is the
+	// poison-pill bound), the healthy one parses.
 	garbage := "no header separator here at all"
 	f := startFakeIMAP(t, map[string]string{"dave@example.test": "secret-pw"},
 		map[uint32]string{1: garbage, 2: plainUnstampedMessage()}, false)
-	msgs, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 || msgs[0].UID != 2 {
-		t.Fatalf("the malformed message must be skipped: %+v", msgs)
+	if res == nil || len(res.Messages) != 1 || res.Messages[0].UID != 2 {
+		t.Fatalf("the malformed message must be skipped: %+v", res)
+	}
+	// The malformed UID is reported Unparseable (NOT Empty — a
+	// non-empty payload that failed to parse stays in the chase
+	// window; only a genuinely empty payload is definitive).
+	if len(res.Unparseable) != 1 || res.Unparseable[0] != 1 {
+		t.Fatalf("the malformed UID must be reported Unparseable: %+v", res.Unparseable)
+	}
+	if len(res.Empty) != 0 {
+		t.Fatalf("nothing was empty: %+v", res.Empty)
 	}
 }
 
@@ -458,19 +472,141 @@ func TestDecodeRFC2047(t *testing.T) {
 		in, want string
 	}{
 		{"plain subject", "plain subject"},
-		{"?=utf-8?B?" + b64("Réponse") + "?=", "Réponse"},
-		{"?=iso-8859-1?Q?F=F6rster?=", "F\xf6rster"},
+		// Real encoded-word shape (leading '=' — the old fixtures omitted
+		// it, matching the broken regex, which is how the dead decoder
+		// shipped).
+		{"=?utf-8?B?" + b64("Réponse") + "?=", "Réponse"},
+		// RFC 2047 §4: the base64 padding MAY be omitted (many
+		// clients send it unpadded — StdEncoding alone rejects it).
+		{"=?utf-8?B?V29ybGQ?=", "World"},
+		{"=?iso-8859-1?Q?F=F6rster?=", "F\xf6rster"},
+		// The live Gmail subject that exposed the bug (Q encoding with
+		// _ = space and =XX escapes).
+		{"=?UTF-8?Q?Re=3A_Bevin_QA_test_=E2=80=94_agent_mail_round=2Dtrip?=", "Re: Bevin QA test — agent mail round-trip"},
 		// Two adjacent words: the whitespace between them is a split
-		// marker, not content.
-		{"?=utf-8?B?" + b64("Hello") + " ?=utf-8?B?" + b64("World") + "?=", "HelloWorld"},
+		// marker, not content. (Each word is built from its parts —
+		// a hand-typed literal here dropped the second word's
+		// leading '=' and the decoder rightly left it raw.)
+		{"=?utf-8?B?" + b64("Hello") + "?=" + " " + "=?utf-8?B?" + b64("World") + "?=", "HelloWorld"},
 		// A non-adjacent gap keeps its text.
-		{"from ?=utf-8?B?" + b64("Bob") + "?= <bob@x.test>", "from Bob <bob@x.test>"},
+		{"from =?utf-8?B?" + b64("Bob") + "?= <bob@x.test>", "from Bob <bob@x.test>"},
 		// Malformed payload: the raw word is kept, never dropped.
-		{"?=utf-8?B?!!!?=", "?=utf-8?B?!!!?="},
+		{"=?utf-8?B?!!!?=", "=?utf-8?B?!!!?="},
+		// A bare "?=" that is not a word (no leading '=') is untouched.
+		{"weird ?= thing", "weird ?= thing"},
 	}
 	for _, tc := range cases {
 		if got := decodeRFC2047(tc.in); got != tc.want {
 			t.Errorf("decodeRFC2047(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+// gmailNestedReply is the live incident's message shape, rebuilt: a
+// Gmail reply to a bevin mail with an image attachment —
+// multipart/mixed > [ multipart/alternative > [text/plain, text/html],
+// image/png ] — with the reply's OWN Message-ID Gmail-generated
+// (unstamped), the quoted original's bevin-conv comment STRIPPED (0
+// occurrences in the body), and the stamp present only in the In-Reply-To
+// / References headers (the source this fix routes on).
+func gmailNestedReply() string {
+	stamped := "<bevin-" + testConvID + "-1732700000000000000-abc123@utopiafallen.com>"
+	return "From: Xin Liu <utopiafallen@gmail.com>\r\n" +
+		"Subject: =?UTF-8?Q?Re=3A_Bevin_QA_test_=E2=80=94_agent_mail_round=2Dtrip?=\r\n" +
+		"Message-ID: <CAMmL44abc123def456@mail.gmail.com>\r\n" +
+		"In-Reply-To: " + stamped + "\r\n" +
+		"References: <CAMmL44parent000@mail.gmail.com> " + stamped + "\r\n" +
+		"Date: Sat, 28 Nov 2026 21:50:00 -0800\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"001mixed\"\r\n" +
+		"\r\n" +
+		"--001mixed\r\n" +
+		"Content-Type: multipart/alternative; boundary=\"002alt\"\r\n" +
+		"\r\n" +
+		"--002alt\r\n" +
+		"Content-Type: text/plain; charset=UTF-8\r\n" +
+		"Content-Transfer-Encoding: 7bit\r\n" +
+		"\r\n" +
+		"Here is the screenshot you asked about.\r\n" +
+		"--002alt\r\n" +
+		"Content-Type: text/html; charset=UTF-8\r\n" +
+		"Content-Transfer-Encoding: 7bit\r\n" +
+		"\r\n" +
+		"<p>Here is the screenshot you asked about.</p>\r\n" +
+		"--002alt--\r\n" +
+		"--001mixed\r\n" +
+		"Content-Type: image/png; name=\"Screenshot.png\"\r\n" +
+		"Content-Disposition: attachment; filename=\"Screenshot.png\"\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"\r\n" +
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk" +
+		"YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\r\n" +
+		"--001mixed--\r\n"
+}
+
+func TestParseGmailNestedReply(t *testing.T) {
+	msg, err := parseIMAPMessage(1, []byte(gmailNestedReply()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The RFC 2047 subject is DECODED (the dead-decoder bug's fixture:
+	// the live subject, verbatim).
+	if msg.Subject != "Re: Bevin QA test — agent mail round-trip" {
+		t.Errorf("subject: %q", msg.Subject)
+	}
+	// The text parts are found ONE LEVEL DOWN (the flat walk returned
+	// both empty for this shape — the empty wake body of the incident).
+	if msg.PlainText != "Here is the screenshot you asked about." {
+		t.Errorf("nested text/plain: %q", msg.PlainText)
+	}
+	if !strings.Contains(msg.HTML, "<p>Here is the screenshot") {
+		t.Errorf("nested text/html: %q", msg.HTML)
+	}
+	// The thread headers (the routing's new workhorse) are parsed.
+	if msg.InReplyTo != "<bevin-"+testConvID+"-1732700000000000000-abc123@utopiafallen.com>" {
+		t.Errorf("In-Reply-To: %q", msg.InReplyTo)
+	}
+	if len(msg.References) != 2 ||
+		msg.References[0] != "CAMmL44parent000@mail.gmail.com" ||
+		msg.References[1] != "bevin-"+testConvID+"-1732700000000000000-abc123@utopiafallen.com" {
+		t.Errorf("References: %q", msg.References)
+	}
+	// The attachment is recorded (the wake text's input).
+	if len(msg.Attachments) != 1 ||
+		msg.Attachments[0].Name != "Screenshot.png" ||
+		msg.Attachments[0].MediaType != "image/png" ||
+		msg.Attachments[0].Size <= 0 {
+		t.Errorf("attachments: %+v", msg.Attachments)
+	}
+	// And the routing chain resolves the conversation from the headers —
+	// the incident's exact failure (own id unstamped, no comment in the
+	// HTML) now routes.
+	convID, source, ok := ConvIDFromReplyChain(msg.MessageID, msg.InReplyTo, msg.References)
+	if !ok || convID != testConvID || source != "in-reply-to" {
+		t.Errorf("routing: %q via %q, ok=%v", convID, source, ok)
+	}
+}
+
+func TestFetchInboxGmailNestedReply(t *testing.T) {
+	// End-to-end through the IMAP session: the nested shape fetches,
+	// parses, and routes (the incident's message, verbatim structure).
+	f := startFakeIMAP(t, map[string]string{"dave@example.test": "secret-pw"},
+		map[uint32]string{1: gmailNestedReply()}, false)
+	res, err := FetchInbox(context.Background(), testIMAPIdentity(t, f), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res == nil || len(res.Messages) != 1 {
+		t.Fatalf("want the one nested message, got %+v", res)
+	}
+	m := res.Messages[0]
+	if m.PlainText == "" || m.HTML == "" {
+		t.Fatalf("the nested text parts must be extracted: %+v", m)
+	}
+	if len(m.Attachments) != 1 || m.Attachments[0].Name != "Screenshot.png" {
+		t.Fatalf("the attachment must be recorded: %+v", m.Attachments)
+	}
+	if _, _, ok := ConvIDFromReplyChain(m.MessageID, m.InReplyTo, m.References); !ok {
+		t.Fatal("the reply must route via the thread headers")
 	}
 }

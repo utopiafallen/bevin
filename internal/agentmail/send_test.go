@@ -89,6 +89,48 @@ func TestConvCommentStamp(t *testing.T) {
 	}
 }
 
+func TestConvIDFromReplyChain(t *testing.T) {
+	conv := "0123456789abcdef01234567"
+	stamped := StampedMessageID(conv, "utopiafallen.com")
+	foreignParent := "<CAMmL44abc123@mail.gmail.com>" // a Gmail-generated reply id
+	foreignAncestor := "<bevin-foreign-not-a-conv-id@x.test>"
+
+	// (1) The reply's own stamped Message-ID wins (a relay that
+	// preserved it — the legacy primary path).
+	got, src, ok := ConvIDFromReplyChain(stamped, "", nil)
+	if !ok || got != conv || src != "message-id" {
+		t.Fatalf("(1) own id: %q %q %v", got, src, ok)
+	}
+
+	// (2) The live incident shape: the reply's own id is Gmail's (never
+	// stamped) and In-Reply-To names the stamped original.
+	got, src, ok = ConvIDFromReplyChain(foreignParent, stamped, nil)
+	if !ok || got != conv || src != "in-reply-to" {
+		t.Fatalf("(2) in-reply-to: %q %q %v", got, src, ok)
+	}
+
+	// (3) No In-Reply-To (some clients omit it): the References chain is
+	// walked NEWEST-FIRST — the stamped parent is the chain's last
+	// element, and the foreign ancestor above it must not match.
+	got, src, ok = ConvIDFromReplyChain(foreignParent, "",
+		[]string{foreignAncestor, stamped})
+	if !ok || got != conv || src != "references[1]" {
+		t.Fatalf("(3) references: %q %q %v", got, src, ok)
+	}
+
+	// (4) A chain with no stamped member at all (a reply to a reply of
+	// a reply, above bevin's original — or pure foreign mail) misses.
+	if _, _, ok := ConvIDFromReplyChain(foreignParent, foreignParent,
+		[]string{foreignAncestor, foreignParent}); ok {
+		t.Fatal("(4) an all-foreign chain must not route")
+	}
+
+	// (5) Nothing anywhere: the unsolicited miss.
+	if _, _, ok := ConvIDFromReplyChain("", "", nil); ok {
+		t.Fatal("(5) empty headers must not route")
+	}
+}
+
 // ---- markdown → HTML ----
 
 func TestRenderHTML(t *testing.T) {

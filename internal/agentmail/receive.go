@@ -46,17 +46,40 @@ import (
 // Inbound is one fetched inbound message, parsed to the minimum the
 // routing + wake layers need.
 type Inbound struct {
-	UID       uint32 // the server's UID (the watermark's currency)
+	UID       uint32 // the server's UID (the watermarks' currency)
 	From      string // the From header (display name + address, decoded)
 	Subject   string // RFC 2047-decoded
 	MessageID string // the routing stamp's primary source
-	Date      string // RFC3339 UTC ("" when the header is absent)
-	// PlainText / HTML: the text/plain and text/html parts ("" when the
-	// message has none). The wake text prefers PlainText; HTML is the
+	// InReplyTo / References: the RFC 5322 thread headers (the reply's
+	// parent's Message-ID, and the chain of ancestors). These carry the
+	// stamp on a reply to a bevin mail — the sender's client generates
+	// the reply's OWN Message-ID (never stamped) and relays like Gmail
+	// strip the bevin-conv comment from the quoted original, so the
+	// thread headers are the only routing source that survives both.
+	// References is the chain oldest→newest (the parent is the LAST
+	// element; In-Reply-To restates it).
+	InReplyTo  string
+	References []string
+	Date       string // RFC3339 UTC ("" when the header is absent)
+	// PlainText / HTML: the first text/plain and text/html part in
+	// document order ("" when the message has none), found at any
+	// multipart depth. The wake text prefers PlainText; HTML is the
 	// stamp's fallback source (the comment survives where a relay
-	// rewrote the Message-ID).
+	// rewrote the Message-ID and did not strip it).
 	PlainText string
 	HTML      string
+	// Attachments: the non-text parts (name/type/decoded size) — the
+	// wake text names them so the model knows something arrived that it
+	// cannot read (agent mail does not feed images to the model).
+	Attachments []Attachment
+}
+
+// Attachment is the non-text metadata of one inbound part (the wake
+// summary's input — bevin does not read or store the payload).
+type Attachment struct {
+	Name      string // the filename ("" when the part declares none)
+	MediaType string // the part's media type (e.g. "image/png")
+	Size      int    // the decoded byte count
 }
 
 // implicitTLSIMAP applies the port convention to IMAP: 993 = implicit
@@ -66,18 +89,56 @@ func implicitTLSIMAP(port int) bool {
 	return port == 993
 }
 
+// FetchResult is one pass of FetchInbox. The two skip classes carry
+// different watermark semantics (see the server's receiveMailbox): an
+// Empty payload is DEFINITIVE (there is no message there — the
+// processed watermark passes it), while an Unparseable one is
+// TRANSIENT (the message stays in the chase window and is re-fetched
+// on the next pass; the chase cap is what eventually abandons a
+// permanently broken payload — the poison-pill bound).
+type FetchResult struct {
+	// Messages: the parsed inbound messages, ascending UID.
+	Messages []Inbound
+	// Unparseable: UIDs the pass fetched but could not parse —
+	// ascending. They block the processed watermark (re-examined on
+	// the next pass; a fix that makes them parseable — or the
+	// relay's own repair — is picked up retroactively).
+	Unparseable []uint32
+	// Empty: UIDs the pass fetched with an empty payload (nothing to
+	// parse — and nothing ever will be). They are acted on: the
+	// processed watermark passes them.
+	Empty []uint32
+}
+
 // FetchInbox runs one read-only IMAP session against the identity's
 // mailbox and returns its UNSEEN messages in ascending UID order. The
 // context bounds the session; a mailbox that holds a comman...[truncated]
 // deadline fails the pass (the caller records it per user and retries on
-// the next poll). An empty inbox returns (nil, nil) — not an error.
+// the next poll). No new mail (nothing to fetch) returns (nil, nil) — not
+// an error; the caller advances no watermark for it.
 //
-// sinceUID is the caller's UID watermark: only UNSEEN messages with a UID
-// ABOVE it are fetched (the server never marks messages read, so the
-// UNSEEN set only grows; the watermark is what bounds the fetch — a
-// mailbox full of unread foreign mail costs one SEARCH, not N FETCHes).
-// sinceUID 0 = fetch the whole UNSEEN set (the first pass for a mailbox).
-func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, error) {
+// sinceUID is the caller's LOW watermark (the PROCESSED mark — the
+// highest UID bevin has acted on; see the store's v8 migration): only
+// UNSEEN messages with a UID ABOVE it are fetched. That is also what
+// re-fetches the chase window — mail READ but never processed (a routing
+// miss, a pass that died before recording) comes back on the next pass
+// instead of being advanced past and lost. The server never marks
+// messages read, so the UNSEEN set only grows; the watermark is what
+// bounds the fetch (a mailbox full of unread foreign mail costs one
+// SEARCH, not N FETCHes — and the caller's chase cap keeps even the
+// re-examination bounded). sinceUID 0 = fetch the whole UNSEEN set (the
+// first pass for a mailbox).
+//
+// The result separates PARSED messages (the routing layer's input)
+// from the two skip classes: Empty (definitive — the caller advances
+// both watermarks past it) and Unparseable (transient — it blocks the
+// caller's processed mark and is re-fetched on the next pass). A
+// routing miss is the CALLER's judgment call (the server's
+// receiveMailbox): a fetched, parsed message with no conversation
+// stamp advances the READ mark but blocks the PROCESSED mark — it
+// stays in the chase window until it routes or the chase cap abandons
+// it.
+func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) (*FetchResult, error) {
 	if id.ImapHost == "" || id.ImapPass == "" {
 		return nil, fmt.Errorf("agent mail: the identity has no IMAP host or credentials")
 	}
@@ -215,6 +276,8 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, e
 	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
 
 	var out []Inbound
+	var unparseable []uint32
+	var empty []uint32
 	for _, uid := range uids {
 		tag = c.tag()
 		// The UID PREFIX applies to the command (RFC 3501 §7: "UID
@@ -233,16 +296,23 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, e
 		if !ok {
 			return nil, fmt.Errorf("agent mail: the IMAP server %s could not fetch UID %d", addr, uid)
 		}
-		if len(literal) == 0 {
-			continue // an empty message body — nothing to route
+		if len(bytes.TrimSpace(literal)) == 0 {
+			// An empty payload is DEFINITIVE (there is no message
+			// there, and nothing ever will be): the caller advances
+			// both watermarks past it.
+			empty = append(empty, uid)
+			continue
 		}
 		msg, perr := parseIMAPMessage(uid, literal)
 		if perr != nil {
-			// A malformed message must not fail the pass (one broken
-			// message among a healthy inbox): it is recorded and skipped
-			// (its UID still advances the caller's watermark, so it is
-			// not re-fetched forever).
-			log.Printf("agent mail: %s: unparsable inbound message UID %d: %v (skipped)", user, uid, perr)
+			// A parse failure is TRANSIENT: the message stays in the
+			// caller's chase window (re-fetched on the next pass)
+			// instead of being dropped — a fix that makes it
+			// parseable is picked up retroactively. (The old code
+			// advanced the watermark past it: a silently lost
+			// message.)
+			log.Printf("agent mail: %s: unparsable inbound message UID %d: %v (re-examined on the next pass)", user, uid, perr)
+			unparseable = append(unparseable, uid)
 			continue
 		}
 		out = append(out, msg)
@@ -255,7 +325,16 @@ func FetchInbox(ctx context.Context, id Identity, sinceUID uint32) ([]Inbound, e
 			log.Printf("agent mail: %s: LOGOUT: %v", user, err)
 		}
 	}
-	return out, nil
+	// Nothing was fetched (empty inbox, or the SEARCH found nothing
+	// above the watermark): (nil, nil) — the caller advances no
+	// watermark. Anything fetched comes back as a result: parsed
+	// messages for the routing layer, and the two skip classes for
+	// the watermarks (Unparseable blocks the processed mark — the
+	// chase window re-fetches it — Empty is passed).
+	if len(out) == 0 && len(unparseable) == 0 && len(empty) == 0 {
+		return nil, nil
+	}
+	return &FetchResult{Messages: out, Unparseable: unparseable, Empty: empty}, nil
 }
 
 // ---- the minimal IMAP4rev1 session ----
@@ -425,11 +504,36 @@ func parseIMAPMessage(uid uint32, raw []byte) (Inbound, error) {
 	m.From = strings.TrimSpace(decodeRFC2047(hdr.Get("From")))
 	m.Subject = strings.TrimSpace(decodeRFC2047(hdr.Get("Subject")))
 	m.MessageID = strings.TrimSpace(hdr.Get("Message-ID"))
+	// The RFC 5322 thread headers (the routing's stamp source on a
+	// reply — the headers, not the body, are what a relay cannot
+	// rewrite): In-Reply-To names the parent; References the chain.
+	m.InReplyTo = strings.TrimSpace(hdr.Get("In-Reply-To"))
+	m.References = parseMessageIDList(hdr.Get("References"))
 	if dt, derr := hdr.Date(); derr == nil && !dt.IsZero() {
 		m.Date = dt.UTC().Format(time.RFC3339)
 	}
-	m.PlainText, m.HTML = extractParts(hdr, rest)
+	m.PlainText, m.HTML, m.Attachments = extractParts(hdr, rest)
 	return m, nil
+}
+
+// parseMessageIDList parses a References / In-Reply-To header value: a
+// whitespace-separated list of message-ids, usually angle-wrapped
+// ("<a@x> <b@y>"). Folded values arrive already unfolded (textproto).
+func parseMessageIDList(v string) []string {
+	fields := strings.Fields(v)
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if strings.HasPrefix(f, "<") && strings.HasSuffix(f, ">") && len(f) > 2 {
+			f = f[1 : len(f)-1]
+		}
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // ---- RFC 2047 encoded words (=?charset?B|Q?text?=) ----
@@ -442,7 +546,12 @@ func parseIMAPMessage(uid uint32, raw []byte) (Inbound, error) {
 // bytes (transcoding is a future widening). A malformed word falls back to
 // its raw text (never dropped silently).
 
-var encodedWordRe = regexp.MustCompile(`\?=[A-Za-z0-9._-]+?\?([BbQq])\?([^\?]*)\?=`)
+// The word shape is =?charset?enc?text?= — note the LEADING '=' (the
+// regex below matched '?=' and could never see the opening of a real
+// word, so the decoder was dead code: every encoded subject rode raw
+// into chat, and the old test fixtures — written against the broken
+// shape, no leading '=' — are why it passed).
+var encodedWordRe = regexp.MustCompile(`=\?[A-Za-z0-9._-]+?\?([BbQq])\?([^\?]*)\?=`)
 
 // decodeRFC2047 decodes every encoded word in a header value. Whitespace
 // between two ADJACENT words is a word split, not content (RFC 2047 §2) —
@@ -499,7 +608,13 @@ func decodeEncodedWord(enc, text string) (string, bool) {
 	}, text)
 	switch strings.ToUpper(enc) {
 	case "B":
+		// RFC 2047 §4: the base64 padding ("=") MAY be omitted —
+		// try the padded form first, then the raw (unpadded) one,
+		// like decodeTextBody's base64 transfer-encoding handling.
 		raw, err := base64.StdEncoding.DecodeString(clean)
+		if err != nil {
+			raw, err = base64.RawStdEncoding.DecodeString(clean)
+		}
 		if err != nil {
 			return "", false
 		}
@@ -519,10 +634,16 @@ func decodeEncodedWord(enc, text string) (string, bool) {
 	}
 }
 
-// extractParts walks the message body and returns the first text/plain and
-// text/html part (content-transfer-decoded). A non-multipart text/* body is
-// its own part.
-func extractParts(hdr mail.Header, body []byte) (plain, html string) {
+// extractParts walks the message body in document order and returns the
+// FIRST text/plain and FIRST text/html part (content-transfer-decoded),
+// descending into nested multiparts, plus the non-text parts as
+// Attachment metadata. The descent is what a single-level walk missed:
+// Gmail-style attached replies are multipart/mixed > multipart/alternative
+// > text/* — the text sits one level DOWN, and the old flat walk saw the
+// multipart/alternative child (not a text part) and the image, and
+// extracted nothing (empty wake body + no HTML for the stamp fallback).
+// Depth is bounded — a fifty-deep multipart is a DoS, not a message.
+func extractParts(hdr mail.Header, body []byte) (plain, html string, attachments []Attachment) {
 	// No Content-Type header at all is legal plain text (text/plain is
 	// the RFC default for a missing type); an unparseable one rides its
 	// raw value.
@@ -537,41 +658,101 @@ func extractParts(hdr mail.Header, body []byte) (plain, html string) {
 	if strings.HasPrefix(mediaType, "multipart/") {
 		boundary, ok := params["boundary"]
 		if !ok {
-			return "", ""
+			return "", "", nil
 		}
-		mr := multipart.NewReader(bytes.NewReader(body), boundary)
-		for {
-			p, perr := mr.NextPart()
-			if perr != nil {
-				break
-			}
-			ctype := p.Header.Get("Content-Type")
-			if strings.HasPrefix(ctype, "text/plain") && plain == "" {
-				plain, _ = decodePart(p)
-			} else if strings.HasPrefix(ctype, "text/html") && html == "" {
-				html, _ = decodePart(p)
-			}
-			if plain != "" && html != "" {
-				break
-			}
-		}
-		return plain, html
+		return walkParts(bytes.NewReader(body), boundary, 0, plain, html, attachments)
 	}
 	// A single-part text body (the trailing CRLF before the end of the
 	// message is framing, not content — multipart parts arrive already
 	// stripped).
 	decoded, derr := decodeTextBody(hdr.Get("Content-Transfer-Encoding"), body)
 	if derr != nil {
-		return "", ""
+		return "", "", nil
 	}
 	decoded = strings.TrimSuffix(strings.TrimSuffix(decoded, "\r\n"), "\n")
 	if strings.HasPrefix(mediaType, "text/html") {
-		return "", decoded
+		return "", decoded, nil
 	}
 	if strings.HasPrefix(mediaType, "text/plain") {
-		return decoded, ""
+		return decoded, "", nil
 	}
-	return "", ""
+	// A non-multipart, non-text single part (a raw attachment with no
+	// Content-Disposition): report it, do not read it.
+	return "", "", []Attachment{{Name: "", MediaType: mediaType, Size: len(body)}}
+}
+
+// walkParts is extractParts' recursive descent over one multipart:
+// parts are visited in document order (a nested multipart is descended
+// into BEFORE its following siblings — the order the sender wrote the
+// message in). The first text/plain and first text/html win; every
+// non-text part is recorded.
+func walkParts(r io.Reader, boundary string, depth int, plain, html string, attachments []Attachment) (string, string, []Attachment) {
+	if depth > 5 {
+		return plain, html, attachments
+	}
+	mr := multipart.NewReader(r, boundary)
+	for p, err := mr.NextPart(); err == nil; p, err = mr.NextPart() {
+		ctype := p.Header.Get("Content-Type")
+		switch {
+		case strings.HasPrefix(ctype, "multipart/"):
+			// A nested multipart: read its raw payload and descend
+			// (the part's reader yields the encoded bytes including
+			// its own framing).
+			raw, rerr := io.ReadAll(p)
+			if rerr != nil {
+				continue
+			}
+			if _, params, perr := mime.ParseMediaType(ctype); perr != nil {
+				continue
+			} else if bnd, ok := params["boundary"]; ok && bnd != "" {
+				plain, html, attachments = walkParts(bytes.NewReader(raw), bnd, depth+1, plain, html, attachments)
+			} // else: a nested multipart with no usable boundary — skipped
+		case strings.HasPrefix(ctype, "text/plain") && plain == "":
+			plain, _ = decodePart(p)
+		case strings.HasPrefix(ctype, "text/html") && html == "":
+			html, _ = decodePart(p)
+		default:
+			// A non-text part: record its metadata (the payload is
+			// read for its size — these are personal-mailbox volumes,
+			// not bulk; the wake summary is what makes the attachment
+			// visible to the model at all).
+			raw, rerr := io.ReadAll(p)
+			if rerr != nil {
+				continue
+			}
+			attachments = append(attachments, Attachment{
+				Name:      attachmentName(p),
+				MediaType: baseMediaType(ctype),
+				Size:      len(raw),
+			})
+		}
+	}
+	return plain, html, attachments
+}
+
+// attachmentName pulls the file name out of a part's Content-Disposition
+// (preferred) or Content-Type filename parameter ("" when undeclared).
+func attachmentName(p *multipart.Part) string {
+	for _, hdr := range []string{"Content-Disposition", "Content-Type"} {
+		v := p.Header.Get(hdr)
+		if v == "" {
+			continue
+		}
+		if _, params, err := mime.ParseMediaType(v); err == nil {
+			if name := params["filename"]; name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// baseMediaType is the media type without its parameters.
+func baseMediaType(ctype string) string {
+	if i := strings.IndexByte(ctype, ';'); i >= 0 {
+		return strings.TrimSpace(ctype[:i])
+	}
+	return strings.TrimSpace(ctype)
 }
 
 // decodePart reads one multipart part fully and decodes its transfer

@@ -1132,9 +1132,11 @@ func parseIMAPQuotedArgs(line string) (string, string) {
 const recvConvID = "fedcba9876543210fedcba98" // 24 hex
 
 // recvStamped is a full bevin-outbound reply: the Message-ID carries the
-// primary stamp, the HTML part the comment fallback.
-func recvStamped() string {
-	mid := "<bevin-" + recvConvID + "-1732700000000000000-def456@agentmail.test>"
+// primary stamp, the HTML part the comment fallback. midSuffix keeps two
+// fixtures' Message-IDs distinct (real mail always has one per message —
+// and the receive path's dedupe table keys on it).
+func recvStamped(midSuffix string) string {
+	mid := "<bevin-" + recvConvID + "-1732700000000000000-" + midSuffix + "@agentmail.test>"
 	return "From: Bob <bob@example.com>\r\n" +
 		"Subject: Re: shipping\r\n" +
 		"Message-ID: " + mid + "\r\n" +
@@ -1200,12 +1202,13 @@ func seedReceiveIdentity(t *testing.T, srv *store.ServerStore, imapPass string) 
 
 // TestAgentMailReceive — the pass end to end: one unstamped + one
 // stamped message in the INBOX. The stamped one wakes its conversation
-// (via the hook seam — testApp builds no agent), the unstamped one is
-// ignored, and the watermark covers BOTH (the next pass must not fetch
-// either again).
+// (via the hook seam — testApp builds no agent), and the watermarks
+// SPLIT: the READ mark covers both UIDs (both were fetched), but the
+// PROCESSED mark stops below the unstamped one (a routing miss blocks
+// the contiguous prefix) — the next pass re-examines it.
 func TestAgentMailReceive(t *testing.T) {
 	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
-		map[uint32]string{1: recvPlainUnstamped(), 2: recvStamped()})
+		map[uint32]string{1: recvPlainUnstamped(), 2: recvStamped("d1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var wakes []struct{ handle, convID, text string }
@@ -1239,7 +1242,14 @@ func TestAgentMailReceive(t *testing.T) {
 		t.Fatal(err)
 	}
 	if id.ImapLastUID != 2 {
-		t.Errorf("the watermark must cover BOTH UIDs (the unstamped one is processed too): got %d, want 2", id.ImapLastUID)
+		t.Errorf("the READ mark must cover BOTH UIDs (both were fetched): got %d, want 2", id.ImapLastUID)
+	}
+	// The PROCESSED mark stops below the unstamped UID 1 (a routing
+	// miss blocks the contiguous prefix — the chase window keeps it):
+	// the divergence (read 2, processed 0) is exactly the state the
+	// admin UI now surfaces, and the next pass re-fetches from 1.
+	if id.ImapLastProcessedUID != 0 {
+		t.Errorf("the PROCESSED mark must stay below the unroutable UID: got %d, want 0", id.ImapLastProcessedUID)
 	}
 	if id.LastInboundAt == "" {
 		t.Error("last_inbound_at must be stamped when a message routed")
@@ -1264,7 +1274,7 @@ func TestAgentMailReceive(t *testing.T) {
 // the new UID (the first pass's mail is never re-fetched).
 func TestAgentMailReceiveSecondPass(t *testing.T) {
 	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
-		map[uint32]string{1: recvStamped()})
+		map[uint32]string{1: recvStamped("a1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var nWakes int
@@ -1285,7 +1295,7 @@ func TestAgentMailReceiveSecondPass(t *testing.T) {
 	}
 	// A second message arrives in the mailbox.
 	f.mu.Lock()
-	f.msgs[2] = recvStamped()
+	f.msgs[2] = recvStamped("b2")
 	f.mu.Unlock()
 
 	a.receiveAgentMail()
@@ -1312,7 +1322,7 @@ func TestAgentMailReceiveSecondPass(t *testing.T) {
 // watermark; the next healthy pass clears the note.
 func TestAgentMailReceiveErrorRecorded(t *testing.T) {
 	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "right"},
-		map[uint32]string{1: recvStamped()})
+		map[uint32]string{1: recvStamped("e1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	a.agentMailWake = func(string, string, string) {}
 	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
@@ -1388,7 +1398,7 @@ func TestAgentMailReceiveHTMLFallbackStamp(t *testing.T) {
 // reports nothing and dials nothing.
 func TestAgentMailReceiveNotConfigured(t *testing.T) {
 	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
-		map[uint32]string{1: recvStamped()})
+		map[uint32]string{1: recvStamped("n1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	a.cfg.AgentMail.Enabled = false
 	a.agentMailWake = func(string, string, string) { t.Error("a disabled section must not wake anything") }
@@ -1411,7 +1421,7 @@ func TestAgentMailReceiveNotConfigured(t *testing.T) {
 // never woken.
 func TestAgentMailReceiveAdminSkipped(t *testing.T) {
 	f := startFakeReceiveIMAP(t, map[string]string{"admin@agentmail.test": "pw"},
-		map[uint32]string{1: recvStamped()})
+		map[uint32]string{1: recvStamped("x1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var nWakes int
@@ -1439,5 +1449,131 @@ func TestAgentMailReceiveAdminSkipped(t *testing.T) {
 	}
 	if nWakes != 0 {
 		t.Errorf("the admin must not be woken (wakes=%d)", nWakes)
+	}
+}
+
+// TestAgentMailReceiveChaseWindow — the incident's exact requirement,
+// end to end: a reply that arrives with NO routable stamp (the pre-fix
+// Gmail state: unstamped own Message-ID, comment stripped) lands in the
+// mailbox alongside a routable one. The first pass must (1) wake the
+// routable one, (2) leave the unroutable one in the chase window (the
+// READ mark passes it, the PROCESSED mark does not), and (3) on the
+// NEXT pass re-fetch it and re-examine it — without waking the
+// already-delivered mail a second time (the Message-ID dedupe). When
+// the unroutable mail becomes routable (the relay adds the thread
+// headers — or bevin's routing is fixed), the re-fetch picks it up
+// retroactively and the window closes.
+func TestAgentMailReceiveChaseWindow(t *testing.T) {
+	// UID 1: the incident shape — the stamp exists ONLY in
+	// In-Reply-To... but on the pre-fix routing that header was not
+	// consulted, so for pass 1 the message is a routing miss. The
+	// fixture carries no stamp at all (the worst case).
+	unroutable := "From: Xin Liu <utopiafallen@gmail.com>\r\n" +
+		"Subject: Re: Bevin QA test\r\n" +
+		"Message-ID: <CAMmL44incident000@mail.gmail.com>\r\n" +
+		"Date: Sat, 28 Nov 2026 21:50:00 -0800\r\n" +
+		"\r\n" +
+		"Here is the screenshot you asked about.\r\n"
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{1: unroutable, 2: recvStamped("c1")})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	var mu sync.Mutex
+	var wakes []string // one entry per wake, the convID
+	a.agentMailWake = func(handle, convID, text string) {
+		_ = handle
+		_ = text // the hook's text is not needed: the convID is the assertion
+		mu.Lock()
+		wakes = append(wakes, convID)
+		mu.Unlock()
+	}
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	// Pass 1: one wake (the stamped UID 2), and the marks SPLIT.
+	a.receiveAgentMail()
+	mu.Lock()
+	if len(wakes) != 1 || wakes[0] != recvConvID {
+		t.Fatalf("pass 1 must wake exactly the stamped message: %v", wakes)
+	}
+	mu.Unlock()
+	id, err := srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil {
+		t.Fatal(err)
+	}
+	if id.ImapLastUID != 2 || id.ImapLastProcessedUID != 0 {
+		t.Fatalf("pass 1 marks = %d/%d, want 2/0 (the unroutable UID 1 blocks the processed mark)", id.ImapLastUID, id.ImapLastProcessedUID)
+	}
+
+	// Pass 2 (nothing changed): the window [1..2] is RE-FETCHED (the
+	// SEARCH runs from the processed mark), UID 1 still misses, and
+	// UID 2 must NOT wake a second time (the dedupe).
+	a.receiveAgentMail()
+	mu.Lock()
+	if len(wakes) != 1 {
+		t.Fatalf("the re-fetched stamped mail must not wake again: %d wakes (want 1)", len(wakes))
+	}
+	mu.Unlock()
+	id, err = srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil {
+		t.Fatal(err)
+	}
+	if id.ImapLastUID != 2 || id.ImapLastProcessedUID != 0 {
+		t.Fatalf("pass 2 marks = %d/%d, want 2/0 (the window is still open)", id.ImapLastUID, id.ImapLastProcessedUID)
+	}
+	f.mu.Lock()
+	fetches := append([]uint32(nil), f.fetches...)
+	f.mu.Unlock()
+	if len(fetches) != 4 || fetches[0] != 1 || fetches[1] != 2 || fetches[2] != 1 || fetches[3] != 2 {
+		t.Fatalf("the second pass must re-fetch the whole window (fetches=%v, want [1 2 1 2])", fetches)
+	}
+
+	// UID 1 becomes routable: the relay now sets the thread headers
+	// (the stamped parent rides In-Reply-To — the incident's recovery
+	// path). Same sender, same subject, a NEW Message-ID (a resend is
+	// a new delivery; the dedupe keys on the id, so it is NOT the
+	// suppressed one).
+	stampedFix := "From: Xin Liu <utopiafallen@gmail.com>\r\n" +
+		"Subject: Re: Bevin QA test\r\n" +
+		"Message-ID: <CAMmL44incident001-fixed@mail.gmail.com>\r\n" +
+		"In-Reply-To: <bevin-" + recvConvID + "-1732700000000000000-orig@agentmail.test>\r\n" +
+		"Date: Sat, 28 Nov 2026 22:50:00 -0800\r\n" +
+		"\r\n" +
+		"Here is the screenshot you asked about.\r\n"
+	f.mu.Lock()
+	f.msgs[1] = stampedFix
+	f.mu.Unlock()
+
+	// Pass 3: the retroactive pickup — UID 1 wakes (total 2 wakes,
+	// still none for UID 2's id), and the window CLOSES (the prefix
+	// advances past both acted-on UIDs).
+	a.receiveAgentMail()
+	mu.Lock()
+	if len(wakes) != 2 {
+		t.Fatalf("the fixed mail must wake retroactively (wakes=%d, want 2)", len(wakes))
+	}
+	mu.Unlock()
+	id, err = srvStore.GetAgentMailIdentity("dave")
+	if err != nil || id == nil {
+		t.Fatal(err)
+	}
+	if id.ImapLastUID != 2 || id.ImapLastProcessedUID != 2 {
+		t.Fatalf("pass 3 marks = %d/%d, want 2/2 (the window closes)", id.ImapLastUID, id.ImapLastProcessedUID)
+	}
+
+	// Pass 4 (steady state): the window is closed — the SEARCH finds
+	// nothing, no fetch, no wake.
+	a.receiveAgentMail()
+	mu.Lock()
+	if len(wakes) != 2 {
+		t.Fatalf("a closed window wakes nothing (wakes=%d, want 2)", len(wakes))
+	}
+	mu.Unlock()
+	f.mu.Lock()
+	fetches = append([]uint32(nil), f.fetches...)
+	f.mu.Unlock()
+	if len(fetches) != 6 {
+		t.Fatalf("the steady-state pass must fetch nothing new (fetches=%v, want 6 total: the window is closed)", fetches)
 	}
 }

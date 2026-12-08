@@ -187,6 +187,12 @@ type adminAgentMailIdentity struct {
 	HasPassword      bool   `json:"has_password"`
 	LastInboundAt    string `json:"last_inbound_at"`
 	LastReceiveError string `json:"last_receive_error"`
+	// The two inbound watermarks (the v8): last_uid is the highest UID
+	// READ from IMAP, last_processed_uid the highest bevin acted on.
+	// Their gap is the chase window — mail read but not yet processed
+	// (re-examined every pass, capped); a healthy mailbox sits at 0.
+	ImapLastUID          int `json:"imap_last_uid"`
+	ImapLastProcessedUID int `json:"imap_last_processed_uid"`
 }
 
 // adminAgentMailStatus reports the section state + every provisioned
@@ -209,13 +215,15 @@ func (a *App) adminAgentMailStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, id := range ids {
 		out["identities"] = append(out["identities"].([]adminAgentMailIdentity), adminAgentMailIdentity{
-			Handle:           id.Handle,
-			Address:          id.Address,
-			LastMailAt:       id.LastMailAt,
-			LastError:        id.LastError,
-			HasPassword:      id.SmtpPass != "" || id.ImapPass != "",
-			LastInboundAt:    id.LastInboundAt,
-			LastReceiveError: id.LastReceiveError,
+			Handle:               id.Handle,
+			Address:              id.Address,
+			LastMailAt:           id.LastMailAt,
+			LastError:            id.LastError,
+			HasPassword:          id.SmtpPass != "" || id.ImapPass != "",
+			LastInboundAt:        id.LastInboundAt,
+			LastReceiveError:     id.LastReceiveError,
+			ImapLastUID:          id.ImapLastUID,
+			ImapLastProcessedUID: id.ImapLastProcessedUID,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -509,11 +517,25 @@ func (a *App) adminAgentMailReveal(w http.ResponseWriter, r *http.Request) {
 //
 // The receive pass reads each user's INBOX with a hand-rolled IMAP
 // client (internal/agentmail's FetchInbox — stdlib only) and routes the
-// STAMPED mail back into bevin: the bevin-conv stamp (the Message-ID
-// primary, the HTML-comment fallback for relays that rewrite Message-IDs)
-// names the conversation, and the mail wakes it as a user message.
-// Unsolicited mail (no stamp) is never processed — the watermark advances
-// past it and it stays sitting in the mailbox, owned by its recipient.
+// STAMPED mail back into bevin: the conversation stamp is recovered from
+// the reply's own Message-ID (when a relay preserved it), the RFC 5322
+// thread headers (In-Reply-To / References — the parent carries bevin's
+// stamp; the source that survives Gmail's ID regeneration and comment
+// stripping), or the HTML-comment fallback (tertiary), and the mail
+// wakes its conversation as a user message.
+//
+// The TWO watermarks make a routing failure recoverable instead of
+// silent: the READ mark advances over everything fetched, the PROCESSED
+// mark only over what bevin acted on (routed+woken, or definitively
+// skipped as malformed/empty). The next pass searches from the
+// PROCESSED mark, so mail that was read but not processed (a routing
+// miss, a pass that died before recording) is re-examined every pass —
+// a later fixed routing picks it up retroactively — instead of the old
+// single watermark advancing past it and the message vanishing (the
+// live Gmail incident: stripped comment + nested parts = "unstamped" =
+// advanced over, never retried, nothing logged). Unsolicited mail is
+// logged when skipped and re-examined within the (capped) chase window;
+// it stays in the mailbox, owned by its recipient.
 
 // maybeReceiveAgentMail runs a receive pass when the section is
 // configured AND the configured IMAP poll interval has elapsed since the
@@ -567,7 +589,14 @@ func (a *App) receiveAgentMail() {
 // receiveMailbox is one mailbox's pass: a single read-only IMAP session
 // (bounded — a hung relay must not hang the loop), routing of the
 // stamped mail, and the watermark advance (SetAgentMailInbound is
-// monotonic on the UID, so a pass can never roll processed state back).
+// monotonic on BOTH marks, so a pass can never roll state back).
+//
+// The pass searches from the PROCESSED mark (the chase window, capped):
+// everything between the two watermarks — read but not processed — is
+// re-examined on every pass until it routes. Routed mail advances the
+// processed mark past itself immediately, so a re-fetched window never
+// re-wakes mail that was already delivered (the wake is at-least-once
+// only in the pre-existing crash-before-record gap, as before).
 func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) {
 	// The mailbox belongs to a USER: a deleted account has nothing to
 	// wake, and the admin is not a user (its row, if any, is skipped).
@@ -585,41 +614,134 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 		ImapUser: id.Address,
 		ImapPass: id.ImapPass,
 	}
-	msgs, err := agentmail.FetchInbox(ctx, identity, uint32(id.ImapLastUID))
+	// The chase window: the search starts above the PROCESSED mark (not
+	// the READ mark) — new mail, plus everything read-but-unprocessed
+	// (a routing miss, a pass that died before recording). If the
+	// window outran the cap (a mailbox flooded with un-routable mail),
+	// the oldest excess is ABANDONED — the processed mark advances past
+	// it, logged — so the pass stays O(cap) and the divergence the
+	// admin sees stays bounded.
+	sinceUID := id.ImapLastProcessedUID
+	if gap := id.ImapLastUID - sinceUID; gap > agentMailChaseCap {
+		abandoned := sinceUID + 1
+		sinceUID = id.ImapLastUID - agentMailChaseCap
+		log.Printf("agent mail: %s: %d unprocessed UIDs exceed the chase cap of %d — abandoning UIDs %d..%d (not re-examined)", id.Handle, gap, agentMailChaseCap, abandoned, sinceUID)
+	}
+	res, err := agentmail.FetchInbox(ctx, identity, uint32(sinceUID))
 	if err != nil {
-		if perr := a.srv.SetAgentMailInbound(id.Handle, id.ImapLastUID, "", err.Error()); perr != nil {
+		// Pass-level failure: record the error, advance NO mark (the
+		// current values under MAX() are a no-op). The next pass
+		// retries the whole window — nothing routed this pass (the
+		// fetch all-or-nothing contract: a mid-pass failure returns an
+		// error, not a partial result), so nothing can be double-woken.
+		if perr := a.srv.SetAgentMailInbound(id.Handle, id.ImapLastUID, id.ImapLastProcessedUID, "", err.Error()); perr != nil {
 			log.Printf("agent mail: %s: record receive error: %v", id.Handle, perr)
 		}
 		log.Printf("agent mail: %s: receive: %v", id.Handle, err)
 		return
 	}
-	maxUID := id.ImapLastUID
+	if res == nil {
+		return // nothing above the processed mark — no mark movement
+	}
+	// The READ mark: the highest UID this pass saw (fetched, parsed,
+	// or skipped — a transport fact).
+	lastRead := id.ImapLastUID
+	for _, m := range res.Messages {
+		if int(m.UID) > lastRead {
+			lastRead = int(m.UID)
+		}
+	}
+	for _, uid := range append(res.Unparseable, res.Empty...) {
+		if int(uid) > lastRead {
+			lastRead = int(uid)
+		}
+	}
 	routedAt := ""
-	for _, m := range msgs {
-		// The watermark covers EVERY fetched UID (stamped or not — a
-		// skipped/unparseable message is still processed: the next pass
-		// must not fetch it again).
-		if int(m.UID) > maxUID {
-			maxUID = int(m.UID)
-		}
-		convID, ok := agentmail.ConvIDFromMessage(m.MessageID)
+	var missed []uint32 // fetched + parsed + no stamp: they BLOCK the processed mark
+	for _, m := range res.Messages {
+		// The routing chain: the reply's own Message-ID (stamped when
+		// a relay preserved it), then the thread headers (the reply's
+		// parent carries bevin's stamp — the source that survives
+		// Gmail regenerating the reply's ID and stripping the comment
+		// from the quoted original), then the HTML comment (tertiary —
+		// a relay that rewrote the ID but kept the comment).
+		convID, source, ok := agentmail.ConvIDFromReplyChain(m.MessageID, m.InReplyTo, m.References)
 		if !ok {
-			convID, ok = agentmail.ConvIDFromHTML(m.HTML) // relays that rewrite Message-IDs
+			convID, ok = agentmail.ConvIDFromHTML(m.HTML)
+			if ok {
+				source = "html-comment"
+			}
 		}
 		if !ok {
-			continue // unsolicited: never processed, stays in the mailbox
+			// A routing MISS: logged (the old behavior skipped
+			// silently) and NOT acted on — the UID blocks the
+			// processed mark, so the chase window re-examines it
+			// every pass until it routes or the cap abandons it.
+			log.Printf("agent mail: %s: UID %d from %q: no conversation stamp in Message-ID, thread headers, or HTML — skipped (subject: %q)", id.Handle, m.UID, m.From, m.Subject)
+			missed = append(missed, m.UID)
+			continue
 		}
-		if a.agentMailWake != nil {
-			a.agentMailWake(id.Handle, convID, mailWakeText(m))
+		// Re-fetch idempotency: the chase window re-fetches UIDs
+		// above the processed mark EVERY pass, so a message that
+		// already routed (above the mark, in the window) must not
+		// wake a second time. A message with no Message-ID header
+		// cannot be deduped — it wakes (the at-least-once tail).
+		if m.MessageID != "" {
+			seen, serr := a.srv.IsAgentMailSeen(id.Handle, m.MessageID)
+			if serr != nil {
+				log.Printf("agent mail: %s: UID %d: check processed mail: %v (waking anyway)", id.Handle, m.UID, serr)
+			} else if seen {
+				log.Printf("agent mail: %s: UID %d already processed (Message-ID %s) — not waking again", id.Handle, m.UID, m.MessageID)
+			} else {
+				if a.agentMailWake != nil {
+					a.agentMailWake(id.Handle, convID, mailWakeText(m))
+				}
+				if perr := a.srv.MarkAgentMailSeen(id.Handle, m.MessageID, nowUTCStr()); perr != nil {
+					log.Printf("agent mail: %s: UID %d: record processed mail: %v", id.Handle, m.UID, perr)
+				}
+				log.Printf("agent mail: %s: UID %d routed to %s via %s (from %q)", id.Handle, m.UID, convID, source, m.From)
+				routedAt = nowUTCStr()
+			}
+		} else {
+			if a.agentMailWake != nil {
+				a.agentMailWake(id.Handle, convID, mailWakeText(m))
+			}
+			log.Printf("agent mail: %s: UID %d routed to %s via %s (from %q; no Message-ID — not deduped)", id.Handle, m.UID, convID, source, m.From)
+			routedAt = nowUTCStr()
 		}
-		routedAt = nowUTCStr()
+	}
+	// The PROCESSED mark: the highest UID at which everything below
+	// it was ACTED on — routed (or a re-fetch of routed mail,
+	// deduped), or definitively skipped (an empty payload). A
+	// routing miss or an unparsable payload BLOCKS the mark: it
+	// stays in the chase window and is re-examined on the next
+	// pass. (The mark starts at the search boundary — the cap's
+	// abandoned excess counts as definitively done — and the
+	// store's MAX() keeps it monotonic regardless.)
+	minBlocked := lastRead + 1
+	for _, uid := range append(res.Unparseable, missed...) {
+		if int(uid) < minBlocked {
+			minBlocked = int(uid)
+		}
+	}
+	lastProcessed := sinceUID
+	if p := minBlocked - 1; p > lastProcessed {
+		lastProcessed = p
+	}
+	if lastProcessed > lastRead {
+		lastProcessed = lastRead
 	}
 	// Record the pass (a healthy pass clears last_receive_error;
 	// routedAt == "" preserves the stored last_inbound_at).
-	if perr := a.srv.SetAgentMailInbound(id.Handle, maxUID, routedAt, ""); perr != nil {
+	if perr := a.srv.SetAgentMailInbound(id.Handle, lastRead, lastProcessed, routedAt, ""); perr != nil {
 		log.Printf("agent mail: %s: record receive state: %v", id.Handle, perr)
 	}
 }
+
+// agentMailChaseCap bounds the re-examination window (see
+// receiveMailbox): a mailbox flooded with un-routable mail still costs
+// at most cap FETCHes per pass, and the abandoned excess is logged.
+const agentMailChaseCap = 500
 
 // mailWakeText is the user message the received mail becomes in the
 // conversation: a routing header (the [agent mail] marker tells the model
@@ -627,7 +749,9 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 // headers + the body. The body prefers text/plain; the HTML part is the
 // fallback (it is also where the stamp comment lives, so an
 // HTML-only reply still routes). The body is capped: an 8 MiB email must
-// not eat the conversation's context.
+// not eat the conversation's context. Attachments are NAMED (the model
+// never sees mail attachments — without the line it could not even tell
+// the user one arrived).
 func mailWakeText(m agentmail.Inbound) string {
 	body := m.PlainText
 	if strings.TrimSpace(body) == "" {
@@ -645,8 +769,37 @@ func mailWakeText(m agentmail.Inbound) string {
 	if m.Date != "" {
 		b.WriteString("Received: " + m.Date + "\n")
 	}
+	if len(m.Attachments) > 0 {
+		b.WriteString("\nAttachments (received; bevin cannot read their contents — mail attachments are not fed to the model): " + attachmentSummary(m.Attachments) + "\n")
+	}
 	b.WriteString("\n" + body)
 	return b.String()
+}
+
+// attachmentSummary renders the attachment list compactly ("name
+// (image/png, 15.5 KB), ...").
+func attachmentSummary(atts []agentmail.Attachment) string {
+	parts := make([]string, 0, len(atts))
+	for _, a := range atts {
+		label := a.Name
+		if label == "" {
+			label = a.MediaType
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s, %s)", label, a.MediaType, humanByteSize(a.Size)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// humanByteSize renders a byte count in the wake text's units.
+func humanByteSize(n int) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }
 
 // capRunes truncates s to at most max runes, marking the truncation.
