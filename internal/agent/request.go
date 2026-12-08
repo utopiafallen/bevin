@@ -58,25 +58,66 @@ const (
 	// not a "thread"; that word is reserved for the conversation-fork
 	// feature).
 	roleAgentMsg = "agentmsg"
+	// roleCheckpoint is the CONTEXT CHECKPOINT COMPACTION's directive row
+	// (the design log's CONTEXT CHECKPOINT section — summarize.go): the
+	// compaction appends ONE such row to the conversation's own request so
+	// the summarization call rides the conversation's KV-cached prefix
+	// (the old meta-call's foreign prompt re-prefilled the whole history).
+	// Stored + admitted to model requests — but the request builder
+	// renders it SEPARATELY, always as the LAST wire message (a USER
+	// message like the check-in: universally supported mid-transcript,
+	// tail-appended, prefix-safe), and ONLY while its checkpoint_state is
+	// pending (a consumed/failed directive must never re-surface in a later
+	// request as a dangling "write a checkpoint" message). Filtered from
+	// the UI (a harness instruction, not user content — like the check-in).
+	// Its response is NOT stored as a model-facing row (the parsed block
+	// becomes the next summary row; an assistant row would leave dangling
+	// text + unpaired tool_calls).
+	roleCheckpoint = "checkpoint"
 )
 
 // modelFacingRole reports whether a stored row belongs in a model request:
-// the provider's own roles plus the check-in (assistantFacing maps it to a
-// USER message on the wire). Everything else is EXCLUDED — an INCLUSION
-// list, deliberately: the display-only card rows (browser_flow, vault_flow
-// — UI state, never model text) and the rows the request sends separately
-// (system = the frozen prompt, summary = the compaction framing) must never
-// reach a model. A template-strict model server rejects an unknown role
-// outright (llama.cpp's Jinja template raises "Unexpected message role")
-// and bricks the conversation from that row on — an exclusion list
-// (everything except system/summary) let the card rows through exactly
-// that way. A new display-only role is safe by default here.
+// the provider's own roles plus the check-in and the checkpoint directive
+// (assistantFacing maps both to USER messages on the wire). Everything else
+// is EXCLUDED — an INCLUSION list, deliberately: the display-only card rows
+// (browser_flow, vault_flow — UI state, never model text) and the rows the
+// request sends separately (system = the frozen prompt, summary = the
+// compaction framing) must never reach a model. A template-strict model
+// server rejects an unknown role outright (llama.cpp's Jinja template
+// raises "Unexpected message role") and bricks the conversation from that
+// row on — an exclusion list (everything except system/summary) let the
+// card rows through exactly that way. A new display-only role is safe by
+// default here. This stays ROLE-based: the checkpoint row's lifecycle
+// (pending/consumed/failed) is a state filter the callers apply (modelFacing
+// for the summary-chain readers; the request builder renders the pending
+// directive separately, always last).
 func modelFacingRole(role string) bool {
 	switch role {
-	case roleUser, roleAssistant, roleTool, roleCheckin, roleAgentMsg:
+	case roleUser, roleAssistant, roleTool, roleCheckin, roleAgentMsg, roleCheckpoint:
 		return true
 	}
 	return false
+}
+
+// modelFacing is the STATE-ADMISSION version of modelFacingRole: a row
+// belongs in a model request when its role is admitted AND — for the
+// checkpoint directive rows — its lifecycle is still pending. A
+// consumed/failed directive must never ride a request again as a dangling
+// "write a checkpoint" user message: the tail-window fallback (the summary
+// is the latest row) would surface it, and stacked compactions would leave
+// several. The request builder's HISTORY selection uses the role level
+// (checkpoint rows are skipped there — the pending one renders separately,
+// always last, see buildRequest); this is the filter for the summary-chain
+// readers (latestSummaryAndMessages — the no-fold decision and the legacy
+// meta-call's input, which must never fold a directive row in as content).
+func modelFacing(m store.Message) bool {
+	if !modelFacingRole(m.Role) {
+		return false
+	}
+	if m.Role == roleCheckpoint && m.CheckpointState != store.CheckpointPending {
+		return false
+	}
+	return true
 }
 
 // estimateTokens is a rough prompt-size estimate. There is no local tokenizer
@@ -184,6 +225,14 @@ func assistantFacing(m store.Message, includeReasoning bool) provider.Message {
 		// speaking — withTimestamp only stamps roleUser, and this is
 		// roleCheckin).
 		role = provider.RoleUser
+	case roleCheckpoint:
+		// The context checkpoint compaction's directive (the design log's
+		// CONTEXT CHECKPOINT section): a harness instruction — a USER
+		// message on the wire exactly like the check-in (universally
+		// supported mid-transcript, tail-appended, prefix-safe). It
+		// carries no user timestamp (it is not the user speaking —
+		// withTimestamp stamps roleUser only).
+		role = provider.RoleUser
 	case roleAgentMsg:
 		// The inter-agent delivery row (agent messaging v2): a USER-role
 		// wire message (a harness injection — never an assistant row, the
@@ -289,6 +338,21 @@ func wireTurnMessages(msgs []store.Message, tcMap map[int64][]store.ToolCall, in
 	return out
 }
 
+// pendingCheckpointRow returns the conversation's PENDING checkpoint
+// directive row (nil when it has none — the compaction's re-entry guard
+// keeps it at most one; the LAST in seq order when that invariant ever
+// breaks — the one a live request ends on). The request builder renders it
+// separately, always as the last wire message (see buildRequest).
+func pendingCheckpointRow(msgs []store.Message) *store.Message {
+	var cp *store.Message
+	for i := range msgs {
+		if msgs[i].Role == roleCheckpoint && msgs[i].CheckpointState == store.CheckpointPending {
+			cp = &msgs[i]
+		}
+	}
+	return cp
+}
+
 // buildRequest assembles the provider request for a conversation: the frozen
 // system prompt + the latest context summary (if any, as a second system
 // part) + the raw messages to send. When there's a summary, it covers the
@@ -308,6 +372,19 @@ func wireTurnMessages(msgs []store.Message, tcMap map[int64][]store.ToolCall, in
 // tail) all come from it, so a model-specific profile changes the request
 // without the harness special-casing the model.
 func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string) (provider.ChatRequest, int) {
+	return buildRequestTailCut(conv, msgs, prof, tcMap, skillBlock, 0)
+}
+
+// buildRequestTailCut is buildRequest with the force-path overflow
+// backstop's tail cut (the design log's CONTEXT CHECKPOINT section — the
+// checkpoint call whose live request already exceeds the model's context):
+// tailCut > 0 drops the last tailCut model-facing rows from the selected
+// history before rendering. The verbatim tail sits at the END of the
+// selection (rows after the latest summary, seq order), so the cut request
+// is still a strict prefix of the live request — the KV cache hit survives
+// the cut and the size drops by the tail. The checkpoint directive
+// (rendered last, below) is never cut — it is the instruction.
+func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string, tailCut int) (provider.ChatRequest, int) {
 	// Latest summary (role=summary) — the last one in seq order (summaries are
 	// chained; the builder uses only the latest, which already folds in the rest).
 	latestSummarySeq := -1
@@ -327,6 +404,13 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 	// messages are sent.
 	messages := make([]store.Message, 0, len(msgs))
 	for _, m := range msgs {
+		if m.Role == roleCheckpoint {
+			// The directive row renders separately, always LAST (see
+			// below) — the tail cut may drop history but never the
+			// instruction, and its wire position must be the tail in
+			// every selection shape.
+			continue
+		}
 		if !modelFacingRole(m.Role) {
 			continue
 		}
@@ -339,6 +423,9 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 		// Send the last KeepLastMessages verbatim (the chat resumes exactly
 		// where it left off).
 		for _, m := range msgs {
+			if m.Role == roleCheckpoint {
+				continue // rendered separately, always last (see below)
+			}
 			if !modelFacingRole(m.Role) {
 				continue
 			}
@@ -347,6 +434,14 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 		if len(messages) > prof.KeepLastMessages {
 			messages = messages[len(messages)-prof.KeepLastMessages:]
 		}
+	}
+	// The force-path overflow backstop's tail cut (see the func doc): the
+	// verbatim tail is the END of the selection, so dropping it keeps the
+	// cut request a strict prefix of the live one (the KV cache hit
+	// survives; the degenerate case — nothing left to summarize — surfaces
+	// as an empty selection the compaction flow handles).
+	if tailCut > 0 && len(messages) > tailCut {
+		messages = messages[:len(messages)-tailCut]
 	}
 
 	var sysParts []provider.ContentPart
@@ -378,6 +473,16 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 	// turn, re-encoding everything after the previous insertion).
 	if skillBlock != "" {
 		reqMsgs = append([]provider.Message{{Role: provider.RoleUser, Text: skillBlock}}, reqMsgs...)
+	}
+	// The PENDING checkpoint directive (the context checkpoint compaction —
+	// summarize.go): rendered separately, always the LAST wire message.
+	// Tail-appended (prefix-safe: the prior prompt stays a prefix — the
+	// checkpoint call rides the conversation's KV-cached prefix), and
+	// outside the tail cut (above) so the force-path request still ends
+	// with the instruction. A settled row (consumed/failed) renders
+	// nothing. The token loop below counts it — it is in the request.
+	if cp := pendingCheckpointRow(msgs); cp != nil {
+		reqMsgs = append(reqMsgs, assistantFacing(*cp, includeReasoning))
 	}
 	for _, pm := range reqMsgs {
 		tokens += estimateTokens(pm.Text+pm.Reasoning, prof)
@@ -413,7 +518,11 @@ func latestSummaryAndMessages(msgs []store.Message) (prevSummary string, message
 	}
 	messages = make([]store.Message, 0, len(msgs))
 	for _, m := range msgs {
-		if !modelFacingRole(m.Role) {
+		// modelFacing (state-aware, not the role level): a settled
+		// checkpoint directive (consumed/failed) must never count as a
+		// foldable turn — it would inflate the no-fold decision and ride
+		// the legacy meta-call's input as a dangling instruction.
+		if !modelFacing(m) {
 			continue
 		}
 		if m.Seq > latestSummarySeq {
