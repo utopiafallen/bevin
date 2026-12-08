@@ -303,6 +303,7 @@ func (y *jobYielder) Yield() error {
 	y.j.yielded = true
 	y.j.queuedAt = time.Now() // this wait starts now (dashboard wait time)
 	y.j.waitCh = make(chan struct{})
+	y.j.started = false // fresh queue epoch: startNextLocked skips started jobs
 	q.busy--
 	q.queue = append(q.queue, y.j)
 	y.s.startNextLocked(y.modelID)

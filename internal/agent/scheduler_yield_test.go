@@ -270,6 +270,90 @@ func TestSchedulerYieldFrozenExempt(t *testing.T) {
 	}
 }
 
+// TestSchedulerYieldCrossingYieldsComplete pins the queue-epoch invariant:
+// on a 1-slot pool, A yields to the queued B, B yields back, and A yields
+// again. Both jobs are then parked in the queue, each dispatched at least
+// once — startNextLocked must still dispatch one: a re-queued job is a
+// fresh queue epoch (new waitCh, started reset). Without the reset both
+// parked jobs are skipped as canceled-while-waiting, the slot sits idle,
+// and neither job ever completes (deadlock).
+func TestSchedulerYieldCrossingYieldsComplete(t *testing.T) {
+	s := NewScheduler(func(string) int { return 1 })
+	order := make(chan string, 8)
+	aEntered := make(chan struct{})
+	aYield1 := make(chan struct{})
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+
+	go func() {
+		doneA <- s.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c1", ModelID: "m"}, func(ctx context.Context) error {
+			yield := YieldFromContext(ctx)
+			if yield == nil {
+				return errors.New("no yield function on the job context")
+			}
+			close(aEntered)
+			order <- "A1"
+			<-aYield1 // yield only once B is actually queued
+			if err := yield(); err != nil {
+				return err
+			}
+			order <- "A2"
+			if err := yield(); err != nil {
+				return err
+			}
+			order <- "A3"
+			return nil
+		})
+	}()
+	<-aEntered
+	go func() {
+		doneB <- s.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c2", ModelID: "m"}, func(ctx context.Context) error {
+			yield := YieldFromContext(ctx)
+			order <- "B1"
+			if err := yield(); err != nil {
+				return err
+			}
+			order <- "B2"
+			return nil
+		})
+	}()
+	// Wait until B is actually queued behind A (A's first yield hands the slot to B).
+	deadline := time.Now().Add(5 * time.Second)
+	for len(s.Load()["m"].Waiting) < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(s.Load()["m"].Waiting) < 1 {
+		t.Fatal("B never queued behind A")
+	}
+	close(aYield1)
+	// The interleave: A1, B1 (in A's yield window), A2 (B yielded back),
+	// B2 (queue head when A yields again), A3 (after B completes).
+	want := []string{"A1", "B1", "A2", "B2", "A3"}
+	for i, w := range want {
+		select {
+		case got := <-order:
+			if got != w {
+				t.Fatalf("step %d = %q, want %q (crossing yields broke the FIFO interleave)", i+1, got, w)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no step after %v — the pool deadlocked (a re-queued job was never dispatched again)", want[:i])
+		}
+	}
+	for i, ch := range []<-chan error{doneA, doneB} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("job %d error: %v", i+1, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("job %d never finished", i+1)
+		}
+	}
+	if load := s.Load()["m"]; load.Busy != 0 || len(load.Waiting) != 0 {
+		t.Fatalf("pool not empty at the end: %+v", load)
+	}
+}
+
 // TestTurnYieldsSlotBetweenToolBatches is the end-to-end pin for tier 2: a
 // 1-slot pool, a long turn (a tool batch) and a queued second turn on the
 // same model — after the first turn's tool batch settles, it YIELDS its slot
