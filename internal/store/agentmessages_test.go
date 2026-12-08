@@ -266,6 +266,12 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 			t.Fatalf("dropping conversations.%s: %v", c, err)
 		}
 	}
+	// v28 (checkpoint compaction) sits above v26 the same way (v27 is a
+	// CREATE TABLE — idempotent, nothing to strip): the rollback drops
+	// its column or the re-open's v28 ALTER hits a duplicate.
+	if _, err := us.db.Exec(`ALTER TABLE messages DROP COLUMN checkpoint_state`); err != nil {
+		t.Fatalf("dropping messages.checkpoint_state: %v", err)
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {

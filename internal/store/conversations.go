@@ -303,10 +303,14 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 	// The copied prefix: every parent row up to and including the origin
 	// (new ids, everything else preserved — the thread replays the exact
 	// same context up to the origin, so its first call sends what the
-	// parent sent up to there).
+	// parent sent up to there) — EXCEPT the role=checkpoint directive rows
+	// (the compaction's machinery, not history: a still-pending one — a
+	// fork racing a mid-compaction — would ride the thread's first request
+	// as a dangling directive the model answers; a settled one is dead
+	// weight whose outcome, the summary row, is copied).
 	if _, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to)
 		SELECT ?, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to
-		FROM messages WHERE conversation_id = ? AND seq <= ?`, id, parentID, originSeq); err != nil {
+		FROM messages WHERE conversation_id = ? AND seq <= ? AND role <> 'checkpoint'`, id, parentID, originSeq); err != nil {
 		return nil, 0, err
 	}
 	// The copied rows' tool calls (the P7 sidecar): the SAME calls, new
@@ -850,6 +854,26 @@ func (s *UserStore) SetConversationSummary(id, purpose, topic string) error {
 	return nil
 }
 
+// The role=checkpoint directive row's lifecycle state (the context
+// checkpoint compaction — internal/agent/summarize.go): the compaction
+// appends ONE directive row to the conversation's own request so the call
+// rides the conversation's KV-cached prefix (a foreign meta-call
+// re-prefills the whole history); this state decides whether the request
+// builder still admits the row. "" = not a checkpoint (every other row —
+// the column default). CheckpointPending: the directive is live, admitted
+// to the request (the trailing message of the checkpoint call).
+// CheckpointConsumed: the checkpoint block parsed and was stored as the
+// new summary row; the directive drops out of every later request.
+// CheckpointFailed: the call or the parse failed and the row was
+// abandoned (the old summary stays); it drops out like a consumed one.
+// A boot sweep settles rows still pending after a restart here (their run
+// is dead — nothing will ever consume them).
+const (
+	CheckpointPending  = "pending"
+	CheckpointConsumed = "consumed"
+	CheckpointFailed   = "failed"
+)
+
 // Message is a P3 row.
 type Message struct {
 	ID                 int64   `json:"id"`
@@ -891,18 +915,27 @@ type Message struct {
 	// AgentMessageID: the source queue row — the audit join back to
 	// state, receipts, TTL.
 	AgentMessageID *int64 `json:"agent_message_id,omitempty"`
+	// CheckpointState: the role=checkpoint directive row's lifecycle
+	// ("" = not a checkpoint; the Checkpoint* constants above). The
+	// request builder admits checkpoint rows only while pending — a
+	// consumed or failed directive must never re-surface in a later
+	// request as a dangling "write a checkpoint" user message (the
+	// tail-window fallback would carry it). Never sent to the client
+	// (the row is filtered from the display like a check-in; the state
+	// is server-side machinery).
+	CheckpointState string `json:"-"`
 }
 
 // Messages are searched in the per-user vector DB (semantic) + FTS5 (lexical);
 // they carry no local embedding column.
-const msgCols = `id, conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to, from_display, am_kind, am_from_conversation, am_reply_to, am_attach, agent_message_id`
+const msgCols = `id, conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to, from_display, am_kind, am_from_conversation, am_reply_to, am_attach, agent_message_id, checkpoint_state`
 
 func scanMsg(rs interface{ Scan(...any) error }, m *Message) error {
 	var (
 		replyTo sql.NullInt64
 		srcAMID sql.NullInt64
 	)
-	if err := rs.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.Reasoning, &m.ReasoningSignature, &m.Seq, &m.CreatedAt, &m.ModelID, &m.CompactedFrom, &m.CompactedTo, &m.FromDisplay, &m.AMKind, &m.AMFromConv, &replyTo, &m.AMAttach, &srcAMID); err != nil {
+	if err := rs.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.Reasoning, &m.ReasoningSignature, &m.Seq, &m.CreatedAt, &m.ModelID, &m.CompactedFrom, &m.CompactedTo, &m.FromDisplay, &m.AMKind, &m.AMFromConv, &replyTo, &m.AMAttach, &srcAMID, &m.CheckpointState); err != nil {
 		return err
 	}
 	if replyTo.Valid {
@@ -1008,6 +1041,51 @@ func (s *UserStore) SetMessageCompaction(id int64, from, to int) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetMessageCheckpointState moves a role=checkpoint directive row through
+// its lifecycle (the context checkpoint compaction): pending -> consumed
+// (the checkpoint block was stored as the new summary row) or pending ->
+// failed (the call or the parse failed — the old summary stays). The value
+// is validated: a typo here would silently wedge the re-entry guard (a
+// state the request builder never admits) or leak a settled directive into
+// a request. store.ErrNotFound when the id is missing.
+func (s *UserStore) SetMessageCheckpointState(id int64, state string) error {
+	switch state {
+	case CheckpointPending, CheckpointConsumed, CheckpointFailed:
+	default:
+		return fmt.Errorf("checkpoint state %q is not one of pending/consumed/failed", state)
+	}
+	res, err := s.db.Exec(`UPDATE messages SET checkpoint_state = ? WHERE id = ?`, state, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SettleStaleCheckpointRows marks every still-pending role=checkpoint
+// directive row failed (the boot sweep — the vault cards'
+// settleStaleVaultCardsOnBoot precedent, called from the agent's New): a
+// pending row whose compaction run is gone (a restart mid-compaction) is
+// never consumed; left pending it would wedge the re-entry guard (every
+// later compaction skipped) and a thread fork past it would copy the
+// dangling directive. Marking it failed keeps the old summary (the
+// compaction never anchored) and leaves the row as the audit trail.
+// Returns the number of rows settled.
+func (s *UserStore) SettleStaleCheckpointRows() (int, error) {
+	res, err := s.db.Exec(`UPDATE messages SET checkpoint_state = ? WHERE role = 'checkpoint' AND checkpoint_state = ?`,
+		CheckpointFailed, CheckpointPending)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
 }
 
 // UpdateMessageContent rewrites a row's content in place (the browser-flow

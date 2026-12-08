@@ -568,6 +568,18 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			CREATE INDEX IF NOT EXISTS idx_egress_events_conv ON egress_events (conv_id);
 			`,
 	},
+	{
+		// v28: the context checkpoint compaction's directive-row state
+		// (internal/agent/summarize.go): the compaction appends ONE
+		// role=checkpoint row to the conversation's own request so the
+		// call rides the conversation's KV-cached prefix (the old meta-
+		// call re-prefilled the whole history); the state (pending /
+		// consumed / failed) decides whether the request builder still
+		// admits the row. '' = not a checkpoint (every other row — the
+		// column default).
+		version: 28,
+		up: `ALTER TABLE messages ADD COLUMN checkpoint_state TEXT NOT NULL DEFAULT '';`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

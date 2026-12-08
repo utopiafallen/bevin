@@ -444,6 +444,13 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// sibling): a card pending when the process died or restarted can
 	// never resolve — settle its row so the UI offers no dead form.
 	a.settleStaleVaultCardsOnBoot()
+	// The context checkpoint compaction's stale-directive sweep (the
+	// sibling): a role=checkpoint row still pending when the process
+	// died will never be consumed — settle it so the re-entry guard
+	// doesn't wedge every later compaction and a thread fork can't copy
+	// it as a dangling directive (the old summary stays; the row is the
+	// audit).
+	a.settleStaleCheckpointRowsOnBoot()
 	// The cron system: sync the code-defined built-ins
 	// into every user store, run ONE synchronous boot tick (the fire-once
 	// catch-up — a job overdue after a downtime gets exactly one

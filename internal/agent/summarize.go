@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/utopiafallen/bevin/internal/profile"
@@ -234,6 +236,35 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 		_ = emit(provider.Chunk{CompactionPhase: "done", CompactedFrom: from, CompactedTo: to, CompactedSummary: summary, CompactedSeq: msg.Seq})
 	}
 	return from, to, true, nil
+}
+
+// settleStaleCheckpointRowsOnBoot (called from New, the vault cards'
+// settleStaleVaultCardsOnBoot's sibling): a role=checkpoint directive row
+// still pending when the process died or restarted is never consumed —
+// its compaction run is in-memory and gone. Left pending it would wedge
+// the re-entry guard (every later compaction skipped) and a thread fork
+// past it would copy the dangling directive into the thread's first
+// request. Settling it failed keeps the old summary (the compaction never
+// anchored) and leaves the row as the audit trail.
+func (a *Agent) settleStaleCheckpointRowsOnBoot() {
+	entries, err := os.ReadDir(filepath.Join(a.dataDir, "users"))
+	if err != nil {
+		return // no users dir yet (a fresh install)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		us, err := a.userStore(e.Name())
+		if err != nil {
+			continue
+		}
+		if n, err := us.SettleStaleCheckpointRows(); err != nil {
+			log.Printf("checkpoint boot sweep %s: %v", e.Name(), err)
+		} else if n > 0 {
+			log.Printf("checkpoint boot sweep %s: settled %d stale directive row(s)", e.Name(), n)
+		}
+	}
 }
 
 // modelMaxContext returns the model's max context in tokens (0 if unknown).
