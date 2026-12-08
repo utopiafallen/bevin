@@ -17,3 +17,5 @@ internal/nodebin/bevin-node-linux-amd64
 .qdrant-initialized
 *.log
 *.part
+# the web test harness's JS deps (npm install in web/test)
+web/test/node_modules/

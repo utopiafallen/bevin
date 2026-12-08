@@ -1509,6 +1509,20 @@
     var historyReady = null; // the open's loadHistory promise (the pane's fork stream waits on it)
     var streamAsst = null;
     var streamReasoning = "";
+    // The live stream's tool_start early rows (pre-tag): the "tool" event
+    // adopts its call's row from here instead of querying the
+    // conversation log — the wire's call index is per MODEL REPLY (0..n
+    // per response, it restarts every reply), so a log-wide index match
+    // re-hits a previous reply's (already tagged) row, strands this
+    // reply's early row, and renders a twin (the duplicate-chip +
+    // stuck-pending class, the eager-indicator regression). Stream-scoped
+    // — reset where the stream state is reset.
+    var earlyToolRows = [];
+    // The sync pull's orphan-adoption gate (renderHistoryMessage's tool
+    // rows): an untagged tool row can only belong to the NEWEST assistant
+    // carrier in the pulled batch — one in-flight turn per conversation,
+    // and nothing persists after its carrier. Set/cleared around the batch.
+    var pullLastCarrierSeq = null;
     function abortStream(conv) {
       if (!conv) return;
       var ac = streamAborts[conv];
@@ -1782,6 +1796,20 @@
         chips[i].classList.remove("pending");
         chips[i].querySelector(".tool-dot").className = "tool-dot";
       }
+    }
+    // The live stream's NEWEST tool_start row for this wire index that is
+    // not yet adopted (untagged). The match is stream-scoped — see
+    // earlyToolRows: a log-wide query can't tell this reply's row from a
+    // previous reply's (the index repeats), and settling/adopting the
+    // wrong one is the duplicate + stuck-pending class.
+    function earlyRowForIndex(index) {
+      for (var i = earlyToolRows.length - 1; i >= 0; i--) {
+        var r = earlyToolRows[i];
+        if (r.getAttribute("data-idx") !== String(index)) continue;
+        if (r.getAttribute("data-seq")) continue; // adopted
+        return r;
+      }
+      return null;
     }
     function compactionLabel(from, to) {
       if (from && to) return "Context compacted from " + Math.round(from).toLocaleString() + " to " + Math.round(to).toLocaleString() + " tokens";
@@ -2900,12 +2928,13 @@
         // exist: create the bare placeholder (the "tool" event drops
         // a bare one — the existing path — or deltas fill it).
         if (typeof p.index === "number") {
-          var dupRow = chatLog.querySelector('.msg-tool[data-idx="' + p.index + '"]');
+          var dupRow = earlyRowForIndex(p.index); // stream-scoped: the wire index repeats across the turn's replies
           if (dupRow && dupRow.querySelector(".tool-chip.pending")) return; // a backend repeated the name fragment
         }
         if (!ss.asst) ss.asst = startAssistantMsg(); // the row that carries the call (bare — dropped when the call issues if nothing streamed)
         var startRow = addToolRow(p.name, false, false, null);
         if (typeof p.index === "number") startRow.setAttribute("data-idx", String(p.index));
+        earlyToolRows.push(startRow); // the "tool" event adopts it from the registry
         scrollChat();
       } else if (evt === "tool") {
         // The model issued a tool call: one indicator row per call
@@ -2938,7 +2967,7 @@
         // re-render. No early row (a non-streaming provider, a missed
         // event): render fresh, as before.
         var toolRow = null;
-        if (typeof p.index === "number") toolRow = chatLog.querySelector('.msg-tool[data-idx="' + p.index + '"]');
+        if (typeof p.index === "number") toolRow = earlyRowForIndex(p.index);
         if (toolRow && !toolRow.getAttribute("data-seq") && toolRow.querySelector(".tool-chip.pending")) {
           toolRow.setAttribute("data-seq", String(p.seq));
         } else {
@@ -3169,6 +3198,7 @@
       if (convID === id) sendBtn.disabled = true; // a turn owns this conversation (no interleaved send)
       streamAsst = null;
       streamReasoning = "";
+      earlyToolRows = [];
       pumpInflightTurn(id, ac, resp, depth || 0); // detached — the caller does not wait out the turn
       return true;
     }
@@ -3304,6 +3334,7 @@
         var wasAtBottom = pinScroll(chatScroll);
         streamAsst = startAssistantMsg();
         streamReasoning = ""; // a prior stream's thinking must not leak in
+        earlyToolRows = []; // ...nor a prior stream's unadopted early rows
         if (wasAtBottom) scrollChat();
         streamAsst.t0 = 0;
         if (!convID) {
@@ -3745,17 +3776,41 @@
             // as before (the rendered row carries the group's dedupe
             // tag).
             var adopted = false;
-            var pending = chatLog.querySelectorAll(".msg-tool .tool-chip.pending");
-            for (var i = 0; i < pending.length; i++) {
-              if (pending[i].getAttribute("data-tool") !== tc.name) continue;
-              var prow = pending[i].parentElement; // the .msg-tool row
-              if (prow.getAttribute("data-seq")) continue; // an adoption already tagged it
-              pending[i].classList.remove("pending");
-              var pDot = pending[i].querySelector(".tool-dot");
-              pDot.textContent = tc.success ? "✓" : "✗";
-              pDot.className = "tool-dot " + (tc.success ? "ok" : "bad");
-              adopted = true;
-              break;
+            // Gated by pullLastCarrierSeq (the doSync batch's newest
+            // assistant carrier — see there): only it can own an
+            // untagged tool row, so an older pulled carrier never
+            // steals the in-flight turn's orphan. Scan from the TAIL:
+            // this carrier's own early row is the newest untagged one
+            // with this name (an older orphan sorts before it). The
+            // match also takes an untagged row whose chip was settled
+            // EMPTY by the turn terminal (settleAllToolRows clears the
+            // pulse without an outcome — the re-attach's dead-stream
+            // orphan): settle it with the stored outcome instead of
+            // rendering a twin. A chip settled WITH an outcome
+            // (tool_done's ✓/✗) is never re-matched — it is its own
+            // call's record.
+            if (pullLastCarrierSeq === null || m.seq === pullLastCarrierSeq) {
+              var tRows = chatLog.querySelectorAll(".msg-tool");
+              for (var i = tRows.length - 1; i >= 0; i--) {
+                var prow = tRows[i];
+                if (prow.getAttribute("data-seq")) continue; // an adoption already tagged it
+                var chip = prow.querySelector(".tool-chip");
+                if (!chip || chip.getAttribute("data-tool") !== tc.name) continue;
+                var dot = prow.querySelector(".tool-dot");
+                var pending = chip.classList.contains("pending");
+                var emptySettled = !pending && dot && dot.className === "tool-dot" && !dot.textContent;
+                if (!pending && !emptySettled) continue; // settled with an outcome — tool_done's
+                if (pending) chip.classList.remove("pending");
+                dot.textContent = tc.success ? "✓" : "✗";
+                dot.className = "tool-dot " + (tc.success ? "ok" : "bad");
+                // Tag it with the carrier's seq: a tool-call-only
+                // carrier has no bubble to carry the tag, and an
+                // untagged adoption would be re-rendered as a twin by
+                // the next pull.
+                prow.setAttribute("data-seq", String(m.seq));
+                adopted = true;
+                break;
+              }
             }
             if (!adopted) addToolRow(tc.name, true, tc.success);
           });
@@ -4078,6 +4133,19 @@
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
         var appendedGroups = []; // the pulled groups, for the placement pass
+        // The orphan-adoption gate (renderHistoryMessage's tool rows):
+        // an untagged tool row can only belong to the NEWEST assistant
+        // carrier in the batch — one in-flight turn per conversation,
+        // and nothing persists after its carrier. Letting an older
+        // carrier adopt it would tag the row with the wrong seq and
+        // render its own twin (the cross-message duplicate).
+        pullLastCarrierSeq = null;
+        for (var mc = msgs.length - 1; mc >= 0; mc--) {
+          if (msgs[mc].role === "assistant" && msgs[mc].tool_calls && msgs[mc].tool_calls.length) {
+            pullLastCarrierSeq = msgs[mc].seq;
+            break;
+          }
+        }
         msgs.forEach(function (m) {
           if (m.role === "browser_flow" || m.role === "vault_flow") {
             // The flow / vault card settles IN PLACE (the seq is
@@ -4242,6 +4310,7 @@
           collectPulledGroup(log, gnBefore, m.seq, appendedGroups);
           appended++;
         });
+        pullLastCarrierSeq = null;
         // The systemic placement pass (placeRowGroup): the pulled
         // groups land at their persisted seq among the on-screen rows —
         // a late row (its live stream event missed) no longer sits at
