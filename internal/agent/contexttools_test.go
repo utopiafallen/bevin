@@ -276,7 +276,7 @@ func TestCompactContextToolMidTurn(t *testing.T) {
 	var lastChat *provider.ChatRequest
 	for i := range fp.allCalls() {
 		c := fp.allCalls()[i]
-		if !isSummarizeRequest(c) {
+		if !isSummarizeRequest(c) && !isCheckpointRequest(c) {
 			lastChat = &c
 		}
 	}
@@ -586,14 +586,15 @@ func TestCompactContextToolFromUsesReportedUsage(t *testing.T) {
 	}
 }
 
-// TestSummarizePromptEndsWithInstruction pins the summarizer prompt's shape
-// (the fix for the compaction that "sent the whole transcript without a
-// summarization query" — the model answered an old question because the
-// only instruction was in the system prompt and the transcript ended in a
-// user question): the transcript is framed as INPUT DATA in the system
-// prompt, and the LAST message of the prompt is the explicit summarization
-// request (the position a model attends to most).
-func TestSummarizePromptEndsWithInstruction(t *testing.T) {
+// TestCheckpointDirectiveEndsTheRequest pins the CONTEXT CHECKPOINT
+// request's shape (the fix for the live compaction failure — the model
+// answered an old question because the transcript ended in a user question
+// and the only instruction was far away): the request is the
+// conversation's live request under its OWN frozen system prompt (D1: no
+// meta-call, no foreign system prompt — the KV-cached prefix survives), and
+// the LAST message is the complete directive contract (D6) — in the position
+// the model attends to.
+func TestCheckpointDirectiveEndsTheRequest(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	cfg.Models[0].MaxContext = 1500
@@ -639,41 +640,43 @@ func TestSummarizePromptEndsWithInstruction(t *testing.T) {
 	if _, _, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
-	var sumReq *provider.ChatRequest
+	var chkReq *provider.ChatRequest
 	for i := range fp.allCalls() {
 		c := fp.allCalls()[i]
-		if isSummarizeRequest(c) {
-			sumReq = &c
+		if isCheckpointRequest(c) {
+			chkReq = &c
 		}
 	}
-	if sumReq == nil {
-		t.Fatal("no summarization call recorded")
+	if chkReq == nil {
+		t.Fatal("no checkpoint call recorded")
 	}
-	// The transcript is framed as input data (never a conversation to
-	// continue).
-	if !strings.Contains(sumReq.System[0].Text, "INPUT DATA") {
-		t.Fatalf("summarization system prompt = %q, want the input-data framing", sumReq.System[0].Text)
+	// D1: the checkpoint rides the conversation's OWN frozen system prompt
+	// (the KV-cached prefix) — no foreign summarization system prompt.
+	if isSummarizeRequest(*chkReq) || len(chkReq.System) != 1 {
+		t.Fatalf("checkpoint call System = %d part(s) (summarizer=%v) — it must run under the conversation's own frozen prompt (D1)", len(chkReq.System), isSummarizeRequest(*chkReq))
 	}
-	if len(sumReq.Messages) == 0 {
-		t.Fatal("the summarization prompt has no messages")
+	// The LAST message is the complete directive contract (D6) — the "do
+	// NOT answer the last question" wording the live failure made mandatory,
+	// after the transcript, in the position the model attends to. The input-
+	// data framing lives in the directive too (the old meta-call carried it
+	// in its system prompt).
+	last := chkReq.Messages[len(chkReq.Messages)-1]
+	if string(last.Role) != "user" || last.Text != checkpointDirective() {
+		t.Fatalf("last message = role %q text %q, want the checkpoint directive (user: %q)", last.Role, last.Text, checkpointDirective())
 	}
-	// The trailing instruction: the LAST message is the summarization
-	// request — after the transcript, in the position the model attends to
-	// (a transcript ending in a user question must not be answered).
-	last := sumReq.Messages[len(sumReq.Messages)-1]
-	if string(last.Role) != "user" || last.Text != summarizeTrailingInstruction {
-		t.Fatalf("last message = role %q text %q, want the trailing instruction (user: %q)", last.Role, last.Text, summarizeTrailingInstruction)
+	if !strings.Contains(last.Text, "Do NOT answer the last user question") || !strings.Contains(last.Text, "INPUT DATA") {
+		t.Fatal("the directive lacks the no-answer contract or the input-data framing (D6)")
 	}
-	// The trailing user question is still in the prompt (before the
-	// instruction) — the fix is the instruction, not dropping the tail.
+	// The trailing user question is still in the transcript (BEFORE the
+	// directive) — the fix is the directive, not dropping the tail.
 	var sawQuestion bool
-	for _, m := range sumReq.Messages {
+	for _, m := range chkReq.Messages[:len(chkReq.Messages)-1] {
 		if strings.Contains(m.Text, "what is your take on the recall tool?") { // the user turn is timestamp-stamped on the wire
 			sawQuestion = true
 		}
 	}
 	if !sawQuestion {
-		t.Fatal("the trailing user question is missing from the summarization prompt (the tail must be folded, not dropped)")
+		t.Fatal("the trailing user question is missing from the checkpoint transcript (the tail must be folded, not dropped)")
 	}
 }
 

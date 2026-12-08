@@ -32,8 +32,15 @@ type fakeProvider struct {
 	// summarizeReply, when non-empty, is returned for summarization
 	// (compaction) meta-calls — detected by the summarization system prompt
 	// (isSummarizeRequest) — WITHOUT consuming the reply cycle, so chat calls
-	// see deterministic replies. Test-only.
+	// see deterministic replies. For CONTEXT CHECKPOINT calls
+	// (isCheckpointRequest) it is wrapped in the fenced block the checkpoint
+	// parser requires. Test-only.
 	summarizeReply string
+	// checkpointReply, when non-empty, is returned VERBATIM for CONTEXT
+	// CHECKPOINT calls (isCheckpointRequest): a fenced block on the success
+	// path, unfenced or garbage text on the parse-failure/retry paths.
+	// Test-only.
+	checkpointReply string
 	// firstCallErr, when non-nil, is returned (and consumed) on the FIRST
 	// Chat/Stream call — exercises the mid-loop error path (e.g. the
 	// context-overflow backstop). Test-only.
@@ -54,7 +61,28 @@ func (f *fakeProvider) Chat(_ context.Context, model string, req provider.ChatRe
 		return nil, f.firstCallErr
 	}
 	reply := "ok"
-	if isSummarizeRequest(req) && f.summarizeReply != "" {
+	if isCheckpointRequest(req) {
+		// CONTEXT CHECKPOINT compaction call: the reply must carry the fenced
+		// checkpoint block. checkpointReply overrides it VERBATIM (a fenced
+		// block, or deliberate garbage — the parse-failure/retry tests);
+		// otherwise the SAME reply the old meta-call consumed is fenced —
+		// summarizeReply when set, else the reply cycle (the old meta-call
+		// consumed the cycle too, keeping the cycle's position stable), else
+		// "ok".
+		if f.checkpointReply != "" {
+			reply = f.checkpointReply
+		} else {
+			inner := "ok"
+			switch {
+			case f.summarizeReply != "":
+				inner = f.summarizeReply
+			case len(f.replies) > 0:
+				inner = f.replies[f.replyIdx%len(f.replies)]
+				f.replyIdx++
+			}
+			reply = "```checkpoint\n" + inner + "\n```"
+		}
+	} else if isSummarizeRequest(req) && f.summarizeReply != "" {
 		reply = f.summarizeReply
 	} else if len(f.replies) > 0 {
 		reply = f.replies[f.replyIdx%len(f.replies)]
@@ -81,7 +109,28 @@ func (f *fakeProvider) Stream(_ context.Context, model string, req provider.Chat
 		return nil, f.firstCallErr
 	}
 	reply := "ok"
-	if isSummarizeRequest(req) && f.summarizeReply != "" {
+	if isCheckpointRequest(req) {
+		// CONTEXT CHECKPOINT compaction call: the reply must carry the fenced
+		// checkpoint block. checkpointReply overrides it VERBATIM (a fenced
+		// block, or deliberate garbage — the parse-failure/retry tests);
+		// otherwise the SAME reply the old meta-call consumed is fenced —
+		// summarizeReply when set, else the reply cycle (the old meta-call
+		// consumed the cycle too, keeping the cycle's position stable), else
+		// "ok".
+		if f.checkpointReply != "" {
+			reply = f.checkpointReply
+		} else {
+			inner := "ok"
+			switch {
+			case f.summarizeReply != "":
+				inner = f.summarizeReply
+			case len(f.replies) > 0:
+				inner = f.replies[f.replyIdx%len(f.replies)]
+				f.replyIdx++
+			}
+			reply = "```checkpoint\n" + inner + "\n```"
+		}
+	} else if isSummarizeRequest(req) && f.summarizeReply != "" {
 		reply = f.summarizeReply
 	} else if len(f.replies) > 0 {
 		reply = f.replies[f.replyIdx%len(f.replies)]
@@ -150,6 +199,18 @@ func (f *fakeProvider) allCalls() []provider.ChatRequest {
 // conversation-id and effort tests use.
 func isSummarizeRequest(req provider.ChatRequest) bool {
 	return len(req.System) > 0 && strings.Contains(req.System[0].Text, "context summary")
+}
+
+// isCheckpointRequest reports whether a Chat request is a CONTEXT CHECKPOINT
+// compaction call: the conversation's live request with the directive row
+// appended (D1: it runs under the conversation's OWN frozen system prompt, so
+// the directive itself — as the LAST user message — is the discriminator).
+func isCheckpointRequest(req provider.ChatRequest) bool {
+	if len(req.Messages) == 0 {
+		return false
+	}
+	last := req.Messages[len(req.Messages)-1]
+	return last.Role == provider.RoleUser && strings.Contains(last.Text, "CONTEXT CHECKPOINT")
 }
 
 // TestTurnUsesProviderModelName — the conversation stores the INTERNAL model
@@ -425,29 +486,34 @@ func TestTurnCarriesReasoningEffort(t *testing.T) {
 			t.Fatalf("provider call %d ReasoningEffort = %q, want %q (chat and summarization calls both run under the conversation's effort)", i, c.ReasoningEffort, "medium")
 		}
 	}
-	// At least one call was a summarization (compaction) call — proving the
+	// At least one call was a compaction (checkpoint) call — proving the
 	// compaction path was exercised and inherited the effort (not just the
-	// chat path). The summarizer uses its own meta system prompt.
-	var sawSummary bool
+	// chat path). The discriminator is the checkpoint directive as the last
+	// user message (D1: the checkpoint runs under the conversation's own
+	// prompt — there is no meta system prompt anymore).
+	var sawCompaction bool
 	for _, c := range calls {
-		if len(c.System) > 0 && strings.Contains(c.System[0].Text, "context summary") {
-			sawSummary = true
+		if isCheckpointRequest(c) {
+			sawCompaction = true
 			break
 		}
 	}
-	if !sawSummary {
-		t.Fatalf("no summarization call among %d provider calls — the compaction path was not exercised", len(calls))
+	if !sawCompaction {
+		t.Fatalf("no checkpoint call among %d provider calls — the compaction path was not exercised", len(calls))
 	}
 }
 
-// TestTurnCarriesConversationID drives the full turn path: the conversation's
-// completions carry the conversation's id (the value the request builder sets
-// verbatim, which the OAI wire sends as conversation_id for a llama.cpp proxy
-// to save/load the slot's KV cache per conversation), while the internal
-// summarization (compaction) meta-calls deliberately carry NO id — their
-// prompt has its own system prompt, so it is not a prefix of the
-// conversation's prompt (a proxy keyed on the id would load a mismatched
-// cache or save over the conversation's reusable one).
+// TestTurnCarriesConversationID drives the full turn path: EVERY provider
+// call of the conversation — the chat turns AND the CONTEXT CHECKPOINT
+// compaction — carries the conversation's id (the value the request builder
+// sets verbatim, which the OAI wire sends as conversation_id for a llama.cpp
+// proxy to save/load the slot's KV cache per conversation). The checkpoint
+// is the conversation's OWN request (D1: it runs under the frozen system
+// prompt, no foreign meta prompt), so it inherits the id — the id IS the
+// cache key the checkpoint rides on. (The legacy summarization meta-call —
+// the overflow backstop's last resort — still carries NO id, its foreign
+// prompt being no prefix of the conversation's; its request shape is pinned
+// by TestSummarizeMetaCallCarriesNoConversationID.)
 func TestTurnCarriesConversationID(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -470,14 +536,14 @@ func TestTurnCarriesConversationID(t *testing.T) {
 	if len(calls) < 5 {
 		t.Fatalf("%d provider calls, want >= 5 (4 chat turns + >= 1 summarization)", len(calls))
 	}
-	var sawChat, sawSummary bool
+	var sawChat, sawCompaction bool
 	for i, c := range calls {
-		// The summarizer's meta system prompt is the discriminator (the
-		// same check the effort test uses).
-		if len(c.System) > 0 && strings.Contains(c.System[0].Text, "context summary") {
-			sawSummary = true
-			if c.ConversationID != "" {
-				t.Fatalf("provider call %d: the summarization meta-call carries ConversationID %q, want empty (its prompt is not a prefix of the conversation's prompt)", i, c.ConversationID)
+		// The checkpoint directive (last user message) is the discriminator
+		// (the same check the effort test uses).
+		if isCheckpointRequest(c) {
+			sawCompaction = true
+			if c.ConversationID != convID {
+				t.Fatalf("provider call %d: the checkpoint call carries ConversationID %q, want %q (it rides the conversation's KV-cached prefix — the id IS the cache key)", i, c.ConversationID, convID)
 			}
 			continue
 		}
@@ -486,8 +552,69 @@ func TestTurnCarriesConversationID(t *testing.T) {
 			t.Fatalf("provider call %d: ConversationID = %q, want %q (the conversation's id, verbatim)", i, c.ConversationID, convID)
 		}
 	}
-	if !sawChat || !sawSummary {
-		t.Fatalf("test did not exercise both paths (sawChat=%v sawSummary=%v)", sawChat, sawSummary)
+	if !sawChat || !sawCompaction {
+		t.Fatalf("test did not exercise both paths (sawChat=%v sawCompaction=%v)", sawChat, sawCompaction)
+	}
+}
+
+// TestSummarizeMetaCallCarriesNoConversationID pins the LEGACY summarization
+// meta-call's request shape (the overflow backstop's last resort, kept after
+// the CONTEXT CHECKPOINT took over the main path): a FOREIGN prompt (its own
+// system prompt + the trailing instruction as the last message) and NO
+// conversation id — its prompt is not a prefix of the conversation's prompt,
+// so a KV proxy keyed on the id would load a mismatched cache or save over
+// the conversation's reusable one. The checkpoint has NO such restriction —
+// it IS the conversation's request (TestTurnCarriesConversationID).
+func TestSummarizeMetaCallCarriesNoConversationID(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	fp := &fakeProvider{summarizeReply: "the legacy summary"}
+	a.providers["m1"] = fp
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	// A few model-facing rows (the meta-call's input).
+	for i := 0; i < 3; i++ {
+		if _, err := us.AppendMessage(convID, roleUser, "a question", "", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := us.AppendMessage(convID, roleAssistant, "an answer", "", "", &conv.ActiveModelID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hist, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	_, turns := latestSummaryAndMessages(hist)
+	summary, err := a.summarize(context.Background(), fp, a.modelAPIName(conv.ActiveModelID), "", profile.Default().ReasoningEffortFor(conv.ReasoningEffort), profile.Default(), turns, nil, nil)
+	if err != nil {
+		t.Fatalf("summarize: %v", err)
+	}
+	if summary != "the legacy summary" {
+		t.Fatalf("summary = %q, want the meta-call's reply verbatim (the legacy path takes any non-empty text)", summary)
+	}
+	req := fp.lastCall()
+	if !isSummarizeRequest(req) {
+		t.Fatalf("request is not the meta-call (no 'context summary' system prompt): System = %d part(s)", len(req.System))
+	}
+	if req.ConversationID != "" {
+		t.Fatalf("meta-call carries ConversationID %q, want empty (its foreign prompt is not a prefix of the conversation's prompt)", req.ConversationID)
+	}
+	if got := req.Messages[len(req.Messages)-1].Text; got != summarizeTrailingInstruction {
+		t.Fatalf("last message = %q, want the trailing instruction (user: %q)", got, summarizeTrailingInstruction)
 	}
 }
 
@@ -549,7 +676,7 @@ func TestTurnSummarizesOnBudget(t *testing.T) {
 	var lastSummarized *provider.ChatRequest
 	for i := range fp.allCalls() {
 		c := fp.allCalls()[i]
-		if isSummarizeRequest(c) {
+		if isSummarizeRequest(c) || isCheckpointRequest(c) {
 			continue
 		}
 		if len(c.System) >= 2 {
@@ -660,10 +787,16 @@ func TestTurnPreCompactOnPersistedUsage(t *testing.T) {
 		t.Fatalf("reply = %q, want %q", reply, "final")
 	}
 	// The compaction fired BEFORE the first chat call: the very first
-	// provider call of the turn is the summarization meta-call.
+	// provider call of the turn is the CHECKPOINT call — the live request
+	// with the directive row appended, running under the conversation's OWN
+	// frozen system prompt (D1: no meta-call, no foreign system prompt —
+	// the KV-cached prefix survives).
 	calls := fp.allCalls()
-	if len(calls) < 2 || !isSummarizeRequest(calls[0]) {
-		t.Fatalf("first %d provider call(s) is not the summarizer — the pre-turn compaction did not fire on the persisted usage", len(calls))
+	if len(calls) < 2 || !isCheckpointRequest(calls[0]) {
+		t.Fatalf("first %d provider call(s) is not the checkpoint call — the pre-turn compaction did not fire on the persisted usage", len(calls))
+	}
+	if isSummarizeRequest(calls[0]) || len(calls[0].System) != 1 {
+		t.Fatalf("checkpoint call System = %d part(s) (summarizer=%v) — it must run under the conversation's own frozen prompt, no meta-call (D1)", len(calls[0].System), isSummarizeRequest(calls[0]))
 	}
 	// The stored measurement is cleared by the compaction (the context
 	// shrank; the fake reports no usage to re-record it).
@@ -848,7 +981,7 @@ func TestCompactPreservesLastMessages(t *testing.T) {
 	if cfg.Models[0].MaxContext != 1000 {
 		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
 	}
-	fp := &fakeProvider{}
+	fp := &fakeProvider{summarizeReply: "the folded summary"}
 	a.providers["m1"] = fp
 
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
@@ -873,7 +1006,7 @@ func TestCompactPreservesLastMessages(t *testing.T) {
 		}
 	}
 	// Force a compaction (the prompt is well over the budget).
-	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 0, profile.Default(), false, nil); err != nil {
+	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 0, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	// The request builder now sends the summary + the last KeepLastMessages
@@ -915,7 +1048,7 @@ func TestCompactCountsToolLoopIterationsAsMessages(t *testing.T) {
 	if cfg.Models[0].MaxContext != 1000 {
 		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
 	}
-	fp := &fakeProvider{}
+	fp := &fakeProvider{summarizeReply: "the folded summary"}
 	a.providers["m1"] = fp
 
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
@@ -948,7 +1081,7 @@ func TestCompactCountsToolLoopIterationsAsMessages(t *testing.T) {
 	// Drive the compaction via the API-reported usage (900 > the 800
 	// budget) — the content is a few chars, so only the reported number
 	// can trigger it.
-	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 900, profile.Default(), false, nil); err != nil {
+	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 900, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	msgs, err := us.ListMessages(convID)
@@ -1255,7 +1388,7 @@ func TestTurnCompactsMidLoopOnReportedUsage(t *testing.T) {
 	calls := fp.allCalls()
 	var lastChat *provider.ChatRequest
 	for i := range calls {
-		if !isSummarizeRequest(calls[i]) {
+		if !isSummarizeRequest(calls[i]) && !isCheckpointRequest(calls[i]) {
 			lastChat = &calls[i]
 		}
 	}

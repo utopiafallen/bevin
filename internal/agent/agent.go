@@ -1347,7 +1347,10 @@ func (a *Agent) CompactThread(ctx context.Context, handle, threadID string, emit
 		return nil // no provider to summarize with — the thread stands as-is
 	}
 	prof := a.profileFor(conv.ActiveModelID)
-	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, false, emit); cerr != nil && !errors.Is(cerr, context.Canceled) {
+	// The thread's first call will carry a.wireTools(us, conv, handle) —
+	// the checkpoint request must carry the SAME array (a different one
+	// invalidates the cached prefix).
+	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, false, a.wireTools(us, conv, handle), emit); cerr != nil && !errors.Is(cerr, context.Canceled) {
 		log.Printf("bevin: fork-time compaction for thread %s: %v", threadID, cerr)
 		return cerr
 	}
@@ -3024,7 +3027,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if trigger > summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) {
 			// Pre-compact: the prompt is over budget before the call. Fold the
 			// older turns (incl. this message) into a summary so the call fits.
-			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, false, emit); cerr != nil {
+			// tools = this iteration's wire list (nil on the no-progress
+			// stop): the checkpoint request must carry the SAME array —
+			// a different one invalidates the cached prefix.
+			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, false, tools, emit); cerr != nil {
 				a.persistTurnFailure(us, conv, cerr)
 				return conv.ID, "", cerr
 			}
@@ -3075,7 +3081,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// too, the error surfaces.
 				compactRetried = true
 				lastUsage = 0
-				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, emit); cerr != nil {
+				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, tools, emit); cerr != nil {
 					a.persistTurnFailure(us, conv, err)
 					return conv.ID, "", err
 				}
@@ -3300,7 +3306,15 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if res.Usage != nil && res.Usage.TotalTokens > actualTokens {
 		actualTokens = res.Usage.TotalTokens
 	}
-	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, actualTokens, prof, false, emit); cerr != nil {
+	// The live request's wire tool list at the FINAL call (the checkpoint
+	// request must carry the SAME array — a different one invalidates the
+	// cached prefix): the no-progress stop sent the final call with no
+	// tools (the forced text-only answer).
+	postTools := wireTools
+	if np.stopped() {
+		postTools = nil
+	}
+	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, actualTokens, prof, false, postTools, emit); cerr != nil {
 		log.Printf("compact after turn: %v", cerr)
 	}
 	return conv.ID, res.Text, nil

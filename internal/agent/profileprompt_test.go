@@ -73,7 +73,7 @@ func TestCompactionRebakesProfile(t *testing.T) {
 	if cfg.Models[0].MaxContext != 1000 {
 		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
 	}
-	fp := &fakeProvider{}
+	fp := &fakeProvider{summarizeReply: "the folded summary"}
 	a.providers["m1"] = fp
 	us, err := a.userStore("u1")
 	if err != nil {
@@ -108,7 +108,7 @@ func TestCompactionRebakesProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetConversation: %v", err)
 	}
-	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 0, profile.Default(), false, nil); err != nil {
+	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 0, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	msgs, err := us.ListMessages(convID)

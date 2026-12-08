@@ -519,7 +519,7 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 			t.Fatalf("AppendMessage %d: %v", i, err)
 		}
 	}
-	if _, _, _, err := a2.compactIfNeeded(ctx, us2, "u1", conv2, fp, 0, profile.Default(), false, nil); err != nil {
+	if _, _, _, err := a2.compactIfNeeded(ctx, us2, "u1", conv2, fp, 0, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	seen, err = us2.GetConversationNudgeSeen(convID)

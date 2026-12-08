@@ -962,8 +962,17 @@ func (s *UserStore) AppendMessage(convID, role, content, reasoning, reasoningSig
 		return nil, fmt.Errorf("append: seq: %w", err)
 	}
 	now := nowUTC()
-	res, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id) VALUES (?,?,?,?,?,?,?,?)`,
-		convID, role, content, reasoning, reasoningSignature, next, now, modelID)
+	// A checkpoint directive row is born PENDING (the store owns the state
+	// machine — the request builder admits it from the moment of commit, and
+	// the boot sweep settles it failed if the compaction run dies before it
+	// is consumed). Every other role keeps the column default ("" = not a
+	// checkpoint).
+	state := ""
+	if role == "checkpoint" {
+		state = CheckpointPending
+	}
+	res, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, checkpoint_state) VALUES (?,?,?,?,?,?,?,?,?)`,
+		convID, role, content, reasoning, reasoningSignature, next, now, modelID, state)
 	if err != nil {
 		return nil, fmt.Errorf("append: insert: %w", err)
 	}
@@ -983,7 +992,7 @@ func (s *UserStore) AppendMessage(convID, role, content, reasoning, reasoningSig
 		// and a hook that blocks or panics can't roll the row back.
 		s.AfterAppend(convID, next)
 	}
-	return &Message{ID: id, ConversationID: convID, Role: role, Content: content, Reasoning: reasoning, ReasoningSignature: reasoningSignature, Seq: next, CreatedAt: now, ModelID: modelID}, nil
+	return &Message{ID: id, ConversationID: convID, Role: role, Content: content, Reasoning: reasoning, ReasoningSignature: reasoningSignature, Seq: next, CreatedAt: now, ModelID: modelID, CheckpointState: state}, nil
 }
 
 // AppendAgentMessageRow appends one DELIVERY row (role is set by the
@@ -1057,6 +1066,23 @@ func (s *UserStore) SetMessageCheckpointState(id int64, state string) error {
 		return fmt.Errorf("checkpoint state %q is not one of pending/consumed/failed", state)
 	}
 	res, err := s.db.Exec(`UPDATE messages SET checkpoint_state = ? WHERE id = ?`, state, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteMessage removes a row (the context checkpoint compaction's
+// failed-call cleanup: a PENDING directive row whose provider call never
+// completed is deleted so the conversation's state is exactly as it was
+// before the attempt — nothing was produced, so no audit row is owed; the
+// FTS trigger keeps the search index in sync, and the tool-call /
+// attachment sidecars cascade). store.ErrNotFound when the id is missing.
+func (s *UserStore) DeleteMessage(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}

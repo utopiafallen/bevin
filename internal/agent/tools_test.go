@@ -32,6 +32,13 @@ func (s *scriptedProvider) Chat(_ context.Context, _ string, req provider.ChatRe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, req)
+	if isCheckpointRequest(req) {
+		// CONTEXT CHECKPOINT compaction call: answer with the fenced block
+		// (the parser's contract) WITHOUT consuming a script entry — the
+		// script positions stay aligned with the CHAT calls (the compaction
+		// reply is not a model turn).
+		return &provider.Result{Text: "```checkpoint\nthe looping checkpoint\n```"}, nil
+	}
 	if s.idx >= len(s.script) {
 		return &provider.Result{Text: "unexpected extra call"}, nil
 	}
