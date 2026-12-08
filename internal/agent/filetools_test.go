@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,22 @@ import (
 	"github.com/utopiafallen/bevin/internal/sandbox"
 	"github.com/utopiafallen/bevin/internal/store"
 )
+
+// cpath returns the container-absolute form of a slash-separated path for
+// the test's host platform (containerPath is platform-aware: /data/... on
+// Linux, C:\data\... on Windows).
+func cpath(p string) string {
+	if runtime.GOOS == "windows" {
+		return `C:\` + strings.ReplaceAll(strings.TrimPrefix(p, "/"), "/", `\`)
+	}
+	return p
+}
+
+// cpathJSON is cpath(p) escaped for a JSON string literal (the tool args
+// are JSON — a raw backslash would be an invalid escape).
+func cpathJSON(p string) string {
+	return strings.ReplaceAll(cpath(p), `\`, `\\`)
+}
 
 // edit_file (container-scoped): the test matrix — container-absolute paths,
 // edit exactness (unique match / near-miss / ambiguous / replace_all), the
@@ -70,7 +87,14 @@ type fakeExecCall struct {
 }
 
 func newFakeContainerBackend() *fakeContainerBackend {
-	return &fakeContainerBackend{fs: map[string][]byte{}, dataDir: "/data", ptySessions: map[string]*fakePtySession{}}
+	// The mapped data dir, platform-native (refreshWorkspaceFileMeta
+	// compares in slash form, so the fake's dir must match the cpath
+	// shape on the test's host).
+	dataDir := "/data"
+	if runtime.GOOS == "windows" {
+		dataDir = `C:\data`
+	}
+	return &fakeContainerBackend{fs: map[string][]byte{}, dataDir: dataDir, ptySessions: map[string]*fakePtySession{}}
 }
 
 func (f *fakeContainerBackend) Runtime(context.Context) sandbox.Runtime {
@@ -305,17 +329,17 @@ func TestEditFileReplaces(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	bk := wireContainerBackend(t, a)
-	bk.set("/data/workspaces/w1/app.go", "func main() {\n\tprintln(\"hello\")\n}\n")
+	bk.set(cpath("/data/workspaces/w1/app.go"), "func main() {\n\tprintln(\"hello\")\n}\n")
 
 	out, err := a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/workspaces/w1/app.go","old_string":"println(\"hello\")","new_string":"println(\"hi\")"}`))
+		`{"path":"` + cpathJSON("/data/workspaces/w1/app.go") + `","old_string":"println(\"hello\")","new_string":"println(\"hi\")"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "replaced the match") {
 		t.Fatalf("out = %s", out)
 	}
-	if got := bk.get("/data/workspaces/w1/app.go"); !strings.Contains(got, `println("hi")`) {
+	if got := bk.get(cpath("/data/workspaces/w1/app.go")); !strings.Contains(got, `println("hi")`) {
 		t.Fatalf("file = %q", got)
 	}
 	// Auto-ensure: edit_file ensures the container exactly once (a
@@ -332,24 +356,24 @@ func TestEditFileNearMiss(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	bk := wireContainerBackend(t, a)
-	bk.set("/data/notes.md", "Hello world\nsecond line\nthird line\n")
+	bk.set(cpath("/data/notes.md"), "Hello world\nsecond line\nthird line\n")
 
 	// Casing differs: the hint says so (never a fuzzy apply).
 	out, err := a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/notes.md","old_string":"hello world","new_string":"x"}`))
+		`{"path":"` + cpathJSON("/data/notes.md") + `","old_string":"hello world","new_string":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "no exact match") || !strings.Contains(out, "case-insensitive") {
 		t.Fatalf("out = %s", out)
 	}
-	if bk.get("/data/notes.md") != "Hello world\nsecond line\nthird line\n" {
+	if bk.get(cpath("/data/notes.md")) != "Hello world\nsecond line\nthird line\n" {
 		t.Fatal("a near-miss must not modify the file")
 	}
 
 	// Whitespace is significant (exact match only).
 	out, err = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/notes.md","old_string":" second line","new_string":"x"}`))
+		`{"path":"` + cpathJSON("/data/notes.md") + `","old_string":" second line","new_string":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +384,7 @@ func TestEditFileNearMiss(t *testing.T) {
 	// Token-overlap but not an exact match: the closest region of what IS
 	// there (the re-anchoring signal).
 	out, err = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/notes.md","old_string":"third line extra","new_string":"x"}`))
+		`{"path":"` + cpathJSON("/data/notes.md") + `","old_string":"third line extra","new_string":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +394,7 @@ func TestEditFileNearMiss(t *testing.T) {
 
 	// Truly absent (no token overlap): the look-at-the-content advice.
 	out, err = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/notes.md","old_string":"zzz qqq xxx","new_string":"x"}`))
+		`{"path":"` + cpathJSON("/data/notes.md") + `","old_string":"zzz qqq xxx","new_string":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,44 +407,44 @@ func TestEditFileAmbiguous(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	bk := wireContainerBackend(t, a)
-	bk.set("/data/list.txt", "one\ntwo\ntwo\ntwo\n")
+	bk.set(cpath("/data/list.txt"), "one\ntwo\ntwo\ntwo\n")
 
 	// Without replace_all: refused with the count + advice.
 	out, err := a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/list.txt","old_string":"two","new_string":"3"}`))
+		`{"path":"` + cpathJSON("/data/list.txt") + `","old_string":"two","new_string":"3"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "3 occurrences") {
 		t.Fatalf("out = %s", out)
 	}
-	if bk.get("/data/list.txt") != "one\ntwo\ntwo\ntwo\n" {
+	if bk.get(cpath("/data/list.txt")) != "one\ntwo\ntwo\ntwo\n" {
 		t.Fatal("an ambiguous edit must not modify the file")
 	}
 
 	// With replace_all: every occurrence.
 	out, err = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/list.txt","old_string":"two","new_string":"3","replace_all":true}`))
+		`{"path":"` + cpathJSON("/data/list.txt") + `","old_string":"two","new_string":"3","replace_all":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "replaced all 3 occurrences") {
 		t.Fatalf("out = %s", out)
 	}
-	if bk.get("/data/list.txt") != "one\n3\n3\n3\n" {
-		t.Fatalf("file = %q", bk.get("/data/list.txt"))
+	if bk.get(cpath("/data/list.txt")) != "one\n3\n3\n3\n" {
+		t.Fatalf("file = %q", bk.get(cpath("/data/list.txt")))
 	}
 
 	// Empty new_string deletes the match(es).
 	out, err = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/list.txt","old_string":"3\n","new_string":"","replace_all":true}`))
+		`{"path":"` + cpathJSON("/data/list.txt") + `","old_string":"3\n","new_string":"","replace_all":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "replaced all 3 occurrences") {
 		t.Fatalf("out = %s", out)
 	}
-	if bk.get("/data/list.txt") != "one\n" {
+	if bk.get(cpath("/data/list.txt")) != "one\n" {
 		t.Fatalf("file = %q", bk.get("/data/list.txt"))
 	}
 }
@@ -439,17 +463,17 @@ func TestEditFileFailureResults(t *testing.T) {
 	}
 
 	// No file: create it first (edit_file only edits existing files).
-	out := run(`{"path":"/data/nope.txt","old_string":"x","new_string":"y"}`)
+	out := run(`{"path":"` + cpathJSON("/data/nope.txt") + `","old_string":"x","new_string":"y"}`)
 	if !strings.Contains(out, "no file at") {
 		t.Fatalf("out = %s", out)
 	}
 
 	// Arg validation: empty old_string, old == new.
-	out = run(`{"path":"/data/a.txt","old_string":"  ","new_string":"y"}`)
+	out = run(`{"path":"` + cpathJSON("/data/a.txt") + `","old_string":"  ","new_string":"y"}`)
 	if !strings.Contains(out, "non-empty") {
 		t.Fatalf("out = %s", out)
 	}
-	out = run(`{"path":"/data/a.txt","old_string":"x","new_string":"x"}`)
+	out = run(`{"path":"` + cpathJSON("/data/a.txt") + `","old_string":"x","new_string":"x"}`)
 	if !strings.Contains(out, "identical") {
 		t.Fatalf("out = %s", out)
 	}
@@ -461,7 +485,7 @@ func TestEditFileFailureResults(t *testing.T) {
 	bk.mu.Lock()
 	bk.notRunning = true
 	bk.mu.Unlock()
-	out = run(`{"path":"/data/a.txt","old_string":"x","new_string":"y"}`)
+	out = run(`{"path":"` + cpathJSON("/data/a.txt") + `","old_string":"x","new_string":"y"}`)
 	if !strings.Contains(out, "container isn't running") {
 		t.Fatalf("out = %s", out)
 	}
@@ -473,7 +497,7 @@ func TestEditFileFailureResults(t *testing.T) {
 	bk.mu.Lock()
 	bk.ensureErr = errors.New("vmcompute refused")
 	bk.mu.Unlock()
-	out = run(`{"path":"/data/a.txt","old_string":"x","new_string":"y"}`)
+	out = run(`{"path":"` + cpathJSON("/data/a.txt") + `","old_string":"x","new_string":"y"}`)
 	if !strings.Contains(out, "could not be started") {
 		t.Fatalf("out = %s", out)
 	}
@@ -483,7 +507,7 @@ func TestEditFileFailureResults(t *testing.T) {
 
 	// Disk-cap frozen: the global disk cap pauses file writes.
 	a.sched.SetFrozen(func(string) bool { return true })
-	out = run(`{"path":"/data/a.txt","old_string":"x","new_string":"y"}`)
+	out = run(`{"path":"` + cpathJSON("/data/a.txt") + `","old_string":"x","new_string":"y"}`)
 	if !strings.Contains(out, "disk cap") {
 		t.Fatalf("out = %s", out)
 	}
@@ -502,7 +526,7 @@ func TestEditFileNoBackend(t *testing.T) {
 	// No SetContainerBackend (an unsupported platform): the tool answers
 	// "unavailable" instead of failing the turn.
 	out, err := a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/a.txt","old_string":"x","new_string":"y"}`))
+		`{"path":"` + cpathJSON("/data/a.txt") + `","old_string":"x","new_string":"y"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,10 +549,10 @@ func TestEditFileWorkspaceMetadata(t *testing.T) {
 	if _, err := us.CreateWorkspaceWithID("w1", "proj", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	bk.set("/data/workspaces/w1/notes.md", "# notes\n\nold text\n")
+	bk.set(cpath("/data/workspaces/w1/notes.md"), "# notes\n\nold text\n")
 
 	out, err := a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/workspaces/w1/notes.md","old_string":"old text","new_string":"new text"}`))
+		`{"path":"` + cpathJSON("/data/workspaces/w1/notes.md") + `","old_string":"old text","new_string":"new text"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +571,7 @@ func TestEditFileWorkspaceMetadata(t *testing.T) {
 	}
 	// Re-edit: the row refreshes (no duplicate).
 	out, _ = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/data/workspaces/w1/notes.md","old_string":"new text","new_string":"newer"}`))
+		`{"path":"` + cpathJSON("/data/workspaces/w1/notes.md") + `","old_string":"new text","new_string":"newer"}`))
 	if !strings.Contains(out, "replaced the match") {
 		t.Fatalf("out = %s", out)
 	}
@@ -557,9 +581,9 @@ func TestEditFileWorkspaceMetadata(t *testing.T) {
 	}
 
 	// A non-workspace container file: edits fine, no P12 row.
-	bk.set("/root/.bashrc", "export FOO=old\n")
+	bk.set(cpath("/root/.bashrc"), "export FOO=old\n")
 	out, err = a.execEditFile(context.Background(), "u1", []byte(
-		`{"path":"/root/.bashrc","old_string":"FOO=old","new_string":"FOO=new"}`))
+		`{"path":"` + cpathJSON("/root/.bashrc") + `","old_string":"FOO=old","new_string":"FOO=new"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +639,9 @@ func TestEditFileLineEndings(t *testing.T) {
 	defer a.Close()
 	bk := wireContainerBackend(t, a)
 	ctx := context.Background()
-	const p = "/data/le.txt"
+	const lePath = "/data/le.txt"
+	p := cpath(lePath)
+	pj := cpathJSON(lePath)
 	run := func(args string) string {
 		out, err := a.execEditFile(ctx, "u1", []byte(args))
 		if err != nil {
@@ -626,7 +652,7 @@ func TestEditFileLineEndings(t *testing.T) {
 
 	// CRLF file, LF old_string: the match applies and the file stays CRLF.
 	bk.set(p, "alpha\r\nbeta\r\ngamma\r\n")
-	out := run(`{"path":"` + p + `","old_string":"beta","new_string":"BETA"}`)
+	out := run(`{"path":"` + pj + `","old_string":"beta","new_string":"BETA"}`)
 
 	if !strings.Contains(out, "replaced the match") {
 		t.Fatalf("out = %s", out)
@@ -638,7 +664,7 @@ func TestEditFileLineEndings(t *testing.T) {
 	// CRLF file, LF multi-line old_string: the span crosses CRLF
 	// boundaries, the replacement takes the file's line ending.
 	bk.set(p, "alpha\r\nbeta\r\ngamma\r\n")
-	run(`{"path":"` + p + `","old_string":"alpha\nbeta","new_string":"one two"}`)
+	run(`{"path":"` + pj + `","old_string":"alpha\nbeta","new_string":"one two"}`)
 
 	if got := bk.get(p); got != "one two\r\ngamma\r\n" {
 		t.Fatalf("file = %q", got)
@@ -646,7 +672,7 @@ func TestEditFileLineEndings(t *testing.T) {
 
 	// The reverse direction: LF file, CRLF old_string.
 	bk.set(p, "alpha\nbeta\ngamma\n")
-	run(`{"path":"` + p + `","old_string":"alpha\r\nbeta","new_string":"one two"}`)
+	run(`{"path":"` + pj + `","old_string":"alpha\r\nbeta","new_string":"one two"}`)
 
 	if got := bk.get(p); got != "one two\ngamma\n" {
 		t.Fatalf("file = %q", got)
@@ -655,7 +681,7 @@ func TestEditFileLineEndings(t *testing.T) {
 	// A multi-line replacement (LF new_string) takes the file's line
 	// ending, not the model's.
 	bk.set(p, "alpha\r\nbeta\r\n")
-	run(`{"path":"` + p + `","old_string":"beta","new_string":"B1\nB2"}`)
+	run(`{"path":"` + pj + `","old_string":"beta","new_string":"B1\nB2"}`)
 
 	if got := bk.get(p); got != "alpha\r\nB1\r\nB2\r\n" {
 		t.Fatalf("file = %q", got)
@@ -665,7 +691,7 @@ func TestEditFileLineEndings(t *testing.T) {
 	// occurrence present, the byte-exact unique match wins (the tolerant
 	// match would be ambiguous).
 	bk.set(p, "x a\nb y\nz a\r\nb w\n")
-	run(`{"path":"` + p + `","old_string":"a\nb","new_string":"Q"}`)
+	run(`{"path":"` + pj + `","old_string":"a\nb","new_string":"Q"}`)
 
 	if got := bk.get(p); got != "x Q y\nz a\r\nb w\n" {
 		t.Fatalf("file = %q", got)
@@ -673,13 +699,13 @@ func TestEditFileLineEndings(t *testing.T) {
 
 	// Ambiguity under the tolerant match: refused with the count...
 	bk.set(p, "b x\r\nb x\r\nb x\r\n")
-	out = run(`{"path":"` + p + `","old_string":"b x\n","new_string":"3"}`)
+	out = run(`{"path":"` + pj + `","old_string":"b x\n","new_string":"3"}`)
 
 	if !strings.Contains(out, "3 occurrences") {
 		t.Fatalf("out = %s", out)
 	}
 	//... and replace_all re-lines every tolerant occurrence.
-	out = run(`{"path":"` + p + `","old_string":"b x\n","new_string":"3","replace_all":true}`)
+	out = run(`{"path":"` + pj + `","old_string":"b x\n","new_string":"3","replace_all":true}`)
 
 	if !strings.Contains(out, "replaced all 3 occurrences") {
 		t.Fatalf("out = %s", out)
@@ -691,7 +717,7 @@ func TestEditFileLineEndings(t *testing.T) {
 	// No match under either matching: the near-miss survives — and the
 	// region it displays is CR-clean.
 	bk.set(p, "alpha\r\nbeta\r\n")
-	out = run(`{"path":"` + p + `","old_string":"beta beta","new_string":"x"}`)
+	out = run(`{"path":"` + pj + `","old_string":"beta beta","new_string":"x"}`)
 
 	if !strings.Contains(out, "no exact match") || !strings.Contains(out, "closest region") {
 		t.Fatalf("out = %s", out)

@@ -51,6 +51,7 @@ func withConversation(ctx context.Context, convID string) context.Context {
 
 func TestMemoryRememberSearchForget(t *testing.T) {
 	a, _, _ := newTestAgent(t)
+	defer a.Close()
 	_, us := newTestConversation(t, a, "u1")
 	const conv = "c1"
 	_ = conv
@@ -119,6 +120,7 @@ func TestMemoryRememberSearchForget(t *testing.T) {
 
 func TestMemoryRememberSupersede(t *testing.T) {
 	a, _, _ := newTestAgent(t)
+	defer a.Close()
 	_, us := newTestConversation(t, a, "u1")
 	const conv = "c1"
 

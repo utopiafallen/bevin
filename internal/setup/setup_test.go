@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,7 +29,8 @@ func jsonReader(b []byte) *bytes.Reader { return bytes.NewReader(b) }
 // finalizePrep pins the mandatory sandbox prerequisites for a Finalize
 // test: the OS runtime check (host-dependent, so it is replaced) and a
 // pre-provisioned base image (the real one is a multi-hundred-MB
-// download — the fake marker makes sandboxBaseReady true without it).
+// download — the platform's fakeBaseImage writes the markers that make
+// sandboxBaseReady true without it).
 func finalizePrep(t *testing.T, dir string, runtimeOK bool) {
 	t.Helper()
 	orig := sandboxCheckRuntime
@@ -36,18 +38,7 @@ func finalizePrep(t *testing.T, dir string, runtimeOK bool) {
 		return sandbox.Runtime{OK: runtimeOK}
 	}
 	t.Cleanup(func() { sandboxCheckRuntime = orig })
-	if err := os.MkdirAll(filepath.Join(sandbox.BaseRoot(dir), "etc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sandbox.BaseRoot(dir), "etc", "os-release"), []byte("ID=fake\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(sandbox.BaseDir(dir), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sandbox.BaseDir(dir), "base.json"), []byte("{}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	fakeBaseImage(t, dir)
 }
 
 func TestWizardTemplateRenders(t *testing.T) {
@@ -163,8 +154,10 @@ func TestFinalize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("server.toml mode = %o, want 0600", info.Mode().Perm())
+	if runtime.GOOS != "windows" { // windows files carry no POSIX mode bits
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("server.toml mode = %o, want 0600", info.Mode().Perm())
+		}
 	}
 	// admin seeded.
 	if !m.IsSetup() {

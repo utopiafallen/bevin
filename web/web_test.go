@@ -68,7 +68,10 @@ func TestModelProfileUISurface(t *testing.T) {
 		if _, err := io.Copy(&b, f); err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		return b.Bytes()
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	}
 	forms := read("config-forms.js")
 	// Both model kinds carry the profile, defaulting to general.
@@ -117,7 +120,10 @@ func TestPwaShellWiring(t *testing.T) {
 		if _, err := io.Copy(&b, f); err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		return b.Bytes()
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	}
 	page := read("index.html")
 	for _, want := range []string{
@@ -334,7 +340,10 @@ func TestPwaPushWiring(t *testing.T) {
 		if _, err := io.Copy(&b, f); err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		return b.Bytes()
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	}
 	sw := read("sw.js")
 	for _, want := range []string{
@@ -386,7 +395,10 @@ func TestForensicsWiring(t *testing.T) {
 		if _, err := io.Copy(&b, f); err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		return b.Bytes()
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	}
 	page := read("index.html")
 	for _, want := range []string{
@@ -505,7 +517,10 @@ func TestWorkspacePageWiring(t *testing.T) {
 		if _, err := io.Copy(&b, f); err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		return b.Bytes()
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	}
 	page := read("index.html")
 	for _, want := range []string{
@@ -629,7 +644,10 @@ func TestChatListBusyLock(t *testing.T) {
 		if _, err := io.Copy(&b, f); err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		return b.Bytes()
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	}
 	page := read("index.html")
 	for _, want := range []string{

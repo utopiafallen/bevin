@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -25,8 +26,10 @@ func TestKeyRoundTrip(t *testing.T) {
 	if fi.Size() != 32 {
 		t.Fatalf("key size = %d, want 32", fi.Size())
 	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("key mode = %o, want 0600", fi.Mode().Perm())
+	if runtime.GOOS != "windows" { // windows files carry no POSIX mode bits
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("key mode = %o, want 0600", fi.Mode().Perm())
+		}
 	}
 	// Reload gets the same key (a decrypt with a fresh load succeeds).
 	k2, err := LoadOrCreateKey(path)

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -77,8 +78,10 @@ func TestSave0600(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fi.Mode().Perm(); got != 0o600 {
-		t.Fatalf("server.toml perms = %o (want 0600)", got)
+	if runtime.GOOS != "windows" { // windows files carry no POSIX mode bits
+		if got := fi.Mode().Perm(); got != 0o600 {
+			t.Fatalf("server.toml perms = %o (want 0600)", got)
+		}
 	}
 }
 

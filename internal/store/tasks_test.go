@@ -74,8 +74,12 @@ INSERT INTO tasks (id, title, description, state, created_at, updated_at, conver
 	if err := us.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenUser(dir); err != nil {
+	reopened, err := OpenUser(dir)
+	if err != nil {
 		t.Fatalf("re-open (v2 file): %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

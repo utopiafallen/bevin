@@ -42,6 +42,7 @@ func testAppWithPush(t *testing.T) (*App, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ag.Close() }) // close the agent's user stores (a TempDir cleanup on windows can't unlink an open bevin.db)
 	a.ag = ag
 	return a, pub
 }

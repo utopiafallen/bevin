@@ -88,8 +88,10 @@ func TestExtractTarLayer(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reading extracted symlink: %v", err)
 			}
-			if link != "system32/base.txt" {
-				t.Fatalf("symlink target = %q, want %q", link, "system32/base.txt")
+			// Slash-normalized: on windows the OS stores/returns the
+			// target with its own separator (backslash).
+			if got := filepath.ToSlash(link); got != "system32/base.txt" {
+				t.Fatalf("symlink target = %q, want %q", got, "system32/base.txt")
 			}
 			hard, err := os.ReadFile(filepath.Join(dest, "windows", "hard.txt"))
 			if err != nil {

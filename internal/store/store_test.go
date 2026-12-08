@@ -711,6 +711,7 @@ func TestWorkspaceDeleteCascade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	ws, err := s.CreateWorkspace("Notes", "d", "/tmp/x")
 	if err != nil {
 		t.Fatal(err)

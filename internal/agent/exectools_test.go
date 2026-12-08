@@ -104,7 +104,7 @@ func TestExecToolCwd(t *testing.T) {
 	bk := wireContainerBackend(t, a)
 
 	// Absolute (platform-native): passed through.
-	if _, err := a.execExec(context.Background(), "u1", []byte(`{"command":"ls","cwd":"/data/workspaces/w1"}`)); err != nil {
+	if _, err := a.execExec(context.Background(), "u1", []byte(`{"command":"ls","cwd":"` + cpathJSON("/data/workspaces/w1") + `"}`)); err != nil {
 		t.Fatal(err)
 	}
 	// Relative: rejected (container-absolute paths only).
@@ -117,7 +117,7 @@ func TestExecToolCwd(t *testing.T) {
 	}
 	bk.mu.Lock()
 	defer bk.mu.Unlock()
-	if len(bk.execCalls) != 1 || bk.execCalls[0].Cwd != "/data/workspaces/w1" {
+	if len(bk.execCalls) != 1 || bk.execCalls[0].Cwd != cpath("/data/workspaces/w1") {
 		t.Fatalf("exec calls = %+v", bk.execCalls)
 	}
 }
