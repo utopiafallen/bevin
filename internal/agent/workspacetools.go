@@ -62,7 +62,7 @@ func registerWorkspaceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "workspace_create",
-			Description: "Create a new workspace: a persistent folder in the user's environment plus its metadata row, for a distinct body of work. Returns the id (the environment folder is workspaces/<id> under the mapped data dir).",
+			Description: "Create a new workspace: a persistent folder in the user's environment plus its metadata row, for a distinct body of work. Returns the id (the environment folder is workspaces/<id> under the mapped data dir). File placement and layout rules: the 'workspaces' harness doc — user_data_search \"workspace layout\" before placing files.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

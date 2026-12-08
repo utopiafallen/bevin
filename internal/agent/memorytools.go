@@ -53,7 +53,7 @@ const (
 func registerMemoryTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name:        "remember",
-		Description: "Store a durable fact about the user (or short-term-durable world state) as a memory. Near-duplicates are reported back; pass supersede_id to replace an existing memory instead.",
+		Description: "Store a durable fact about the user or their world (one self-contained sentence). Other knowledge classes route per the system prompt's knowledge-stores policy. Near-duplicates are reported back; pass supersede_id to replace an existing memory instead.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

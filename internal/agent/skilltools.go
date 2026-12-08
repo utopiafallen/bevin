@@ -655,7 +655,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "set_workspace",
-		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it. Switching unloads the previous workspace's loaded skills.",
+		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it. Switching unloads the previous workspace's loaded skills. File placement and layout rules: the 'workspaces' harness doc — user_data_search \"workspace layout\" before placing files.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
