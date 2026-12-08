@@ -4,7 +4,28 @@ import (
 	"context"
 	"math"
 	"testing"
+
+	"github.com/utopiafallen/bevin/internal/store"
 )
+
+// dropSeededWorkspace — the boot-seeded harness workspace (the reserved
+// "bevin" row) is not a fixture of these tests; the fake embedder would
+// score it into the results, so the tests drop it up front. (Reseeding
+// happens only at boot, so the row stays gone for the test's lifetime.)
+func dropSeededWorkspace(t *testing.T, us *store.UserStore) {
+	t.Helper()
+	wss, err := us.ListWorkspaces()
+	if err != nil {
+		t.Fatalf("ListWorkspaces: %v", err)
+	}
+	for i := range wss {
+		if wss[i].Title == HarnessWorkspaceTitle {
+			if err := us.DeleteWorkspace(wss[i].ID); err != nil {
+				t.Fatalf("DeleteWorkspace: %v", err)
+			}
+		}
+	}
+}
 
 // The workspaces leg WITHOUT a vector index: the semantic leg is simply
 // off (qvec nil) and the LEXICAL signal decides — every query token
@@ -49,6 +70,9 @@ func TestSearchWorkspacesSemantic(t *testing.T) {
 	if a.vectorIndex() == nil {
 		t.Fatalf("nudgeSetup must wire a vector index")
 	}
+	// The boot-seeded harness workspace is not this test's fixture (the
+	// fake embedder would score it into the results): remove it.
+	dropSeededWorkspace(t, us)
 	// A query with NO shared words with the workspace text (so the
 	// lexical leg cannot fire) — only the cosine can qualify it.
 	emb.vecs["how to quantize a model"] = unitVec(0)
@@ -74,6 +98,7 @@ func TestSearchWorkspacesSemantic(t *testing.T) {
 // the final deterministic key; the limit caps the list.
 func TestSearchWorkspacesOrderingAndLimit(t *testing.T) {
 	a, us, _, emb, _ := nudgeSetup(t)
+	dropSeededWorkspace(t, us)
 	emb.vecs["beta"] = unitVec(0)
 	tie := unitVec(math.Acos(0.6)) // cos = 0.6 exactly
 	low := unitVec(math.Acos(0.55))

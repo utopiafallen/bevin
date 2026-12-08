@@ -92,7 +92,6 @@ const (
 // pasted-plaintext removal from history). This is the ONLY place the
 // advice lives: the vault tools' descriptions used to repeat the
 // paste-rule (2026-12-05 dedupe) — descriptions carry mechanics only.
-//
 const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreKnowledge
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core

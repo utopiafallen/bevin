@@ -57,7 +57,17 @@ func TestWorkspaceToolsCRUD(t *testing.T) {
 	if err != nil || len(wss) != 2 {
 		t.Fatalf("ListWorkspaces = %+v, %v", wss, err)
 	}
-	ws := func() *store.Workspace { for i := range wss { if wss[i].Title == "Proj" { return &wss[i] } }; return nil }(); if ws == nil { t.Fatalf("Proj row missing: %+v", wss) }
+	ws := func() *store.Workspace {
+		for i := range wss {
+			if wss[i].Title == "Proj" {
+				return &wss[i]
+			}
+		}
+		return nil
+	}()
+	if ws == nil {
+		t.Fatalf("Proj row missing: %+v", wss)
+	}
 	if ws.Title != "Proj" || ws.Description != "the thing" {
 		t.Fatalf("row = %+v (trim failed)", ws)
 	}

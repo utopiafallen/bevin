@@ -36,6 +36,25 @@ func skCtx(t *testing.T, convID string) context.Context {
 	return context.WithValue(context.Background(), ctxConversationKey, convID)
 }
 
+// workspaceIDByTitle — the boot-seeded harness workspace (the reserved
+// "bevin" row, created per user at boot) shares every user's workspace
+// list with the test's rows, so a positional [0] index is no longer
+// stable: the fixtures are looked up by title instead.
+func workspaceIDByTitle(t *testing.T, us *store.UserStore, want string) string {
+	t.Helper()
+	wss, err := us.ListWorkspaces()
+	if err != nil {
+		t.Fatalf("ListWorkspaces: %v", err)
+	}
+	for i := range wss {
+		if wss[i].Title == want {
+			return wss[i].ID
+		}
+	}
+	t.Fatalf("workspace %q missing: %+v", want, wss)
+	return ""
+}
+
 func TestSkillSearchLoadUnload(t *testing.T) {
 	a, _, dir := newTestAgent(t)
 	defer a.Close()
@@ -51,11 +70,7 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 	if !strings.Contains(out, "created workspace") {
 		t.Fatalf("workspace create = %s", out)
 	}
-	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
-		t.Fatalf("workspaces = %+v, %v", wss, err)
-	}
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	if err := writeWsSkill(a.wsSkillsDir("u1", w1), wsSkillFile{Name: "build-notes", Description: "the build recipe", Content: "make && test"}); err != nil {
 		t.Fatal(err)
 	}
@@ -132,16 +147,7 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 	// SWITCH: the previous workspace's loaded skills are evicted (the user
 	// decision); globals persist.
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W2","description":""}`)
-	wss, _ = us.ListWorkspaces()
-	var w2 string
-	for _, w := range wss {
-		if w.ID != w1 {
-			w2 = w.ID
-		}
-	}
-	if w2 == "" {
-		t.Fatal("second workspace missing")
-	}
+	w2 := workspaceIDByTitle(t, us, "W2")
 	if err := writeWsSkill(a.wsSkillsDir("u1", w2), wsSkillFile{Name: "w2-note", Description: "a w2 note", Content: "w2 body"}); err != nil {
 		t.Fatal(err)
 	}
@@ -205,11 +211,7 @@ func TestSkillCreateEditDelete(t *testing.T) {
 	// create: the default tier flips to WORKSPACE-LOCAL once a workspace is
 	// loaded; the file lands in .SKILLS with the mirrored fields.
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
-	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
-		t.Fatalf("workspaces = %+v, %v", wss, err)
-	}
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"`+w1+`"}`)
 	out = skToolRun(t, a, ctx, a.execSkillCreate, "u1", `{"name":"Ws Skill","description":"a local one","content":"ws body"}`)
 	if !strings.Contains(out, "created skill \"Ws Skill\" in workspace "+w1) {
@@ -325,11 +327,7 @@ func TestSetWorkspaceTool(t *testing.T) {
 		t.Fatalf("bad id = %s", out)
 	}
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
-	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
-		t.Fatalf("workspaces = %+v, %v", wss, err)
-	}
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	out = skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"`+w1+`"}`)
 	if !strings.Contains(out, `works in workspace `+w1+` ("W1")`) {
 		t.Fatalf("set = %s", out)
@@ -420,11 +418,7 @@ func TestSkillSetSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
-	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
-		t.Fatalf("workspaces = %+v, %v", wss, err)
-	}
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	if err := writeWsSkill(a.wsSkillsDir("u1", w1), wsSkillFile{Name: "build-notes", Description: "the build recipe", Content: "make && test"}); err != nil {
 		t.Fatal(err)
 	}

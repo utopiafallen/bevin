@@ -88,11 +88,7 @@ func TestSkillBlockAgentsMDAppend(t *testing.T) {
 	ctx := skCtx(t, convID)
 
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
-	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
-		t.Fatalf("workspaces = %+v, %v", wss, err)
-	}
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	agentsPath := filepath.Join(a.workspaceFolderRoot("u1"), w1, "AGENTS.md")
 	v1 := "Always run make test before committing.\n"
 	if err := os.MkdirAll(filepath.Dir(agentsPath), 0o755); err != nil {

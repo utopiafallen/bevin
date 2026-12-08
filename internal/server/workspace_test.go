@@ -39,7 +39,9 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	a, _, _ := twoModelApp(t)
 	bob := "tok-bob"
 
-	// 1. The list starts empty.
+	// 1. The list starts with only the reserved harness workspace
+	//    (boot-seeded by ensureHarnessWorkspace; the test's own
+	//    workspace is created and deleted around it).
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/workspaces", bob, nil))
 	if w.Code != http.StatusOK {
@@ -53,8 +55,8 @@ func TestWorkspaceLifecycle(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Workspaces) != 0 {
-		t.Fatalf("initial list = %+v, want empty", list.Workspaces)
+	if len(list.Workspaces) != 1 {
+		t.Fatalf("initial list = %+v, want only the boot-seeded harness workspace", list.Workspaces)
 	}
 
 	// 2. Create. A blank title is rejected first.
@@ -256,8 +258,9 @@ func TestWorkspaceLifecycle(t *testing.T) {
 		t.Fatalf("second workspace delete = %d, want 404", w.Code)
 	}
 
-	// 12. The list is back to empty (per-user store: bob sees exactly
-	//     his own workspaces, all deleted now).
+	// 12. The list is back to just the reserved harness workspace
+	//     (the test's workspace is deleted; the harness one is
+	//     boot-seeded and out of the test's scope).
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/workspaces", bob, nil))
 	if w.Code != http.StatusOK {
@@ -267,9 +270,23 @@ func TestWorkspaceLifecycle(t *testing.T) {
 		Workspaces []any `json:"workspaces"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &final)
-	if len(final.Workspaces) != 0 {
-		t.Fatalf("final list = %d workspaces, want 0", len(final.Workspaces))
+	if len(final.Workspaces) != 1 {
+		t.Fatalf("final list = %d workspaces, want 1 (the boot-seeded harness workspace)", len(final.Workspaces))
 	}
+}
+
+// hasDescription reports whether a workspace listing contains a row with
+// the given description (the list order is not asserted: the
+// boot-seeded harness workspace shares it with the test's rows).
+func hasDescription(list []struct {
+	Description string `json:"description"`
+}, want string) bool {
+	for _, w := range list {
+		if w.Description == want {
+			return true
+		}
+	}
+	return false
 }
 
 // TestWorkspacePatchDescription — the edit mirror's user half (the design
@@ -325,7 +342,9 @@ func TestWorkspacePatchDescription(t *testing.T) {
 		} `json:"workspaces"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &listed)
-	if len(listed.Workspaces) != 1 || listed.Workspaces[0].Description != "updated" {
+	// The list holds the boot-seeded harness workspace plus the one the
+	// test just edited; find the edited row (order not asserted).
+	if len(listed.Workspaces) != 2 || !hasDescription(listed.Workspaces, "updated") {
 		t.Fatalf("list after patch = %+v", listed.Workspaces)
 	}
 
@@ -343,7 +362,7 @@ func TestWorkspacePatchDescription(t *testing.T) {
 		} `json:"workspaces"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &listed2)
-	if len(listed2.Workspaces) != 1 || listed2.Workspaces[0].Description != "updated" {
+	if len(listed2.Workspaces) != 2 || !hasDescription(listed2.Workspaces, "updated") {
 		t.Fatalf("no-op patch changed the row: %+v", listed2.Workspaces)
 	}
 

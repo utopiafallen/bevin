@@ -46,11 +46,7 @@ func TestSkillLoadTelemetryAllTiers(t *testing.T) {
 
 	// WORKSPACE: the .SKILLS file carries the same two fields.
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
-	wss, err := us.ListWorkspaces()
-	if err != nil || len(wss) != 1 {
-		t.Fatalf("workspaces = %+v, %v", wss, err)
-	}
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	if err := writeWsSkill(a.wsSkillsDir("u1", w1), wsSkillFile{Name: "build-notes", Description: "the build recipe", Content: "make && test"}); err != nil {
 		t.Fatal(err)
 	}
