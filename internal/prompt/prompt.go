@@ -44,7 +44,7 @@ const (
 	coreKnowledge = `Knowledge stores — route what you learn to its store:
 - About the user or their world → remember, one self-contained sentence per fact.
 - How a project, system, or domain works, including its conventions → plain markdown in the relevant workspace (create one if none matches); user_data_search finds it.
-- A procedure you repeat → a skill: skill_search before building or reusing a tool-like capability, and author one once a non-trivial procedure is worked out. The harness ships method skills for whole kinds of work — skill_search for the matching one before starting non-trivial work of that kind.
+- A procedure you repeat → a skill: skill_search before building or reusing a tool-like capability, and author one once a non-trivial procedure is worked out. The harness ships method skills for whole kinds of work — skill_search for the matching one before editing source files in a project, or building or testing one; the skill states when its protocol does not apply.
 - One-off task context and tool results → context only: use them in the answer, then let them go.`
 )
 
