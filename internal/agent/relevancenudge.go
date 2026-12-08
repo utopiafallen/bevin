@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -101,10 +102,15 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// workspace loaded into this conversation (skill_load resolves a
 	// ws:<id>:<name> key only when the conversation points at that
 	// workspace — a nudge pointing at a skill the conversation cannot
-	// load would be a lie). Harness skills are out: the harness set is
-	// present for every user, so counting it in the gate would make the
-	// gate vacuous and pay a per-turn embed for a static corpus the
-	// system prompt already points at.
+	// load would be a lie) + the build's HARNESS set (skills.All(),
+	// minus the ones this user hid on the Skills page — hidden = not
+	// offered, the same rule skill_search applies). The harness set is
+	// deliberately OUT of the data-presence gate below (it is present
+	// for every user, so counting it would make the gate vacuous and pay
+	// a per-turn embed for a static corpus on an empty store): it is
+	// scored only when the gate has passed on the user's own data, and
+	// it surfaces only when it OUTSCORES the top user-skill hit (the
+	// static floor yields to the user's own skills).
 	var globalSkills []store.Skill
 	if l, err := us.ListSkills(); err == nil {
 		globalSkills = l
@@ -117,6 +123,14 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		if ws, err := us.GetWorkspace(conv.WorkspaceID); err == nil {
 			wsTitle = ws.Title
 		}
+	}
+	hidden := a.hiddenHarnessNames(handle)
+	var harnessSkills []skills.Skill
+	for _, hs := range skills.All() {
+		if hidden[hs.Name] {
+			continue
+		}
+		harnessSkills = append(harnessSkills, hs)
 	}
 	hasSkills := len(globalSkills) > 0 || len(wsSkills) > 0
 	// The data-presence gate (don't pay a per-turn embed + search for an
@@ -200,11 +214,12 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		}
 	}
 	// THE QUERY VECTOR, shared by the Go-side legs (memory + skills) —
-	// embedded once when either has rows (the Qdrant legs embed
+	// embedded once when a Go-side leg needs it (memory rows, user-skill
+	// rows, or the build's harness set — the Qdrant legs embed
 	// internally; an embed blip skips the Go legs only — best-effort, as
 	// always).
 	var qvec []float32
-	if hasMem || hasSkills {
+	if hasMem || hasSkills || len(harnessSkills) > 0 {
 		if v, err := vi.embedInputs(ctx, []string{query}); err == nil {
 			qvec = v
 		}
@@ -240,29 +255,43 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// embeds). The SCORE rides name+description only: the per-turn embed
 	// stays cheap as workspaces accumulate, and a short query matches a
 	// one-line trigger better than the average of a whole document; the
-	// SNIPPET the hint shows still carries the content head. Harness
-	// skills are out (the collection's comment says why).
-	if hasSkills && qvec != nil {
-		scoreSkill := func(name, desc, body, key, identity string) {
+	// SNIPPET the hint shows still carries the content head. The
+	// build's HARNESS set is scored on the same leg, SCOPED: a harness
+	// skill surfaces only when it OUTSCORES the top user-skill hit
+	// (strictly — a tie goes to the user's own skill; and when no user
+	// skill cleared the floor, the best harness match is a hint worth
+	// making — the observed miss was a coding conversation, the user's
+	// own skill set empty, and the harness leg out of the picture).
+	if (hasSkills || len(harnessSkills) > 0) && qvec != nil {
+		var topUserSkill float64
+		scoreSkill := func(name, desc, body, key, identity string, harness bool) {
 			text := strings.TrimSpace(name + "\n" + desc)
 			if text == "" {
 				return
 			}
 			if svec, err := vi.embedInputs(ctx, []string{text}); err == nil {
-				if c := cosine(qvec, svec); c >= nudgeThreshold {
-					out = append(out, nudgeHit{
-						key:      key,
-						identity: identity,
-						text:     desc + "\n" + body,
-						score:    c,
-						action:   "skill_load it",
-					})
+				c := cosine(qvec, svec)
+				if c < nudgeThreshold {
+					return
+				}
+				if harness && c <= topUserSkill {
+					return // the static floor yields to the user's own skills
+				}
+				out = append(out, nudgeHit{
+					key:      key,
+					identity: identity,
+					text:     desc + "\n" + body,
+					score:    c,
+					action:   "skill_load it",
+				})
+				if !harness {
+					topUserSkill = c // the user passes run first — the floor is final before the harness pass
 				}
 			}
 		}
 		for _, s := range globalSkills {
 			scoreSkill(s.Name, s.Description, s.Content,
-				"skill:"+s.Name, fmt.Sprintf("skill %q", s.Name))
+				"skill:"+s.Name, fmt.Sprintf("skill %q", s.Name), false)
 		}
 		for _, f := range wsSkills {
 			identity := fmt.Sprintf("skill %q", f.Name)
@@ -270,7 +299,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				identity = fmt.Sprintf("skill %q (workspace %q)", f.Name, wsTitle)
 			}
 			scoreSkill(f.Name, f.Description, f.Content,
-				"skill:ws:"+wsID+":"+f.Name, identity)
+				"skill:ws:"+wsID+":"+f.Name, identity, false)
+		}
+		for _, hs := range harnessSkills {
+			scoreSkill(hs.Name, hs.Description, hs.Content,
+				"skill:harness:"+hs.Name, fmt.Sprintf("skill %q (harness)", hs.Name), true)
 		}
 	}
 	if len(out) == 0 {

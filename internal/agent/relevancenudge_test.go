@@ -10,16 +10,22 @@ import (
 	"github.com/utopiafallen/bevin/internal/profile"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/qdrant"
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
 // mapEmbedder returns a per-input vector (cosine control for the nudge's
 // memory leg — the stored memory embeddings are set directly, the query
-// vector is what the embedder returns for the RAW query).
+// vector is what the embedder returns for the RAW query). Un-keyed input
+// returns fall — ORTHOGONAL to the xy-plane test vectors, so un-keyed
+// text scores cosine 0 (a [1,0,0] fall would score 1.0 against a
+// unitVec(0) query — a trap the harness leg would have triggered for
+// every un-keyed skill text).
 type mapEmbedder struct {
-	mu   sync.Mutex
-	vecs map[string][]float32
-	fall []float32
+	mu         sync.Mutex
+	vecs       map[string][]float32
+	fall       []float32
+	embedCalls int // per-input embeds (the gate tests pin it at 0 — the per-turn cost the gate exists to skip)
 }
 
 func (e *mapEmbedder) Name() string { return "map" }
@@ -33,6 +39,7 @@ func (e *mapEmbedder) Models(ctx context.Context) ([]provider.ModelInfo, error) 
 func (e *mapEmbedder) Embed(_ context.Context, _ string, inputs []string) ([][]float32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.embedCalls += len(inputs)
 	out := make([][]float32, len(inputs))
 	for i, in := range inputs {
 		v, ok := e.vecs[in]
@@ -42,6 +49,15 @@ func (e *mapEmbedder) Embed(_ context.Context, _ string, inputs []string) ([][]f
 		out[i] = v
 	}
 	return out, nil
+}
+
+// embedCount reports the per-input embeds so far (the gate tests pin it
+// at zero — the harness set must not unlock the per-turn embed for an
+// empty store).
+func (e *mapEmbedder) embedCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.embedCalls
 }
 
 // unitVec builds a unit vector at angle theta on the xy-plane (cosine
@@ -57,7 +73,7 @@ func nudgeSetup(t *testing.T) (*Agent, *store.UserStore, *qdrantFileFake, *mapEm
 	a, _, _ := newTestAgent(t)
 	t.Cleanup(a.Close)
 	f := &qdrantFileFake{t: t, coll: "user_u1"} // the agent's real handle
-	emb := &mapEmbedder{vecs: map[string][]float32{}, fall: []float32{1, 0, 0}}
+	emb := &mapEmbedder{vecs: map[string][]float32{}, fall: []float32{0, 0, 1}}
 	srv := f.Server()
 	t.Cleanup(srv.Close)
 	vi := newVectorIndex(emb, "emb", qdrant.New(srv.URL))
@@ -79,7 +95,7 @@ func nudgeSetup(t *testing.T) (*Agent, *store.UserStore, *qdrantFileFake, *mapEm
 // messages) skips the pre-search entirely — even when qdrant would
 // return a high-scoring hit (the embed call itself never happens).
 func TestNudgeGateEmptyStore(t *testing.T) {
-	a, us, f, _, convID := nudgeSetup(t)
+	a, us, f, emb, convID := nudgeSetup(t)
 	f.canned = []qdrant.Hit{
 		{ID: 1, Score: 0.99, Payload: map[string]any{"kind": "file", "workspace_id": "w", "path": "a.md", "content": "x"}},
 	}
@@ -88,6 +104,12 @@ func TestNudgeGateEmptyStore(t *testing.T) {
 	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "anything at all really at all here today")
 	if hits != nil {
 		t.Fatalf("empty store nudged with %v, want nil (the gate)", hits)
+	}
+	// The harness set is PRESENT (the build ships skills) but must NOT
+	// open the gate — the per-turn embed never happens for an empty
+	// store (the cost intent the harness leg's scoping preserves).
+	if n := emb.embedCount(); n != 0 {
+		t.Fatalf("empty store ran %d embeds, want 0 (the harness set must not unlock the per-turn embed)", n)
 	}
 }
 
@@ -236,7 +258,9 @@ func TestNudgeMemoryLegGateIsCosine(t *testing.T) {
 // low-cosine skill is not. A store with ONLY skills still opens the
 // data-presence gate (no memories, no docs, no indexed messages) — this
 // test has none of those, so a hit here proves the gate counts skills.
-// Harness skills can never appear (they are not in the user store at all).
+// The harness set is scored on the leg too, but its un-keyed texts score
+// 0 (the orthogonal fall) — and a harness hit would additionally need to
+// out-score the top user hit (the scope the next tests pin).
 func TestNudgeSkillsLeg(t *testing.T) {
 	a, us, _, emb, convID := nudgeSetup(t)
 	emb.vecs["deploy my sycl build to the b70 box"] = unitVec(0) // the query vector
@@ -406,7 +430,7 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 	a, cfg, dir := newTestAgent(t)
 	t.Cleanup(a.Close)
 	f := &qdrantFileFake{t: t, coll: "user_u1"}
-	emb := &mapEmbedder{vecs: map[string][]float32{}, fall: []float32{1, 0, 0}}
+	emb := &mapEmbedder{vecs: map[string][]float32{}, fall: []float32{0, 0, 1}}
 	srv := f.Server()
 	t.Cleanup(srv.Close)
 	vi := newVectorIndex(emb, "emb", qdrant.New(srv.URL))
@@ -559,5 +583,103 @@ func TestNudgeWordGate(t *testing.T) {
 	hits := a.relevanceNudge(context.Background(), us, "u1", convID, "the sycl build deploy question here today now")
 	if len(hits) != 1 {
 		t.Fatalf("8-word message hits = %v, want 1 (the gate is exceeded)", hits)
+	}
+}
+
+// THE HARNESS leg (the build's set): a user with NO user skills, but
+// data that opens the gate — the build's coding skill must still be able
+// to surface (the observed miss: the harness set was out of the leg
+// entirely, so a coding conversation with an empty user skill set never
+// got the hint). A harness skill at high cosine, no user skill at all →
+// the hint fires (key skill:harness:<name>, identity carries the
+// (harness) tag, action skill_load it — skill_load auto-resolves the
+// bare name to the harness tier).
+func TestNudgeHarnessLegSurfacesWhenTopHint(t *testing.T) {
+	skills.RegisterForTest("nudge-harness-fixture", "how to write and verify code on a project", "worktree, decompose, verify, merge.")
+	a, us, _, emb, convID := nudgeSetup(t)
+	// Gate: one active memory, orthogonal to the query (opens the gate,
+	// surfaces nothing — the cosine gate skips it).
+	query := "implement the feature in the project repository now"
+	emb.vecs[query] = unitVec(0)
+	if _, err := us.CreateMemory("ops", "seed memory that opens the data gate", nil, 1, "test", unitVec(math.Pi/2)); err != nil {
+		t.Fatalf("CreateMemory: %v", err)
+	}
+	// The fixture's scoring text — name+description, the leg's exact
+	// string (resolved from the set, not hardcoded).
+	fx := skills.ByName("nudge-harness-fixture")
+	if fx == nil {
+		t.Fatal("fixture skill not in the set")
+	}
+	emb.vecs[strings.TrimSpace(fx.Name+"\n"+fx.Description)] = unitVec(0.45) // cos ≈ 0.9
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query)
+	var h *nudgeHit
+	for i := range hits {
+		if hits[i].key == "skill:harness:nudge-harness-fixture" {
+			h = &hits[i]
+		}
+	}
+	if h == nil {
+		t.Fatalf("harness leg hits = %v, want the fixture skill (no user skill to yield to)", hits)
+	}
+	if h.identity != `skill "nudge-harness-fixture" (harness)` {
+		t.Fatalf("identity = %q, want the (harness) tag", h.identity)
+	}
+	if h.action != "skill_load it" {
+		t.Fatalf("action = %q, want 'skill_load it'", h.action)
+	}
+	if h.score < nudgeThreshold || h.score > 0.95 {
+		t.Fatalf("score = %v, want ≈0.9", h.score)
+	}
+}
+
+// THE HARNESS leg, SCOPED: a harness skill at high cosine must NOT
+// surface when the conversation's top user-skill hit scores HIGHER — the
+// static floor yields to the user's own skills (the cost intent that kept
+// the harness set out of the data-presence gate, carried into the leg).
+func TestNudgeHarnessLegYieldsToTopUserSkill(t *testing.T) {
+	skills.RegisterForTest("nudge-harness-fixture", "how to write and verify code on a project", "worktree, decompose, verify, merge.")
+	a, us, _, emb, convID := nudgeSetup(t)
+	query := "deploy my sycl build to the b70 box today"
+	emb.vecs[query] = unitVec(0)
+	if _, err := us.CreateSkill("deploy-sycl", "how to deploy the sycl build to the b70 box", "rsync the tree, rebuild, restart the server.", nil); err != nil {
+		t.Fatalf("CreateSkill: %v", err)
+	}
+	// The user skill at ~0.998 (the top hit); the harness fixture at
+	// ~0.9 (above the floor, below the user hit).
+	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box")] = unitVec(0.05)
+	fx := skills.ByName("nudge-harness-fixture")
+	if fx == nil {
+		t.Fatal("fixture skill not in the set")
+	}
+	emb.vecs[strings.TrimSpace(fx.Name+"\n"+fx.Description)] = unitVec(0.45)
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query)
+	if len(hits) != 1 || hits[0].key != "skill:deploy-sycl" {
+		t.Fatalf("hits = %v, want exactly the user skill (the harness fixture yielded)", hits)
+	}
+}
+
+// A HIDDEN harness skill (the Skills page's per-user hide — the
+// user_state row) must not be nudged: hidden = not offered (the same
+// rule skill_search applies).
+func TestNudgeHarnessLegRespectsHidden(t *testing.T) {
+	skills.RegisterForTest("nudge-harness-fixture", "how to write and verify code on a project", "worktree, decompose, verify, merge.")
+	a, us, _, emb, convID := nudgeSetup(t)
+	if err := us.SetUserState(store.UserStateKeyHiddenHarnessSkills, `["nudge-harness-fixture"]`); err != nil {
+		t.Fatalf("SetUserState: %v", err)
+	}
+	query := "implement the feature in the project repository now"
+	emb.vecs[query] = unitVec(0)
+	if _, err := us.CreateMemory("ops", "seed memory that opens the data gate", nil, 1, "test", unitVec(math.Pi/2)); err != nil {
+		t.Fatalf("CreateMemory: %v", err)
+	}
+	fx := skills.ByName("nudge-harness-fixture")
+	if fx == nil {
+		t.Fatal("fixture skill not in the set")
+	}
+	emb.vecs[strings.TrimSpace(fx.Name+"\n"+fx.Description)] = unitVec(0.45)
+	for _, h := range a.relevanceNudge(context.Background(), us, "u1", convID, query) {
+		if strings.HasPrefix(h.key, "skill:harness:") {
+			t.Fatalf("hidden harness skill surfaced: %+v (hidden = not offered)", h)
+		}
 	}
 }
