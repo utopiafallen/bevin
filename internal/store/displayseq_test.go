@@ -75,3 +75,67 @@ func TestDisplaySeqTracking(t *testing.T) {
 		t.Fatalf("DisplaySeqsAfter(tail) = %v, want empty", none)
 	}
 }
+
+// TestCheckpointRowExcludedFromDisplayAndSearch pins the checkpoint
+// directive row's consumer exclusions: it is BORN PENDING (AppendMessage
+// stamps checkpoint_state at insert — the request builder admits it from
+// the moment of commit, the boot sweep owns the crash case), it takes a
+// seq but is NOT displayable (MaxDisplaySeq / DisplaySeqsAfter skip it,
+// like the checkin row — the conversation preview/stats ride these lists),
+// and it is NOT FTS-searchable (SearchMessages filters it — the directive
+// text is a fixed harness contract, identical in every conversation;
+// surfacing it in search results would be machinery, not the user's text).
+func TestCheckpointRowExcludedFromDisplayAndSearch(t *testing.T) {
+	s := openTestStore(t)
+	c, err := s.CreateConversation("hello", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The user row shares the search word with the directive (the positive
+	// control: the exclusion assertion only means something when BOTH
+	// match the query).
+	u, err := s.AppendMessage(c.ID, "user", "note the checkpoint directive for quasar facts", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := s.AppendMessage(c.ID, "checkpoint", "CONTEXT CHECKPOINT — a harness instruction, the only active request", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.CheckpointState != CheckpointPending {
+		t.Fatalf("checkpoint row CheckpointState = %q, want %q (AppendMessage births it pending)", cp.CheckpointState, CheckpointPending)
+	}
+	a, err := s.AppendMessage(c.ID, "assistant", "a quasar is a luminous nucleus", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The displayable lists skip the checkpoint row (like the checkin row).
+	if n, err := s.MaxDisplaySeq(c.ID); err != nil || n != a.Seq {
+		t.Fatalf("MaxDisplaySeq = %d, %v (want %d — the checkpoint row is not displayable)", n, err, a.Seq)
+	}
+	seqs, err := s.DisplaySeqsAfter(c.ID, u.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seqs) != 1 || seqs[0] != a.Seq {
+		t.Fatalf("DisplaySeqsAfter(%d) = %v, want [%d] (the checkpoint row %d is excluded)", u.Seq, seqs, a.Seq, cp.Seq)
+	}
+	// The FTS search: the user row matches the word, the directive row does
+	// NOT surface.
+	msgs, err := s.SearchMessages(`"checkpoint"`, 10)
+	if err != nil {
+		t.Fatalf("SearchMessages: %v", err)
+	}
+	sawUser := false
+	for _, m := range msgs {
+		if m.ID == cp.ID {
+			t.Fatal("the checkpoint directive row surfaced in the FTS search (its fixed text is identical in every conversation — machinery, not user text)")
+		}
+		if m.ID == u.ID {
+			sawUser = true
+		}
+	}
+	if !sawUser {
+		t.Fatal("the user row did not match the search word (the positive control is missing — the exclusion assertion needs it)")
+	}
+}

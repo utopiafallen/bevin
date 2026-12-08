@@ -618,6 +618,132 @@ func TestSummarizeMetaCallCarriesNoConversationID(t *testing.T) {
 	}
 }
 
+// TestCheckpointReentryGuard pins the re-entry rule (at most ONE pending
+// directive row per conversation): a second live attempt would leave the
+// first's directive dangling (its response would never come). A pending row
+// here means a crashed run the boot sweep hasn't reached yet — the
+// compaction skips as a no-op (no error, nothing stored, no provider call;
+// the row is left for the sweep to settle).
+func TestCheckpointReentryGuard(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	fp := &fakeProvider{summarizeReply: "the folded summary"}
+	a.providers["m1"] = fp
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	seedTurns(t, us, convID, conv.ActiveModelID, 3)
+	// A crashed run's leftover: a pending directive row (AppendMessage
+	// births checkpoint rows pending — the row the boot sweep settles).
+	if _, err := us.AppendMessage(convID, roleCheckpoint, checkpointDirective(), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Over budget (the usage floor) — the compaction WOULD fire without
+	// the guard.
+	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 9999, profile.Default(), false, nil, nil)
+	if err != nil {
+		t.Fatalf("compactIfNeeded: %v (the guard skips as a no-op, never an error)", err)
+	}
+	if compacted {
+		t.Fatal("compacted = true — the re-entry guard must skip (a second live attempt would leave the first's directive dangling)")
+	}
+	if n := fp.callCount(); n != 0 {
+		t.Fatalf("%d provider calls, want 0 (the guard skips before any call)", n)
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pending, summaries int
+	for _, m := range msgs {
+		if m.Role == roleCheckpoint && m.CheckpointState == store.CheckpointPending {
+			pending++
+		}
+		if m.Role == roleSummary {
+			summaries++
+		}
+	}
+	if pending != 1 {
+		t.Fatalf("pending directive rows = %d, want 1 (the crashed run's row is left for the boot sweep)", pending)
+	}
+	if summaries != 0 {
+		t.Fatalf("summaries = %d, want 0 (nothing was stored)", summaries)
+	}
+}
+
+// TestCheckpointNeverExecutesTools pins the D2 rule: the checkpoint
+// response is UNTRUSTED input data — any tool_calls it carries are
+// discarded, never executed (the tools array rides the request for the
+// cached prefix only; executing a tool from the summarization response
+// would let the transcript's content act through the compaction).
+func TestCheckpointNeverExecutesTools(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	var mu sync.Mutex
+	var executions int
+	if err := a.tools.Register(Tool{
+		Name:       "boom",
+		Parameters: map[string]any{"type": "object"},
+		Execute: func(context.Context, string, json.RawMessage) (string, error) {
+			mu.Lock()
+			executions++
+			mu.Unlock()
+			return "boom", nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The checkpoint call is the FIRST provider call (a direct
+	// compactIfNeeded), so the fake's toolCalls ride on it — the response
+	// carries a tool call that must be discarded.
+	fp := &fakeProvider{
+		summarizeReply: "the checkpoint",
+		toolCalls:      []provider.ToolCall{{Name: "boom", Arguments: `{}`}},
+	}
+	a.providers["m1"] = fp
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	seedTurns(t, us, convID, conv.ActiveModelID, 3)
+	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 9999, profile.Default(), false, nil, nil)
+	if err != nil {
+		t.Fatalf("compactIfNeeded: %v", err)
+	}
+	if !compacted {
+		t.Fatal("compacted = false — the checkpoint must have succeeded (the fake returns the fenced block)")
+	}
+	mu.Lock()
+	n := executions
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the checkpoint response's tool_calls were EXECUTED %d time(s) — the response is untrusted input data; the tools array rides the request for the prefix only", n)
+	}
+}
+
 // TestTurnSummarizesOnBudget drives a conversation past the summarization
 // budget and verifies a chained summary is produced + stored, and that the
 // next request uses the summary (not the full history).

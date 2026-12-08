@@ -1266,6 +1266,10 @@ func (s *UserStore) DisplaySeqsAfter(convID string, afterSeq int) ([]int, error)
 
 // SearchMessages returns messages matching an FTS5 query, ranked by bm25.
 // query must be valid FTS5 syntax (the caller sanitizes user text first).
+// Checkpoint directive rows are EXCLUDED from the results (not just
+// de-ranked): their content is the fixed harness contract, identical in
+// every conversation — a search for any of its wording would surface the
+// machinery of every conversation instead of the user's text.
 func (s *UserStore) SearchMessages(query string, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 20
@@ -1274,6 +1278,7 @@ func (s *UserStore) SearchMessages(query string, limit int) ([]Message, error) {
 		SELECT `+msgCols+`
 		FROM messages
 		WHERE EXISTS (SELECT 1 FROM messages_fts WHERE messages_fts.rowid = messages.id AND messages_fts MATCH ?)
+		AND messages.role <> 'checkpoint'
 		ORDER BY id
 		LIMIT ?`, query, limit)
 	if err != nil {
