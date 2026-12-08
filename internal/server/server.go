@@ -188,6 +188,15 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.NotifyMessage = func(handle, convID string, seq int) {
 		a.events.broadcast(handle, event{Type: "message", ConversationID: convID, Seq: seq})
 	}
+	// The user message queue's delivery (a queued row became a P3 row at
+	// a turn's boundary or start): the "queue" nudge (the clients
+	// re-pull the strip — the delivered chip leaves) + the transcript.
+	// The delivered row's own "message" nudge fires separately through
+	// the store's AfterAppend hook (the row is persisted by the same
+	// user store), so this seam is the strip's half of the update.
+	a.ag.SetQueueDeliveryHook(func(handle, convID string) {
+		a.events.broadcast(handle, event{Type: "queue", ConversationID: convID})
+	})
 	// A conversation-row change the list must reflect (the rolling purpose,
 	// via set_purpose — the purpose renders in place of the title as the
 	// list label): the same "conversation" nudge the CRUD handlers fire.
@@ -426,6 +435,14 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/conversations/{id}/vault-flows/{flow}/cancel", a.chatGate(a.postVaultFlowCancel))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.chatGate(a.diskGate(a.sendMessage)))
 	mux.HandleFunc("POST /api/conversations/{id}/messages/stream", a.chatGate(a.diskGate(a.sendMessageStream)))
+	// The user message queue (P27): the strip's data (the live queue in
+	// FIFO order) + the row verbs (edit / hold / delete). Every send
+	// enqueues first (the send handlers); these are the strip's
+	// controls. The "queue" nudge moves the strip on every change.
+	mux.HandleFunc("GET /api/conversations/{id}/queue", a.chatGate(a.listQueue))
+	mux.HandleFunc("PATCH /api/conversations/{id}/queue/{qid}", a.chatGate(a.diskGate(a.editQueueRow)))
+	mux.HandleFunc("POST /api/conversations/{id}/queue/{qid}/hold", a.chatGate(a.holdQueueRow))
+	mux.HandleFunc("DELETE /api/conversations/{id}/queue/{qid}", a.chatGate(a.deleteQueueRow))
 	mux.HandleFunc("GET /api/email", a.requireAuth(a.emailAddress))
 	mux.HandleFunc("PUT /api/email", a.requireAuth(a.setEmail))
 	// The user's profile page: what bevin currently knows about them + their
@@ -1380,6 +1397,24 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// ENQUEUE FIRST (the user message queue, P27): the row is the
+	// turn's input (the turn reads the queue's head at its start — an
+	// edit or delete that lands while the turn waits for its slot
+	// wins), and the queue state is the busy reply.
+	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// Busy: a turn of this conversation is pending (queued for a
+	// model slot) or running — the message waits in the queue (its
+	// delivery is the running turn's boundary or the pending turn's
+	// start). No hanging call: the queue state is the whole reply
+	// (the client renders the chip; the "queue" nudge moves it).
+	if a.ag.TurnPending(u.Handle, id) {
+		writeJSON(w, http.StatusOK, map[string]any{"queued": qrow.ID, "queue": a.turnQueueRows(u.Handle, id)})
+		return
+	}
 	// The turn runs on a context DETACHED from the request, exactly like
 	// the streaming path: a caller that walks away (or a client that
 	// drops) must not cancel in-flight work — it completes and is
@@ -1387,8 +1422,15 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// across both chat paths; this one simply owes no push — its caller
 	// holds the reply synchronously.)
 	turnCtx := context.WithoutCancel(r.Context())
-	convID, reply, err := a.ag.Turn(turnCtx, u.Handle, id, req.Message, images, loc, 0)
+	convID, reply, err := a.ag.Turn(turnCtx, u.Handle, id, req.Message, images, loc, qrow.ID)
 	if err != nil {
+		if agent.IsQueuedCanceled(err) {
+			// The row left the queue (a delete from any client) while the
+			// turn waited for its slot — the turn carried no message; the
+			// queue state is the whole reply (the chips reconcile).
+			writeJSON(w, http.StatusOK, map[string]any{"queued_canceled": true, "queue": a.turnQueueRows(u.Handle, id)})
+			return
+		}
 		log.Printf("turn: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -1449,6 +1491,20 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	loc, err := decodeChatLocation(req.Location)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// ENQUEUE FIRST (the user message queue, P27) — the busy check
+	// happens BEFORE the stream headers (a busy conversation replies
+	// with the queue state as PLAIN JSON, no hanging stream: the
+	// client's send flow reads the content type and renders the chip
+	// instead of opening an event stream).
+	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if a.ag.TurnPending(u.Handle, id) {
+		writeJSON(w, http.StatusOK, map[string]any{"queued": qrow.ID, "queue": a.turnQueueRows(u.Handle, id)})
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -1559,7 +1615,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			preSeq = n
 		}
 	}
-	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, loc, 0, func(c provider.Chunk) error {
+	convID, reply, err := a.ag.TurnStream(turnCtx, u.Handle, id, req.Message, images, loc, qrow.ID, func(c provider.Chunk) error {
 		if c.Usage != nil {
 			lastUsage = c.Usage
 		}
@@ -1736,6 +1792,15 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
+		if agent.IsQueuedCanceled(err) {
+			// The row left the queue (a delete from any client) while the
+			// turn waited for its slot — the turn carried no message: no
+			// reply, no push (nothing was said). The terminal tells the
+			// clients the queue state is the whole story.
+			a.turns.end(id, "done", map[string]any{"conversation_id": id, "queued_canceled": true, "queue": a.turnQueueRows(u.Handle, id)})
+			_ = writeEvent("queue_canceled", map[string]any{"queue": a.turnQueueRows(u.Handle, id)})
+			return
+		}
 		log.Printf("turn (stream %s): %v", u.Handle, err)
 		// Unregister the turn for the re-attach fan-out FIRST: a viewer
 		// arriving after the turn is over must get the 409 (the

@@ -81,10 +81,47 @@ func (a *Agent) leaveInflight(handle, convID string) {
 	}
 }
 
+// isInflight reports whether a turn is RUNNING for the conversation
+// (the roster's live signal).
 func (a *Agent) isInflight(handle, convID string) bool {
 	a.roster.mu.Lock()
 	defer a.roster.mu.Unlock()
 	return a.roster.inflight[handle][convID]
+}
+
+// turnPendingInc / turnPendingDec bracket a turn (runScheduled, before
+// Submit / after it fully exits): the conversation counts as busy for
+// the send path while one of its turns is queued in a pool or running.
+func (a *Agent) turnPendingInc(handle, convID string) {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if a.turnPending[handle] == nil {
+		a.turnPending[handle] = map[string]int{}
+	}
+	a.turnPending[handle][convID]++
+}
+
+func (a *Agent) turnPendingDec(handle, convID string) {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if set := a.turnPending[handle]; set != nil {
+		if set[convID] <= 1 {
+			delete(set, convID)
+		} else {
+			set[convID]--
+		}
+	}
+}
+
+// TurnPending reports whether a turn of the conversation is pending
+// (queued for a model-slot) or running — the send path's busy signal
+// (a user message while it is true ENQUEUEs: delivered by the running
+// turn's boundaries or the pending turn's start, never a second
+// concurrent turn).
+func (a *Agent) TurnPending(handle, convID string) bool {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	return a.turnPending[handle][convID] > 0
 }
 
 // waitBackground blocks (up to bound) until the agent's background work

@@ -1409,3 +1409,62 @@ body.page-chat .column { max-width: none; }
 .audit-review-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .25rem; }
 .audit-review-action { font-size: .8rem; padding: .18rem .6rem; }
 .audit-review-action:disabled { opacity: .7; }
+
+/* ---- The queued messages strip (the user message queue): the chips
+   between the ctx row and the composer - the messages waiting for
+   delivery (a running turn's boundary, or the next turn's start).
+   Class-scoped: the thread pane's clone renders its own strip. */
+.queue-strip {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  padding: .35rem .25rem 0;
+}
+.queue-strip[hidden] { display: none; }
+.queue-chip {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  padding: .28rem .6rem;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: .88rem;
+}
+.queue-chip-held { opacity: .7; }
+.queue-chip-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-chip-meta {
+  color: var(--text);
+  opacity: .55;
+  font-size: .8rem;
+  flex: none;
+}
+.queue-chip-btn {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--text);
+  opacity: .6;
+  font-size: .9rem;
+  line-height: 1;
+  padding: .15rem .3rem;
+  border-radius: 4px;
+  flex: none;
+}
+.queue-chip-btn:hover { background: var(--border); opacity: 1; }
+.queue-chip-edit {
+  flex: 1;
+  font: inherit;
+  font-size: .88rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: .25rem .4rem;
+  background: var(--surface);
+  color: var(--text);
+  resize: none;
+}

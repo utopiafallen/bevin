@@ -127,6 +127,18 @@ type Agent struct {
 	// instances, layers 2+4): the in-flight set, the last-announced roster
 	// snapshots, and the purpose-nudge counters (see roster.go).
 	roster *rosterState
+	// turnPending: handle -> convID -> the count of turns PENDING for
+	// that conversation (queued in a model pool waiting for a slot, or
+	// running) — set in runScheduled before Submit, cleared when the
+	// turn fully exits (the clear outlives the slot: a turn queued
+	// behind a full pool still counts). The send path's BUSY signal:
+	// a user message while the count is non-zero ENQUEUEs (its
+	// delivery is the running turn's boundary or the pending turn's
+	// start) instead of starting a second turn of the conversation.
+	// A counter, not a flag: wake/task/user turns of one conversation
+	// can overlap (a wake landing while a turn runs).
+	turnPending map[string]map[string]int
+	pendingMu   sync.Mutex
 
 	// tasks is the minimal task system (tier 2): harness-spawned units of
 	// work the agent works done in owned conversations, through the same
@@ -443,6 +455,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// in-memory only: a restart re-announces the full roster, which is
 	// correct for a cold start).
 	a.roster = newRosterState()
+	a.turnPending = map[string]map[string]int{}
 	// The minimal task system (tier 2). Its boot reset re-works tasks that
 	// were in-progress when the process last died (runtime state is
 	// in-memory by design — see tasks.go).
@@ -3655,6 +3668,12 @@ func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText strin
 	if err != nil {
 		return "", "", err
 	}
+	// The send path's busy signal spans the WHOLE turn lifecycle (the
+	// pool queue + the run): a user message sent while the turn waits
+	// for its slot enqueues too (the pending turn's start delivers it
+	// — strict FIFO behind any survivor).
+	a.turnPendingInc(handle, convID)
+	defer a.turnPendingDec(handle, convID)
 	var (
 		reply  string
 		retErr error

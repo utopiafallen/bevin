@@ -35,6 +35,13 @@ var errQueuedCanceled = errors.New("queued message canceled before the turn star
 // canceled sentinel (the server maps it to a quiet no-op reply).
 func IsQueuedCanceled(err error) bool { return errors.Is(err, errQueuedCanceled) }
 
+// SetQueueDeliveryHook wires the server's nudge seam (a queued user
+// message's DELIVERY — the field above). Production wires it in
+// NewNormal (the "queue" nudge broadcast); tests may capture it.
+func (a *Agent) SetQueueDeliveryHook(fn func(handle, convID string)) {
+	a.onQueueDelivery = fn
+}
+
 // storedUserText is the transcript text of a user message: the content
 // plus the attachment/location markers. The transcript must carry the
 // fact of the attachment on EVERY turn the user attached images (the

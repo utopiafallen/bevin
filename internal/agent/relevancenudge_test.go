@@ -787,7 +787,7 @@ func TestTurnAssistantNudgeMidLoop(t *testing.T) {
 		{Text: finalReply},
 	}
 	// 3 words — under the word gate: no turn-start (user) nudge.
-	if _, _, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	hints := hintRows(t, us, convID)
@@ -844,7 +844,7 @@ func TestTurnAssistantNudgeFinalReply(t *testing.T) {
 	finalReply := "the deployment check finished and the service is healthy now" // 11 words — over the word gate
 	emb.vecs[finalReply] = unitVec(0)
 	sp.script = []provider.Result{{Text: finalReply}}
-	_, reply, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil)
+	_, reply, err := a.Turn(context.Background(), "u1", convID, "use the tool", nil, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -881,7 +881,7 @@ func TestTurnNudgeTrackerSharedAcrossDrivers(t *testing.T) {
 	emb.vecs[userText] = unitVec(0)
 	emb.vecs[finalReply] = unitVec(0)
 	sp.script = []provider.Result{{Text: finalReply}}
-	if _, _, err := a.Turn(context.Background(), "u1", convID, userText, nil, nil); err != nil {
+	if _, _, err := a.Turn(context.Background(), "u1", convID, userText, nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	hints := hintRows(t, us, convID)
