@@ -467,7 +467,7 @@ func TestLlamaSlotCache(t *testing.T) {
 	}
 
 	// Turn A2: the SAME conversation again, and the slot now matches it well
-	// (ratio > 0.5) — the slot's cache is reused: no restore, and no save
+	// (ratio > 0.8) — the slot's cache is reused: no restore, and no save
 	// (a mid-turn model call never saves — only the slot release does).
 	setRatio(0.9)
 	before = len(snapshot())
@@ -476,11 +476,28 @@ func TestLlamaSlotCache(t *testing.T) {
 	}
 	newCalls = newCallsSince(before)
 	if len(newCalls) != 0 {
-		t.Fatalf("A2 (match > 50%%, mid-turn) must make no cache actions, new calls = %v", newCalls)
+		t.Fatalf("A2 (match > 80%%, mid-turn) must make no cache actions, new calls = %v", newCalls)
+	}
+
+	// Turn A2b: the slot still matches, but below the stricter threshold
+	// (ratio <= 0.8) — a shared-prefix match is not trusted: bevin
+	// restores the conversation's own file (a deeper match beats a
+	// foreign cache's shared prefix).
+	setRatio(0.6)
+	before = len(snapshot())
+	if err := chat("convA"); err != nil {
+		t.Fatalf("A2b: %v", err)
+	}
+	newCalls = newCallsSince(before)
+	if !hasCall(newCalls, "restore", cacheFile("convA")) {
+		t.Fatalf("A2b (match <= 80%%) must restore convA's own cache, new calls = %v", newCalls)
+	}
+	if len(newCalls) != 1 {
+		t.Fatalf("A2b must make exactly one cache action (the restore), new calls = %v", newCalls)
 	}
 
 	// Turn B1: switch to conversation B — the slot no longer matches (ratio
-	// <= 0.5), so it restores B's cache. No save of A: A's file is current
+	// <= 0.8), so it restores B's cache. No save of A: A's file is current
 	// through A's last release (the release-save rule subsumed the old
 	// save-on-eviction and the per-message save).
 	setRatio(0.1)

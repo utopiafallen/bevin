@@ -111,8 +111,10 @@ func (l *Llama) slotCount(ctx context.Context) int {
 // cacheHitThreshold is the minimum fraction of the outgoing request that must
 // already be present in the slot's KV cache for bevin to reuse the slot's
 // current cache as-is (no restore). Below it the slot's cache is stale or a
-// different conversation, so bevin loads the conversation's own cache first.
-const cacheHitThreshold = 0.5
+// different conversation (the long shared prompt prefix alone can clear a
+// lower bar when slots are shared across conversations), so bevin loads the
+// conversation's own cache first.
+const cacheHitThreshold = 0.8
 
 // prepareSlotCache pins a conversation's turn to a slot and decides whether to
 // load the conversation's KV cache. It asks the server how much of the outgoing
