@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -59,6 +60,9 @@ exit 1
 // and two image units (the 10x10 filtered out, pages mapped from
 // -list).
 func TestIngestPDFUnitsFake(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake poppler bin is a POSIX shell script — this test runs on Linux")
+	}
 	dir := t.TempDir()
 	writeFakePopplerBin(t, dir)
 	src := filepath.Join(dir, "doc.pdf")
@@ -100,6 +104,9 @@ func TestIngestPDFUnitsFake(t *testing.T) {
 // TestIngestPDFGate pins the not-a-PDF path (pdftotext refuses →
 // gate, no error).
 func TestIngestPDFGate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake poppler bin is a POSIX shell script — this test runs on Linux")
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "pdftotext"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)

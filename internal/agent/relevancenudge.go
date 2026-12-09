@@ -41,7 +41,7 @@ const (
 	// conversation's context (and the conversation leg excludes it
 	// anyway), so only strong cross-data matches are worth the embed +
 	// search and the hint the nudge costs. Named tunables.
-	nudgeThresholdUser = 0.75
+	nudgeThresholdUser      = 0.75
 	nudgeThresholdAssistant = 0.85
 	// nudgeMsgGate: the data-presence gate's message floor — the search is
 	// skipped when the user has no memories AND no ingested file chunks
@@ -360,7 +360,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				action:   fmt.Sprintf("use @vault:%s in a command that satisfies its binding", h.Entry.Name),
 			})
 		}
-	} 
+	}
 	if len(out) == 0 {
 		return nil
 	}

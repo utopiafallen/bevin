@@ -93,7 +93,7 @@ type Skills struct {
 }
 
 // Geo is the geo tools' settings (server.toml [tools.geo]): ONE maps
-// provider behind the four geo tools 
+// provider behind the four geo tools
 // (geocode, reverse_geocode, nearby_places, route). The provider seam is
 // internal/geo; v1 providers: "google" (keyed — Google Maps Platform) and
 // "nominatim" (keyless — the public OSM Nominatim endpoint, or a

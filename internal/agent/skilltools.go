@@ -623,7 +623,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 			"type": "object",
 			"properties": map[string]any{
 				"q":     map[string]any{"type": "string", "description": "the search text (plain language is fine — it is embedded, not matched); empty or \"*\" lists everything"},
-				"limit": map[string]any{"type": "integer", "description": "max results (default 10; list mode ignores it)"}, 
+				"limit": map[string]any{"type": "integer", "description": "max results (default 10; list mode ignores it)"},
 			},
 			"required": []string{"q"},
 		},
@@ -829,7 +829,7 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 		case s.harness:
 			fmt.Fprintf(&b, "- [harness] %s (%.2f): %s\n", s.name, s.score, s.desc)
 		default:
-			fmt.Fprintf(&b, "- [global] %s (%.2f): %s\n", s.name, s.score, s.desc) 
+			fmt.Fprintf(&b, "- [global] %s (%.2f): %s\n", s.name, s.score, s.desc)
 		}
 	}
 	if tierNote != "" {
@@ -847,7 +847,7 @@ func skillSearchThreshold(cfg *config.ServerConfig) float64 {
 	if cfg != nil && cfg.Skills.SearchThreshold > 0 {
 		return cfg.Skills.SearchThreshold
 	}
-	return defaultSkillSearchThreshold 
+	return defaultSkillSearchThreshold
 }
 
 func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawMessage) (string, error) {

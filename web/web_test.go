@@ -658,7 +658,11 @@ func TestWorkspacePageWiring(t *testing.T) {
 		`"Upload to "`,
 		`id="wsUploadFile" multiple hidden`,
 		`uploadWsFiles(Array.prototype.slice.call(this.files || []))`,
-		`fd.append("path", ws.dir);`,
+		// the chunked session: the init body carries the file's name,
+		// the WORKSPACE folder root (not the cwd — the model sees a
+		// root-scoped path and the server validates the same way), and
+		// its size; the parts + finalize ride the session's path query.
+		`body: JSON.stringify({ name: f.name, path: ws.dir, size: f.size })`,
 		`wsFilesEl.addEventListener("drop"`,
 		// New folder (decision: ship it now) — the small server
 		// endpoint the row posts to.

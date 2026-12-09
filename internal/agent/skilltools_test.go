@@ -53,20 +53,24 @@ func workspaceIDByTitle(t *testing.T, us *store.UserStore, want string) string {
 	}
 	t.Fatalf("workspace %q missing: %+v", want, wss)
 	return ""
+}
+
 // testEmbedding wires a fake embedder into the agent (the skill_search
 // cosine path — the shared search needs a vector index; the fake's
 // constant vector makes every cosine 1.0, so every candidate clears
 // any floor: these tests exercise the mechanics — tier collection,
 // threshold, rendering — not the semantics).
-func testEmbedding(t *testing.T, a *Agent) {
+func testEmbedding(t *testing.T, a *Agent) *embedFake {
 	t.Helper()
 	vec := make([]float32, 768)
 	for i := range vec {
 		vec[i] = 0.5
 	}
+	emb := &embedFake{vec: vec}
 	a.mu.Lock()
-	a.vec = newVectorIndex(&embedFake{vec: vec}, "emb-test", nil)
+	a.vec = newVectorIndex(emb, "emb-test", nil)
 	a.mu.Unlock()
+	return emb
 }
 
 // TestWorkspaceAgentsMDDiscovery — the workspace-layout convention:

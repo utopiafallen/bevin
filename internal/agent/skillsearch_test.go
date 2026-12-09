@@ -1,109 +1,127 @@
 package agent
 
 import (
+	"math"
 	"strings"
 	"testing"
 
+	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
-// TestSkillSearchWeightedScoring — skill_search rework (b): per-term
-// weighted scoring (name 4 / description 2 / content 1, summed across
-// all terms). A name match beats a description match, a description
-// match beats a content-only mention, and a multi-term name match
-// compounds above a multi-term body mention.
-func TestSkillSearchWeightedScoring(t *testing.T) {
+// TestSkillSearchCosineScoring — the skill_search rework: the SHARED
+// cosine search — the query's vector against each skill's
+// name+description (the body stays out of the score), the threshold
+// floor, the score-desc sort (name breaking ties), the tier labels,
+// the limit. The constant test embedder puts every cosine at 1.0 —
+// the mechanics are what get pinned, not the geometry.
+func TestSkillSearchCosineScoring(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
+	testEmbedding(t, a)
 
-	// Three globals, one term ("zqx") placed in exactly one field each:
-	// name (4) vs description (2) vs content (1).
-	for _, sk := range []struct{ name, desc, content string }{
-		{"zqx-tool", "a tool with no keyword", "nothing relevant in the body"},
-		{"beta-tool", "the zqx reference guide", "nothing relevant in the body"},
-		{"gamma-tool", "plain description", "the zqx mention is deep in the body"},
-	} {
-		if _, err := us.CreateSkill(sk.name, sk.desc, sk.content, nil); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := us.CreateSkill("zqx-tool", "the zqx reference guide", "quiet body", nil); err != nil {
+		t.Fatal(err)
 	}
 	out := skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"zqx"}`)
-	order := []string{"zqx-tool", "beta-tool", "gamma-tool"}
-	for i := 0; i+1 < len(order); i++ {
-		if strings.Index(out, order[i]) > strings.Index(out, order[i+1]) {
-			t.Fatalf("score order wrong (%s should precede %s):\n%s", order[i], order[i+1], out)
+	// Every candidate above the floor renders with its score — the
+	// constant vector puts all of them exactly at 1.00, across tiers.
+	if !strings.Contains(out, "[global] zqx-tool (1.00)") {
+		t.Fatalf("want the global hit at (1.00):\n%s", out)
+	}
+	if !strings.Contains(out, "[harness] ") {
+		t.Fatalf("want the harness tier scored too:\n%s", out)
+	}
+	// A score tie breaks by name (ascending) — the sort contract.
+	var names []string
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimPrefix(l, "- ")
+		if !strings.HasPrefix(l, "[") {
+			continue
+		}
+		rest := l
+		if i := strings.Index(l, "] "); i >= 0 {
+			rest = l[i+2:]
+		}
+		names = append(names, strings.SplitN(rest, " (", 2)[0])
+	}
+	if len(names) == 0 {
+		t.Fatalf("no scored hits rendered:\n%s", out)
+	}
+	for i := 1; i < len(names); i++ {
+		if names[i-1] > names[i] {
+			t.Fatalf("hits should sort name-ascending on a score tie: %v", names)
 		}
 	}
+	// limit caps the rendered hits.
+	out = skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"zqx","limit":1}`)
+	if n := strings.Count(out, "(1.00)"); n != 1 {
+		t.Fatalf("limit=1 should render exactly one hit, got %d:\n%s", n, out)
+	}
 
-	// Multi-term compounding: a NAME holding both terms (8) outranks a
-	// body holding both terms (2).
-	if _, err := us.CreateSkill("zqx zqx2", "plain", "quiet", nil); err != nil {
-		t.Fatal(err)
+	// The threshold floor itself: a floor above the max possible score
+	// rejects everything; a floor at/below the score admits the
+	// candidate with its score.
+	cands := []skillCandidate{{name: "zqx-tool", desc: "the zqx reference guide"}}
+	if scored, err := a.searchSkills(ctx, "zqx", cands, 1.01); err != nil || len(scored) != 0 {
+		t.Fatalf("a floor above the max score should reject all, got %v, %v", scored, err)
 	}
-	if _, err := us.CreateSkill("delta-tool", "plain", "both zqx and zqx2 appear only in this body", nil); err != nil {
-		t.Fatal(err)
+	scored, err := a.searchSkills(ctx, "zqx", cands, 0.9)
+	if err != nil || len(scored) != 1 || math.Abs(scored[0].score-1.0) > 1e-6 {
+		t.Fatalf("a candidate above the floor should pass with its score, got %v, %v", scored, err)
 	}
-	out = skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"zqx zqx2"}`)
-	if strings.Index(out, "[global] zqx zqx2") > strings.Index(out, "[global] delta-tool") {
-		t.Fatalf("multi-term name match should outrank the multi-term body mention:\n%s", out)
+
+	// The configured floor (skills.search_threshold) overrides the
+	// built-in; 0/unset keeps the built-in — and the no-match message
+	// names the floor in effect.
+	if got := skillSearchThreshold(nil); got != defaultSkillSearchThreshold {
+		t.Fatalf("unset config should keep the default floor, got %v", got)
 	}
+	cfg := &config.ServerConfig{Skills: config.Skills{SearchThreshold: 0.5}}
+	if got := skillSearchThreshold(cfg); got != 0.5 {
+		t.Fatalf("the configured floor should win, got %v", got)
+	}
+	if a.cfg == nil {
+		a.cfg = &config.ServerConfig{}
+	}
+	a.cfg.Skills.SearchThreshold = 1.5
+	out = skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"zqx"}`)
+	if !strings.Contains(out, `(no skill matches "zqx" above the 150% floor)`) {
+		t.Fatalf("the no-match message should name the floor:\n%s", out)
+	}
+	a.cfg.Skills.SearchThreshold = 0
 }
 
-// TestSkillSearchContentSnippet — skill_search rework (c): a
-// CONTENT-ONLY match (no name or description hit) carries a one-line
-// snippet of the matched passage (newlines collapsed, "..." marks the
-// cut); a name or description match does NOT carry a snippet (the
-// description line already says what the skill is).
-func TestSkillSearchContentSnippet(t *testing.T) {
+// TestSkillSearchBodyOutOfScore — the skill_search rework: the BODY
+// stays out of the score (the per-call embed cost stays flat as skills
+// accumulate, and a short query matches the one-line trigger better
+// than the average of a whole document — the nudge's precedent). The
+// recorded embed inputs carry name+description only, and the rendered
+// hits carry no snippet line.
+func TestSkillSearchBodyOutOfScore(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
+	emb := testEmbedding(t, a)
 
-	// name hit (no snippet expected) + content-only hit (snippet
-	// expected, the term sitting deep between newlines).
-	if _, err := us.CreateSkill("needle-tool", "plain description", "quiet body", nil); err != nil {
-		t.Fatal(err)
-	}
-	body := "line one\nline two\nthe needle term is here\nline four\nline five\n" +
-		strings.Repeat("padding line\n", 20)
+	body := "the needle phrase sits deep in the body"
 	if _, err := us.CreateSkill("hidden-term", "no keyword in this description", body, nil); err != nil {
 		t.Fatal(err)
 	}
 	out := skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"needle"}`)
-	if !strings.Contains(out, "[global] needle-tool") || !strings.Contains(out, "[global] hidden-term") {
-		t.Fatalf("both skills should match:\n%s", out)
+	if !strings.Contains(out, "[global] hidden-term") {
+		t.Fatalf("the skill should be listed (name+desc surface only):\n%s", out)
 	}
-	nextLine := func(substr string) string {
-		lines := strings.Split(out, "\n")
-		for i, l := range lines {
-			if strings.Contains(l, substr) {
-				if i+1 < len(lines) {
-					return lines[i+1]
-				}
-				return ""
-			}
+	if strings.Contains(out, "needle phrase sits deep") {
+		t.Fatalf("the body text must not render (no snippet lines):\n%s", out)
+	}
+	for _, in := range emb.inputs {
+		if strings.Contains(in, "needle phrase sits deep") {
+			t.Fatalf("the body must not be embedded for the score: %q", in)
 		}
-		return "<missing>"
-	}
-	// The name hit has NO snippet line after it.
-	if nl := nextLine("[global] needle-tool"); strings.HasPrefix(nl, "  (matched:") {
-		t.Fatalf("a name match must not carry a snippet:\n%s", out)
-	}
-	// The content-only match DOES: one line, with the matched passage,
-	// newlines collapsed (no embedded line break possible — it is one
-	// line) and the "..." cut marks (the term is far from both ends).
-	nl := nextLine("[global] hidden-term")
-	if !strings.HasPrefix(nl, "  (matched: ") {
-		t.Fatalf("a content-only match must carry the snippet line:\n%s", out)
-	}
-	if !strings.Contains(nl, "the needle term is here") {
-		t.Fatalf("snippet should carry the matched passage: %q", nl)
-	}
-	if !strings.Contains(nl, "...") {
-		t.Fatalf("snippet should mark the cut with ...: %q", nl)
 	}
 }
 
