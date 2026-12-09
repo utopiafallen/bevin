@@ -9123,15 +9123,19 @@ if (threadPaneEl) {
     // ---- The workspace file previewer (the file browser's rows) ----
     // The file browser opens supported formats in the NATIVE renderers
     // (no hand-rolled media rendering): <img>/<video>/<audio> for media,
-    // an <iframe> for pdf (the browser's PDF viewer) and for html
+    // an <iframe> for pdf (the browser's PDF viewer), for html
     // (sandboxed — an agent-saved page's scripts run, but without the
-    // app's origin: no session cookie, no bevin API access), BevinMD
-    // for markdown (the chat's own renderer — DOM-safe by construction),
-    // and <pre> for text. The raw endpoint takes ?inline=1 for the
-    // iframe kinds (a bare attachment disposition downloads instead of
-    // rendering); the row's download anchor stays a plain attachment.
-    // Text + markdown are fetched first, capped at 1MB — a 50MB log is
-    // a download, not a preview. One global instance, OUTSIDE #chatCard
+    // app's origin: no session cookie, no bevin API access), and for
+    // markdown — the /files/preview endpoint renders the document
+    // server-side (goldmark, the agent-mail renderer: the approved
+    // static surface; BevinMD is the chat's streaming renderer and
+    // stays out of static content), and <pre> for text. The raw
+    // endpoint takes ?inline=1 for the iframe kinds (a bare attachment
+    // disposition downloads instead of rendering); the row's download
+    // anchor stays a plain attachment. Text is fetched first, capped
+    // at 1MB — a 50MB log is a download, not a preview (markdown
+    // carries the same cap, enforced server-side). One global
+    // instance, OUTSIDE #chatCard
     // (the thread pane clones the card, an id in it would duplicate —
     // the image viewer's rule). Close: the close button, a backdrop
     // click, or Escape.
@@ -9169,6 +9173,12 @@ if (threadPaneEl) {
     function wsPreviewUrl(wsId, path, inline) {
       var url = "/api/workspaces/" + encodeURIComponent(wsId) + "/files/raw?path=" + encodeURIComponent(path);
       return inline ? url + "&inline=1" : url;
+    }
+    // wsPreviewRenderUrl: the markdown preview endpoint — the document
+    // is rendered server-side (goldmark), the iframe just displays it.
+    // No inline param: the endpoint always serves a renderable document.
+    function wsPreviewRenderUrl(wsId, path) {
+      return "/api/workspaces/" + encodeURIComponent(wsId) + "/files/preview?path=" + encodeURIComponent(path);
     }
     // buildWsPreview: the modal body for one file. The element is
     // native per kind (see the block comment above). text = the
@@ -9229,10 +9239,12 @@ if (threadPaneEl) {
         hf.setAttribute("title", f.name);
         body.appendChild(hf);
       } else if (info.kind === "markdown") {
-        var md = document.createElement("div");
-        md.className = "md-bubble ws-preview-md";
-        BevinMD.render(text || "", md);
-        body.appendChild(md);
+        // The server renders the document (goldmark) — no client-side
+        // markdown code on this surface (BevinMD is chat-streaming only).
+        var mf = document.createElement("iframe");
+        mf.src = wsPreviewRenderUrl(wsId, f.path);
+        mf.setAttribute("title", f.name);
+        body.appendChild(mf);
       } else if (info.kind === "text") {
         var pre = document.createElement("pre");
         pre.className = "ws-preview-pre";
@@ -9249,7 +9261,9 @@ if (threadPaneEl) {
       if (info.kind === "markdown" || info.kind === "text") {
         if (f.size > wsPreviewMaxTextBytes) {
           note = "That file is too large to preview (" + wsSize(f.size) + ") — download it instead.";
-        } else {
+        } else if (info.kind === "text") {
+          // markdown needs no fetch — its iframe loads the render
+          // endpoint directly (the server enforces the same 1MB cap).
           try {
             var r = await fetch(wsPreviewUrl(ws.current, f.path, false));
             if (!r.ok) throw new Error("HTTP " + r.status);

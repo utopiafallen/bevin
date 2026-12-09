@@ -989,12 +989,15 @@ func TestSkillsPopoverWiring(t *testing.T) {
 // TestWsPreviewWiring pins the workspace file previewer (the user's ask:
 // the file browser opens supported formats in the NATIVE renderers —
 // <img>/<video>/<audio> for media, <iframe> for pdf (the browser PDF
-// viewer) and html (sandboxed, opaque origin), BevinMD for markdown,
-// <pre> for text, an honest no-preview note + download for the rest).
+// viewer) and html (sandboxed, opaque origin) and markdown (the
+// /files/preview endpoint renders the document server-side — goldmark,
+// the approved static surface), <pre> for text, an honest no-preview
+// note + download for the rest).
 // Pinned: the modal markup, the classification/URL/body builders, the
 // row affordance (the file's name is the preview target), the
 // disposition switch (?inline=1 — attachment would download instead of
-// render in the iframe), and the sandbox WITHOUT allow-same-origin.
+// render in the iframe), the render endpoint's URL, and the sandbox
+// WITHOUT allow-same-origin.
 func TestWsPreviewWiring(t *testing.T) {
 	read := func(name string) []byte {
 		t.Helper()
@@ -1029,7 +1032,10 @@ func TestWsPreviewWiring(t *testing.T) {
 		`v.setAttribute("controls", "");`,
 		`au.setAttribute("controls", "");`,
 		`hf.setAttribute("sandbox", "allow-scripts allow-popups");`,
-		`md.className = "md-bubble ws-preview-md";`,
+		// markdown: an iframe on the render endpoint (the server-side
+		// goldmark document) — no client-side markdown on this surface.
+		`function wsPreviewRenderUrl(wsId, path) {`,
+		`mf.src = wsPreviewRenderUrl(wsId, f.path);`,
 		`pre.className = "ws-preview-pre";`,
 		// The disposition switch: ?inline=1 (the preview's iframe kinds
 		// render in place; the row's download anchor stays attachment).

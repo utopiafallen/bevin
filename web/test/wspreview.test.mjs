@@ -1,14 +1,18 @@
 // The workspace file previewer (the file browser's rows):
 //  - The user's ask: supported formats open in the NATIVE renderers —
 //    <img>/<video>/<audio> for media, an <iframe> for pdf (the browser
-//    PDF viewer) and html (sandboxed, opaque origin), BevinMD for
-//    markdown (the chat's own renderer), <pre> for text, and an honest
+//    PDF viewer) and html (sandboxed, opaque origin), an <iframe> for
+//    markdown (the /files/preview endpoint renders the document
+//    server-side — goldmark, the approved static surface; BevinMD is
+//    the chat's streaming renderer), <pre> for text, and an honest
 //    no-preview note + download for the rest. No hand-rolled rendering.
 //  - The server half: the raw endpoint's ?inline=1 switches
-//    Content-Disposition to inline (pdf/html through the iframe —
-//    attachment would download instead of render). Pinned in Go
-//    (internal/server/workspace_preview_test.go); here the URL
-//    construction is pinned (wsPreviewUrl).
+//    Content-Disposition to inline (pdf/html/markdown through the
+//    iframe — attachment would download instead of render), and the
+//    /files/preview endpoint renders markdown as a static document.
+//    Pinned in Go (internal/server/workspace_preview*_test.go); here
+//    the URL construction is pinned (wsPreviewUrl,
+//    wsPreviewRenderUrl).
 //  - The row affordance: a file's name is the preview target (the
 //    download + delete keep their own clicks).
 //
@@ -30,9 +34,10 @@ import { JSDOM, VirtualConsole } from "jsdom";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const staticDir = path.join(here, "..", "static");
 let html = readFileSync(path.join(staticDir, "index.html"), "utf8");
-// The real markdown renderer (the page loads it from /markdown.js):
-// inline it so buildWsPreview's markdown branch renders with the
-// genuine BevinMD.
+// The chat's streaming renderer (the page loads it from /markdown.js)
+// — inlined so the page boots: its chat code references BevinMD. The
+// markdown PREVIEWER no longer uses it (the iframe points at the
+// server-side render endpoint instead).
 const md = readFileSync(path.join(staticDir, "markdown.js"), "utf8");
 html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "</script>");
 
@@ -41,6 +46,7 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 for (const [needle, seam] of [
   ["    function wsPreviewKind(name) {", "    window.__wsPreviewKind = wsPreviewKind;"],
   ["    function wsPreviewUrl(wsId, path, inline) {", "    window.__wsPreviewUrl = wsPreviewUrl;"],
+  ["    function wsPreviewRenderUrl(wsId, path) {", "    window.__wsPreviewRenderUrl = wsPreviewRenderUrl;"],
   ["    function buildWsPreview(wsId, f, text, note) {", "    window.__buildWsPreview = buildWsPreview;"],
   ["    async function openWsPreview(f) {", "    window.__openWsPreview = openWsPreview;"],
 ]) {
@@ -166,6 +172,10 @@ check("url: inline adds ?inline=1",
 check("url: inline=false stays a bare attachment URL",
   ends(U("ws-1", "doc.pdf", false), "inline=1"),
   false);
+const RU = window.__wsPreviewRenderUrl;
+check("url: the render endpoint URL (the markdown iframe's src)",
+  RU("ws-1", "docs/a b.md"),
+  "/api/workspaces/ws-1/files/preview?path=docs%2Fa%20b.md");
 
 // ---- the pure core: the per-kind body builder ----
 const B = window.__buildWsPreview;
@@ -196,10 +206,12 @@ let hf = el.querySelector("iframe");
 check("build: html is a sandboxed <iframe>", hf && hf.getAttribute("sandbox"), "allow-scripts allow-popups");
 check("build: html sandbox has NO same-origin (opaque origin)", (hf.getAttribute("sandbox") || "").includes("allow-same-origin"), false);
 
-el = B("ws-1", f("notes.md"), "# Notes\n\n- one\n- **two**\n");
-check("build: markdown renders through BevinMD (h1)", el.querySelector(".ws-preview-md h1") && el.querySelector(".ws-preview-md h1").textContent, "Notes");
-check("build: markdown bold renders", !!el.querySelector(".ws-preview-md strong"), true);
-check("build: markdown container is the chat's md-bubble", !!el.querySelector(".md-bubble"), true);
+el = B("ws-1", f("notes.md"));
+let mdframe = el.querySelector("iframe");
+check("build: markdown is an <iframe> on the render endpoint", mdframe && ends(mdframe.src, "/api/workspaces/ws-1/files/preview?path=notes.md"), true);
+check("build: markdown iframe carries the name as title", mdframe && mdframe.getAttribute("title"), "notes.md");
+check("build: markdown iframe is NOT sandboxed (a same-origin document)", mdframe && mdframe.hasAttribute("sandbox"), false);
+check("build: markdown uses no client-side renderer (no md-bubble)", !!el.querySelector(".md-bubble"), false);
 
 el = B("ws-1", f("log.txt"), "line1\nline2\n");
 check("build: text is a <pre> with the verbatim content", el.querySelector("pre.ws-preview-pre") && el.querySelector("pre.ws-preview-pre").textContent, "line1\nline2\n");
@@ -227,7 +239,6 @@ state.files = [
   { name: "big.txt", path: "big.txt", dir: false, size: 5 * 1024 * 1024, modified_at: null },
   { name: "archive.zip", path: "archive.zip", dir: false, size: 99, modified_at: null }
 ];
-state.raw["notes.md"] = "# Notes\n\n- one\n- **two**\n";
 state.raw["log.txt"] = "line1\nline2\n";
 state.raw["big.txt"] = "x".repeat(5 * 1024 * 1024); // exists, but must never be fetched (the cap)
 
@@ -248,12 +259,14 @@ const clickRow = async (name) => {
   return row;
 };
 
-// markdown: fetched + rendered by BevinMD.
+// markdown: NO fetch — the iframe loads the render endpoint, the
+// server renders the document.
+const fetchesBeforeMd = state.rawFetches.length;
 await clickRow("notes.md");
 check("flow: md opens the modal", modal.hidden, false);
 check("flow: md header shows the name", document.getElementById("wsPreviewName").textContent, "notes.md");
-check("flow: md content is BevinMD output", document.querySelector("#wsPreviewBody .ws-preview-md h1") && document.querySelector("#wsPreviewBody .ws-preview-md h1").textContent, "Notes");
-check("flow: md bold rendered", !!document.querySelector("#wsPreviewBody .ws-preview-md strong"), true);
+check("flow: md is an iframe on the render endpoint", (() => { const i = document.querySelector("#wsPreviewBody iframe"); return i && ends(i.src, "/api/workspaces/ws-1/files/preview?path=notes.md"); })(), true);
+check("flow: md fetched nothing (the server renders)", state.rawFetches.length, fetchesBeforeMd);
 // Escape closes (the image viewer's contract) and clears the body.
 document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
 await sleep(10);
@@ -311,10 +324,11 @@ let flowDl = document.querySelector("#wsPreviewBody a.ws-preview-dl");
 check("flow: unsupported download link (bare attachment URL)", flowDl && ends(flowDl.getAttribute("href"), "path=archive.zip") && !ends(flowDl.getAttribute("href"), "inline=1"), true);
 check("flow: unsupported fetched nothing", state.rawFetches.length, fetchesBefore2);
 
-// The size-cap discipline overall: only the two small text files were
-// fetched (the media never fetch — the raw URL IS the src).
+// The size-cap discipline overall: only the small TEXT file was
+// fetched (markdown is a server-side render, the media never fetch —
+// the raw URL IS the src).
 const fetchedPaths = state.rawFetches.map((u) => new URL(u, "http://127.0.0.1").searchParams.get("path")).sort();
-check("flow: exactly the small text files were fetched", fetchedPaths, ["log.txt", "notes.md"]);
+check("flow: exactly the small text file was fetched", fetchedPaths, ["log.txt"]);
 
 // Close via the close button (the second documented path).
 await clickRow("notes.md");

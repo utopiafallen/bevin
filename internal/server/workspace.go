@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/auth"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -657,6 +659,101 @@ func (a *App) workspaceFileRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", dispo+"; filename="+strconv.Quote(path.Base(rel)))
 	// ServeContent sets Content-Length + handles Range requests.
 	http.ServeContent(w, r, path.Base(rel), st.ModTime(), f)
+}
+
+// GET /api/workspaces/{id}/files/preview?path=... — render a markdown
+// file for the file browser's previewer. The markdown is rendered by
+// the SAME approved static renderer the agent mail uses (goldmark with
+// the GFM extensions — NOT BevinMD, which is the chat streaming
+// client's subset renderer and is not for static documents); goldmark
+// escapes raw HTML in the source by default, so the framed output is
+// script-free by construction. Capped like the client's text previews
+// (a 50MB log is a download, not a preview — the client applies the
+// same cap from the listing's size).
+const wsPreviewMaxBytes = 1 << 20
+
+func (a *App) workspaceFilePreview(w http.ResponseWriter, r *http.Request) {
+	_, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	rel, err := safeRelPath(r.URL.Query().Get("path"))
+	if err != nil || rel == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path (a workspace-relative file path) is required"})
+		return
+	}
+	target, err := joinSafe(ws.FolderPath, rel)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := resolveInside(ws.FolderPath, target); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(target))
+	if ext != ".md" && ext != ".markdown" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only markdown files (.md, .markdown) can be previewed"})
+		return
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	if st.Size() > wsPreviewMaxBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file too large to preview (1 MB max)"})
+		return
+	}
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, f); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "read error"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Disposition", "inline")
+	// The document is static by construction (no scripts in the wrapper,
+	// goldmark escapes raw HTML): the CSP says so out loud — no resource
+	// may load except the images the markdown references.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src * data: blob:")
+	w.Write([]byte(wsPreviewDocument(agentmail.RenderHTML(buf.String()))))
+}
+
+// wsPreviewDocument wraps the rendered fragment in a minimal
+// self-contained document: neutral light theme (the iframe cannot see
+// the app's theme), the system font stack, no external assets — the
+// document renders exactly what the markdown says, nothing else.
+func wsPreviewDocument(fragment string) string {
+	const style = `<style>
+body{margin:1.5rem auto;max-width:46rem;padding:0 1.25rem;font:15px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;color:#1a1a1a;background:#fff}
+h1,h2,h3,h4{line-height:1.3;margin:1.2em 0 .5em}
+h1{font-size:1.6rem}h2{font-size:1.35rem}h3{font-size:1.15rem}
+p{margin:.6em 0}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.9em;background:#f2f2f2;padding:.1em .3em;border-radius:3px}
+pre{background:#f6f6f6;border:1px solid #e2e2e2;border-radius:6px;padding:.7rem .9rem;overflow:auto}
+pre code{background:none;padding:0}
+blockquote{margin:.6em 0;padding:.3em 1em;border-left:3px solid #d0d0d0;color:#555}
+table{border-collapse:collapse;margin:.8em 0}
+th,td{border:1px solid #d0d0d0;padding:.3em .7em}
+th{background:#f6f6f6}
+img{max-width:100%}
+a{color:#0b5fff}
+ul.contains-task-list{padding-left:1.4em}
+.task-list-item{margin:.15em 0}
+input[type=checkbox]{margin-right:.45em}
+hr{border:none;border-top:1px solid #ddd;margin:1.2em 0}
+</style>`
+	return "<!doctype html>\n<html><head><meta charset=\"utf-8\">" + style + "</head>\n<body>" + fragment + "</body></html>\n"
 }
 
 // DELETE /api/workspaces/{id}/files?path=... — delete a file or

@@ -1399,7 +1399,7 @@ body.page-chat .column { max-width: none; }
    index.html). The same chrome as the image viewer (z 90, the
    backdrop, a corner close) with a header (the file's name) and a
    body that holds ONE .ws-preview-kind wrapper: media centered,
-   iframes filling, text/markdown scrolling, the no-preview note
+   iframes filling, text scrolling, the no-preview note
    top-left. The wrapper is flex so the body's flex-1 reaches it
    (min-height:0 — the flex item must be allowed to shrink or the
    tall pre/md overflow would escape the scroll). */
@@ -1444,10 +1444,12 @@ body.page-chat .column { max-width: none; }
 }
 .ws-preview-audio-name { font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted); }
 .ws-preview-audio audio { width: min(640px, 100%); }
-/* Iframe kinds (pdf / html): the frame IS the content. A white
-   backing — a pdf viewer's chrome is light either way. */
+/* Iframe kinds (pdf / html / markdown): the frame IS the content. A
+   white backing — a pdf viewer's chrome is light either way, and the
+   markdown document is a self-contained light document. */
 .ws-preview-kind.pdf iframe,
-.ws-preview-kind.html iframe {
+.ws-preview-kind.html iframe,
+.ws-preview-kind.markdown iframe {
   flex: 1; width: 100%; min-height: 0; border: 0; background: #fff;
 }
 /* Text: the pre is the content (mono, both-axis scroll on the
@@ -1458,10 +1460,6 @@ body.page-chat .column { max-width: none; }
   font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.5;
   white-space: pre;
 }
-/* Markdown: the chat's own markdown styles (the md-bubble class
-   carries them — headings/tables/code render like the chat). */
-.ws-preview-kind.markdown { display: block; overflow: auto; }
-.ws-preview-md { padding: 1rem 1.25rem; }
 /* The no-preview / too-large note + its download link. */
 .ws-preview-kind.none { align-items: flex-start; justify-content: flex-start; padding: 1.25rem; }
 .ws-preview-note { font-size: 0.9rem; margin: 0 0 0.6rem; }
