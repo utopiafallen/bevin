@@ -105,7 +105,24 @@ func jobDetailLines(v *JobView) string {
 func actionConfigLines(actionConfig string) string {
 	var cfg map[string]string
 	if err := json.Unmarshal([]byte(actionConfig), &cfg); err != nil {
-		return ""
+		// A non-string value fails the string-map unmarshal and would drop
+		// the config's whole line set: the built-ins bind hook context with
+		// literals (the doc curation job's "mem_start": 0). Stringify from
+		// the any map instead.
+		var anyCfg map[string]any
+		if err := json.Unmarshal([]byte(actionConfig), &anyCfg); err != nil {
+			return ""
+		}
+		cfg = make(map[string]string, len(anyCfg))
+		for k, v := range anyCfg {
+			switch s := v.(type) {
+			case string:
+				cfg[k] = s
+			case nil:
+			default:
+				cfg[k] = fmt.Sprint(s)
+			}
+		}
 	}
 	if len(cfg) == 0 {
 		return ""
