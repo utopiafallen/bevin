@@ -161,7 +161,7 @@ type Agent struct {
 	// a job never queues behind itself). See cronsystem.go.
 	crons *cronSystem
 
-	// ingestCancel stops the file-content ingestion sweep (KNOWLEDGE CLASSES — the periodic disk ↔ P12 ↔ Qdrant drift pass, see filingest.go). Set in New; called from Close before the
+	// ingestCancel stops the file-content ingestion sweep (KNOWLEDGE CLASSES — the periodic disk ↔ P12 ↔ Qdrant drift pass, see fileingest.go). Set in New; called from Close before the
 	// stores close. Nil only in the zero Agent (tests that build one by
 	// hand).
 	ingestCtx    context.Context
