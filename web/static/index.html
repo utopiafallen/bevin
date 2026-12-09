@@ -550,14 +550,6 @@
                 </div>
               </form>
             </div>
-            <div class="profile-section">
-              <h4>Recent use</h4>
-              <p class="muted" style="font-size:.82rem; margin:0 0 .4rem;">
-                Every time the harness substituted an entry (command
-                digests — never values, never command lines).
-              </p>
-              <div id="vaultAccess" class="vault-access-list"></div>
-            </div>
             <span id="vaultMsg" class="muted" style="font-size:.85rem;"></span>
           </section>
 
@@ -1362,54 +1354,159 @@
           log.appendChild(empty);
           return;
         }
+        // Consecutive identical events (same lane/kind/host/detail —
+        // the visible identity; the timestamp + the conversation are
+        // per-event metadata) fold into ONE row with the ×N count:
+        // expandable into the per-event sub-list, each entry with its
+        // own timestamp + its own conversation reference. A
+        // NON-consecutive identical event is its own row (consecutive
+        // dedupe, not global). The header count above stays the total
+        // event count (honest), not the row count.
+        var groups = [];
         events.forEach(function (ev) {
-          var row = document.createElement("div");
-          row.className = "audit-egress-row" + (ev.conv_id ? " audit-egress-link" : "");
-          row.setAttribute("data-lane", ev.lane);
-          row.setAttribute("data-kind", ev.kind);
-          var head = document.createElement("div");
-          head.className = "aer-head";
-          var lane = document.createElement("span");
-          lane.className = "aer-chip aer-lane";
-          lane.textContent = ev.lane;
-          head.appendChild(lane);
-          var kind = document.createElement("span");
-          kind.className = "aer-chip aer-kind-" + ev.kind;
-          kind.textContent = ev.kind === "declared" ? "DECLARED" : "observed";
-          head.appendChild(kind);
-          var host = document.createElement("span");
-          host.className = "aer-host";
-          host.textContent = ev.host || "\u2014";
-          head.appendChild(host);
-          var when = document.createElement("span");
-          when.className = "aer-when";
-          var d = new Date(ev.created_at);
-          if (!isNaN(d.getTime())) {
-            when.textContent = fmtWhen(d);
-            when.title = d.toUTCString();
-          }
-          head.appendChild(when);
-          row.appendChild(head);
-          if (ev.detail) {
-            var det = document.createElement("div");
-            det.className = "aer-detail";
-            det.textContent = ev.detail;
-            row.appendChild(det);
-          }
-          var foot = document.createElement("div");
-          foot.className = "aer-foot";
-          if (ev.conv_id) {
-            foot.textContent = "conversation " + ev.conv_id + " \u2192 forensics";
-            row.addEventListener("click", function () { openForensics(ev.conv_id, null); });
+          var lastG = groups[groups.length - 1];
+          var key = egressEventKey(ev);
+          if (lastG && lastG.key === key) lastG.events.push(ev);
+          else groups.push({ key: key, events: [ev] });
+        });
+        groups.forEach(function (grp) {
+          if (grp.events.length === 1) {
+            var ev = grp.events[0];
+            var row = buildEgressRow(ev);
+            if (ev.conv_id) row.addEventListener("click", function () { openForensics(ev.conv_id, null); });
+            log.appendChild(row);
           } else {
-            foot.textContent = "no conversation";
+            log.appendChild(buildEgressGroup(grp.events));
           }
-          row.appendChild(foot);
-          log.appendChild(row);
         });
       }).catch(function (e) {
         msg.textContent = e && e.message ? e.message : String(e);
       });
+    }
+    // The egress row's MARKUP (a run of one): the ledger's row —
+    // lane + kind chips, the destination, the detail, the
+    // conversation's click-through foot. The caller attaches the
+    // click handler (a single-event row goes to the forensics view;
+    // the group row's click is the expand, not a navigation).
+    function buildEgressRow(ev) {
+      var row = document.createElement("div");
+      row.className = "audit-egress-row" + (ev.conv_id ? " audit-egress-link" : "");
+      row.setAttribute("data-lane", ev.lane);
+      row.setAttribute("data-kind", ev.kind);
+      var head = document.createElement("div");
+      head.className = "aer-head";
+      var lane = document.createElement("span");
+      lane.className = "aer-chip aer-lane";
+      lane.textContent = ev.lane;
+      head.appendChild(lane);
+      var kind = document.createElement("span");
+      kind.className = "aer-chip aer-kind-" + ev.kind;
+      kind.textContent = ev.kind === "declared" ? "DECLARED" : "observed";
+      head.appendChild(kind);
+      var host = document.createElement("span");
+      host.className = "aer-host";
+      host.textContent = ev.host || "\u2014";
+      head.appendChild(host);
+      var when = document.createElement("span");
+      when.className = "aer-when";
+      var d = new Date(ev.created_at);
+      if (!isNaN(d.getTime())) {
+        when.textContent = fmtWhen(d);
+        when.title = d.toUTCString();
+      }
+      head.appendChild(when);
+      row.appendChild(head);
+      if (ev.detail) {
+        var det = document.createElement("div");
+        det.className = "aer-detail";
+        det.textContent = ev.detail;
+        row.appendChild(det);
+      }
+      var foot = document.createElement("div");
+      foot.className = "aer-foot";
+      if (ev.conv_id) {
+        foot.textContent = "conversation " + ev.conv_id + " \u2192 forensics";
+      } else {
+        foot.textContent = "no conversation";
+      }
+      row.appendChild(foot);
+      return row;
+    }
+    // The dedupe key: the event's VISIBLE identity (lane + kind +
+    // host + detail). The timestamp and the conversation are the
+    // per-event metadata — they live in the expanded sub-list; they
+    // never split a run.
+    function egressEventKey(ev) {
+      return ev.lane + "\u0000" + ev.kind + "\u0000" + (ev.host || "") + "\u0000" + (ev.detail || "");
+    }
+    // The dedupe group row: a run of ≥2 CONSECUTIVE identical events
+    // folds into one row with the ×N count chip (the row's timestamp
+    // = the NEWEST event — the list is newest-first — and the title
+    // spans oldest..newest). The click expands the per-event
+    // sub-list: one entry per event with its own timestamp + its own
+    // conversation reference (the click-through; the entry's click
+    // stops propagation so it does not also collapse the group).
+    function buildEgressGroup(evts) {
+      var first = evts[0]; // the newest (the list is newest-first)
+      var oldest = evts[evts.length - 1];
+      var row = buildEgressRow(first);
+      row.classList.add("audit-egress-group");
+      row.setAttribute("data-count", String(evts.length));
+      var count = document.createElement("span");
+      count.className = "aer-chip aer-count";
+      count.textContent = "\u00d7" + evts.length;
+      row.querySelector(".aer-head").insertBefore(count, row.querySelector(".aer-host"));
+      var when = row.querySelector(".aer-when");
+      when.title = "oldest " + oldest.created_at + " \u2014 newest " + first.created_at;
+      // The foot: the run's DISTINCT conversations + the expand
+      // affordance (the single-event row's click-through foot is
+      // replaced — the row's job is the expand, not a navigation).
+      var convs = [];
+      evts.forEach(function (ev) {
+        if (ev.conv_id && convs.indexOf(ev.conv_id) < 0) convs.push(ev.conv_id);
+      });
+      var foot = row.querySelector(".aer-foot");
+      var expanded = false;
+      function footText() {
+        var base = convs.length === 0 ? "no conversation" : convs.length === 1 ? "conversation " + convs[0] : convs.length + " conversations";
+        return base + " \u00b7 " + (expanded ? "click to collapse" : "click to expand");
+      }
+      foot.textContent = footText();
+      var sub = document.createElement("div");
+      sub.className = "aer-sublist";
+      sub.hidden = true;
+      evts.forEach(function (ev) {
+        var item = document.createElement("div");
+        item.className = "aer-sub";
+        var ref = document.createElement("span");
+        ref.className = "aer-sub-conv";
+        ref.textContent = ev.conv_id ? "conversation " + ev.conv_id + " \u2192 forensics" : "no conversation";
+        if (ev.conv_id) {
+          item.classList.add("audit-egress-link");
+          item.addEventListener("click", function (e) {
+            e.stopPropagation(); // don't toggle the group
+            openForensics(ev.conv_id, null);
+          });
+        }
+        item.appendChild(ref);
+        var w = document.createElement("span");
+        w.className = "aer-sub-when";
+        var dd = new Date(ev.created_at);
+        if (!isNaN(dd.getTime())) {
+          w.textContent = fmtWhen(dd);
+          w.title = dd.toUTCString();
+        }
+        item.appendChild(w);
+        sub.appendChild(item);
+      });
+      row.appendChild(sub);
+      row.addEventListener("click", function () {
+        expanded = !expanded;
+        sub.hidden = !expanded;
+        row.classList.toggle("aer-expanded", expanded);
+        foot.textContent = footText();
+      });
+      return row;
     }
     // Zone 2 (the security review — step 5): the newest report — a
     // MARKED OPINION (rendered advisory, never a verdict) — its
@@ -5972,12 +6069,11 @@ if (threadPaneEl) {
     function loadVaultPage() {
       var msg = $("vaultMsg");
       msg.textContent = "";
-      Promise.all([
-        fetch("/api/vault").then(function (r) { if (!r.ok) throw new Error("the vault is unavailable on this server"); return r.json(); }),
-        fetch("/api/vault/access").then(function (r) { return r.ok ? r.json() : { access: null }; }).catch(function () { return { access: null }; })
-      ]).then(function (res) {
-        renderVaultEntries(res[0].entries || []);
-        renderVaultAccess(res[1].access);
+      // The recent-use list is gone (superseded: the security page's
+      // egress trail carries the vault lane — lane=vault rows, with
+      // the conversation + the command digest).
+      fetch("/api/vault").then(function (r) { if (!r.ok) throw new Error("the vault is unavailable on this server"); return r.json(); }).then(function (res) {
+        renderVaultEntries(res.entries || []);
       }).catch(function (e) { msg.textContent = e.message; });
     }
     function renderVaultEntries(entries) {
@@ -6035,28 +6131,6 @@ if (threadPaneEl) {
             loadVaultPage();
           }).catch(function (err) { $("vaultMsg").textContent = err.message; });
         });
-        host.appendChild(row);
-      });
-    }
-
-    function renderVaultAccess(access) {
-      var host = $("vaultAccess");
-      host.innerHTML = "";
-      if (!access || !access.length) {
-        var empty = document.createElement("p");
-        empty.className = "muted";
-        empty.style.fontSize = ".85rem";
-        empty.textContent = "No substitutions yet.";
-        host.appendChild(empty);
-        return;
-      }
-      access.forEach(function (a) {
-        var row = document.createElement("div");
-        row.className = "vault-access-row";
-        row.innerHTML = '<span class="va-ts"></span><code></code><span class="va-detail"></span>';
-        row.querySelector(".va-ts").textContent = a.ts ? a.ts.replace("T", " ").slice(0, 19) + " UTC" : "";
-        row.querySelector("code").textContent = a.name || "";
-        row.querySelector(".va-detail").textContent = [a.conversation, a.detail].filter(Boolean).join(" · ");
         host.appendChild(row);
       });
     }

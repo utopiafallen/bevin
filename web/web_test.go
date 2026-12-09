@@ -473,6 +473,19 @@ func TestAuditPageWiring(t *testing.T) {
 		t.Fatalf("read index.html: %v", err)
 	}
 	page := b.Bytes()
+	read := func(name string) []byte {
+		t.Helper()
+		ff, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer ff.Close()
+		var bb bytes.Buffer
+		if _, err := io.Copy(&bb, ff); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return bb.Bytes()
+	}
 	for _, want := range []string{
 		`id="auditBtn"`,
 		`id="auditPage"`,
@@ -508,10 +521,51 @@ func TestAuditPageWiring(t *testing.T) {
 		`id="auditConvZone"`,
 		`id="auditConvList"`,
 		`function loadAuditConversations()`,
+		// The egress trail's rework (2026-12-09): the trail lives in
+		// its own scrollable surface (the unbounded list made the whole
+		// page a massive scrolling list), and CONSECUTIVE identical
+		// events (lane+kind+host+detail) fold into one row with the ×N
+		// count — expandable into the per-event sub-list, each entry
+		// with its own timestamp + its own conversation reference (the
+		// entry's click stops propagation so it does not also collapse
+		// the group).
+		`function buildEgressRow(ev)`,
+		`function egressEventKey(ev)`,
+		`function buildEgressGroup(evts)`,
+		`"\u00d7" + evts.length`,
+		`aer-sublist`,
+		`e.stopPropagation(); // don't toggle the group`,
+		`"click to expand"`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the audit page wiring: %s", want)
 		}
+	}
+	// The scrollable surface (app.css): the trail's own contained
+	// scroll area — the same pattern as the review's markdown block —
+	// plus the dedupe group's count chip + sub-list styles.
+	for _, want := range []string{
+		`max-height: 60vh; overflow-y: auto;`,
+		`.aer-count {`,
+		`.aer-sublist {`,
+		`.aer-sub {`,
+	} {
+		if !bytes.Contains(read("app.css"), []byte(want)) {
+			t.Errorf("app.css missing the egress surface style: %s", want)
+		}
+	}
+	// The vault's RECENT-USE list is GONE (the user: superseded by
+	// this page's egress trail — the vault lane rows carry the
+	// substitutions): the section, the fetch, the renderer, the
+	// styles. The server-side access record + endpoint stay (the
+	// record is the server's audit data, not the page's list).
+	for _, gone := range []string{`vaultAccess`, `renderVaultAccess`, `/api/vault/access`, `Recent use`} {
+		if bytes.Contains(page, []byte(gone)) {
+			t.Errorf("index.html still carries the vault's recent-use list: %s", gone)
+		}
+	}
+	if bytes.Contains(read("brand.css"), []byte(`vault-access-list`)) {
+		t.Error("brand.css still carries the vault-access list style")
 	}
 }
 

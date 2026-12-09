@@ -1555,7 +1555,11 @@ body.page-chat .column { max-width: none; }
 .audit-filter { font-size: .8rem; color: var(--text-muted); display: flex; align-items: center; gap: .3rem; }
 .audit-filter select { padding: .18rem .4rem; font-size: .82rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); }
 .audit-refresh { padding: .18rem .7rem; font-size: .82rem; }
-.audit-egress-log { display: flex; flex-direction: column; gap: .4rem; }
+/* The egress trail's own scrollable surface (the user report: the
+   unbounded list was dumped into the page container, making the whole
+   page a massive scrolling list) — the same contained-surface pattern
+   as the review's markdown block (60vh + its own scrollbar). */
+.audit-egress-log { display: flex; flex-direction: column; gap: .4rem; max-height: 60vh; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); padding: .5rem; }
 .audit-egress-row { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: .5rem .7rem; }
 .audit-egress-link { cursor: pointer; }
 .audit-egress-link:hover { border-color: var(--accent); }
@@ -1567,6 +1571,15 @@ body.page-chat .column { max-width: none; }
 .aer-when { font-size: .74rem; color: var(--text-muted); margin-left: auto; }
 .aer-detail { margin-top: .3rem; font-size: .8rem; color: var(--text-muted); font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .aer-foot { margin-top: .3rem; font-size: .76rem; color: var(--text-muted); }
+/* The dedupe group row: a run of ≥2 CONSECUTIVE identical events
+   (same lane/kind/host/detail) folds into one row with the ×N count
+   chip; the expand opens the per-event sub-list (each entry: its own
+   timestamp + its own conversation reference). The single-event row
+   (a run of one) is unchanged — the markup is shared. */
+.aer-count { border-color: var(--accent); }
+.aer-sublist { margin-top: .35rem; padding-top: .35rem; border-top: 1px dashed var(--border); display: flex; flex-direction: column; gap: .2rem; }
+.aer-sub { display: flex; align-items: baseline; gap: .5rem; font-size: .76rem; color: var(--text-muted); padding: .12rem .45rem; border: 1px solid transparent; border-radius: var(--radius); }
+.aer-sub-when { margin-left: auto; font-size: .74rem; }
 .audit-review-meta { margin: 0 0 .5rem; font-size: .85rem; }
 .audit-review-md { border: 1px solid var(--border); border-radius: var(--radius); padding: .75rem 1rem; margin-bottom: .75rem; font-size: .9rem; max-height: 60vh; overflow-y: auto; }
 .audit-review-md p, .audit-review-md li { line-height: 1.45; }
