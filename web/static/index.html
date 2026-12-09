@@ -2732,6 +2732,17 @@
     // popover opens on click and closes on outside click / Escape. One
     // instance per view (the thread pane is a clone) — each instance
     // owns its own button + popover.
+    //
+    // LIVE UPDATE: the rows refresh not only on the meta load (open /
+    // turn end) but on EVERY "usage" stream event — the server resolves
+    // the active set per model call and rides it on the same event that
+    // moves the context bar, so a mid-turn skill_load / skill_unload /
+    // set_workspace shows on the next call's event. renderSkillsPop
+    // rebuilds the rows IN PLACE: an open popover stays open and
+    // updates underneath. The sig guard skips identical rebuilds —
+    // otherwise every model call would churn the DOM and reset the
+    // user's scroll position inside an open popover.
+    var skillsPopSig = null; // JSON of the last rendered set (per view instance)
     function openSkillsPop() {
       if (!skillsBtnEl || !skillsPopEl || skillsBtnEl.disabled) return;
       skillsPopEl.hidden = false;
@@ -2747,10 +2758,15 @@
       closeSkillsPop();
       skillsBtnEl.disabled = true;
       skillsPopEl.innerHTML = "";
+      skillsPopSig = null; // else a new conversation with the SAME set skips its render
     }
     function renderSkillsPop(skills) {
       if (!skillsBtnEl || !skillsPopEl) return;
-      closeSkillsPop();
+      var sig = JSON.stringify(skills || []);
+      if (sig === skillsPopSig) { skillsBtnEl.disabled = false; return; } // a sig hit means an earlier render enabled the button
+      skillsPopSig = sig;
+      // In-place rebuild: an open popover stays open (the live
+      // update), a closed one stays closed.
       skillsPopEl.innerHTML = "";
       var n = skills ? skills.length : 0;
       var head = document.createElement("div");
@@ -3282,6 +3298,13 @@
         // lower bound on the next call's prompt) and the same value the
         // compaction trigger consumes, so ~80% predicts the compaction.
         if (p.total_tokens) updateCtx(p.total_tokens, ctxMax);
+        // The loaded-skills set rides the SAME event (the server
+        // resolves the conversation's active set on every model call)
+        // — the popover updates on the bar's own live cadence: a
+        // mid-turn skill_load / skill_unload / set_workspace shows on
+        // the next call's event. A missing field (an older server, or
+        // a resolve failure) keeps the last good rows.
+        if (Array.isArray(p.skills)) renderSkillsPop(p.skills);
       } else if (evt === "compaction") {
         // Context-compaction indicator: an animated "Compacting
         // context…" row while the summarizer runs (its reasoning

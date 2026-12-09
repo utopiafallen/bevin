@@ -788,9 +788,15 @@ func TestStreamDropRepairWiring(t *testing.T) {
 // skill block uses; unresolvable keys pruned). The button is disabled
 // until a conversation's meta has loaded (new chat / vanished
 // conversation reset it); the popover closes on outside click /
-// Escape. The thread pane is a clone of the chat card, so every binding
-// is by CLASS (per instance), never by id — the pins below are the
-// class-based bindings.
+// Escape. The rows also refresh LIVE: every "usage" stream event
+// carries the server's per-model-call resolution of the set (the bar's
+// own carrier), so a mid-turn skill_load / skill_unload / set_workspace
+// shows on the next call's event — the render is an in-place rebuild
+// (an open popover stays open) with a JSON-signature guard against
+// identical per-call churn (it would reset the scroll in an open
+// popover). The thread pane is a clone of the chat card, so every
+// binding is by CLASS (per instance), never by id — the pins below are
+// the class-based bindings.
 func TestSkillsPopoverWiring(t *testing.T) {
 	read := func(name string) []byte {
 		t.Helper()
@@ -835,6 +841,18 @@ func TestSkillsPopoverWiring(t *testing.T) {
 		`if (e.key === "Escape") closeSkillsPop();`,
 		// The data: the server's resolved set with the conversation meta.
 		`renderSkillsPop(j.context.skills || []);`,
+		// The live update: the set rides the "usage" stream event (the
+		// bar's own carrier — the server resolves it per model call),
+		// and a missing field keeps the last good rows.
+		`if (Array.isArray(p.skills)) renderSkillsPop(p.skills);`,
+		`var skillsPopSig = null; // JSON of the last rendered set (per view instance)`,
+		// The in-place rebuild + the signature guard (identical per-call
+		// sets skip the DOM churn); the reset clears the sig so a new
+		// conversation with the same set still renders.
+		`var sig = JSON.stringify(skills || []);`,
+		`if (sig === skillsPopSig) { skillsBtnEl.disabled = false; return; } // a sig hit means an earlier render enabled the button`,
+		`skillsPopSig = sig;`,
+		`skillsPopSig = null; // else a new conversation with the SAME set skips its render`,
 		// The lifecycle: new chat + vanished conversation disable the
 		// icon; opening a conversation clears the previous list until
 		// the meta load lands.

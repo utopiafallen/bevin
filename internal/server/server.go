@@ -1684,11 +1684,22 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// settled value. (It fires once per loop iteration, at the end of
 		// each call's stream.)
 		if c.Usage != nil {
-			emitEvent("usage", map[string]any{
+			// Live context usage + the loaded-skills set (the context
+			// bar's info popover): the popover rides this event, the
+			// bar's own carrier, so it updates on the same cadence —
+			// the set is resolved NOW (the same resolution as
+			// getConversation's context block), and a mid-turn
+			// skill_load / skill_unload / set_workspace lands on the
+			// NEXT model call's event instead of waiting for the
+			// turn's final meta re-pull. A resolve failure yields nil
+			// (JSON null) — the client keeps the last good rows.
+			ev := map[string]any{
 				"prompt_tokens":     c.Usage.PromptTokens,
 				"completion_tokens": c.Usage.CompletionTokens,
 				"total_tokens":      c.Usage.TotalTokens,
-			})
+			}
+			ev["skills"] = a.ag.LoadedSkills(u.Handle, id)
+			emitEvent("usage", ev)
 		}
 		// Context compaction: the harness emits a "start" indicator while
 		// the summarizer runs, "reasoning" deltas as the summarizer thinks

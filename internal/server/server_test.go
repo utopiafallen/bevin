@@ -1409,6 +1409,97 @@ func TestSendMessageStream(t *testing.T) {
 	}
 }
 
+// TestSendMessageStreamUsageCarriesLoadedSkills pins the loaded-skills
+// set on the "usage" stream event — the context bar's info popover
+// rides this event (the bar's own carrier), so it updates live on the
+// same cadence as the bar: the server resolves the conversation's
+// active set per model call (the same resolution as getConversation's
+// context block — unresolvable keys pruned) and rides it on every
+// usage event. A mid-turn skill_load / skill_unload / set_workspace
+// therefore lands on the next model call's event instead of waiting
+// for the turn's final meta re-pull.
+func TestSendMessageStreamUsageCarriesLoadedSkills(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := store.OpenServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	if _, err := srv.CreateUser("admin", "Admin", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.CreateUser("bob", "Bob", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.CreateSession("tok-bob", "bob", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	prov := auth.NewInternalProvider(srv, time.Hour)
+
+	oai := fakeOAIStream(t)
+	t.Cleanup(oai.Close)
+	cfg := &config.ServerConfig{
+		DataDir: dir,
+		Auth:    config.Auth{SessionTTLSeconds: 3600},
+		Models: []config.Model{{
+			ID: "m1", Provider: "openai", BaseURL: oai.URL + "/v1",
+			APIKey: "k", ModelID: "gpt-4o", DisplayName: "GPT-4o",
+			MaxContext: 128000, Slots: 1, Enabled: true,
+		}},
+	}
+	ag, err := newAgentForTest(cfg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ag.Close)
+	a := &App{cfg: cfg, prov: prov, ag: ag, srv: srv, ttl: time.Hour, dataDir: dir}
+	a.routes()
+
+	// Seed: bob's global skill + the conversation's active set — one
+	// resolvable key, one whose source is gone (pruned, the context
+	// block's rule).
+	us, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.CreateSkill("deploy-cli", "deploys the app", "run the deploy script", nil); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]string{"title": "t"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("createConversation code = %d body=%s", w.Code, w.Body.String())
+	}
+	var conv map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &conv)
+	convID := conv["id"].(string)
+	if err := us.SetConversationSkillSet(convID, []string{"global:deploy-cli", "global:gone"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream a message (one model call — fakeOAIStream's final chunk
+	// carries the usage, so exactly one "usage" event fires).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+convID+"/messages/stream", "tok-bob", map[string]string{"message": "hi"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("stream code = %d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "event: usage") {
+		t.Fatalf("body missing the 'usage' event: %.400s", body)
+	}
+	// The usage event carries the bar's data...
+	if !strings.Contains(body, `"total_tokens":9`) {
+		t.Fatalf("usage event missing the token counts: %.400s", body)
+	}
+	// ...and the resolved loaded-skills set: the skill the set points
+	// at, with its tier — and NOT "global:gone" (pruned; the array
+	// closes right after the one row).
+	if !strings.Contains(body, `"skills":[{"name":"deploy-cli","description":"deploys the app","scope":"global"}]`) {
+		t.Fatalf("usage event missing the resolved loaded-skills set: %.400s", body)
+	}
+}
+
 // TestAdminToolsConfigEndpoints — the admin Tools page's read/save API:
 // GET returns the web_search settings with the API key masked (has_api_key;
 // the key itself never leaves the server) + the build's provider registry
