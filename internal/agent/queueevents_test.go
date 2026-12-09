@@ -1,0 +1,144 @@
+package agent
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/utopiafallen/bevin/internal/provider"
+)
+
+// TestTurnStreamQueueExtensionRowEvents pins the row-identity chunk
+// sequence of a QUEUE-EXTENDED turn: a final answer is final only when
+// the queue is empty — a queued row extends the turn, and the UI's row
+// structure must survive the extension. The answer is tool-less (no
+// tool event to mark the boundary), so the sequence must carry:
+//
+//	user (turn start) -> reply_start (call 1) -> assistant (the answer
+//	row, persisted on the extension — the UI tags its live row, so the
+//	delivered row that follows lands BELOW it) -> reply_start (call 2)
+//	-> reply_seq (the extended final).
+//
+// Without the "assistant" event the answer's row stays untagged when
+// the delivery lands (the row-order guess is wrong); without the second
+// "reply_start" the extended reply's content writes into the answer's
+// row (the thinking-over-the-finished-reply bug).
+func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	// The queued row: the turn's final answer extends the turn for it.
+	if _, err := us.EnqueueUserMessage(convID, "and now the extension", nil, nil); err != nil {
+		t.Fatalf("EnqueueUserMessage: %v", err)
+	}
+
+	// The fake OAI endpoint: call 1 = the (extended) answer, call 2 =
+	// the extended final.
+	var mu sync.Mutex
+	nCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		nCalls++
+		n := nCalls
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		write := func(s string) { _, _ = w.Write([]byte(s)); f.Flush() }
+		if n == 1 {
+			write("data: {\"choices\":[{\"delta\":{\"content\":\"first answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n")
+		} else {
+			write("data: {\"choices\":[{\"delta\":{\"content\":\"extended answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}\n\n")
+		}
+		write("data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	a.providers["m1"] = &provider.OpenAI{BaseURL: srv.URL, APIKey: "k", HTTP: &http.Client{}, StreamHTTP: &http.Client{}}
+
+	var chunks []provider.Chunk
+	_, reply, err := a.TurnStream(context.Background(), "u1", convID, "start", nil, nil, 0, func(c provider.Chunk) error {
+		mu.Lock()
+		chunks = append(chunks, c)
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TurnStream: %v", err)
+	}
+	if reply != "extended answer" {
+		t.Fatalf("reply = %q, want \"extended answer\" (the extended final)", reply)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+
+	// The row-identity sub-sequence, in order.
+	type ident struct {
+		kind string
+		seq  int
+	}
+	var seq []ident
+	for _, c := range chunks {
+		switch {
+		case c.UserSeq != nil:
+			seq = append(seq, ident{"user", *c.UserSeq})
+		case c.AssistantSeq != nil:
+			seq = append(seq, ident{"assistant", *c.AssistantSeq})
+		case c.ReplyStart:
+			seq = append(seq, ident{"reply_start", -1})
+		case c.ReplySeq != nil:
+			seq = append(seq, ident{"reply_seq", *c.ReplySeq})
+		}
+	}
+	want := []ident{
+		{"user", 0},           // the turn's input (the conversation's first user row)
+		{"reply_start", -1},   // call 1
+		{"assistant", 1},      // the answer row (persisted on the extension)
+		{"reply_start", -1},   // call 2
+		{"reply_seq", 3},      // the extended final
+	}
+	if len(seq) != len(want) {
+		t.Fatalf("row-identity chunks = %v, want %v", seq, want)
+	}
+	for i := range want {
+		if seq[i] != want[i] {
+			t.Fatalf("row-identity chunk %d = %+v, want %+v (full: %v)", i, seq[i], want[i], seq)
+		}
+	}
+
+	// The store state: the answer row precedes the delivered row, which
+	// precedes the extended final (the wire order the KV cache holds).
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 4 {
+		t.Fatalf("messages = %d, want 4 (user, answer, delivered, extended final)", len(msgs))
+	}
+	roles := ""
+	for _, m := range msgs {
+		if m.Role == "user" {
+			roles += "u"
+		} else {
+			roles += "a"
+		}
+	}
+	if roles != "uaua" {
+		t.Fatalf("role order = %q, want \"uaua\" (the answer precedes the delivered row)", roles)
+	}
+	if !strings.Contains(msgs[2].Content, "and now the extension") {
+		t.Fatalf("delivered row content = %q, want the queued row's content", msgs[2].Content)
+	}
+}

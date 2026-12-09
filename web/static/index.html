@@ -1775,6 +1775,9 @@
     // render site. (Appends INTO a row — the stream's bubble, the attach
     // grid — target the row's elements, never chatLog.)
     var queuedEls = []; // this view's current .msg-queued rows
+    var queueRows = []; // the last rendered queue (the raw rows — the
+                        // in-place swap's content match; the DOM alone
+                        // carries rendered, not verbatim, text)
     var _qAppendChild = chatLog.appendChild.bind(chatLog);
     var _qInsertBefore = chatLog.insertBefore.bind(chatLog);
     chatLog.appendChild = function (node) {
@@ -3388,6 +3391,28 @@
         // row from history (tagged) — the event is a no-op for it.
         var uRow = lastUserRow();
         if (uRow && !uRow.getAttribute("data-seq")) uRow.setAttribute("data-seq", String(p.seq));
+      } else if (evt === "assistant") {
+        // Row identity: the in-progress reply's row was persisted
+        // mid-turn (the tool-call carrier, or the queue-extended final
+        // answer) — tag the live row with its seq (the UI knows the
+        // element; no positional mapping). Re-attaching views already
+        // have the row from history (tagged) — a no-op for them.
+        if (ss.asst && ss.asst.m && p.seq && !ss.asst.m.getAttribute("data-seq")) {
+          ss.asst.m.setAttribute("data-seq", String(p.seq));
+        }
+      } else if (evt === "reply_start") {
+        // A new reply row begins (the server's row-boundary signal — a
+        // tool-less reply emits no tool event, so the boundary has no
+        // other signal). A row with content, reasoning, or a seq
+        // belongs to the PREVIOUS reply: start a fresh row below it.
+        // An empty untagged row (the stream-start placeholder) IS this
+        // reply's row — reuse it.
+        if (ss.asst && (ss.asst.buf || streamReasoning || ss.asst.m.getAttribute("data-seq"))) {
+          ss.asst = startAssistantMsg();
+          ss.reasoning = "";
+        } else if (!ss.asst) {
+          ss.asst = startAssistantMsg();
+        }
       } else if (evt === "tool_start") {
         // Early tool-call indicator (the provider's first fragment for
         // this call — the name is final, the arguments still stream):
@@ -3636,8 +3661,21 @@
     // (the snapshot is the past; the tok/s estimates resume with the
     // next live delta).
     function applyTurnSnapshot(p) {
-      if (!p.reasoning && !p.text) return; // unreachable today (the server omits the empty event) — the guard stays
-      if (!streamAsst) streamAsst = startAssistantMsg(); // the attach's seeded placeholder — fill it, no second row
+      if (!p.reasoning && !p.text) return;
+      // The snapshot's row is the in-progress reply: this attach's
+      // placeholder (seeded by attachInflightTurn in the thinking
+      // phase), and, if this tab dropped the stream and re-attached,
+      // the dead local stream's remnant(s). All of them are the
+      // trailing UNtagged assistant rows - retire the run and start
+      // fresh (a second live row never exists; the doSync adoption
+      // retires a duplicate either way).
+      for (var si = chatLog.children.length - 1; si >= 0; si--) {
+        var k = chatLog.children[si];
+        if (!k.classList.contains("msg-assistant")) break;
+        if (k.getAttribute("data-seq")) break; // a settled row: the run ends
+        k.remove();
+      }
+      streamAsst = startAssistantMsg();
       streamReasoning = p.reasoning || "";
       var asst = streamAsst;
       if (p.reasoning) {
@@ -3714,9 +3752,10 @@
       // one, and markStreamInterrupted drops a bare placeholder if the
       // stream dies.
       streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder
-      pumpInflightTurn(id, ac, resp, depth || 0); // detached — the caller does not wait out the turn
+      pumpInflightTurn(id, ac, resp, depth || 0); // detached - the caller does not wait out the turn
       return true;
     }
+    window.__attachInflightTurn = attachInflightTurn;
 
     // The attach's stream loop (a detached continuation of
     // attachInflightTurn — the attach returns once the attach is CONFIRMED,
@@ -3883,6 +3922,7 @@
       }
       var wasAtBottom = pinScroll(chatScroll);
       var editing = queueEditRow;
+      queueRows = rows; // the last rendered queue (the swap's match data)
       queuedEls.forEach(function (el) { el.remove(); });
       queuedEls = [];
       queueEditRow = null; // a re-render ends any in-progress edit
@@ -3987,7 +4027,51 @@
     // delivered row is the newest persisted row; the stream's own rows
     // are already on screen, tagged or untagged, and are skipped by the
     // on-screen check — assistant rows are excluded outright: the
-    // in-flight bubble is the live render of the turn's own assistant
+    // The row's queued row, if on screen: the first .msg-queued whose
+    // queue-state content is the delivered content. Delivery is strict
+    // FIFO (the head is the oldest matching row) and DOM order is queue
+    // order, so the first match is the delivered row's own row. The
+    // comparison uses the last rendered queue (queueRows — the raw
+    // content) — a rendered bubble is not verbatim (markdown rewrites
+    // the text).
+    function findQueuedRowFor(m) {
+      var qEls = chatLog.querySelectorAll(".msg-queued");
+      for (var q = 0; q < qEls.length; q++) {
+        var qid = qEls[q].getAttribute("data-qid");
+        var qr = null;
+        for (var qi = 0; qi < queueRows.length; qi++) {
+          if (String(queueRows[qi].id) === qid) { qr = queueRows[qi]; break; }
+        }
+        if (!qr) continue;
+        if ((qr.content || "") !== (m.content || "")) continue;
+        if ((qr.images || []).length !== (m.images || []).length) continue;
+        return qEls[q];
+      }
+      return null;
+    }
+
+    // Turn a queued row into its delivered message row IN PLACE (the
+    // delivery persisted its content verbatim): tag it, drop the queued
+    // styling and affordances. The row keeps its position (the log tail
+    // — where the delivered row belongs) and its rendered text/images.
+    function solidifyQueuedRow(el, m) {
+      el.classList.remove("msg-queued", "msg-queued-held");
+      // Out of the queue re-render's ownership: the next re-render
+      // removes every queuedEls member — a swapped row must not be one.
+      var qi2 = queuedEls.indexOf(el);
+      if (qi2 !== -1) queuedEls.splice(qi2, 1);
+      var st = el.querySelector(".msg-queued-state");
+      if (st && st.parentNode) st.parentNode.removeChild(st);
+      var btns = el.querySelectorAll(".msg-queued-btn");
+      for (var b = 0; b < btns.length; b++) btns[b].parentNode.removeChild(btns[b]);
+      if (m.created_at) el.setAttribute("data-ts", m.created_at);
+      el.setAttribute("data-seq", String(m.seq));
+    }
+
+    // In-stream pull of the recent USER rows (a delivery's row is newer
+    // than every TAGGED on-screen row but older than the stream's live
+    // tail — see placePulledUserRow). The in-flight bubble is the live
+    // render of the turn's own assistant
     // rows, and a history render of one would duplicate it). Runs on the
     // "queue" nudge while a stream is active.
     function pullNewUserRows() {
@@ -3998,7 +4082,7 @@
         var s = chatLog.children[i].getAttribute("data-seq");
         if (s) onScreen[s] = true;
       }
-      fetch("/api/conversations/" + convID + "/messages?limit=20").then(function (r) {
+      return fetch("/api/conversations/" + convID + "/messages?limit=20").then(function (r) {
         if (!r.ok) return [];
         return r.json();
       }).then(function (d) {
@@ -4006,6 +4090,16 @@
         var pulled = 0;
         (d.messages || []).forEach(function (m) {
           if (m.role !== "user" || typeof m.seq !== "number" || onScreen[String(m.seq)]) return;
+          var swapEl = findQueuedRowFor(m);
+          if (swapEl) {
+            // In-place swap: the row's queued row is on screen — no
+            // remove + re-render (the row keeps its position, text and
+            // images).
+            solidifyQueuedRow(swapEl, m);
+            onScreen[String(m.seq)] = true;
+            pulled++;
+            return;
+          }
           var before = chatLog.children.length;
           renderHistoryMessage(m);
           var groups = [];
@@ -4939,10 +5033,11 @@
 
     // The dead-remnant probe (the doSync prunes below): an untagged
     // assistant row is a dead remnant only when it is EMPTY — the
-    // "Thinking…" placeholder is not content (strip it), and a
-    // multi-batch turn's settled carriers stay untagged WITH content
-    // until the history render (the done payload tags only the final
-    // bubble, the tool chips tag at render).
+    // "Thinking…" placeholder is not content (strip it). The
+    // "untagged WITH content" case is possible only when the
+    // assistant row-identity event was missed (a stream drop): the
+    // settled carriers are tagged at persist time and must never be
+    // pruned.
     function rowHasSettledContent(oe) {
       var b = oe.querySelector(".bubble");
       if (b) {
@@ -5062,6 +5157,14 @@
             return;
           }
           if (m.role === "user") {
+            // In-place swap: the row's queued row is on screen (a
+            // delivery this tab missed live) — tag it where it stands
+            // (the delivery persisted its content verbatim).
+            var swapEl = findQueuedRowFor(m);
+            if (swapEl) {
+              solidifyQueuedRow(swapEl, m);
+              return;
+            }
             // SAFETY NET: the user row is normally tagged by the "user"
             // stream event (at turn start). An untagged optimistic row
             // here means that event was missed (a stream drop in the
@@ -6926,19 +7029,24 @@ if (threadPaneEl) {
         var d; try { d = JSON.parse(e.data); } catch (err) { return; }
         if (!d.conversation_id) return;
         // The queue changed (an enqueue, an edit, a hold, a delivery, a
-        // delete — any client): re-render the queued rows. A delivery
-        // ALSO persisted a message row mid-turn (doSync is gated while a
-        // local stream owns the tail) — pull it in so the row is not
-        // invisible until the turn ends.
-        if (d.conversation_id === mainView.getConvId()) {
-          mainView.renderQueuedRows();
-          if (streamingConvs[d.conversation_id]) mainView.pullNewUserRows();
-        }
+        // delete — any client). A delivery ALSO persisted a message row
+        // mid-turn: with a local stream owning the tail the in-stream
+        // PULL goes first (it swaps the row's queued row into the
+        // delivered row IN PLACE — the swap needs the queued row on
+        // screen), then the queue re-render (the delivered row is no
+        // longer a queued row — the rebuild leaves it where the swap
+        // put it). Without a local stream the re-render drops the row
+        // and the delivered row arrives via the sync.
+        var nudgeView = function (view) {
+          if (streamingConvs[d.conversation_id]) {
+            view.pullNewUserRows().then(function () { view.renderQueuedRows(); });
+          } else {
+            view.renderQueuedRows();
+          }
+        };
+        if (d.conversation_id === mainView.getConvId()) nudgeView(mainView);
         var qconv = threadView && threadView.getConvId();
-        if (qconv && d.conversation_id === qconv) {
-          threadView.renderQueuedRows();
-          if (streamingConvs[qconv]) threadView.pullNewUserRows();
-        }
+        if (qconv && d.conversation_id === qconv) nudgeView(threadView);
       });
       // A (re)connect is a catch-up point: the channel may have been down
       // while the tab slept (a phone in the pocket) — re-pull.

@@ -3251,6 +3251,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if emit == nil {
 			res, err = p.Chat(ctx, apiName, req)
 		} else {
+			// Row identity: a new reply row begins (the UI's row-boundary
+			// signal — a tool-less reply emits no tool event).
+			if err := emit(provider.Chunk{ReplyStart: true}); err != nil {
+				return conv.ID, "", err
+			}
 			res, err = p.Stream(ctx, apiName, req, emit)
 		}
 		if err != nil {
@@ -3337,8 +3342,17 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// persisted after the loop.
 			stopped = false // the turn completes - it was not stopped
 			res.Text = stripLeadingTranscriptTimestamp(res.Text)
-			if _, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID); err != nil {
+			midMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+			if err != nil {
 				return conv.ID, "", err
+			}
+			// Row identity: this row IS the UI's live row (persisted on a
+			// queue-extended final answer) - the UI tags it with the seq so
+			// the delivered row that follows lands below it.
+			if emit != nil {
+				if err := emit(provider.Chunk{AssistantSeq: &midMsg.Seq}); err != nil {
+					return conv.ID, "", err
+				}
 			}
 			if err := a.persistDeliveredHead(ctx, us, handle, convID, conv, head); err != nil {
 				a.persistTurnFailure(us, conv, err)
@@ -3405,6 +3419,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		assistantMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
 		if err != nil {
 			return conv.ID, "", err
+		}
+		// Row identity: the carrier row IS the UI's live row — the UI tags it
+		// with the seq (the tool rows below carry it on their own).
+		if emit != nil {
+			if err := emit(provider.Chunk{AssistantSeq: &assistantMsg.Seq}); err != nil {
+				return conv.ID, "", err
+			}
 		}
 		for ci, tc := range res.ToolCalls {
 			// The UI sees each issued call as an indicator row in the

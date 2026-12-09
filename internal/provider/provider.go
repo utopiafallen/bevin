@@ -178,11 +178,17 @@ type Chunk struct {
 	// the turn's user row (persisted before the model loop — the
 	// conversation's first user row is seq 0, hence *int). ReplySeq: the
 	// turn's final reply row (persisted when the final answer lands —
-	// the one row whose identity can only exist at the end). The
-	// server's stream maps them to the "user" event and the done
-	// payload's reply_seq.
-	UserSeq  *int
-	ReplySeq *int
+	// the one row whose identity can only exist at the end). AssistantSeq:
+	// a MID-TURN assistant row (the tool-call carrier, or the final answer
+	// persisted on a queue-extended turn) — the UI's live row IS that row.
+	// ReplyStart: the next reply row begins (the UI starts a fresh row —
+	// a tool-less reply emits no tool event, so the row boundary has no
+	// other signal). The server's stream maps them to the "user",
+	// "assistant", "reply_start" events and the done payload's reply_seq.
+	UserSeq      *int
+	ReplySeq     *int
+	AssistantSeq *int
+	ReplyStart   bool
 
 	// Harness-level context-compaction indicator (the backends never set
 	// these; the agent's compaction emits them so the UI can show a live

@@ -1669,6 +1669,20 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			emitEvent("user", map[string]any{"seq": *c.UserSeq})
 			return nil
 		}
+		// Row identity (the UI's row structure): a mid-turn assistant row
+		// was persisted (the tool-call carrier, or the queue-extended
+		// final answer) - the "assistant" event tags the UI's live row
+		// with its seq. "reply_start" starts the next reply row (a
+		// tool-less reply emits no tool event, so the row boundary has
+		// no other signal).
+		if c.AssistantSeq != nil {
+			emitEvent("assistant", map[string]any{"seq": *c.AssistantSeq})
+			return nil
+		}
+		if c.ReplyStart {
+			emitEvent("reply_start", map[string]any{})
+			return nil
+		}
 		if c.ReplySeq != nil {
 			replySeq = *c.ReplySeq
 		}

@@ -199,12 +199,14 @@ func TestStreamRetryWiring(t *testing.T) {
 		`reopened2 = await attachInflightTurn(sid2);`,
 		// The THINKING-PHASE attach: the server omits the snapshot
 		// event when the in-flight bubble is empty (the model is still
-		// thinking), so the attach seeds the animated placeholder —
-		// without it, a re-entering user sees a dead chat until the
-		// first live delta. The snapshot FILLS the seeded bubble
-		// (no second row).
+		// thinking), so the attach seeds the animated placeholder.
+		// The snapshot retires the trailing untagged assistant rows -
+		// the seeded placeholder, and (a re-attach after a dropped
+		// stream) the dead local stream's remnant(s) - and starts
+		// fresh: a second live row never exists.
 		`streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder`,
-		`if (!streamAsst) streamAsst = startAssistantMsg(); // the attach's seeded placeholder — fill it, no second row`,
+		`if (k.getAttribute("data-seq")) break; // a settled row: the run ends`,
+		`if (!k.classList.contains("msg-assistant")) break;`,
 		// The fallback-path cleanup: no recorded owner → clean + re-enable.
 		`if (streamAborts[id] === ac || !streamAborts[id]) {`,
 	} {
@@ -825,6 +827,17 @@ func TestStreamDropRepairWiring(t *testing.T) {
 		// tag at render) and must survive the post-turn sync.
 		`function rowHasSettledContent(oe) {`,
 		`if (rowHasSettledContent(oe)) continue; // a carrier, not a remnant`,
+		// The row-structure rework (the server owns the transcript
+		// structure, event-time seq): the "assistant" event tags a
+		// mid-turn row at persist, "reply_start" starts the next reply
+		// row (a tool-less reply has no other boundary signal), and the
+		// delivery's nudge runs the pull BEFORE the queue re-render (the
+		// in-place swap needs the row's queued row on screen).
+		`} else if (evt === "assistant") {`,
+		`} else if (evt === "reply_start") {`,
+		`function findQueuedRowFor(m) {`,
+		`function solidifyQueuedRow(el, m) {`,
+		`view.pullNewUserRows().then(function () { view.renderQueuedRows(); });`,
 		// The thinking block syncs to the persisted trace — COLLAPSED
 		// (the row is done, not thinking) — the history-row look.
 		`det.open = false;`,

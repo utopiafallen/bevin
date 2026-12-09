@@ -128,10 +128,12 @@ func (t *turnStreamer) publish(convID, name string, payload any) {
 		return
 	}
 	// The bubble tracks the CURRENT assistant row (a late joiner's
-	// snapshot): text/reasoning deltas accumulate into it, a tool event
-	// starts a fresh one. The client's rendering uses the same boundary
-	// (the tool rows land, the model's next reply below them).
-	if name == "message" || name == "tool" {
+	// snapshot): text/reasoning deltas accumulate into it, and a row
+	// boundary starts a fresh one — the "tool" event (the tool-call
+	// carrier row was persisted) or the "assistant" event (a tool-less
+	// mid-turn row was persisted). The client's rendering uses the same
+	// boundaries (the tool rows land, the model's next reply below them).
+	if name == "message" || name == "tool" || name == "assistant" {
 		it.mu.Lock()
 		switch name {
 		case "message":
@@ -143,7 +145,7 @@ func (t *turnStreamer) publish(convID, name string, payload any) {
 					it.text += d
 				}
 			}
-		case "tool":
+		case "tool", "assistant":
 			it.reasoning, it.text = "", ""
 		}
 		it.mu.Unlock()
