@@ -292,11 +292,10 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 			}
 			return 0, 0, false, err
 		}
-		summary = parseCheckpointBlock(res.Text, prof)
+		summary = parseCheckpointBlock(res.Text)
 		if summary == "" {
-			// No valid block (missing fence, empty, or over the size
-			// cap) — ONE retry; the reply is logged truncated (the audit
-			// of what the model wrote).
+			// No valid block (missing fence or empty) — ONE retry; the
+			// reply is logged truncated (the audit of what the model wrote).
 			log.Printf("checkpoint parse: no valid block in the reply (first 500 chars: %q) — retrying once", truncateLog(res.Text, 500))
 			res, err = call()
 			if err != nil {
@@ -305,7 +304,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 				}
 				return 0, 0, false, err
 			}
-			summary = parseCheckpointBlock(res.Text, prof)
+			summary = parseCheckpointBlock(res.Text)
 		}
 		if summary == "" {
 			// Both attempts produced no valid block — settle the row
@@ -455,15 +454,6 @@ func toolCallsSubset(tcMap map[int64][]store.ToolCall, msgs []store.Message) map
 	return out
 }
 
-// checkpointBlockCapTokens is the size cap parseCheckpointBlock enforces
-// on the checkpoint block (the directive does not state it to the model —
-// the parse cap is the only enforcement): the block re-prefills (inside
-// the summary's system framing) on EVERY later call of the conversation,
-// so an unbounded block would permanently tax the prompt. ~2k tokens is a
-// complete checkpoint for a long conversation — over-cap replies are a
-// parse failure (the old summary stands; the next compaction retries).
-const checkpointBlockCapTokens = 2000
-
 // checkpointDirective is the content of the role=checkpoint directive row —
 // the COMPLETE contract (the design log's CONTEXT CHECKPOINT section, D6):
 // the old meta-call's system prompt used to carry these rules; the
@@ -491,10 +481,11 @@ func checkpointDirective() string {
 // trailing prose around it is ignored — the contract says "ONLY the
 // block", but a stray line of commentary must not defeat a valid
 // summary), up to the next ``` fence, trimmed. It returns "" when the
-// reply carries no fence, an empty block, or a block over the size cap
-// (over-cap would tax every later call — better the old summary): "" is
-// the parse failure the retry path handles.
-func parseCheckpointBlock(text string, prof profile.Profile) string {
+// reply carries no fence or an empty block: "" is the parse failure the
+// retry path handles. There is no size cap (owner direction, 2026-12-09):
+// an oversized block is stored as-is and rides every later call until the
+// next compaction folds it into a fresh summary.
+func parseCheckpointBlock(text string) string {
 	const fence = "```checkpoint"
 	i := strings.Index(text, fence)
 	if i < 0 {
@@ -507,9 +498,6 @@ func parseCheckpointBlock(text string, prof profile.Profile) string {
 	}
 	block := strings.TrimSpace(rest[:j])
 	if block == "" {
-		return ""
-	}
-	if estimateTokens(block, prof) > checkpointBlockCapTokens {
 		return ""
 	}
 	return block

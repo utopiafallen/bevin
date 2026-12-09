@@ -186,10 +186,9 @@ func TestCheckpointTailWindowFallback(t *testing.T) {
 // ```checkpoint fence anywhere (preamble and trailing prose around it are
 // ignored — a stray line of commentary must not defeat a valid summary),
 // up to the next fence, trimmed. "" is the parse failure the retry path
-// handles: no fence, an empty block, or a block over the size cap (an
-// over-cap block would re-prefill every later call — better the old summary).
+// handles: no fence or an empty block (no size cap — owner direction
+// 2026-12-09).
 func TestParseCheckpointBlock(t *testing.T) {
-	prof := profile.Default()
 	cases := []struct {
 		name string
 		in   string
@@ -203,14 +202,9 @@ func TestParseCheckpointBlock(t *testing.T) {
 		{"unclosed fence is a failure", "```checkpoint\nnever closed", ""},
 	}
 	for _, c := range cases {
-		if got := parseCheckpointBlock(c.in, prof); got != c.want {
+		if got := parseCheckpointBlock(c.in); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
-	}
-	// Over the size cap: "" (4 chars/token ⇒ the estimate is 4x the cap).
-	big := strings.Repeat("x", 4*checkpointBlockCapTokens*2)
-	if got := parseCheckpointBlock("```checkpoint\n"+big+"\n```", prof); got != "" {
-		t.Errorf("an over-cap block (%d chars) parsed — want the parse failure (it would tax every later call)", len(big))
 	}
 }
 
