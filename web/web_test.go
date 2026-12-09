@@ -1089,3 +1089,32 @@ func TestNewChatWorkspaceChipWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestHarnessNoticeRowWiring pins the harness-notice row's render path
+// in the history renderer (the broken-message replacement's UI-only
+// notice): the role branch is in renderHistoryMessage and renders a
+// system-class row (the .msg-system pattern — the harness is speaking,
+// not the model or the user).
+func TestHarnessNoticeRowWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		// The role branch in the history renderer.
+		`m.role === "harness_notice"`,
+		// The system-class render (the agentmsg row's pattern).
+		`hn.className = "msg msg-system"`,
+		`hnChip.textContent = "notice"`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the harness-notice row wiring: %s", want)
+		}
+	}
+}

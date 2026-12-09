@@ -1215,12 +1215,16 @@ func (s *UserStore) SetMessageCheckpointState(id int64, state string) error {
 	return nil
 }
 
-// DeleteMessage removes a row (the context checkpoint compaction's
-// failed-call cleanup: a PENDING directive row whose provider call never
-// completed is deleted so the conversation's state is exactly as it was
-// before the attempt — nothing was produced, so no audit row is owed; the
-// FTS trigger keeps the search index in sync, and the tool-call /
-// attachment sidecars cascade). store.ErrNotFound when the id is missing.
+// DeleteMessage removes a row (two consumers: the context checkpoint
+// compaction's failed-call cleanup — a PENDING directive row whose
+// provider call never completed is deleted so the conversation's state is
+// exactly as it was before the attempt, nothing produced, no audit row
+// owed; and the model loop's 5xx drop-retry — a broken assistant carrier
+// (a malformed tool call the provider 500s on) is dropped with its P7
+// rows so the conversation can advance again). The FTS trigger keeps the
+// search index in sync, and the tool-call / attachment sidecars cascade.
+// The freed seq is never reused (seq is the persistence-order record, not
+// a dense index). store.ErrNotFound when the id is missing.
 func (s *UserStore) DeleteMessage(id int64) error {
 	res, err := s.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
 	if err != nil {

@@ -17,7 +17,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1142,6 +1144,35 @@ func isContextOverflow(err error) bool {
 		}
 	}
 	return false
+}
+
+// providerStatusRe matches the status line of the providers' shared error
+// format ("<provider>: <status>: <body>", the resp.Status — "500 Internal
+// Server Error"): the provider name (no spaces — the config's names are
+// slugs), a colon, the numeric status.
+var providerStatusRe = regexp.MustCompile(`^\S+: (\d{3}) `)
+
+// isServerError reports whether a provider error carries a 5xx status:
+// the provider's own failure to process the REQUEST (a malformed
+// tool-call payload the template/encoder rejects 500s the whole call),
+// as opposed to a 4xx validation answer to a well-formed request or a
+// transient network failure (no status at all). It parses the status
+// out of the providers' shared error format — "<provider>: <status>:
+// <body>" (resp.Status, "500 Internal Server Error") — not a phrase
+// search (a body could contain a number that is not a status). A false
+// negative degrades to the plain error path (the failure marker + the
+// turn's error — today's behavior); a false positive is impossible
+// (only the format's status field is read).
+func isServerError(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := providerStatusRe.FindStringSubmatch(err.Error())
+	if m == nil {
+		return false
+	}
+	code, _ := strconv.Atoi(m[1])
+	return code >= 500 && code <= 599
 }
 
 // Close closes all open per-user stores and kills every launched per-user
@@ -2719,6 +2750,13 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			// here hid the card from every re-render, and a pending card
 			// the user can no longer see can never be completed).
 			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
+		case roleHarnessNotice:
+			// A HARNESS NOTICE row (the broken-message replacement's
+			// "send a message to continue" notice): display-only — the
+			// model never sees it (the inclusion list excludes it), the
+			// chat renders it as a system-class row (the UI's
+			// renderHistoryMessage).
+			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, CreatedAt: m.CreatedAt, Seq: m.Seq})
 		}
 	}
 	return out
@@ -3131,6 +3169,22 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// compactRetried: the overflow backstop (below) force-compacts + retries
 	// a context-overflow call AT MOST ONCE per turn — no retry loops.
 	compactRetried := false
+	// brokenRetried: the 5xx drop-retry (the broken-message recovery — the
+	// provider 500s a request whose payload it cannot encode: a malformed
+	// tool call the model emitted, which bricks the conversation, no user
+	// message can advance a history the provider rejects). The FIRST 5xx
+	// drops the suspect carrier (the newest assistant row carrying tool
+	// calls) and retries from the store; a SECOND 5xx in the same turn means
+	// the model emitted a broken message again — the harness replaces it
+	// with the UI-only notice and ends the turn. No drop loops.
+	brokenRetried := false
+	// lastAcceptedSeq: the newest row in the last SUCCESSFUL model call's
+	// request (-1 = no successful call yet this turn) — the 5xx suspect
+	// boundary: a carrier persisted after it is the row the provider
+	// rejected; a carrier already in an accepted request was not the 5xx's
+	// cause (the provider took that payload) and stays put (a transient 5xx
+	// must not drop a good row).
+	lastAcceptedSeq := -1
 	// The no-progress / stuck-detection state: REPLACES the hard maxToolIterations cap. The turn
 	// stops when the accumulated no-progress CONFIDENCE crosses a threshold
 	// (the model is stuck), not at an arbitrary count (which cut "long but
@@ -3250,6 +3304,40 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				}
 				continue
 			}
+			if isServerError(err) {
+				// The provider 5xx'd the REQUEST: its payload is the suspect —
+				// a malformed tool call the provider cannot encode (the
+				// bricked chat: the model collapsed mid-tool-generation, the
+				// row persisted, and every request that carries it 500s, so
+				// no user message can advance the conversation). The suspect
+				// is the newest assistant row carrying tool calls (a carrier
+				// — the only row shape that breaks the encoding; a text-only
+				// row cannot), and only one persisted after the last ACCEPTED
+				// request (a carrier the provider already took is not the
+				// cause — a transient 5xx keeps the good row). Drop it (its
+				// P7 rows cascade with it) and retry from the store: the
+				// model regenerates the conversation from the last user
+				// message ("up to the broken message"). A second 5xx in the
+				// same turn: the model emitted a broken message again —
+				// replace it with the harness's UI-only notice and end the
+				// turn (no drop loops; the user's next message starts a clean
+				// request).
+				if id, cseq, okc := latestAssistantCarrier(hist, tcMap); okc && (lastAcceptedSeq < 0 || cseq > lastAcceptedSeq) {
+					if derr := us.DeleteMessage(id); derr != nil {
+						log.Printf("bevin: broken-row drop %s (id %d): %v", convID, id, derr)
+					}
+					if !brokenRetried {
+						brokenRetried = true
+						continue
+					}
+					if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
+						if _, nerr := us.AppendMessage(convID, roleHarnessNotice, brokenMessageNotice, "", "", nil); nerr != nil {
+							log.Printf("bevin: broken-row notice %s: %v", convID, nerr)
+						}
+					}
+					return conv.ID, "", err
+				}
+			}
 			a.persistTurnFailure(us, conv, err)
 			return conv.ID, "", err
 		}
@@ -3257,6 +3345,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// if it had been auto-disabled.
 		if a.isAutoDisabled(conv.ActiveModelID) {
 			a.SetModelAutoDisabled(conv.ActiveModelID, false)
+		}
+		// The request is accepted: its newest row is the 5xx suspect
+		// boundary for the turn's remaining calls (a carrier persisted
+		// before this point was in the accepted payload — a later 5xx is
+		// not its fault).
+		if len(hist) > 0 {
+			lastAcceptedSeq = hist[len(hist)-1].Seq
 		}
 		// Record the real usage for the next iteration's trigger (see
 		// lastUsage above). Backends that omit usage leave it at its current

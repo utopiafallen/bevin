@@ -4762,6 +4762,41 @@
         // compact pill). The row IS the delivery — the solid bubble is
         // the record the model got.
         buildAgentMsgRow(m, false);
+      } else if (m.role === "harness_notice") {
+        // A HARNESS NOTICE row (UI-only — the model never sees it): the
+        // harness's own explanation of a harness decision (the broken-
+        // message replacement's "send a message to continue" notice).
+        // Rendered as a system-class row (the agentmsg pattern, no
+        // delivery fields) — the harness is speaking, not the model or
+        // the user.
+        var hn = document.createElement("div");
+        hn.className = "msg msg-system";
+        var hnHead = document.createElement("div");
+        hnHead.className = "msg-head";
+        var hnMark = document.createElement("img");
+        hnMark.className = "sys-mark";
+        hnMark.src = "/logo-mark.svg";
+        hnMark.alt = "";
+        hnHead.appendChild(hnMark);
+        var hnWho = document.createElement("span");
+        hnWho.className = "who";
+        hnWho.textContent = "bevin";
+        hnHead.appendChild(hnWho);
+        var hnChip = document.createElement("span");
+        hnChip.className = "sys-chip";
+        hnChip.textContent = "notice";
+        hnHead.appendChild(hnChip);
+        var hnWhen = document.createElement("span");
+        hnWhen.className = "when";
+        var hnDts = parseUtc(m.created_at);
+        if (hnDts) { hnWhen.textContent = fmtWhen(hnDts); hnWhen.title = hnDts.toUTCString(); }
+        hnHead.appendChild(hnWhen);
+        hn.appendChild(hnHead);
+        var hnBubble = document.createElement("div");
+        hnBubble.className = "bubble";
+        hnBubble.textContent = m.content || "";
+        hn.appendChild(hnBubble);
+        log.appendChild(hn);
       }
       // Tag every element this row added (a message may add several — the
       // bubble + tool rows) with the persisted seq.

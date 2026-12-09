@@ -46,6 +46,11 @@ type fakeProvider struct {
 	// context-overflow backstop). Test-only.
 	firstCallErr error
 	firstDone    bool
+	// callErrs, when set, is the per-call error queue: call i (1-based)
+	// returns callErrs[i-1] when it is non-nil — exercises a SPECIFIC
+	// call's error path (the 5xx drop-retry sequence) without consuming
+	// the reply cycle. Test-only.
+	callErrs []error
 	// alwaysToolCalls, when set, rides the toolCalls on EVERY chat call
 	// (not just the first) — the stuck-model scenario (the no-progress
 	// tests). Test-only.
@@ -89,6 +94,11 @@ func (f *fakeProvider) Chat(_ context.Context, model string, req provider.ChatRe
 	if first && f.firstCallErr != nil {
 		f.firstDone = true
 		return nil, f.firstCallErr
+	}
+	if n := len(f.calls); n <= len(f.callErrs) {
+		if e := f.callErrs[n-1]; e != nil {
+			return nil, e
+		}
 	}
 	reply := "ok"
 	if isCheckpointRequest(req) {
@@ -139,6 +149,12 @@ func (f *fakeProvider) Stream(_ context.Context, model string, req provider.Chat
 		f.firstDone = true
 		f.mu.Unlock()
 		return nil, f.firstCallErr
+	}
+	if n := len(f.calls); n <= len(f.callErrs) {
+		if e := f.callErrs[n-1]; e != nil {
+			f.mu.Unlock()
+			return nil, e
+		}
 	}
 	reply := "ok"
 	if isCheckpointRequest(req) {

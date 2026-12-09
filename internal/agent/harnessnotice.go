@@ -1,0 +1,47 @@
+package agent
+
+import (
+	"github.com/utopiafallen/bevin/internal/store"
+)
+
+// roleHarnessNotice is a HARNESS NOTICE row: a display-only message the
+// harness persists to explain one of its own decisions to the user (the
+// broken-message replacement — see brokenMessageNotice). It is UI-only by
+// construction: modelFacingRole's INCLUSION list excludes it (the model
+// never sees a harness notice — an unmarked assistant row would read as
+// the model's own earlier speech, and this one is the harness speaking),
+// and the display filter admits it (the chat renders it as a system-class
+// row). A new display-only role is safe by default on the wire (see
+// modelFacingRole).
+const roleHarnessNotice = "harness_notice"
+
+// brokenMessageNotice is the replacement notice's text: the model's loop
+// hit the provider's 5xx twice — a malformed tool call the provider
+// cannot encode 500s every request that carries the row, so a
+// conversation with a broken carrier in its history is bricked (no user
+// message can advance it). The harness dropped the broken message and
+// retried the conversation from the last user message; the model emitted
+// a broken message AGAIN, so this row replaces the new broken one
+// instead of looping (the user's next message starts a clean request —
+// the row itself is display-only and never in the wire).
+const brokenMessageNotice = "Bevin note: the model kept emitting malformed results, so the broken message was replaced with this notice. The conversation is clean — the assistant may need a user message to stop generating malformed results; send a new message to continue."
+
+// latestAssistantCarrier returns the newest assistant row in hist that
+// carries P7 tool-call rows (a "carrier" — the only row shape that can
+// break the provider's request encoding: a tool_calls payload the
+// template/encoder rejects 500s the whole call; a text-only row cannot).
+// Its id is what the 5xx drop-retry deletes (its P7 rows cascade with
+// it); its seq is the suspect boundary (a carrier persisted after the
+// last accepted request is the one the provider rejected).
+func latestAssistantCarrier(hist []store.Message, tcMap map[int64][]store.ToolCall) (id int64, seq int, ok bool) {
+	for i := len(hist) - 1; i >= 0; i-- {
+		m := hist[i]
+		if m.Role != roleAssistant {
+			continue
+		}
+		if len(tcMap[m.ID]) > 0 {
+			return m.ID, m.Seq, true
+		}
+	}
+	return 0, 0, false
+}
