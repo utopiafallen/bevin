@@ -368,3 +368,185 @@ func TestAttachTurnStream(t *testing.T) {
 		t.Fatalf("attach after the turn: status = %d, want 409 (the turn never ended?)", rb.StatusCode)
 	}
 }
+
+// TestAttachTurnStreamThinkingPhase is the thinking-phase half of the
+// attach contract: the viewer attaches while the model is thinking but
+// has emitted NO token yet (the in-flight bubble is empty). The
+// snapshot STILL comes, with an empty payload — it is the attach
+// handshake, and the client keys its "Thinking..." placeholder off it
+// (without it the re-entering view is a dead chat until the first
+// token). The live events then follow, through the done.
+func TestAttachTurnStreamThinkingPhase(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := store.OpenServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	if _, err := srv.CreateUser("bob", "Bob", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.CreateSession("tok-bob", "bob", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	prov := auth.NewInternalProvider(srv, time.Hour)
+
+	// A model that PARKS before its first token (thinking, nothing
+	// emitted — the bubble stays empty the whole time), then reasons
+	// (r0) and finishes (content + stop). The gate is the
+	// determinism: the attach lands mid-turn while the bubble is
+	// still empty.
+	gate := make(chan struct{})
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		emit := func(data string) {
+			fmt.Fprint(w, "data: "+data+"\n\n")
+			fl.Flush()
+		}
+		<-gate
+		emit(`{"choices":[{"index":0,"delta":{"reasoning_content":"r0 "}}]}`)
+		emit(`{"choices":[{"index":0,"delta":{"content":"hello world"},"finish_reason":"stop"}]}`)
+		emit("[DONE]")
+	}))
+	t.Cleanup(model.Close)
+
+	cfg := &config.ServerConfig{
+		DataDir: dir,
+		Auth:    config.Auth{SessionTTLSeconds: 3600},
+		Models: []config.Model{{
+			ID: "m1", Provider: "openai", BaseURL: model.URL + "/v1",
+			APIKey: strings.Repeat("k", 1), ModelID: "gpt-4o",
+			MaxContext: 128000, Slots: 1, Enabled: true,
+		}},
+	}
+	ag, err := newAgentForTest(cfg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ag.Close)
+
+	a := &App{cfg: cfg, prov: prov, ag: ag, srv: srv, ttl: time.Hour, dataDir: dir}
+	a.routes()
+
+	// A conversation to stream into (bob — the chat gate rejects admins).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]string{"title": "t"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create code = %d body=%s", w.Code, w.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	convID := created["id"].(string)
+
+	ts := httptest.NewServer(a)
+	t.Cleanup(ts.Close)
+	client := &http.Client{Timeout: 15 * time.Second}
+	streamReq := func(method, target, token string) (*http.Response, error) {
+		req, err := http.NewRequest(method, ts.URL+target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(&http.Cookie{Name: "bevin_session", Value: token})
+		return client.Do(req)
+	}
+
+	// The originating viewer starts the turn and LEAVES (its request
+	// aborts — the turn keeps running server-side; the model is parked
+	// at the gate, thinking, having emitted nothing).
+	post, err := http.NewRequest(http.MethodPost, ts.URL+"/api/conversations/"+convID+"/messages/stream", strings.NewReader(`{"message":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post.AddCookie(&http.Cookie{Name: "bevin_session", Value: "tok-bob"})
+	postCtx, postCancel := context.WithCancel(context.Background())
+	post = post.WithContext(postCtx)
+	postResp, err := client.Do(post)
+	if err != nil {
+		// The viewer's request died before its headers (it left fast) —
+		// the scenario under test; the attach below proves the server is
+		// fine.
+		t.Logf("POST request aborted before headers (the scenario): %v", err)
+		postResp = nil
+	}
+	postCancel()
+
+	// Wait for the turn to be in flight (the attach stops 409ing) —
+	// the model is still parked, so the bubble is empty at attach
+	// time.
+	var ra *http.Response
+	for i := 0; i < 100; i++ {
+		ra, err = streamReq(http.MethodGet, "/api/conversations/"+convID+"/stream", "tok-bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ra.StatusCode == http.StatusOK {
+			break
+		}
+		if ra.StatusCode != http.StatusConflict {
+			t.Fatalf("attach status = %d, want 409 (pre-turn) or 200 (in-flight)", ra.StatusCode)
+		}
+		ra.Body.Close()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if ra == nil || ra.StatusCode != http.StatusOK {
+		t.Fatal("the turn never became attachable (409 the whole poll)")
+	}
+	defer ra.Body.Close()
+	if ct := ra.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("content-type = %q, want text/event-stream", ct)
+	}
+
+	// Release the model: r0 + the content stream as LIVE events to the
+	// attached viewer; then read the whole body.
+	close(gate)
+	body, err := io.ReadAll(ra.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(body)
+
+	// The FIRST event is the snapshot, with an EMPTY payload (the
+	// bubble at attach time — the thinking phase): the handshake.
+	var blocks []string
+	for _, blk := range strings.Split(s, "\n\n") {
+		if strings.Contains(blk, "event: ") {
+			blocks = append(blocks, blk)
+		}
+	}
+	if len(blocks) == 0 {
+		t.Fatalf("attach body has no events:\n%s", s)
+	}
+	snap := blocks[0]
+	if !strings.Contains(snap, "event: snapshot") {
+		t.Fatalf("first event = %q, want the snapshot (the attach handshake):\n%s", snap, s)
+	}
+	var sp map[string]any
+	for _, line := range strings.Split(snap, "\n") {
+		if strings.HasPrefix(line, "data: ") {
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &sp); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if sp == nil {
+		t.Fatalf("snapshot has no data line:\n%s", snap)
+	}
+	if sp["reasoning"] != "" || sp["text"] != "" {
+		t.Fatalf("snapshot payload = %+v, want empty (the bubble at attach time — the thinking phase)", sp)
+	}
+
+	// The live events follow the snapshot: r0, the content, the done.
+	if !strings.Contains(s, "r0") || !strings.Contains(s, "hello world") {
+		t.Fatalf("attach body missed the post-attach live events:\n%s", s)
+	}
+	if !strings.Contains(s, "event: done") {
+		t.Fatalf("attach body has no done terminal (the re-attached stream never ends):\n%s", s)
+	}
+
+	if postResp != nil {
+		postResp.Body.Close()
+	}
+}

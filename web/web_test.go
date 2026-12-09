@@ -197,14 +197,13 @@ func TestStreamRetryWiring(t *testing.T) {
 		// error and the clean EOF without a terminal event):
 		`reopened = await attachInflightTurn(sid);`,
 		`reopened2 = await attachInflightTurn(sid2);`,
-		// The THINKING-PHASE attach: the server omits the snapshot
-		// event when the in-flight bubble is empty (the model is still
-		// thinking), so the attach seeds the animated placeholder.
-		// The snapshot retires the trailing untagged assistant rows -
-		// the seeded placeholder, and (a re-attach after a dropped
-		// stream) the dead local stream's remnant(s) - and starts
-		// fresh: a second live row never exists.
-		`streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder`,
+		// The THINKING-PHASE attach: the snapshot event ALWAYS comes
+		// first on an attach (the server sends it even for an empty
+		// bubble — the thinking phase), and applyTurnSnapshot starts
+		// the animated "Thinking..." placeholder off it: it retires
+		// the trailing untagged assistant rows (the dead local
+		// stream's remnant(s) on a re-attach after a drop) and starts
+		// fresh — a second live row never exists.
 		`if (k.getAttribute("data-seq")) break; // a settled row: the run ends`,
 		`if (!k.classList.contains("msg-assistant")) break;`,
 		// The fallback-path cleanup: no recorded owner → clean + re-enable.
@@ -212,6 +211,19 @@ func TestStreamRetryWiring(t *testing.T) {
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the stream retry wiring: %s", want)
+		}
+	}
+	// The OLD client-side compensation is GONE: the attach no longer
+	// seeds a speculative placeholder (the always-sent snapshot is the
+	// handshake — the row is created off the EVENT, not guessed at
+	// attach time), and the empty-snapshot early-return is gone (the
+	// empty snapshot IS the thinking-phase case).
+	for _, gone := range []string{
+		"streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder",
+		"if (!p.reasoning && !p.text) return",
+	} {
+		if bytes.Contains(page, []byte(gone)) {
+			t.Errorf("index.html still carries the old attach compensation: %s", gone)
 		}
 	}
 }

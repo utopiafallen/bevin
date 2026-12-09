@@ -202,9 +202,13 @@ func (it *inflightTurn) burst(e turnEvent) {
 // store does not have yet — was only ever on that stream). The client
 // fetches the persisted history the usual way (openConversation's
 // loadHistory) and attaches HERE: a "snapshot" event carries the
-// in-flight bubble, then the live events continue until the turn ends
-// (done | error closes the stream). No in-flight turn: 409 (the common
-// case — nothing to attach to).
+// in-flight bubble — ALWAYS, even an empty one (the thinking phase,
+// before the first reasoning token: an attach that sent no snapshot
+// would leave the re-entering view with nothing to show until the first
+// live event) — then the live events continue until the turn ends
+// (done | error closes the stream). The snapshot is the attach
+// handshake: the client keys its thinking placeholder off it. No
+// in-flight turn: 409 (the common case — nothing to attach to).
 func (a *App) attachTurnStream(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
@@ -242,10 +246,11 @@ func (a *App) attachTurnStream(w http.ResponseWriter, r *http.Request) {
 		defer streamMu.Unlock()
 		return sseEventWriter(w, flusher)(name, payload)
 	}
-	if reasoning != "" || text != "" {
-		if err := writeEvent("snapshot", map[string]any{"reasoning": reasoning, "text": text}); err != nil {
-			return
-		}
+	// The snapshot ALWAYS goes (see the doc: the attach handshake — the
+	// client creates its thinking placeholder off it, even for an empty
+	// bubble).
+	if err := writeEvent("snapshot", map[string]any{"reasoning": reasoning, "text": text}); err != nil {
+		return
 	}
 	keepaliveStop := make(chan struct{})
 	defer close(keepaliveStop)

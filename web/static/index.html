@@ -3339,8 +3339,8 @@
         return false;
       }
       // Both paths have a bubble by the time events arrive: the send
-      // path's placeholder (before the fetch) and the attach's seeded
-      // placeholder (the thinking phase — no snapshot event — included).
+      // path's placeholder (before the fetch) and the attach's snapshot
+      // (always first on the attach — the thinking phase included).
       // Create a home only if there is none (defensive).
       if (!streamAsst) streamAsst = startAssistantMsg();
       if (evt === "message") {
@@ -3652,22 +3652,21 @@
 
     // The re-attach snapshot (turnstream.go): the in-flight bubble the
     // history pull does NOT have yet — the reasoning + text streamed since
-    // the turn's last tool call. The server sends this event ONLY with
-    // content — an empty bubble (the thinking phase) gets no event, and
-    // the attach's seeded placeholder covers it (attachInflightTurn).
-    // A contented snapshot fills the seeded bubble with the same state
-    // the live deltas would have left behind (thinking block expanded
-    // with its line preview, the tail painted) — minus the live stats
-    // (the snapshot is the past; the tok/s estimates resume with the
-    // next live delta).
+    // the turn's last tool call. The server sends this event on EVERY
+    // attach — even an empty bubble (the thinking phase, before the
+    // first reasoning token): it is the attach handshake, and this row
+    // is its answer. An empty snapshot leaves the animated "Thinking..."
+    // placeholder standing (a re-entering user sees the thinking
+    // indicator from the first event, not a dead chat); a contented one
+    // carries the state the live deltas would have left behind (thinking
+    // block expanded with its line preview, the tail painted) — minus
+    // the live stats (the snapshot is the past; the tok/s estimates
+    // resume with the next live delta).
     function applyTurnSnapshot(p) {
-      if (!p.reasoning && !p.text) return;
-      // The snapshot's row is the in-progress reply: this attach's
-      // placeholder (seeded by attachInflightTurn in the thinking
-      // phase), and, if this tab dropped the stream and re-attached,
-      // the dead local stream's remnant(s). All of them are the
-      // trailing UNtagged assistant rows - retire the run and start
-      // fresh (a second live row never exists; the doSync adoption
+      // The snapshot's row is the in-progress reply, started HERE: on a
+      // re-attach after a dropped stream retire the dead local stream's
+      // remnant(s) (the trailing UNtagged assistant rows) and start
+      // fresh — a second live row never exists (the doSync adoption
       // retires a duplicate either way).
       for (var si = chatLog.children.length - 1; si >= 0; si--) {
         var k = chatLog.children[si];
@@ -3741,17 +3740,13 @@
       streamAsst = null;
       streamReasoning = "";
       earlyToolRows = [];
-      // The THINKING-PHASE attach: the server OMITS the snapshot event
-      // when the in-flight bubble is empty (no reasoning/text yet — the
-      // model is still thinking), so without a seeded row the
-      // re-entering user sees a dead chat until the first live delta
-      // (prefill + thinking can be a while). Seed the animated
-      // "Thinking..." placeholder: a non-empty snapshot fills THIS
-      // bubble (applyTurnSnapshot reuses it — no second row), the
-      // first live delta adopts it, the done handler retires a bare
-      // one, and markStreamInterrupted drops a bare placeholder if the
-      // stream dies.
-      streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder
+      // The THINKING-PHASE attach: no seeded row — the snapshot event
+      // ALWAYS comes first on the attach (the server sends it even for
+      // an empty bubble: the model is still thinking, nothing streamed
+      // yet), and applyTurnSnapshot starts the animated "Thinking..."
+      // placeholder off it. The done handler retires a bare one, and
+      // markStreamInterrupted drops a bare placeholder if the stream
+      // dies.
       pumpInflightTurn(id, ac, resp, depth || 0); // detached - the caller does not wait out the turn
       return true;
     }
