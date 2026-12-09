@@ -1818,7 +1818,6 @@
     // never a thread: the mask is a no-op for it.
     var isThreadView = !!opts.isThread;
     var threadOriginSeq = typeof opts.threadOriginSeq === "number" ? opts.threadOriginSeq : -1;
-    var historyReady = null; // the open's loadHistory promise (the pane's fork stream waits on it)
     var streamAsst = null;
     var streamReasoning = "";
     // The current tool batch's CARRIER row: the "tool" event replaces
@@ -5429,11 +5428,8 @@
       // The history render resolves BEFORE the in-flight re-attach:
       // the live bubble must land BELOW the persisted tail, not above
       // it (a fast re-navigate invalidates the attach — the convID
-      // check inside). The promise is kept (historyReady): the thread
-      // pane's fork stream waits on it before rendering its live
-      // compaction row (the row must land below the copied prefix the
-      // history load renders).
-      historyReady = loadHistory().then(function () {
+      // check inside).
+      loadHistory().then(function () {
         applyThreadMask();
         attachInflightTurn(id);
       }).catch(function () {});
@@ -5795,11 +5791,11 @@
         if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
       },
       // ---- The thread-pane surface (the design log's CHAT THREADS): the
-      // pane is view #2 (opts.isThread). Its fork stream drives the SAME
-      // compaction rows a turn would (start / reasoning / settle —
-      // view-scoped, so the main view's rows are never touched); the mask
-      // functions manage the copied-prefix hide + the pinned origin + the
-      // "N replies" separator.
+      // pane is view #2 (opts.isThread). A turn in the pane drives the
+      // SAME compaction rows a turn would (the thread's first message
+      // compacts the copied prefix — view-scoped, so the main view's rows
+      // are never touched); the mask functions manage the copied-prefix
+      // hide + the pinned origin + the "N replies" separator.
       isThreadView: isThreadView,
       setThreadOrigin: function (s) { threadOriginSeq = typeof s === "number" ? s : -1; },
       threadOrigin: function () { return threadOriginSeq; },
@@ -5809,25 +5805,6 @@
       resetCursors: function () { historyOldestSeq = null; historyNewestSeq = null; historyHasMore = false; historyLoading = false; },
       applyThreadMask: applyThreadMask,
       refreshThreadAffordances: refreshThreadAffordances,
-      compactionStart: addCompactionRow,
-      compactionReasoning: appendCompactionReasoning,
-      compactionSettle: settleCompactionRow,
-      // Retire the fork stream's live compaction row (the pane's "done"):
-      // the persisted summary row renders from the follow-up sync pull —
-      // one render path owns the settled marker, and the untagged live row
-      // would otherwise survive as a duplicate (the main view's rows get
-      // tagged by the turn's done-seq mapping; the pane's fork stream has
-      // no such event).
-      dismissLiveCompaction: function () {
-        var rows = chatLog.querySelectorAll(".msg-compaction");
-        for (var i = 0; i < rows.length; i++) {
-          if (!rows[i].getAttribute("data-seq")) rows[i].remove();
-        }
-      },
-      // The open's history-load promise (the pane's fork stream waits on
-      // it before rendering its live compaction row — the row must land
-      // below the copied prefix the load renders).
-      whenHistoryLoaded: function () { return historyReady || Promise.resolve(); },
     };
     if (opts.convId) convID = opts.convId;
     return view;
@@ -6088,10 +6065,11 @@ function openThreadPaneDraft(draft, originRow) {
   $("stage").classList.add("thread-open");
 }
 
-// The draft's first send, part one: the fork. The server's normal fork
-// stream (created → [fork-time compaction…] → done); the compaction row
-// animates live in the pane like the old instant-fork path did. A 409
-// (the thread now exists — another tab forked it in the meantime)
+// The draft's first send, part one: the fork. The server's fork stream
+// (created → done): the fork runs no model call — the copied prefix
+// compacts, if over budget, on the thread's FIRST MESSAGE, and its
+// compaction rows stream on that turn's stream like any other turn. A
+// 409 (the thread now exists — another tab forked it in the meantime)
 // resolves to the EXISTING thread: the send goes there instead.
 async function forkThreadCommit(parentId, msgId, modelID, effort) {
   var r = await fetch("/api/conversations/" + parentId + "/threads", {
@@ -6131,14 +6109,9 @@ async function forkThreadCommit(parentId, msgId, modelID, effort) {
       var p = null;
       try { p = JSON.parse(data); } catch (e) { continue; }
       if (evt === "created" && p) created = p;
-      else if (evt === "compaction" && p) {
-        if (p.phase === "start") threadView.compactionStart();
-        else if (p.phase === "reasoning" && p.reasoning) threadView.compactionReasoning(p.reasoning);
-        else if (p.phase === "done") threadView.compactionSettle(p.from, p.to, p.summary);
-      } else if (evt === "error") throw new Error((p && p.error) || "thread creation failed");
+      else if (evt === "error") throw new Error((p && p.error) || "thread creation failed");
     }
   }
-  threadView.dismissLiveCompaction();
   if (!created) throw new Error("thread creation failed");
   return created;
 }

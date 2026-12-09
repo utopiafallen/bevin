@@ -1968,14 +1968,15 @@ func (a *App) threadParentNudge(handle, convID string) {
 // createThread forks a thread off a conversation row: POST /api/conversations/{id}/threads {message_id}.
 // The response is an SSE stream — "created" (the new thread's id + origin
 // seq: the client opens the pane at that point and loads the thread's
-// history), then the fork-time compaction events (only when the copied
-// prefix exceeds the budget — the "Compacting…" row animates live in the
-// pane), then "done". Refusals are plain JSON BEFORE the stream starts:
-// 404 (no parent, or no such row in it), 400 (a non-threadable row, a thread
-// parent, a task conversation). After the stream starts, a failure is an
-// "error" event (a fork failure — e.g. a concurrent delete — and the client
-// closes the pane); a COMPACTION failure never fires one (best-effort — the
-// thread stands with its full copied context).
+// history), then "done". The fork runs no model call: the copied prefix
+// compacts, when it exceeds the budget, at the thread's FIRST USER MESSAGE
+// — the turn's pre-compact gate folds it into a context checkpoint before
+// the first reply call (the compaction rows stream on that turn's stream),
+// so the thread starts from lean context. Refusals are plain JSON BEFORE
+// the stream starts: 404 (no parent, or no such row in it), 400 (a
+// non-threadable row, a thread parent, a task conversation). After the
+// stream starts, a failure is an "error" event (a fork failure — e.g. a
+// concurrent delete — and the client closes the pane).
 func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
@@ -2114,31 +2115,15 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 		_ = writeEvent("error", map[string]string{"error": err.Error()})
 		return
 	}
-	// "created" FIRST: the client opens the pane + loads the thread's
-	// history (the copied prefix) while the compaction events animate on
-	// top of it.
+	// The client opens the pane + loads the thread's history (the copied
+	// prefix) between the two events — the fork sends no model call (see
+	// the func doc), so the stream is short.
 	created := map[string]any{"id": conv.ID, "origin_seq": originSeq, "title": conv.Title}
 	_ = writeEvent("created", created)
 	// The parent's badge appears in every open tab immediately (the
 	// client's "thread" nudge: re-pull the parent's newest rows, update
 	// the badges in place, sync the list).
 	a.threadParentNudge(u.Handle, conv.ID)
-	// The FORK-TIME COMPACTION (budget-gated — see CompactThread): when
-	// the copied prefix exceeds it, the "Compacting…" row streams live
-	// into the pane. Best-effort: a failure is logged, the thread stands.
-	_ = a.ag.CompactThread(r.Context(), u.Handle, conv.ID, func(c provider.Chunk) error {
-		if c.CompactionPhase == "" {
-			return nil
-		}
-		return writeEvent("compaction", map[string]any{
-			"phase":     c.CompactionPhase,
-			"from":      c.CompactedFrom,
-			"to":        c.CompactedTo,
-			"seq":       c.CompactedSeq,     // phase "done" — the summary row's seq (the UI tags the marker with it)
-			"reasoning": c.ReasoningDelta,   // non-empty only for phase "reasoning"
-			"summary":   c.CompactedSummary, // non-empty only for phase "done"
-		})
-	})
 	_ = writeEvent("done", created)
 }
 

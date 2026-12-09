@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/utopiafallen/bevin/internal/store"
@@ -111,5 +113,127 @@ func TestForkThread(t *testing.T) {
 	}
 	if _, _, err := a.ForkThread(ctx, "u1", parent, originMsg+1000, "", ""); err == nil {
 		t.Fatal("fork from a nonexistent row should fail")
+	}
+}
+
+// TestThreadFirstMessageCompacts — the thread's compaction timing: the
+// FORK runs no model call and stores no summary (the thread stands with
+// its full copied prefix) — the copied prefix compacts at the thread's
+// FIRST USER MESSAGE instead: the turn's pre-compact gate folds it into
+// a context checkpoint before the first reply call, so the thread's
+// first reply runs from lean (summary + verbatim tail) context.
+func TestThreadFirstMessageCompacts(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	// m1's MaxContext is 1000 in the test config → budget = 800 tokens.
+	if cfg.Models[0].MaxContext != 1000 {
+		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
+	}
+	fp := &fakeProvider{summarizeReply: "the parent context, folded"}
+	a.providers["m1"] = fp
+	ctx := context.Background()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	parent, err := a.CreateConversation(ctx, "u1", "parent conv", "", "")
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	// The copied prefix: 12 rows × ~1000 chars ≈ 3000 tokens by the
+	// char/4 estimate — well over the 800 budget.
+	for i := 0; i < 12; i++ {
+		role := roleUser
+		if i%2 == 1 {
+			role = roleAssistant
+		}
+		if _, err := us.AppendMessage(parent, role, fmt.Sprintf("row %d %s", i, strings.Repeat("x", 1000)), "", "", nil); err != nil {
+			t.Fatalf("append row %d: %v", i, err)
+		}
+	}
+	parentMsgs, err := us.ListMessages(parent)
+	if err != nil {
+		t.Fatalf("list parent: %v", err)
+	}
+	conv, _, err := a.ForkThread(ctx, "u1", parent, parentMsgs[len(parentMsgs)-1].ID, "", "")
+	if err != nil {
+		t.Fatalf("ForkThread: %v", err)
+	}
+	// The fork made no model call and stored no compaction row: the
+	// thread stands with its full copied prefix.
+	if got := len(fp.allCalls()); got != 0 {
+		t.Fatalf("the fork made %d model call(s), want 0 (the fork runs no model call)", got)
+	}
+	thMsgs, err := us.ListMessages(conv.ID)
+	if err != nil {
+		t.Fatalf("list thread: %v", err)
+	}
+	if len(thMsgs) != 12 {
+		t.Fatalf("copied rows = %d, want 12", len(thMsgs))
+	}
+	for _, m := range thMsgs {
+		if m.Role == roleSummary || m.Role == roleCheckpoint {
+			t.Fatalf("the fork stored a %s row — the fork compacts nothing", m.Role)
+		}
+	}
+	// The FIRST USER MESSAGE triggers the compaction before the first
+	// reply call.
+	if _, _, err := a.Turn(ctx, "u1", conv.ID, "first question in the thread", nil, nil, 0); err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	calls := fp.allCalls()
+	if len(calls) < 2 {
+		t.Fatalf("first turn made %d model call(s), want >= 2 (checkpoint, then the lean reply)", len(calls))
+	}
+	if !isCheckpointRequest(calls[0]) {
+		t.Fatalf("first model call is not the context checkpoint — the first message's compaction must run before the reply")
+	}
+	// The reply call runs from lean context: the summary's framing is a
+	// second system part, and the messages are the verbatim tail — not
+	// the 13-row prefix (12 copied + the question).
+	reply := calls[1]
+	if isCheckpointRequest(reply) || isSummarizeRequest(reply) {
+		t.Fatalf("second model call is a meta-call, want the reply")
+	}
+	if len(reply.System) < 2 {
+		t.Fatalf("reply call carries %d system part(s), want 2 (frozen prompt + the folded summary)", len(reply.System))
+	}
+	if !strings.Contains(reply.System[1].Text, "the parent context, folded") {
+		t.Fatalf("reply call's summary framing = %q, want the checkpoint text", reply.System[1].Text)
+	}
+	if len(reply.Messages) >= 13 {
+		t.Fatalf("reply call sent %d messages, want the verbatim tail (5) — the prefix is folded into the summary", len(reply.Messages))
+	}
+	questionInReply := false
+	for _, m := range reply.Messages {
+		if strings.Contains(m.Text, "first question in the thread") {
+			questionInReply = true
+		}
+	}
+	if !questionInReply {
+		t.Fatalf("the first user message is not in the reply request (it rides the verbatim tail)")
+	}
+	// Every call after the reply (the post-turn compaction's hygiene
+	// pass, when the tail alone still exceeds the budget) is a
+	// checkpoint — never another raw-prefix reply.
+	for i := 2; i < len(calls); i++ {
+		if !isCheckpointRequest(calls[i]) {
+			t.Fatalf("call %d is not a checkpoint — only the first reply call sends raw history", i)
+		}
+	}
+	// The summary row landed on the thread (the full history is retained
+	// in the store; the summary only changes what the requests carry).
+	thMsgs, err = us.ListMessages(conv.ID)
+	if err != nil {
+		t.Fatalf("list thread after turn: %v", err)
+	}
+	summaries := 0
+	for _, m := range thMsgs {
+		if m.Role == roleSummary {
+			summaries++
+		}
+	}
+	if summaries == 0 {
+		t.Fatalf("no summary row on the thread after the first message — the compaction did not anchor")
 	}
 }

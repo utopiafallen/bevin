@@ -337,7 +337,8 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 	// ids, remapped onto the COPIED message rows (joined by seq — unique
 	// per conversation). Without them the copied assistant rows would
 	// replay with dangling tool calls — a wire-illegal request for the
-	// fork-time compaction and the thread's first turn.
+	// thread's first turn (its first model call is the copied prefix's
+	// compaction checkpoint, when the prefix exceeds the budget).
 	if _, err := tx.Exec(`INSERT INTO tool_calls (message_id, tool, args, result, success, created_at)
 		SELECT nm.id, tc.tool, tc.args, tc.result, tc.success, tc.created_at
 		FROM tool_calls tc

@@ -1334,10 +1334,12 @@ func threadTitle(originContent string) string {
 // parent is itself a thread), store.ErrThreadTaskConversation (the parent
 // is a job run's transcript).
 //
-// The FORK-TIME COMPACTION is a separate step (CompactThread): the server
-// emits the "created" event between the two, so the pane can open and load
-// the thread's history while the compaction's "Compacting…" row animates on
-// top.
+// The fork runs NO model call: the copied prefix compacts at the thread's
+// FIRST USER MESSAGE — the turn's pre-compact gate (the same budget gate
+// as any over-budget turn) folds it into a context checkpoint before the
+// first reply call, so the thread's first reply runs from lean
+// (summary + verbatim tail) context. An under-budget prefix compacts
+// nothing — it is already lean.
 func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64, modelRef, effort string) (*store.Conversation, int, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -1364,42 +1366,6 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 		modelID = resolved
 	}
 	return us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt), modelID, effort)
-}
-
-// CompactThread runs the FORK-TIME COMPACTION on a freshly forked thread
-//: the copied prefix starts the
-// thread with the parent's context up to the origin, and since the thread's
-// first call will pay a KV prefill for exactly that context anyway, the
-// budget gate folds it into a summary first — the thread's first turn
-// starts from fresh (summary + tail) context instead. The gate is the SAME
-// as the pre-turn check (compactIfNeeded, force=false): a short prefix
-// compacts nothing; a long one streams its "Compacting…" row live to the
-// pane through emit (the caller's SSE writer maps the compaction chunks to
-// events, like a turn). A failure NEVER kills the fork: the thread stands
-// with its full copied context, and the pre-turn gate on the thread's first
-// turn catches up (best-effort, the post-turn compaction's rule).
-func (a *Agent) CompactThread(ctx context.Context, handle, threadID string, emit func(provider.Chunk) error) error {
-	us, err := a.userStore(handle)
-	if err != nil {
-		return err
-	}
-	conv, err := us.GetConversation(threadID)
-	if err != nil {
-		return err
-	}
-	p, ok := a.providerFor(conv.ActiveModelID)
-	if !ok {
-		return nil // no provider to summarize with — the thread stands as-is
-	}
-	prof := a.profileFor(conv.ActiveModelID)
-	// The thread's first call will carry a.wireTools(us, conv, handle) —
-	// the checkpoint request must carry the SAME array (a different one
-	// invalidates the cached prefix).
-	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, false, a.wireTools(us, conv, handle), emit); cerr != nil && !errors.Is(cerr, context.Canceled) {
-		log.Printf("bevin: fork-time compaction for thread %s: %v", threadID, cerr)
-		return cerr
-	}
-	return nil
 }
 
 // EnsureConversation returns a conversation id, creating it (with the

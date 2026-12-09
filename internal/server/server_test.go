@@ -157,6 +157,129 @@ func newAgentForTest(cfg *config.ServerConfig, dir string) (*agent.Agent, error)
 	return agent.New(cfg, dir)
 }
 
+// TestCreateThreadForkSendsNoModelCall — the fork's SSE stream is exactly
+// [created, done]: the fork runs NO model call, even when the copied prefix
+// exceeds the compaction budget. The prefix compacts at the thread's FIRST
+// USER MESSAGE instead (the turn's pre-compact gate folds it into a context
+// checkpoint before the first reply call — internal/agent's
+// TestThreadFirstMessageCompacts), so the thread starts from lean context
+// and the compaction rows stream on that turn's stream. A fork-time
+// compaction would spend a model call on a thread the user may never use.
+func TestCreateThreadForkSendsNoModelCall(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := store.OpenServer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	if _, err := srv.CreateUser("bob", "Bob", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.CreateSession("tok-bob", "bob", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	prov := auth.NewInternalProvider(srv, time.Hour)
+
+	var modelHits int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&modelHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(model.Close)
+
+	cfg := &config.ServerConfig{
+		DataDir: dir,
+		Auth:    config.Auth{SessionTTLSeconds: 3600},
+		Models: []config.Model{{
+			ID: "m1", Provider: "openai", BaseURL: model.URL + "/v1",
+			APIKey: "k", ModelID: "gpt-4o", MaxContext: 1000, Slots: 1, Enabled: true,
+		}},
+	}
+	ag, err := newAgentForTest(cfg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ag.Close)
+	a := &App{cfg: cfg, prov: prov, ag: ag, srv: srv, ttl: time.Hour, dataDir: dir}
+	a.routes()
+
+	// A parent with a copied prefix WELL over the 800-token budget
+	// (12 rows × ~1000 chars ≈ 3000 tokens by the char/4 estimate) —
+	// the case where a fork-time compaction would have fired.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]string{"title": "parent"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create code = %d body=%s", w.Code, w.Body.String())
+	}
+	var createdParent map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &createdParent); err != nil {
+		t.Fatal(err)
+	}
+	parentID := createdParent["id"].(string)
+	us, err := ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastID int64
+	for i := 0; i < 12; i++ {
+		m, err := us.AppendMessage(parentID, "user", fmt.Sprintf("row %d %s", i, strings.Repeat("x", 1000)), "", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lastID = m.ID
+	}
+
+	// The fork: the stream must be exactly [created, done] and the model
+	// must never see a request.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+parentID+"/threads", "tok-bob", map[string]any{"message_id": lastID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("fork code = %d body=%s", w.Code, w.Body.String())
+	}
+	var events []string
+	var created map[string]any
+	for _, frame := range strings.Split(w.Body.String(), "\n\n") {
+		evt, data := "", ""
+		for _, line := range strings.Split(frame, "\n") {
+			if strings.HasPrefix(line, "event: ") {
+				evt = strings.TrimSpace(line[len("event: "):])
+			} else if strings.HasPrefix(line, "data: ") {
+				data = line[len("data: "):]
+			}
+		}
+		if evt == "" {
+			continue // a keepalive comment
+		}
+		events = append(events, evt)
+		if evt == "created" {
+			if err := json.Unmarshal([]byte(data), &created); err != nil {
+				t.Fatalf("created payload: %v", err)
+			}
+		}
+	}
+	if len(events) != 2 || events[0] != "created" || events[1] != "done" {
+		t.Fatalf("fork stream events = %v, want [created done] (no fork-time compaction)", events)
+	}
+	if hits := atomic.LoadInt32(&modelHits); hits != 0 {
+		t.Fatalf("the fork made %d model call(s), want 0", hits)
+	}
+	// The thread stands with its full copied prefix — no compaction row.
+	threadID := created["id"].(string)
+	thMsgs, err := us.ListMessages(threadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(thMsgs) != 12 {
+		t.Fatalf("copied rows = %d, want 12", len(thMsgs))
+	}
+	for _, m := range thMsgs {
+		if m.Role == "summary" || m.Role == "checkpoint" {
+			t.Fatalf("the fork stored a %s row — the fork compacts nothing", m.Role)
+		}
+	}
+}
+
 // newRequestAs builds an authenticated request with a specific session token.
 func newRequestAs(method, target, token string, body any) *http.Request {
 	var r *http.Request
