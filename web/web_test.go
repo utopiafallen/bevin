@@ -811,7 +811,12 @@ func TestStreamDropRepairWiring(t *testing.T) {
 		`try { addErrorMsg("\u26a0 " + err.message, streamAsst && streamAsst.m); } catch (e) {}`,
 		`retireStreamErr(adoptedEl);`,
 		`retireStreamErr(seqEx);`,
-		`{ retireStreamErr(oe); oe.remove(); }`,
+		// The remnant prune drops only the EMPTY untagged rows — a
+		// multi-batch turn's settled carriers are untagged WITH content
+		// (the done payload tags only the final bubble, the tool chips
+		// tag at render) and must survive the post-turn sync.
+		`function rowHasSettledContent(oe) {`,
+		`if (rowHasSettledContent(oe)) continue; // a carrier, not a remnant`,
 		// The thinking block syncs to the persisted trace — COLLAPSED
 		// (the row is done, not thinking) — the history-row look.
 		`det.open = false;`,

@@ -3997,7 +3997,7 @@
           renderHistoryMessage(m);
           var groups = [];
           collectPulledGroup(chatLog, before, m.seq, groups);
-          if (groups.length) placeRowGroup(m.seq, groups[0].els);
+          if (groups.length) placePulledUserRow(m.seq, groups[0].els);
           pulled++;
         });
         if (pulled && wasAtBottom && !noAutoScroll) scrollChat();
@@ -4828,6 +4828,33 @@
       }
       for (var b = 0; b < group.length; b++) chatLog.insertBefore(group[b], target);
     }
+    // The in-stream pull's placement (the delivered queue row): it is
+    // newer than every TAGGED on-screen row (just persisted at the
+    // boundary), but the stream's live tail is newer still — the
+    // untagged bubble + its chips, the carrier's seq unknown until
+    // done. The generic rule (placeRowGroup, the first HIGHER-SEQ
+    // tagged row) wedges the row between the live reply and its chips
+    // when the pull's fetch resolves after the next reply has started
+    // streaming: the reply's row is untagged (invisible to the rule)
+    // and its chip (tagged at render) outranks the delivered row, so
+    // the row lands below the reply and above the chip. The live-tail
+    // rule: the row belongs ABOVE the live tail — walk back from the
+    // tail over the contiguous run of rows that are untagged (live) or
+    // carry a seq higher than the group's (the live message's chips)
+    // and insert before the run's head.
+    function placePulledUserRow(seq, group) {
+      if (!seq || !group.length) return;
+      var kids = chatLog.children;
+      var gi = Array.prototype.indexOf.call(kids, group[0]);
+      var i = gi - 1;
+      for (; i >= 0; i--) {
+        var s = parseInt(kids[i].getAttribute("data-seq"), 10);
+        if (s && s <= seq) break; // an older settled row: the group lands below it
+      }
+      if (i + 1 < gi) {
+        for (var b = 0; b < group.length; b++) chatLog.insertBefore(group[b], kids[i + 1]);
+      }
+    }
     // The pulled group's bookkeeping (see placeRowGroup): the contiguous
     // children one stored row just added, queued for the placement pass
     // that runs ONCE after the pull's reconciliation — an adoption tags
@@ -4896,6 +4923,26 @@
     // the done event's seqs). Append-only, so the user's scroll position
     // and the loaded older pages are preserved; a nudge while reading
     // older history is deferred until they return to the bottom.
+
+    // The dead-remnant probe (the doSync prunes below): an untagged
+    // assistant row is a dead remnant only when it is EMPTY — the
+    // "Thinking…" placeholder is not content (strip it), and a
+    // multi-batch turn's settled carriers stay untagged WITH content
+    // until the history render (the done payload tags only the final
+    // bubble, the tool chips tag at render).
+    function rowHasSettledContent(oe) {
+      var b = oe.querySelector(".bubble");
+      if (b) {
+        var bc = b.cloneNode(true);
+        var th = bc.querySelectorAll(".thinking");
+        for (var ti = 0; ti < th.length; ti++) th[ti].remove();
+        if (bc.textContent.replace(/\s/g, "")) return true;
+      }
+      var r = oe.querySelector("details.reasoning pre");
+      if (r && r.textContent.replace(/\s/g, "")) return true; // settled thought
+      return false;
+    }
+
     async function doSync() {
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
       if (!syncReady()) { syncPending = true; return; }
@@ -4957,20 +5004,16 @@
             if (m.role === "assistant" && m.content) {
               // The reply is already on screen (this tab saw the done
               // live — e.g. the re-attach after the drop SUCCEEDED and
-              // streamed the turn to completion into a fresh bubble).
-              // The original send bubble may still hang below the user
-              // row: an UNTAGGED dead remnant (the RST wiped its data
-              // before the browser read it; the re-attach's pump
-              // rendered the reply elsewhere). Without this prune the
-              // user keeps a permanent "Thinking…" row above the
-              // complete reply — the hang, second form. No local
-              // stream owns the tail here (doSync's guard), so an
-              // untagged assistant row can only be a dead remnant of
-              // this turn — drop it; the tagged row is the record.
+              // streamed the turn to completion into a fresh bubble):
+              // the turn's dead remnant (see rowHasSettledContent) is
+              // dropped — the tagged row is the record.
               var orphans = log.querySelectorAll(".msg.msg-assistant");
               for (var oi = 0; oi < orphans.length; oi++) {
                 var oe = orphans[oi];
-                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) { retireStreamErr(oe); oe.remove(); }
+                if (oe.getAttribute("data-seq") || oe.querySelector(".error-text")) continue;
+                if (rowHasSettledContent(oe)) continue; // a carrier, not a remnant
+                retireStreamErr(oe);
+                oe.remove();
               }
               // The reply is on screen and complete: any dead-stream note
               // from THIS turn (the 409-blip case — the stream died just
@@ -5075,11 +5118,20 @@
               // duplicates — the adopted row is the record. Untagged
               // assistant rows can only be dead remnants here: history
               // rows tag at render, error rows are skipped, and no
-              // local stream owns the tail (doSync's guard).
+              // local stream owns the tail (doSync's guard). Only the
+              // EMPTY ones — the same rule as the seqEx prune above:
+              // a dropped stream before done leaves the multi-batch
+              // carriers untagged WITH content (the done payload tags
+              // only the final bubble, the tool chips tag at render),
+              // and pruning them deletes the turn's own replies.
               var orphans = log.querySelectorAll(".msg.msg-assistant");
               for (var oi = 0; oi < orphans.length; oi++) {
                 var oe = orphans[oi];
-                if (!oe.getAttribute("data-seq") && !oe.querySelector(".error-text")) { retireStreamErr(oe); oe.remove(); }
+                if (oe === adoptedEl) continue;
+                if (oe.getAttribute("data-seq") || oe.querySelector(".error-text")) continue;
+                if (rowHasSettledContent(oe)) continue; // a carrier, not a remnant
+                retireStreamErr(oe);
+                oe.remove();
               }
               // The reply is complete: the adopted row's dead-stream note
               // ("⚠ network error") is stale — retire it.

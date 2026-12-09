@@ -221,7 +221,16 @@ const delivered = log.querySelector('[data-seq="3"]');
 check("the persisted row rendered mid-turn (it is not invisible until the turn ends)", !!delivered, true);
 check("the delivered row carries the text", delivered ? delivered.textContent.includes("steer left") : null, true);
 check("the delivered row is a plain user row (no queued state)", delivered ? delivered.classList.contains("msg-queued") : null, false);
-check("the delivered row is at the tail", delivered ? lastChildIs(delivered) : null, true);
+// The delivery's persisted row is newer than every TAGGED on-screen
+// row but OLDER than the live tail (the untagged tool row — the
+// current message's in-flight call, issued after the delivery): it
+// lands above the live tail, not at the tail and not below the live
+// row (the wedge the thread-pane send hit: the old tail placement
+// left the row between the live reply and its chips once the pull
+// resolved late).
+check("the delivered row lands above the live tool row",
+  delivered ? log.children[log.children.length - 1] === toolRow && log.children[log.children.length - 2] === delivered : null,
+  true);
 
 console.log("scenario 4: the nudge re-render tracks the queue's state (an enqueue from any client)");
 state.queue = [{ id: 12, content: "next up", images: [], location: null, held: false }];

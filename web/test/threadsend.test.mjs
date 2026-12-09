@@ -25,6 +25,24 @@
 //     and skipped the render. The guard now ignores .msg-queued rows
 //     (the history lands above them; the append wrapper keeps the
 //     tail invariant).
+//  4. User report (2026-12-09): "the queued user message renders in
+//     between the assistant response and tool call chips whereas i
+//     would expect the user message to render before the assistant
+//     response." A send enqueued mid-turn is delivered at the batch
+//     tail; the in-stream pull renders it and places it with
+//     placeRowGroup (before the first on-screen row with a HIGHER
+//     seq). When the pull's fetch resolves after the NEXT reply has
+//     started streaming, that reply's row is still UNTAGGED (the seq
+//     is unknown until done) and invisible to the rule, while its
+//     tool chip IS tagged (the carrier's seq, stamped at render) and
+//     outranks the delivered row — the row wedges between the live
+//     reply and its chips. The in-stream pull now uses
+//     placePulledUserRow: the delivered row is newer than every
+//     tagged on-screen row, so it belongs above the live tail —
+//     insert before the head of the contiguous run of rows that are
+//     untagged (live) or carry a higher seq (the live message's
+//     chips). doSync keeps placeRowGroup (it runs only with no local
+//     stream — no untagged live tail to reason about).
 //
 // Harness: jsdom + a scriptable fetch, the real index.html with
 // markdown.js inlined (the threadpane.test.mjs pattern).
@@ -78,6 +96,8 @@ const state = {
 };
 const forkBodies = []; // the draft commits' POST bodies
 let streamCtl = null; // the held send stream (scenario 1)
+let busySend = false; // a turn is in flight: a new send gets the queue state (JSON)
+let msgHold = null; // when set, /messages fetches wait on it (scenario 4's delayed pull)
 
 const enc = new TextEncoder();
 function sse(name, payload) {
@@ -138,9 +158,19 @@ const fetchImpl = async (url, opts) => {
     }
     const sendMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages\/stream$/);
     if (sendMatch) {
+      if (busySend) {
+        // The turn is pending/running: the server enqueued the message
+        // and answers with the queue state (JSON, not a stream).
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          json: async () => ({ queued: true, queue: state.queue[sendMatch[1]] || [] })
+        };
+      }
       if (streamCtl) return sseResp(streamCtl); // the held stream (scenario 1)
       const s = sseStream(
-        sse("user", { seq: 1 }) + sse("delta", { delta: "in thread" }) +
+        sse("user", { seq: 1 }) + sse("message", { delta: "in thread" }) +
           sse("done", { reply: "in thread", reply_seq: 1, newest_seq: 1, usage: { total_tokens: 1 } })
       );
       s.close();
@@ -148,6 +178,7 @@ const fetchImpl = async (url, opts) => {
     }
     return { ok: false, status: 405, json: async () => ({}), text: async () => "" };
   }
+  if (msgHold) await msgHold.promise;
   const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages\?/);
   if (msgMatch) {
     return {
@@ -194,7 +225,11 @@ const dom = new JSDOM(html, {
   pretendToBeVisual: true,
   virtualConsole: vc,
   beforeParse(window) {
-    window.requestAnimationFrame = () => 0;
+    // Synchronous rAF: the streamed content paints immediately (the
+    // real browser's 16 ms throttle is invisible to the scenario's
+    // waits) — a multi-batch carrier carries its content into the
+    // post-stream sync, like in the browser.
+    window.requestAnimationFrame = (cb) => { cb(); return 0; };
     window.matchMedia = () => ({
       matches: false,
       addEventListener() {},
@@ -289,7 +324,7 @@ check("the on-screen row carries the sent text", sentText.indexOf("steer me") >=
 state.queue.c = [];
 state.messages.c.push({ seq: 3, role: "user", content: "steer me", created_at: "2026-12-09T03:01:00Z" });
 streamCtl.push(sse("user", { seq: 3 }));
-streamCtl.push(sse("delta", { delta: "steered" }));
+streamCtl.push(sse("message", { delta: "steered" }));
 streamCtl.push(sse("done", { reply: "steered", reply_seq: 3, newest_seq: 3, usage: { total_tokens: 1 } }));
 streamCtl.close();
 streamCtl = null;
@@ -345,6 +380,109 @@ check("the commit carried the message_id", forkBodies.length && String(forkBodie
 check("after the commit + meta reload the chip KEEPS the pick (no snap-back)", paneChip(), "M2");
 check("the pane remembered the thread", JSON.parse(window.localStorage.getItem("bevin-threads") || "{}").p, "t9");
 check("the send landed in the thread (the origin row + the sent row)", userRows(paneLog()).length, 2);
+
+// ---- scenario 4: a mid-turn send's delivered row lands above the
+// live reply, not wedged between the reply and its chips (the pull's
+// fetch resolves after the next reply has started streaming).
+state.list.push({ id: "c2", title: "conv 2", max_display_seq: 0, last_activity_at: "2026-12-09 03:30:00" });
+state.messages.c2 = [];
+state.queue.c2 = [];
+
+console.log("scenario 4: the delivered row belongs above the live tail");
+// The pane's send/queue captures point at the thread view (per-view
+// seam); drive the main view through its own form (Enter) and its
+// own view API.
+const pressEnter = () => document.getElementById("message").dispatchEvent(
+  new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+window.mainView.open("c2");
+await sleep(80);
+
+// Turn one: "one" -> reply "first reply" + a tool batch (carrier seq 2).
+streamCtl = sseStream(null); // the held stream for this turn
+document.getElementById("message").value = "one";
+pressEnter();
+await sleep(60);
+busySend = true; // from here on this conversation's sends enqueue
+streamCtl.push(sse("user", { seq: 1 }));
+streamCtl.push(sse("message", { delta: "first reply" }));
+streamCtl.push(sse("tool_start", { name: "exec", index: 0 }));
+streamCtl.push(sse("tool", { name: "exec", seq: 2, index: 0 }));
+streamCtl.push(sse("tool_done", { name: "exec", success: true, index: 0 }));
+await sleep(40);
+check("batch one settled (user, reply, chip, fresh bubble)",
+  Array.prototype.map.call(mainLog().children, (el) => Array.prototype.map.call(el.classList, (c) => c.replace("msg-", "")).join(".").replace(/^msg\./, "")),
+  ["user", "assistant", "tool", "assistant"]);
+
+// The mid-turn send: "two" -> the busy answer renders it as the queue's row.
+state.queue.c2 = [{ id: 51, content: "two", images: [], location: null, held: false }];
+document.getElementById("message").value = "two";
+pressEnter();
+await sleep(40);
+check("the mid-turn send renders as the queued row", queuedCount(mainLog()), 1);
+check("...at the tail", mainLog().lastElementChild.classList.contains("msg-queued"), true);
+
+// The batch tail delivers it (seq 3). HOLD the messages fetch: the
+// pull's placement runs only when the fetch resolves, and the turn
+// keeps streaming in the meantime.
+state.queue.c2 = [];
+state.messages.c2 = [
+  { seq: 1, role: "user", content: "one", created_at: "2026-12-09T03:30:00Z" },
+  { seq: 2, role: "assistant", content: "first reply", created_at: "2026-12-09T03:30:05Z" },
+  { seq: 3, role: "user", content: "two", created_at: "2026-12-09T03:30:20Z" }
+];
+let resolveMsgs;
+msgHold = { promise: new Promise((r) => { resolveMsgs = r; }) };
+streamCtl.push(sse("user", { seq: 3 }));
+// The delivery nudge: the queue re-render AND the in-stream pull
+// (both fetches are held until the live tail has grown).
+window.mainView.renderQueuedRows();
+window.mainView.pullNewUserRows();
+await sleep(40);
+
+// The turn continues: reply two streams (carrier seq 4 at its tool issue).
+streamCtl.push(sse("message", { delta: "second reply" }));
+streamCtl.push(sse("tool_start", { name: "exec", index: 1 }));
+streamCtl.push(sse("tool", { name: "exec", seq: 4, index: 1 }));
+await sleep(40);
+
+// Now the pull's fetch lands: the delivered row must go ABOVE the
+// live tail (reply two + its chip), not between the reply and chip.
+resolveMsgs();
+msgHold = null;
+await sleep(60);
+
+const layout = Array.prototype.map.call(mainLog().children, (el) => {
+  const cls = Array.prototype.map.call(el.classList, (c) => c.replace("msg-", "")).join(".").replace(/^msg\./, "");
+  const seq = el.getAttribute("data-seq");
+  return cls + (seq ? "@" + seq : "");
+});
+check("the delivered row sits above the live reply (no wedge)",
+  layout,
+  ["user@1", "assistant", "tool@2", "user@3", "assistant", "tool@4", "assistant"]);
+check("the row above reply two is the delivered user row",
+  mainLog().querySelectorAll(".msg-user")[1].getAttribute("data-seq"), "3");
+
+// The turn ends; the final sync must not move the row.
+state.messages.c2.push(
+  { seq: 4, role: "assistant", content: "second reply", created_at: "2026-12-09T03:30:30Z" },
+  { seq: 5, role: "assistant", content: "second reply and done.", created_at: "2026-12-09T03:30:40Z" }
+);
+streamCtl.push(sse("tool_done", { name: "exec", success: true, index: 1 }));
+streamCtl.push(sse("message", { delta: " and done." }));
+streamCtl.push(sse("done", { reply: "second reply and done.", reply_seq: 5, newest_seq: 5, seqs: [1, 2, 3, 4, 5], usage: { total_tokens: 9 } }));
+streamCtl.close();
+streamCtl = null;
+busySend = false;
+await sleep(450); // let the stream settle + the post-stream sync (300 ms debounce) run
+const layout2 = Array.prototype.map.call(mainLog().children, (el) => {
+  const cls = Array.prototype.map.call(el.classList, (c) => c.replace("msg-", "")).join(".").replace(/^msg\./, "");
+  const seq = el.getAttribute("data-seq");
+  return cls + (seq ? "@" + seq : "");
+});
+check("the post-stream sync keeps the placement (and the turn's own reply bubbles — the prune no longer deletes untagged carriers)",
+  layout2,
+  ["user@1", "assistant", "tool@2", "user@3", "assistant", "tool@4", "assistant@5"]);
+check("no queued rows remain", queuedCount(mainLog()), 0);
 
 console.log("");
 if (failures) {
