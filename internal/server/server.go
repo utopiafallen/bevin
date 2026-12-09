@@ -106,10 +106,12 @@ type App struct {
 	sendGOnce       sync.Once
 	// agentMailWake routes a received (stamped) agent-mail message into its
 	// conversation (stage 3): called with the mailbox owner's handle, the
-	// conversation the stamp names, and the composed wake text. Production
-	// wires it to a detached turn (wakeAgentMailTurn); the tests wire a
-	// recorder (testApp builds no agent).
-	agentMailWake func(handle, convID, wakeText string)
+	// conversation the stamp names, the composed wake text, and the
+	// message's attached images (the turn's images — nil when the mail
+	// carried none). Production wires it to a detached turn
+	// (wakeAgentMailTurn); the tests wire a recorder (testApp builds no
+	// agent).
+	agentMailWake func(handle, convID, wakeText string, images []agent.TurnImage)
 	// nodeSrv is the BEVIN NODE control plane (the user's paired
 	// machines — pairing, the S3 registry, the live-session hub, job
 	// wakes). Built unconditionally in NewNormal (cheap; its server

@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agent"
 	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -1212,7 +1214,7 @@ func TestAgentMailReceive(t *testing.T) {
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var wakes []struct{ handle, convID, text string }
-	a.agentMailWake = func(handle, convID, text string) {
+	a.agentMailWake = func(handle, convID, text string, images []agent.TurnImage) {
 		mu.Lock()
 		wakes = append(wakes, struct{ handle, convID, text string }{handle, convID, text})
 		mu.Unlock()
@@ -1269,6 +1271,104 @@ func TestAgentMailReceive(t *testing.T) {
 	}
 }
 
+// recvStampedAttachments is a stamped reply carrying an image
+// attachment, a text-file attachment, and a binary attachment: the wake
+// must ATTACH the image (a turn TurnImage — the chat's limits apply),
+// INLINE the text file, and NAME the binary (contents unread).
+func recvStampedAttachments() string {
+	mid := "<bevin-" + recvConvID + "-1732700000000000000-att1@agentmail.test>"
+	return "From: Bob <bob@example.com>\r\n" +
+		"Subject: Re: shipping\r\n" +
+		"Message-ID: " + mid + "\r\n" +
+		"Date: Fri, 27 Nov 2026 10:00:00 +0000\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"bnd\"\r\n" +
+		"\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"Hello from Bob, with the files.\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: image/png\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"Content-Disposition: attachment; filename=\"photo.png\"\r\n" +
+		"\r\n" +
+		base64.StdEncoding.EncodeToString([]byte("PNGDATA")) + "\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Disposition: attachment; filename=\"notes.txt\"\r\n" +
+		"\r\n" +
+		"the memo content\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: application/pdf\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"Content-Disposition: attachment; filename=\"report.pdf\"\r\n" +
+		"\r\n" +
+		base64.StdEncoding.EncodeToString([]byte("%PDF-1.4 fake")) + "\r\n" +
+		"--bnd--\r\n"
+}
+
+// TestAgentMailReceiveAttachments — the mail-attachment feature end to
+// end: a stamped reply carrying an image, a text file, and a binary.
+// The wake must ATTACH the image (a turn TurnImage under the chat's
+// image contract), INLINE the text file, and NAME the binary (contents
+// unread).
+func TestAgentMailReceiveAttachments(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{1: recvStampedAttachments()})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	var mu sync.Mutex
+	type wakeRec struct {
+		handle, convID, text string
+		images               []agent.TurnImage
+	}
+	var wakes []wakeRec
+	a.agentMailWake = func(handle, convID, text string, images []agent.TurnImage) {
+		mu.Lock()
+		wakes = append(wakes, wakeRec{handle, convID, text, images})
+		mu.Unlock()
+	}
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	a.receiveAgentMail()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wakes) != 1 {
+		t.Fatalf("the stamped message must wake exactly once (wakes=%d)", len(wakes))
+	}
+	w := wakes[0]
+	if w.handle != "dave" || w.convID != recvConvID {
+		t.Errorf("wake routed to %s/%s, want dave/%s", w.handle, w.convID, recvConvID)
+	}
+	// The image ATTACHES (the chat's contract: image/*, under the caps).
+	if len(w.images) != 1 {
+		t.Fatalf("want the one image attached, got %d: %+v", len(w.images), w.images)
+	}
+	im := w.images[0]
+	if im.Name != "photo.png" || im.MimeType != "image/png" || string(im.Data) != "PNGDATA" || im.Source != "mail" {
+		t.Errorf("image TurnImage: %+v", im)
+	}
+	// The text file inlines; the binary names (contents unread).
+	for _, want := range []string{
+		"Hello from Bob, with the files.",
+		"photo.png (image/png",
+		"image_analyze",
+		"notes.txt (text/plain",
+		"content inlined below",
+		"--- notes.txt (text attachment) ---",
+		"the memo content",
+		"report.pdf (application/pdf",
+		"named only: bevin cannot read its contents",
+	} {
+		if !strings.Contains(w.text, want) {
+			t.Errorf("wake text missing %q:\n%s", want, w.text)
+		}
+	}
+}
+
 // TestAgentMailReceiveSecondPass — the watermark's purpose: a second
 // pass with a new message SEARCHes above the watermark and FETCHes only
 // the new UID (the first pass's mail is never re-fetched).
@@ -1278,7 +1378,7 @@ func TestAgentMailReceiveSecondPass(t *testing.T) {
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var nWakes int
-	a.agentMailWake = func(string, string, string) {
+	a.agentMailWake = func(string, string, string, []agent.TurnImage) {
 		mu.Lock()
 		nWakes++
 		mu.Unlock()
@@ -1324,7 +1424,7 @@ func TestAgentMailReceiveErrorRecorded(t *testing.T) {
 	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "right"},
 		map[uint32]string{1: recvStamped("e1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
-	a.agentMailWake = func(string, string, string) {}
+	a.agentMailWake = func(string, string, string, []agent.TurnImage) {}
 	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
 		t.Fatal(err)
 	}
@@ -1372,7 +1472,7 @@ func TestAgentMailReceiveHTMLFallbackStamp(t *testing.T) {
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var wakes []struct{ handle, convID, text string }
-	a.agentMailWake = func(handle, convID, text string) {
+	a.agentMailWake = func(handle, convID, text string, images []agent.TurnImage) {
 		mu.Lock()
 		wakes = append(wakes, struct{ handle, convID, text string }{handle, convID, text})
 		mu.Unlock()
@@ -1401,7 +1501,7 @@ func TestAgentMailReceiveNotConfigured(t *testing.T) {
 		map[uint32]string{1: recvStamped("n1")})
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	a.cfg.AgentMail.Enabled = false
-	a.agentMailWake = func(string, string, string) { t.Error("a disabled section must not wake anything") }
+	a.agentMailWake = func(string, string, string, []agent.TurnImage) { t.Error("a disabled section must not wake anything") }
 	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
 		t.Fatal(err)
 	}
@@ -1425,7 +1525,7 @@ func TestAgentMailReceiveAdminSkipped(t *testing.T) {
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var nWakes int
-	a.agentMailWake = func(string, string, string) {
+	a.agentMailWake = func(string, string, string, []agent.TurnImage) {
 		mu.Lock()
 		nWakes++
 		mu.Unlock()
@@ -1479,7 +1579,7 @@ func TestAgentMailReceiveChaseWindow(t *testing.T) {
 	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
 	var mu sync.Mutex
 	var wakes []string // one entry per wake, the convID
-	a.agentMailWake = func(handle, convID, text string) {
+	a.agentMailWake = func(handle, convID, text string, images []agent.TurnImage) {
 		_ = handle
 		_ = text // the hook's text is not needed: the convID is the assertion
 		mu.Lock()

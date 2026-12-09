@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/utopiafallen/bevin/internal/agent"
 	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
@@ -694,7 +695,8 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 				log.Printf("agent mail: %s: UID %d already processed (Message-ID %s) — not waking again", id.Handle, m.UID, m.MessageID)
 			} else {
 				if a.agentMailWake != nil {
-					a.agentMailWake(id.Handle, convID, mailWakeText(m))
+					wakeText, wakeImages := mailWake(m)
+					a.agentMailWake(id.Handle, convID, wakeText, wakeImages)
 				}
 				if perr := a.srv.MarkAgentMailSeen(id.Handle, m.MessageID, nowUTCStr()); perr != nil {
 					log.Printf("agent mail: %s: UID %d: record processed mail: %v", id.Handle, m.UID, perr)
@@ -704,7 +706,8 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 			}
 		} else {
 			if a.agentMailWake != nil {
-				a.agentMailWake(id.Handle, convID, mailWakeText(m))
+				wakeText, wakeImages := mailWake(m)
+				a.agentMailWake(id.Handle, convID, wakeText, wakeImages)
 			}
 			log.Printf("agent mail: %s: UID %d routed to %s via %s (from %q; no Message-ID — not deduped)", id.Handle, m.UID, convID, source, m.From)
 			routedAt = nowUTCStr()
@@ -743,21 +746,72 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 // at most cap FETCHes per pass, and the abandoned excess is logged.
 const agentMailChaseCap = 500
 
-// mailWakeText is the user message the received mail becomes in the
-// conversation: a routing header (the [agent mail] marker tells the model
-// this is external mail, not the user's own web input) + the sender
-// headers + the body. The body prefers text/plain; the HTML part is the
-// fallback (it is also where the stamp comment lives, so an
-// HTML-only reply still routes). The body is capped: an 8 MiB email must
-// not eat the conversation's context. Attachments are NAMED (the model
-// never sees mail attachments — without the line it could not even tell
-// the user one arrived).
-func mailWakeText(m agentmail.Inbound) string {
+// mailBodyCap is the wake text's body cap in runes (an 8 MiB email must
+// not eat the conversation's context) — the inlined text attachments
+// share the same number as their TOTAL budget (all of them together).
+const mailBodyCap = 20000
+
+// maxMailTextAttachments bounds the text attachments inlined into one
+// wake text (the rest ride the summary named-only — the same "4" the
+// chat's image contract uses, per kind).
+const maxMailTextAttachments = 4
+
+// mailWake builds the wake pair for one received message: the user
+// message text (the [agent mail] routing header — the marker tells the
+// model this is external mail, not the user's own web input — + the
+// sender headers + the body + the attachment summary + inlined text
+// attachments) and the turn's images (the message's image attachments).
+// The body prefers text/plain; the HTML part is the fallback (it is also
+// where the stamp comment lives, so an HTML-only reply still routes).
+//
+// Attachment handling, one pass, in document order: image/* parts attach
+// to the turn under the CHAT's image contract (maxImagesPerMsg of
+// maxImageBytes each — the same limits a chat upload gets, defined in
+// server.go); text/* parts that carry a filename are inlined under a
+// shared mailBodyCap rune budget (first maxMailTextAttachments);
+// everything else is NAMED ONLY — without the summary line the model
+// could not even tell the user one arrived.
+func mailWake(m agentmail.Inbound) (string, []agent.TurnImage) {
 	body := m.PlainText
 	if strings.TrimSpace(body) == "" {
 		body = m.HTML
 	}
-	body = capRunes(body, 20000)
+	body = capRunes(body, mailBodyCap)
+	var images []agent.TurnImage
+	var sb, tb strings.Builder
+	textBudget := mailBodyCap
+	inlined := 0
+	for _, a := range m.Attachments {
+		label := a.Name
+		if label == "" {
+			label = a.MediaType
+		}
+		switch {
+		case a.ImageData != nil && len(a.ImageData) <= maxImageBytes && len(images) < maxImagesPerMsg:
+			images = append(images, agent.TurnImage{
+				Name:     a.Name,
+				MimeType: a.MediaType,
+				Data:     a.ImageData,
+				Source:   "mail",
+			})
+			fmt.Fprintf(&sb, "- %s (%s, %s) — attached to this message (view it with image_analyze)\n", label, a.MediaType, humanByteSize(a.Size))
+		case a.TextData != "" && inlined < maxMailTextAttachments:
+			inlined++
+			fmt.Fprintf(&sb, "- %s (%s, %s) — content inlined below\n", label, a.MediaType, humanByteSize(a.Size))
+			content := a.TextData
+			if rn := len([]rune(content)); rn > textBudget {
+				content = capRunes(content, textBudget)
+			}
+			textBudget -= len([]rune(content))
+			fmt.Fprintf(&tb, "\n--- %s (text attachment) ---\n%s\n", label, content)
+		default:
+			note := "bevin cannot read its contents"
+			if a.ImageData != nil {
+				note = "over the chat's image limit — not attached"
+			}
+			fmt.Fprintf(&sb, "- %s (%s, %s) — named only: %s\n", label, a.MediaType, humanByteSize(a.Size), note)
+		}
+	}
 	var b strings.Builder
 	b.WriteString("[agent mail] An email has arrived in this conversation's mailbox.\n\n")
 	if m.From != "" {
@@ -769,25 +823,13 @@ func mailWakeText(m agentmail.Inbound) string {
 	if m.Date != "" {
 		b.WriteString("Received: " + m.Date + "\n")
 	}
-	if len(m.Attachments) > 0 {
-		b.WriteString("\nAttachments (received; bevin cannot read their contents — mail attachments are not fed to the model): " + attachmentSummary(m.Attachments) + "\n")
-	}
 	b.WriteString("\n" + body)
-	return b.String()
-}
-
-// attachmentSummary renders the attachment list compactly ("name
-// (image/png, 15.5 KB),...").
-func attachmentSummary(atts []agentmail.Attachment) string {
-	parts := make([]string, 0, len(atts))
-	for _, a := range atts {
-		label := a.Name
-		if label == "" {
-			label = a.MediaType
-		}
-		parts = append(parts, fmt.Sprintf("%s (%s, %s)", label, a.MediaType, humanByteSize(a.Size)))
+	if len(m.Attachments) > 0 {
+		b.WriteString("\nAttachments:\n")
+		b.WriteString(sb.String())
+		b.WriteString(tb.String())
 	}
-	return strings.Join(parts, ", ")
+	return b.String(), images
 }
 
 // humanByteSize renders a byte count in the wake text's units.
@@ -820,11 +862,11 @@ func capRunes(s string, max int) string {
 // model call ("conversations run detached"), and a concurrent
 // interactive turn on the same conversation serializes inside the
 // scheduler's model pool, so the two cannot interleave mid-turn.
-func (a *App) wakeAgentMailTurn(handle, convID, wakeText string) {
+func (a *App) wakeAgentMailTurn(handle, convID, wakeText string, images []agent.TurnImage) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, nil, nil, 0); err != nil {
+		if _, _, err := a.ag.Turn(ctx, handle, convID, wakeText, images, nil, 0); err != nil {
 			log.Printf("agent mail: %s: wake %s: %v", handle, convID, err)
 		}
 	}()
