@@ -7,11 +7,15 @@
 //     factory, and its history load / sync pull / turn-done handler all
 //     call markConvSeen, so the thread's key was never written and the
 //     comparison stayed true on every list render.
-//  2. The open highlight: a thread row never lost its .open highlight
-//     after the pane was closed. buildConvRow marks a thread row open
-//     while threadView.getConvId() matches, and closeThreadPane aborted
-//     the stream without resetting the view's conversation id — every
-//     later render re-highlighted the closed thread's row.
+//  2. The open highlight: a thread row kept its .open highlight after
+//     the pane was closed. Two layers: (a) buildConvRow marks a thread
+//     row open while threadView.getConvId() matches, and closeThreadPane
+//     used to reset the view's conversation id only partially — a stale
+//     id re-marked the row open on every render; and (b) closing the
+//     pane triggers NO list re-render of its own, so even with the id
+//     cleared, the .open class of the last rendered row sat in the DOM
+//     until an unrelated event re-rendered the list. Both must hold:
+//     the id reset AND closeThreadPane's own re-render.
 //
 // Harness: identical to uifixes.test.mjs (jsdom + a scriptable fetch,
 // the real index.html with markdown.js inlined).
@@ -181,11 +185,16 @@ check("the pane's watermark advanced (bevin-seen-t)", window.localStorage.getIte
 check("the thread dot cleared after the pane's history landed", hasDot("t"), false);
 
 console.log("scenario 4: the open highlight follows the pane (open -> close)");
-check("while the pane is open, the thread row reads open", rowOpen("t"), true);
-window.closeThreadPane();
-await sleep(30);
+// The event-driven list render that happens live while the pane is open
+// gives the thread row its .open class:
 await window.__refreshHistory();
-check("closing the pane drops the thread row's open highlight", rowOpen("t"), false);
+check("while the pane is open, the thread row reads open", rowOpen("t"), true);
+// Closing the pane triggers no list re-render of its own — live, nothing
+// else re-renders the list here, so the row must shed the class from
+// closeThreadPane's own refresh (no manual refresh in this scenario):
+window.closeThreadPane();
+await sleep(80);
+check("closing the pane drops the thread row's open highlight (no external refresh)", rowOpen("t"), false);
 check("the pane element itself is closed", document.getElementById("threadPane").classList.contains("open"), false);
 
 console.log("scenario 5: re-opening the pane re-highlights the row");
