@@ -1821,6 +1821,15 @@
     var historyReady = null; // the open's loadHistory promise (the pane's fork stream waits on it)
     var streamAsst = null;
     var streamReasoning = "";
+    // The current tool batch's CARRIER row: the "tool" event replaces
+    // streamAsst with the next reply's row, but the "assistant" event
+    // (the carrier's persist) arrives AFTER that - the carrier itself
+    // (the row this batch's calls issued from) is remembered here so
+    // the persist event tags the right row. Set on the batch's FIRST
+    // "tool" event only (a later "tool" in the same batch would see
+    // the already-replaced row); cleared on "assistant" (tagged) and
+    // "reply_start" (the next batch carries its own).
+    var streamCarrierRow = null;
     // The live stream's tool_start early rows (pre-tag): the "tool" event
     // adopts its call's row from here instead of querying the
     // conversation log — the wire's call index is per MODEL REPLY (0..n
@@ -3392,15 +3401,20 @@
         var uRow = lastUserRow();
         if (uRow && !uRow.getAttribute("data-seq")) uRow.setAttribute("data-seq", String(p.seq));
       } else if (evt === "assistant") {
-        // Row identity: the in-progress reply's row was persisted
-        // mid-turn (the tool-call carrier, or the queue-extended final
-        // answer) — tag the live row with its seq (the UI knows the
-        // element; no positional mapping). Re-attaching views already
-        // have the row from history (tagged) — a no-op for them.
-        if (ss.asst && ss.asst.m && p.seq && !ss.asst.m.getAttribute("data-seq")) {
-          ss.asst.m.setAttribute("data-seq", String(p.seq));
+        // Row identity: an in-progress assistant row was persisted
+        // mid-turn (the tool batch's carrier - streamCarrierRow, since
+        // the "tool" event already replaced streamAsst with the next
+        // reply's row - or the queue-extended final answer, still the
+        // current row). Tag it with the seq (the UI knows the element;
+        // no positional mapping). Re-attaching views already have the
+        // row from history (tagged) - a no-op for them.
+        var asstRow = streamCarrierRow || ss.asst;
+        streamCarrierRow = null; // the persist tagged its row
+        if (asstRow && asstRow.m && p.seq && !asstRow.m.getAttribute("data-seq")) {
+          asstRow.m.setAttribute("data-seq", String(p.seq));
         }
       } else if (evt === "reply_start") {
+        streamCarrierRow = null; // a new call: the next batch carries its own
         // A new reply row begins (the server's row-boundary signal — a
         // tool-less reply emits no tool event, so the boundary has no
         // other signal). A row with content, reasoning, or a seq
@@ -3439,6 +3453,9 @@
         earlyToolRows.push(startRow); // the "tool" event adopts it from the registry
         scrollChat();
       } else if (evt === "tool") {
+        // The batch's carrier row (the "assistant" persist event tags
+        // it - see streamCarrierRow).
+        if (!streamCarrierRow) streamCarrierRow = ss.asst;
         // The model issued a tool call: one indicator row per call
         // (parallel calls stack). The model's next reply —
         // processing the results — renders BELOW the rows, so the
@@ -4087,10 +4104,29 @@
           if (m.role !== "user" || typeof m.seq !== "number" || onScreen[String(m.seq)]) return;
           var swapEl = findQueuedRowFor(m);
           if (swapEl) {
-            // In-place swap: the row's queued row is on screen — no
-            // remove + re-render (the row keeps its position, text and
-            // images).
+            // In-place swap: the row's queued row is on screen - no
+            // remove + re-render (the node keeps its text and images).
             solidifyQueuedRow(swapEl, m);
+            // The swap keeps the row's QUEUED position, which is "the
+            // tail" (queued rows are always the log's last children) -
+            // not its wire position: a reply row created after the
+            // delivery (the extended reply's row) already sits below it.
+            // Walk it to the wire position, same rule as a pulled row
+            // (a no-op when nothing settled newer than it is below it).
+            placePulledUserRow(m.seq, [swapEl]);
+            onScreen[String(m.seq)] = true;
+            pulled++;
+            return;
+          }
+          // The optimistic row (an idle send whose "user" event has not
+          // been processed yet - the delivery nudge's pull beat the
+          // stream event): adopt it in place instead of rendering a
+          // duplicate. An untagged user row can only exist before the
+          // in-flight turn's "user" event; a mid-turn delivery arrives
+          // after it, so this cannot swallow a different row.
+          var optRow = lastUserRow();
+          if (optRow && !optRow.getAttribute("data-seq")) {
+            optRow.setAttribute("data-seq", String(m.seq));
             onScreen[String(m.seq)] = true;
             pulled++;
             return;
@@ -5153,11 +5189,14 @@
           }
           if (m.role === "user") {
             // In-place swap: the row's queued row is on screen (a
-            // delivery this tab missed live) — tag it where it stands
-            // (the delivery persisted its content verbatim).
+            // delivery this tab missed live) - tag it where it stands
+            // (the delivery persisted its content verbatim), then walk
+            // it to its wire position (the queued position is the tail,
+            // not the wire position - see the in-stream pull).
             var swapEl = findQueuedRowFor(m);
             if (swapEl) {
               solidifyQueuedRow(swapEl, m);
+              placePulledUserRow(m.seq, [swapEl]);
               return;
             }
             // SAFETY NET: the user row is normally tagged by the "user"
