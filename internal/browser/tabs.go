@@ -495,7 +495,13 @@ var elementCenterRefJS = `(() => {
     }
     return "body > " + parts.join(" > ");
   }
-  function centerOf(el, sel) {
+  // rematched (true only on the name-stage hits): the stored selector
+  // no longer pointed at the recorded element and the resolution fell
+  // back to (tag + name) re-matching — the caller reports it in the
+  // result, so a re-rendered page's re-match is VISIBLE instead of
+  // invisible (the observed Amazon gap: a stale #N resolved somewhere
+  // and the result never said where).
+  function centerOf(el, sel, rematched) {
     el.scrollIntoView({ block: "center" });
     const r = el.getBoundingClientRect();
     let selector = sel;
@@ -509,7 +515,7 @@ var elementCenterRefJS = `(() => {
       try { q = document.querySelector(selector); } catch (e) {}
       if (q !== el) selector = pathOf(el, true);
     }
-    return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2, selector });
+    return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2, selector, rematched: rematched });
   }
   let el = null;
   try { el = document.querySelector(sel); } catch (e) {}
@@ -519,7 +525,7 @@ var elementCenterRefJS = `(() => {
     // is queryable BY CONSTRUCTION. Returning it (instead of a freshly
     // generated path) is what makes a #N-resolved selector usable by
     // select: the generated path was the dead end.
-    if (sel.startsWith("#") || same) return centerOf(el, sel);
+    if (sel.startsWith("#") || same) return centerOf(el, sel, false);
   }
   const nm = norm(name);
   if (!nm) return JSON.stringify({ why: "missing" });
@@ -532,7 +538,7 @@ var elementCenterRefJS = `(() => {
   ];
   for (const stage of stages) {
     const hits = cands.filter(stage);
-    if (hits.length === 1) return centerOf(hits[0], "");
+    if (hits.length === 1) return centerOf(hits[0], "", true);
     if (hits.length > 1) return JSON.stringify({ why: "multiple" });
   }
   return JSON.stringify({ why: "missing" });
@@ -541,31 +547,35 @@ var elementCenterRefJS = `(() => {
 // ResolveRef resolves a #N element ref for input events (see
 // elementCenterRefJS): the stored selector when it still matches, a
 // tag+name re-match when the page re-rendered. The returned selector is
-// fresh (select re-queries it).
-func (i *Instance) ResolveRef(ctx context.Context, session string, ref elementRef) (x, y float64, selector string, err error) {
+// fresh (select re-queries it); rematched says whether the stored
+// selector stopped matching and the (tag + name) re-match decided — the
+// caller reports that in the result (a re-rendered page's re-match must
+// be visible, not a silent different-element click).
+func (i *Instance) ResolveRef(ctx context.Context, session string, ref elementRef) (x, y float64, selector string, rematched bool, err error) {
 	sel, _ := json.Marshal(ref.Selector)
 	name, _ := json.Marshal(ref.Name)
 	tag, _ := json.Marshal(ref.Tag)
 	body, err := i.evaluateString(ctx, session, fmt.Sprintf(elementCenterRefJS, sel, name, tag))
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", false, err
 	}
 	var res struct {
-		X        float64 `json:"x"`
-		Y        float64 `json:"y"`
-		Selector string  `json:"selector"`
-		Why      string  `json:"why"`
+		X         float64 `json:"x"`
+		Y         float64 `json:"y"`
+		Selector  string  `json:"selector"`
+		Why       string  `json:"why"`
+		Rematched bool    `json:"rematched"`
 	}
 	if err := json.Unmarshal([]byte(body), &res); err != nil {
-		return 0, 0, "", fmt.Errorf("element geometry: %w", err)
+		return 0, 0, "", false, fmt.Errorf("element geometry: %w", err)
 	}
 	switch res.Why {
 	case "":
-		return res.X, res.Y, res.Selector, nil
+		return res.X, res.Y, res.Selector, res.Rematched, nil
 	case "multiple":
-		return 0, 0, "", fmt.Errorf("multiple elements match %q — read again and use a fresh #N, or a more specific selector", ref.Name)
+		return 0, 0, "", false, fmt.Errorf("multiple elements match %q — read again and use a fresh #N, or a more specific selector", ref.Name)
 	default:
-		return 0, 0, "", fmt.Errorf("element not found (the page may have changed since the last read — read again and use a fresh #N)")
+		return 0, 0, "", false, fmt.Errorf("element not found (the page may have changed since the last read — read again and use a fresh #N)")
 	}
 }
 
@@ -642,41 +652,59 @@ var elementByTextJS = `(() => {
   return JSON.stringify({ why: "missing" });
 })()`
 
-// elementInteractivityJS reports whether the element at a selector is
-// the kind that an input action applies to (the probe behind the
-// click/type notes — the model clicked a "See Inventory" control the
-// page rendered as a div and read the unchanged page twice before trying
-// the form submit; the note tells it, IN THE RESULT, that the element
-// won't react). %s = the selector (JSON string literal).
+// elementInteractivityJS reports the element at a selector — its tag,
+// its ACCESSIBLE NAME (the read's own derivation, mirrored: aria-label
+// → title → text → the input fallbacks, 80-char truncated; a password
+// input's value never surfaces), and whether a click (interactive) or a
+// type (textLike) applies to it. The name is what the action results
+// echo (the observed Amazon gap: "clicked #223" said nothing about which
+// element a re-matched ref resolved to); the interactivity flags are
+// the probe behind the click/type notes (the model clicked a "See
+// Inventory" control the page rendered as a div and read the unchanged
+// page twice before trying the form submit; the note tells it, IN THE
+// RESULT, that the element won't react). %s = the selector (JSON string
+// literal).
 var elementInteractivityJS = `(() => {
 	const el = document.querySelector(%s);
 	if (!el) return JSON.stringify({ why: "missing" });
 	const tag = el.tagName.toLowerCase();
+	const norm = s => String(s || "").replace(/\s+/g, " ").trim();
+	function nameOf(e) {
+		let n = norm(e.getAttribute("aria-label"));
+		if (!n) n = norm(e.getAttribute("title"));
+		if (!n && e.tagName.toLowerCase() !== "input") n = norm(e.textContent);
+		if (!n && e.tagName.toLowerCase() === "input") {
+			const it = (e.type || "text").toLowerCase();
+			n = norm(e.placeholder || (it === "password" ? "password" : it === "hidden" || it === "file" ? it : e.value) || e.name || e.type || "input");
+		}
+		return String(n).slice(0, 80);
+	}
 	const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[onclick],label[for],[role="button"],[role="link"]';
 	const interactive = !!(el.matches(INTERACTIVE) || getComputedStyle(el).cursor === "pointer");
 	const textLike = (tag === "input" && !["button","checkbox","radio","submit","reset","file","hidden","range","color","image"].includes(el.type)) || tag === "textarea" || el.isContentEditable;
-	return JSON.stringify({ tag: tag, interactive: interactive, textLike: textLike });
+	return JSON.stringify({ tag: tag, name: nameOf(el), interactive: interactive, textLike: textLike });
 })()`
 
 // ElementInteractivity probes a resolved element (see
-// elementInteractivityJS): tag + whether a click applies (interactive)
-// or a type applies (textLike).
-func (i *Instance) ElementInteractivity(ctx context.Context, session, selector string) (tag string, interactive, textLike bool, err error) {
+// elementInteractivityJS): tag + accessible name (the read's derivation)
+// + whether a click applies (interactive) or a type applies (textLike).
+func (i *Instance) ElementInteractivity(ctx context.Context, session, selector string) (tag, name string, interactive, textLike bool, err error) {
 	sel, _ := json.Marshal(selector)
 	body, err := i.evaluateString(ctx, session, fmt.Sprintf(elementInteractivityJS, sel))
 	if err != nil {
-		return "", false, false, err
+		return "", "", false, false, err
 	}
 	var res struct {
 		Tag         string `json:"tag"`
+		Name        string `json:"name"`
 		Interactive bool   `json:"interactive"`
 		TextLike    bool   `json:"textLike"`
 		Why         string `json:"why"`
 	}
 	if err := json.Unmarshal([]byte(body), &res); err != nil || res.Why == "missing" {
-		return "", false, false, fmt.Errorf("element not found: %s", selector)
+		return "", "", false, false, fmt.Errorf("element not found: %s", selector)
 	}
-	return res.Tag, res.Interactive, res.TextLike, nil
+	return res.Tag, res.Name, res.Interactive, res.TextLike, nil
 }
 
 // elementByText resolves a text target via elementByTextJS (the
@@ -798,24 +826,28 @@ func selectorShapedKey(key string) bool {
 // tool's own vocabulary instead of the raw querySelector SyntaxError
 // the raw form produced.
 //
-// Ambiguity at any stage is an error, never a guess.
-func (i *Instance) ElementTarget(ctx context.Context, session, convID, key string, textRescue bool) (x, y float64, selector string, err error) {
+// Ambiguity at any stage is an error, never a guess. rematched is set
+// ONLY by the #N path (ResolveRef): the stored selector stopped matching
+// and the (tag + name) re-match decided — the caller says so in the
+// result. A key given as a selector or a name resolved "by name" is not
+// a re-match (the name WAS the key).
+func (i *Instance) ElementTarget(ctx context.Context, session, convID, key string, textRescue bool) (x, y float64, selector string, rematched bool, err error) {
 	if key != "" {
 		var n int
 		if _, e := fmt.Sscanf(key, "#%d", &n); e == nil && n > 0 {
 			ref, ok := i.ElementByN(convID, n)
 			if !ok {
-				return 0, 0, "", fmt.Errorf("element #%d is not in the last read's table — the page may have changed; read again and use a fresh #N", n)
+				return 0, 0, "", false, fmt.Errorf("element #%d is not in the last read's table — the page may have changed; read again and use a fresh #N", n)
 			}
 			return i.ResolveRef(ctx, session, ref)
 		}
 		if msg, pw := playwrightRedirect(key); pw {
-			return 0, 0, "", errors.New(msg)
+			return 0, 0, "", false, errors.New(msg)
 		}
 	}
 	cx, cy, e := i.ElementCenter(ctx, session, key)
 	if e == nil {
-		return cx, cy, key, nil
+		return cx, cy, key, false, nil
 	}
 	// The key is not a working selector — try it as a NAME (the fill
 	// contract: a label, a button's text, a placeholder). This runs on
@@ -835,9 +867,9 @@ func (i *Instance) ElementTarget(ctx context.Context, session, convID, key strin
 			if json.Unmarshal([]byte(body), &res) == nil {
 				switch res.Why {
 				case "":
-					return res.X, res.Y, res.Selector, nil
+					return res.X, res.Y, res.Selector, false, nil
 				case "multiple":
-					return 0, 0, "", fmt.Errorf("multiple elements match %q — read again and use a fresh #N, or a more specific selector", key)
+					return 0, 0, "", false, fmt.Errorf("multiple elements match %q — read again and use a fresh #N, or a more specific selector", key)
 				}
 			}
 		}
@@ -851,12 +883,12 @@ func (i *Instance) ElementTarget(ctx context.Context, session, convID, key strin
 		if textRescue && !selectorShapedKey(key) {
 			rx, ry, rsel, terr := i.elementByText(ctx, session, "", key)
 			if terr == nil {
-				return rx, ry, rsel, nil
+				return rx, ry, rsel, false, nil
 			}
-			return 0, 0, "", terr
+			return 0, 0, "", false, terr
 		}
 	}
-	return 0, 0, "", e
+	return 0, 0, "", false, e
 }
 
 // ClickAt sends a real mouse click at viewport coordinates (move, press,

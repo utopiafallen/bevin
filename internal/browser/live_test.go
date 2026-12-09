@@ -190,7 +190,7 @@ func TestWebBrowserLive(t *testing.T) {
 	if timeIn.N < 1 {
 		t.Fatalf("the departure time input is not in the element table:\\n%s", FormatRead(pr))
 	}
-	tx, ty, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", timeIn.N), false)
+	tx, ty, _, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", timeIn.N), false)
 	if err != nil {
 		t.Fatalf("ElementTarget(#%d time): %v", timeIn.N, err)
 	}
@@ -211,7 +211,7 @@ func TestWebBrowserLive(t *testing.T) {
 	if timeIn2.N < 1 {
 		t.Fatalf("the arrival time input is not in the element table:\\n%s", FormatRead(pr))
 	}
-	tx2, ty2, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", timeIn2.N), false)
+	tx2, ty2, _, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", timeIn2.N), false)
 	if err != nil {
 		t.Fatalf("ElementTarget(#%d time): %v", timeIn2.N, err)
 	}
@@ -232,7 +232,7 @@ func TestWebBrowserLive(t *testing.T) {
 		t.Fatalf("the deep one select is not in the element table:\\n%s", FormatRead(pr))
 	}
 	dSel := ""
-	if _, _, s, e := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", deepOne.N), false); e != nil {
+	if _, _, s, _, e := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", deepOne.N), false); e != nil {
 		t.Fatalf("ElementTarget(#%d deep select): %v", deepOne.N, e)
 	} else {
 		dSel = s
@@ -247,7 +247,7 @@ func TestWebBrowserLive(t *testing.T) {
 		t.Fatalf("the deep two select is not in the element table (the id-less deep element must be READABLE too):\\n%s", FormatRead(pr))
 	}
 	dSel2 := ""
-	if _, _, s, e := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", deepTwo.N), false); e != nil {
+	if _, _, s, _, e := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", deepTwo.N), false); e != nil {
 		t.Fatalf("ElementTarget(#%d id-less deep select): %v", deepTwo.N, e)
 	} else {
 		dSel2 = s
@@ -272,7 +272,7 @@ func TestWebBrowserLive(t *testing.T) {
 	if _, err := inst.Evaluate(ctx, session, `(() => { const b = document.createElement("button"); b.textContent = "other"; b.id = "otherbtn"; document.getElementById("actwrap").insertBefore(b, document.querySelector(".applybtn")); return "ok"; })()`); err != nil {
 		t.Fatalf("DOM rearrange: %v", err)
 	}
-	ax, ay, aSel, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", apply.N), false)
+	ax, ay, aSel, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", apply.N), false)
 	if err != nil {
 		t.Fatalf("ElementTarget (re-match) = %v — the stored #N must survive a re-render", err)
 	}
@@ -296,7 +296,7 @@ func TestWebBrowserLive(t *testing.T) {
 	if _, err := inst.Evaluate(ctx, session, `(() => { const b = document.createElement("button"); b.textContent = "apply"; b.id = "applydup"; document.getElementById("actwrap").appendChild(b); return "ok"; })()`); err != nil {
 		t.Fatalf("DOM ambiguity: %v", err)
 	}
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", apply.N), false); err == nil || !strings.Contains(err.Error(), "multiple elements match") {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", fmt.Sprintf("#%d", apply.N), false); err == nil || !strings.Contains(err.Error(), "multiple elements match") {
 		t.Fatalf("ambiguous re-match err = %v, want the multiple-match refusal", err)
 	}
 
@@ -796,7 +796,7 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	// THE observed failure, now a REDIRECT: the model's exact Playwright
 	// form is refused with one line pointing at the tool's vocabulary —
 	// not a raw SyntaxError, and not a click.
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", `button:has-text("See Inventory")`, true); err == nil || !strings.Contains(err.Error(), "Playwright") || !strings.Contains(err.Error(), "visible text") {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", `button:has-text("See Inventory")`, true); err == nil || !strings.Contains(err.Error(), "Playwright") || !strings.Contains(err.Error(), "visible text") {
 		t.Fatalf("ElementTarget(:has-text) err = %v, want the Playwright-redirect wording (not a SyntaxError, not a resolution)", err)
 	}
 
@@ -804,7 +804,7 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	// text, bare. The wrapper div carries the SAME text as the button —
 	// the name path (interactive candidates only) sees just the button;
 	// the click must land on it.
-	x, y, sel, err := inst.ElementTarget(ctx, session, "", "See Inventory", true)
+	x, y, sel, _, err := inst.ElementTarget(ctx, session, "", "See Inventory", true)
 	if err != nil {
 		t.Fatalf("ElementTarget(bare text) = %v — the tool's own text form must resolve", err)
 	}
@@ -833,7 +833,7 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	// bears the name — the click-only rescue finds the div among ALL
 	// visible elements; the click still LANDS (real input events — the
 	// page's JS handler fires).
-	x, y, sel, err = inst.ElementTarget(ctx, session, "", "See Inventory 2", true)
+	x, y, sel, _, err = inst.ElementTarget(ctx, session, "", "See Inventory 2", true)
 	if err != nil {
 		t.Fatalf("ElementTarget(div text, rescue) = %v — the div-rendered control must resolve for clicks", err)
 	}
@@ -850,7 +850,7 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	// Click-only strictness: the SAME key with the rescue off (type/
 	// select/fill semantics) must NOT resolve a non-interactive div —
 	// typing into a heading would be a silent no-op.
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", "See Inventory 2", false); err == nil {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", "See Inventory 2", false); err == nil {
 		t.Fatal("ElementTarget(div text, no rescue) resolved — type/fill keys must stay strict (interactive names only)")
 	}
 
@@ -858,46 +858,46 @@ document.getElementById("sic").addEventListener("click", () => { window.__sic = 
 	// is interactive, the div control is NOT (the note the model needed
 	// instead of two re-reads), the input is text-like, the paragraph
 	// is not.
-	if tag, interactive, _, err := inst.ElementInteractivity(ctx, session, "#see-btn"); err != nil || tag != "button" || !interactive {
+	if tag, _, interactive, _, err := inst.ElementInteractivity(ctx, session, "#see-btn"); err != nil || tag != "button" || !interactive {
 		t.Fatalf("ElementInteractivity(#see-btn) = (%q, %v, %v), want (button, true)", tag, interactive, err)
 	}
-	if tag, interactive, _, err := inst.ElementInteractivity(ctx, session, "#sic"); err != nil || tag != "div" || interactive {
+	if tag, _, interactive, _, err := inst.ElementInteractivity(ctx, session, "#sic"); err != nil || tag != "div" || interactive {
 		t.Fatalf("ElementInteractivity(#sic) = (%q, %v, %v), want (div, false) — a plain div is not interactive", tag, interactive, err)
 	}
-	if tag, _, textLike, err := inst.ElementInteractivity(ctx, session, "#q"); err != nil || tag != "input" || !textLike {
+	if tag, _, _, textLike, err := inst.ElementInteractivity(ctx, session, "#q"); err != nil || tag != "input" || !textLike {
 		t.Fatalf("ElementInteractivity(#q) = (%q, %v, %v), want (input, textLike=true)", tag, textLike, err)
 	}
-	if tag, _, textLike, err := inst.ElementInteractivity(ctx, session, "#uniq"); err != nil || tag != "p" || textLike {
+	if tag, _, _, textLike, err := inst.ElementInteractivity(ctx, session, "#uniq"); err != nil || tag != "p" || textLike {
 		t.Fatalf("ElementInteractivity(#uniq) = (%q, %v, %v), want (p, textLike=false)", tag, textLike, err)
 	}
 
 	// Ambiguity: two same-named buttons — the name path refuses, never
 	// guessed (the bare-text form inherits the same refusal).
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", "Save", true); err == nil || !strings.Contains(err.Error(), "multiple elements match") {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", "Save", true); err == nil || !strings.Contains(err.Error(), "multiple elements match") {
 		t.Fatalf("ambiguous bare text err = %v, want the multiple-match refusal", err)
 	}
 
 	// The contains stage: a PARTIAL text (a phrase copied from the page
 	// that is no element's full text) resolves to the innermost element
 	// carrying it — not the ancestors, not a guess.
-	if _, _, sel, err := inst.ElementTarget(ctx, session, "", "Heading", true); err != nil || !strings.Contains(sel, "uniq") {
+	if _, _, sel, _, err := inst.ElementTarget(ctx, session, "", "Heading", true); err != nil || !strings.Contains(sel, "uniq") {
 		t.Fatalf("partial-text = (%q, %v), want the uniq paragraph (contains stage, innermost)", sel, err)
 	}
 
 	// Missing text: an honest not-found (no partial guesses).
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", "No Such Text Here", true); err == nil || !strings.Contains(err.Error(), "no visible element says") {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", "No Such Text Here", true); err == nil || !strings.Contains(err.Error(), "no visible element says") {
 		t.Fatalf("missing text err = %v, want the not-found wording", err)
 	}
 
 	// The Playwright forms the tool refuses — one clear line each.
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", "id=sic", true); err == nil || !strings.Contains(err.Error(), "#sic") {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", "id=sic", true); err == nil || !strings.Contains(err.Error(), "#sic") {
 		t.Fatalf("ElementTarget(id=) err = %v, want the #sic redirect", err)
 	}
-	if _, _, _, err := inst.ElementTarget(ctx, session, "", "css=#see-btn", true); err == nil || !strings.Contains(err.Error(), "css=") {
+	if _, _, _, _, err := inst.ElementTarget(ctx, session, "", "css=#see-btn", true); err == nil || !strings.Contains(err.Error(), "css=") {
 		t.Fatalf("ElementTarget(css=) err = %v, want the drop-the-prefix redirect", err)
 	}
 	for _, key := range []string{"text=Save", "xpath=//button", "//button", "aria/Save", "role=button"} {
-		if _, _, _, err := inst.ElementTarget(ctx, session, "", key, true); err == nil || !strings.Contains(err.Error(), "Playwright") {
+		if _, _, _, _, err := inst.ElementTarget(ctx, session, "", key, true); err == nil || !strings.Contains(err.Error(), "Playwright") {
 			t.Fatalf("ElementTarget(%q) err = %v, want the Playwright-redirect wording (not a SyntaxError)", key, err)
 		}
 	}

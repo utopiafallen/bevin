@@ -254,7 +254,7 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 		text := fields[k]
 		// strict (no text rescue): a field is an interactive element by
 		// its name — a text-shaped key must not "type" into a heading.
-		x, y, sel, err := i.ElementTarget(ctx, session, convID, k, false)
+		x, y, sel, _, err := i.ElementTarget(ctx, session, convID, k, false)
 		if err != nil {
 			failed = append(failed, fmt.Sprintf("%s: %v", k, err))
 			continue
@@ -306,7 +306,7 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 	if submit == "" {
 		return fillReportLine(len(fields), unverified), nil
 	}
-	x, y, _, err := i.ElementTarget(ctx, session, convID, submit, false)
+	x, y, _, _, err := i.ElementTarget(ctx, session, convID, submit, false)
 	if err != nil {
 		return fmt.Sprintf("filled %d field(s) but submit %q failed: %v — not submitted; read the page.",
 			len(fields), submit, err) + fillUnverifiedNote(unverified), nil

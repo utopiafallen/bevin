@@ -315,17 +315,29 @@ func doElementAction(ctx context.Context, inst *browser.Instance, convID string,
 	// textRescue (click only): when the key is the element's visible
 	// text (not a selector), a miss among the interactive names retries
 	// against ALL visible elements — the div-rendered controls.
-	x, y, selector, err := inst.ElementTarget(ctx, session, convID, key, a.Command == "click")
+	x, y, selector, rematched, err := inst.ElementTarget(ctx, session, convID, key, a.Command == "click")
 	if err != nil {
 		return err.Error(), nil
 	}
+	// Probe the RESOLVED element BEFORE the action: the result names
+	// what was actually hit (tag + the accessible name the read's own
+	// derivation produced — what the model knows from the element
+	// table). The observed Amazon gap: "clicked #223" said nothing
+	// about where a re-matched ref landed, so neither the model nor a
+	// human reading the transcript could tell whether the click hit the
+	// intended element. A probe failure is silent: the key echo stands
+	// (the probe is an aid, never a blocker).
+	p := probeElement(ctx, inst, session, selector)
 	switch a.Command {
 	case "click":
 		if err := inst.ClickAt(ctx, session, x, y); err != nil {
 			return unavailable("click", err), nil
 		}
-		out := fmt.Sprintf("clicked %s.", key)
-		if note := interactionNote(ctx, inst, session, selector, "click"); note != "" {
+		out := "clicked " + targetPhrase(key, p) + "."
+		if rematched {
+			out += fmt.Sprintf(" (the %s ref re-matched by name — the page changed since the last read)", key)
+		}
+		if note := actionNote(p, "click"); note != "" {
 			out += " " + note
 		}
 		return out, nil
@@ -336,8 +348,8 @@ func doElementAction(ctx context.Context, inst *browser.Instance, convID string,
 		if err := inst.TypeAt(ctx, session, x, y, a.Text); err != nil {
 			return unavailable("type", err), nil
 		}
-		out := fmt.Sprintf("typed %d characters into %s.", len(a.Text), key)
-		if note := interactionNote(ctx, inst, session, selector, "type"); note != "" {
+		out := fmt.Sprintf("typed %d characters into %s.", len(a.Text), targetPhrase(key, p))
+		if note := actionNote(p, "type"); note != "" {
 			out += " " + note
 		}
 		return out, nil
@@ -349,32 +361,61 @@ func doElementAction(ctx context.Context, inst *browser.Instance, convID string,
 		if err != nil {
 			return err.Error(), nil
 		}
-		return out, nil
+		return out + " (" + targetPhrase(key, p) + ")", nil
 	}
 	return "internal: unknown element action " + a.Command, nil
 }
 
-// interactionNote probes the RESOLVED element after a click/type and
-// reports — when it is not the kind of element that action applies to
-// (a click on a plain div, a type into a non-field) — so the model does
-// not pay re-reads to discover the page didn't react (the observed
-// car-research failure: the model clicked a "See Inventory" control the
-// page rendered as a div, then read the unchanged page twice before
-// trying the form submit). A probe failure is silent: the action already
-// happened — the note is an aid, never a blocker.
-func interactionNote(ctx context.Context, inst *browser.Instance, session, selector, action string) string {
-	tag, interactive, textLike, err := inst.ElementInteractivity(ctx, session, selector)
+// elementProbe is the pre-action probe of a resolved element (see
+// probeElement).
+type elementProbe struct {
+	tag         string
+	name        string
+	interactive bool
+	textLike    bool
+	ok          bool
+}
+
+// probeElement probes the resolved element (tag + accessible name +
+// interactivity) BEFORE the action. A probe failure returns !ok — the
+// result falls back to the key echo (the probe is an aid, never a
+// blocker: the target already resolved).
+func probeElement(ctx context.Context, inst *browser.Instance, session, selector string) elementProbe {
+	tag, name, interactive, textLike, err := inst.ElementInteractivity(ctx, session, selector)
 	if err != nil {
+		return elementProbe{}
+	}
+	return elementProbe{tag: tag, name: name, interactive: interactive, textLike: textLike, ok: true}
+}
+
+// targetPhrase renders the resolved element for an action result:
+// <tag> "name" when the probe saw it, the key echo when it didn't.
+func targetPhrase(key string, p elementProbe) string {
+	if p.ok && p.name != "" {
+		return fmt.Sprintf("%s %q", p.tag, p.name)
+	}
+	return key
+}
+
+// actionNote reports — when the probed element is not the kind the
+// action applies to (a click on a plain div, a type into a non-field) —
+// so the model does not pay re-reads to discover the page didn't react
+// (the observed car-research failure: the model clicked a "See
+// Inventory" control the page rendered as a div, then read the
+// unchanged page twice before trying the form submit). A failed probe
+// is silent (see probeElement).
+func actionNote(p elementProbe, action string) string {
+	if !p.ok {
 		return ""
 	}
 	switch action {
 	case "click":
-		if !interactive {
-			return fmt.Sprintf("(note: <%s> doesn't look interactive — the page may not have reacted; if nothing changed, use a real button/link from the element table)", tag)
+		if !p.interactive {
+			return fmt.Sprintf("(note: <%s> doesn't look interactive — the page may not have reacted; if nothing changed, use a real button/link from the element table)", p.tag)
 		}
 	case "type":
-		if !textLike {
-			return fmt.Sprintf("(note: the <%s> doesn't look like a text field — the typed text may not have landed; type into an input or textarea from the element table.)", tag)
+		if !p.textLike {
+			return fmt.Sprintf("(note: the <%s> doesn't look like a text field — the typed text may not have landed; type into an input or textarea from the element table.)", p.tag)
 		}
 	}
 	return ""

@@ -37,6 +37,11 @@ type PageRead struct {
 	// (a pathological page size): the clean is PARTIAL — the result says
 	// so, it never silently truncates.
 	Aborted bool `json:"aborted"`
+	// ScopeEmpty (scoped reads only): the selector matched an element
+	// but the extraction was empty — FormatRead says so instead of
+	// printing a bare `content:` (the observed silent-empty scoped read
+	// on an existing container).
+	ScopeEmpty bool `json:"scopeEmpty"`
 	// The settle state (the read waits for readiness before extracting —
 	// the mid-render fix: a page still progressing is never cut off mid-load;
 	// the state says exactly what the wait found).
@@ -81,20 +86,27 @@ var pageCleanerJS = `(() => {
     }
     return false;
   }
-  function inlineText(node) {
+  // hiddenOK (scoped reads only): descend hidden (display:none /
+  // visibility:hidden) nodes too — the collapsed content IS the content
+  // there (the observed Amazon gap: the spec tables sit in display:none
+  // expander containers, in the DOM but invisible to every read).
+  // Unscoped reads keep skipping hidden subtrees (a full page carries
+  // hidden A/B duplicates — including them would bloat the unbounded
+  // read).
+  function inlineText(node, hiddenOK) {
     let out = '';
     for (const n of node.childNodes) {
       if (nodeCount++ > MAX_NODES) { aborted = true; return out; }
       if (n.nodeType === 3) { out += n.nodeValue; continue; }
       if (n.nodeType !== 1) continue;
-      if (REMOVE.has(n.tagName) || !visible(n)) continue;
+      if (REMOVE.has(n.tagName) || (!hiddenOK && !visible(n))) continue;
       if (n.tagName === 'BR') { out += '\n'; continue; }
       if (n.tagName === 'A' && n.href) {
-        const t = inlineText(n).replace(/\s+/g, ' ').trim();
+        const t = inlineText(n, hiddenOK).replace(/\s+/g, ' ').trim();
         if (t) out += '[' + t + '](' + n.href + ')';
         continue;
       }
-      out += inlineText(n);
+      out += inlineText(n, hiddenOK);
     }
     return out;
   }
@@ -192,24 +204,35 @@ var pageCleanerJS = `(() => {
     }
     return out.replace(/\s+/g, ' ').trim();
   }
-  function walk(el, depth) {
+  function walk(el, depth, hiddenOK, inHidden) {
     if (aborted || depth > 50) return;
     for (const child of el.children) {
       if (nodeCount++ > MAX_NODES) { aborted = true; return; }
       const tag = child.tagName;
-      if (REMOVE.has(tag) || !visible(child)) continue;
+      if (REMOVE.has(tag)) continue;
+      // Hidden subtrees: skipped in the unscoped view; included in the
+      // scoped view, with each maximal collapsed block marked ONCE
+      // (a hidden child inside a hidden block is the same block — no
+      // repeated marker; visibility:hidden under an explicit
+      // visibility:visible child resolves per-element, so the walk
+      // marks only where the page actually hides the content).
+      const hid = !visible(child);
+      if (hid) {
+        if (!hiddenOK) continue;
+        if (!inHidden) md.push('\n\n[collapsed section]');
+      }
       const h = /^H([1-6])$/.exec(tag);
       if (h) {
-        const t = inlineText(child).replace(/\s+/g, ' ').trim();
+        const t = inlineText(child, hiddenOK).replace(/\s+/g, ' ').trim();
         if (t) md.push('\n\n' + '#'.repeat(+h[1]) + ' ' + t);
       } else if (tag === 'P') {
-        const t = inlineText(child).replace(/\s+/g, ' ').trim();
+        const t = inlineText(child, hiddenOK).replace(/\s+/g, ' ').trim();
         if (t) md.push('\n\n' + t);
       } else if (tag === 'UL' || tag === 'OL') {
         let i = 1;
         for (const li of child.children) {
           if (li.tagName !== 'LI') continue;
-          const t = inlineText(li).replace(/\s+/g, ' ').trim();
+          const t = inlineText(li, hiddenOK).replace(/\s+/g, ' ').trim();
           if (t) md.push((tag === 'OL' ? '\n' + (i++) + '. ' : '\n- ') + t);
         }
       } else if (tag === 'PRE') {
@@ -218,7 +241,7 @@ var pageCleanerJS = `(() => {
       } else if (tag === 'TABLE') {
         const rows = [];
         for (const tr of child.querySelectorAll('tr')) {
-          const cells = Array.from(tr.children).map(td => inlineText(td).replace(/\s+/g, ' ').trim());
+          const cells = Array.from(tr.children).map(td => inlineText(td, hiddenOK).replace(/\s+/g, ' ').trim());
           if (cells.length) rows.push(cells);
         }
         if (rows.length) md.push('\n\n' + rows.map(r => '| ' + r.join(' | ') + ' |').join('\n'));
@@ -227,7 +250,7 @@ var pageCleanerJS = `(() => {
       } else {
         const t = directTextOf(child);
         if (t) md.push('\n\n' + t);
-        walk(child, depth + 1);
+        walk(child, depth + 1, hiddenOK, inHidden || hid);
       }
     }
   }
@@ -235,6 +258,13 @@ var pageCleanerJS = `(() => {
   // JS string as-is (NOT wrapped in a template literal — that would leave
   // the JSON's quote characters in the value).
   const sel = %s;
+  // hiddenOK: a SCOPED read includes collapsed (display:none /
+  // visibility:hidden) sub-containers — the content is in the DOM, just
+  // hidden (the observed Amazon gap: spec tables in expander sections
+  // were unreachable by every read). Unscoped reads stay visible-only
+  // (a full page carries hidden A/B duplicates — including them would
+  // bloat the unbounded read).
+  const hiddenOK = sel !== '';
   // The guard must test sel BEFORE calling querySelector (an empty string
   // is a SELECTOR SYNTAX ERROR, not a no-match).
   const root = sel ? document.querySelector(sel) : document.body;
@@ -252,13 +282,19 @@ var pageCleanerJS = `(() => {
       else md.push('\n\n' + t);
     }
   }
-  walk(root, 0);
+  walk(root, 0, hiddenOK, false);
+  const markdown = md.join('').replace(/\n{3,}/g, '\n\n').trim();
   return JSON.stringify({
     title: document.title,
     url: location.href,
-    markdown: md.join('').replace(/\n{3,}/g, '\n\n').trim(),
+    markdown,
     elements: elements,
-    aborted: aborted
+    aborted: aborted,
+    // scopeEmpty (scoped reads only): the selector matched an element
+    // but the extraction came back empty — the read says so instead of
+    // printing a bare content: line (the observed silent-empty scoped
+    // read on an existing container).
+    scopeEmpty: hiddenOK && markdown === ''
   });
 })()`
 
@@ -355,6 +391,9 @@ func FormatRead(pr *PageRead) string {
 		out += "(the clean hit its node ceiling — content may be PARTIAL; read with a selector for a subtree)\n"
 	}
 	out += "content:\n"
+	if pr.ScopeEmpty {
+		out += "(the selector matched an element, but it has no extractable text — try a broader scope, or read without a selector)\n"
+	}
 	out += md
 	if els != "" {
 		out += "\n\ninteractive elements:\n" + els
