@@ -455,12 +455,13 @@ func toolCallsSubset(tcMap map[int64][]store.ToolCall, msgs []store.Message) map
 	return out
 }
 
-// checkpointBlockCapTokens is the size cap the directive imposes on the
-// checkpoint block: the block re-prefills (inside the summary's system
-// framing) on EVERY later call of the conversation, so an unbounded block
-// would permanently tax the prompt. ~2k tokens is a complete checkpoint
-// for a long conversation — over-cap replies are a parse failure (the old
-// summary stands; the next compaction retries).
+// checkpointBlockCapTokens is the size cap parseCheckpointBlock enforces
+// on the checkpoint block (the directive does not state it to the model —
+// the parse cap is the only enforcement): the block re-prefills (inside
+// the summary's system framing) on EVERY later call of the conversation,
+// so an unbounded block would permanently tax the prompt. ~2k tokens is a
+// complete checkpoint for a long conversation — over-cap replies are a
+// parse failure (the old summary stands; the next compaction retries).
 const checkpointBlockCapTokens = 2000
 
 // checkpointDirective is the content of the role=checkpoint directive row —
@@ -482,7 +483,7 @@ func checkpointDirective() string {
 		"```checkpoint\n" +
 		"<the checkpoint text>\n" +
 		"```\n" +
-		"- Keep the block under " + fmt.Sprint(checkpointBlockCapTokens) + " tokens. Do not include secrets or credentials in it."
+		"- Do not include secrets or credentials in it."
 }
 
 // parseCheckpointBlock extracts the fenced checkpoint block from the
