@@ -68,18 +68,56 @@ func TestSettleOutcome(t *testing.T) {
 	}
 }
 
+// TestSettleOutcomeScoped pins the SCOPED read's ready-indicator rule
+// (the observed Amazon gap: constant page-level ad churn kept every read
+// churning, so a stable region read as "the page never went quiet"): the
+// quiet window is measured on the REGION's last mutation, the network
+// counter stays page-wide, and the order mirrors settleOutcome (the
+// ready indicator first, then the two abandonment conditions).
+func TestSettleOutcomeScoped(t *testing.T) {
+	cases := []struct {
+		name        string
+		now, region float64
+		pageMut     float64
+		inFlight    int
+		elapsed     time.Duration
+		want        SettleState
+	}{
+		{"region quiet, page churning, idle: region settled (the Amazon case)", 5000, 4000, 4990, 0, 4500 * time.Millisecond, SettleSettled},
+		{"region churning, page quiet, idle: keep waiting (the region IS the read)", 5000, 4900, 1000, 0, 4500 * time.Millisecond, SettleWaiting},
+		{"region quiet, page churning, busy network: keep waiting", 5000, 4000, 4990, 1, 4500 * time.Millisecond, SettleWaiting},
+		{"region quiet for 10.5s, busy network: stalled", 10500, 0, 4990, 1, 8000 * time.Millisecond, SettleStalled},
+		{"stalled beats churn: region quiet 11s + elapsed 15s is content-stable", 11000, 0, 10900, 1, 15 * time.Second, SettleStalled},
+		{"region churning at the 15s cap: snapshot", 15500, 15400, 0, 0, 15 * time.Second, SettleChurning},
+		{"region quiet exactly at the window: settled", 1300, 1000, 1290, 0, 900 * time.Millisecond, SettleSettled},
+	}
+	for _, c := range cases {
+		if got := settleOutcomeScoped(c.now, c.region, c.pageMut, c.inFlight, c.elapsed); got != c.want {
+			t.Errorf("%s: settleOutcomeScoped = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // TestSettleNote pins the three wordings (the tool never leaves the model
 // guessing what it got): settled says how long it took, stalled says the
-// content is complete-unless-interactive, churning says snapshot.
+// content is complete-unless-interactive, churning says snapshot — and
+// the scoped variant says the REGION settled (a scoped read never claims
+// a page-wide settle the page around it did not deliver).
 func TestSettleNote(t *testing.T) {
-	if got := settleNote(SettleSettled, 420*time.Millisecond); got != "settled in 420ms" {
+	if got := settleNote(SettleSettled, 420*time.Millisecond, false); got != "settled in 420ms" {
 		t.Fatalf("settled note = %q", got)
 	}
-	if got := settleNote(SettleStalled, 10*time.Second); !strings.Contains(got, "network is still busy") || !strings.Contains(got, "complete") {
+	if got := settleNote(SettleStalled, 10*time.Second, false); !strings.Contains(got, "network is still busy") || !strings.Contains(got, "complete") {
 		t.Fatalf("stalled note = %q", got)
 	}
-	if got := settleNote(SettleChurning, 15*time.Second); !strings.Contains(got, "never went quiet") || !strings.Contains(got, "snapshot") {
+	if got := settleNote(SettleChurning, 15*time.Second, false); !strings.Contains(got, "never went quiet") || !strings.Contains(got, "snapshot") {
 		t.Fatalf("churning note = %q", got)
+	}
+	if got := settleNote(SettleSettled, 412*time.Millisecond, true); !strings.Contains(got, "region settled in 412ms") || !strings.Contains(got, "page-level churn ignored") {
+		t.Fatalf("scoped settled note = %q", got)
+	}
+	if got := settleNote(SettleChurning, 15*time.Second, true); !strings.Contains(got, "the region never went quiet") || !strings.Contains(got, "snapshot") {
+		t.Fatalf("scoped churning note = %q", got)
 	}
 }
 

@@ -42,6 +42,12 @@ type PageRead struct {
 	// printing a bare `content:` (the observed silent-empty scoped read
 	// on an existing container).
 	ScopeEmpty bool `json:"scopeEmpty"`
+	// Scoped (scoped reads only): the read carried a selector — its
+	// settle state is the REGION's (the page around it may still be
+	// churning), so FormatRead renders the scoped settle note even for
+	// a settled state instead of claiming a page-wide settle that did
+	// not happen.
+	Scoped bool `json:"scoped"`
 	// The settle state (the read waits for readiness before extracting —
 	// the mid-render fix: a page still progressing is never cut off mid-load;
 	// the state says exactly what the wait found).
@@ -81,6 +87,27 @@ var pageCleanerJS = `(() => {
       const id = n.id || '';
       const cls = typeof n.className === 'string' ? n.className : '';
       if (CONSENT.test(id) || CONSENT.test(cls)) return true;
+      n = n.parentElement;
+      depth++;
+    }
+    return false;
+  }
+  // Sponsored ad widgets (the observed dp-page noise: about half the
+  // tokens were sponsored-product links with multi-KB tracking URLs and
+  // repeated "Leave feedback on Sponsored ad" entries). The UNSCOPED
+  // view filters them, like consent boxes; a scope that IS an ad widget
+  // (or sits inside one) is honored — a deliberate query sees what it
+  // asks for. Heuristic by design: a page ABOUT ads loses its widgets
+  // from the default view, the same accepted cost as the consent-box
+  // filter. \baax\b (word-bounded) catches the aax-view / aax-123 ad
+  // slots without eating unrelated classes.
+  const AD = /sponsor|sspa|\baax\b|csm-ads|ad-widget|advertor/i;
+  function inAdBox(el) {
+    let n = el, depth = 0;
+    while (n && n.nodeType === 1 && depth < 30) {
+      const id = n.id || '';
+      const cls = typeof n.className === 'string' ? n.className : '';
+      if (AD.test(id) || AD.test(cls)) return true;
       n = n.parentElement;
       depth++;
     }
@@ -174,6 +201,7 @@ var pageCleanerJS = `(() => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) continue;
     if (inConsentBox(el)) continue;
+    if (inAdBox(el)) continue;
     const tag = el.tagName.toLowerCase();
     let name = (el.getAttribute('aria-label') || '').trim();
     if (!name) name = (el.getAttribute('title') || '').trim();
@@ -204,12 +232,16 @@ var pageCleanerJS = `(() => {
     }
     return out.replace(/\s+/g, ' ').trim();
   }
-  function walk(el, depth, hiddenOK, inHidden) {
+  function walk(el, depth, hiddenOK, inHidden, skipAds) {
     if (aborted || depth > 50) return;
     for (const child of el.children) {
       if (nodeCount++ > MAX_NODES) { aborted = true; return; }
       const tag = child.tagName;
       if (REMOVE.has(tag)) continue;
+      // Ad widgets: filtered from the default view (the dp-page noise —
+      // see inAdBox); a scope that IS an ad widget is honored (skipAds
+      // false for it — a deliberate query sees what it asks for).
+      if (skipAds && inAdBox(child)) continue;
       // Hidden subtrees: skipped in the unscoped view; included in the
       // scoped view, with each maximal collapsed block marked ONCE
       // (a hidden child inside a hidden block is the same block — no
@@ -250,7 +282,7 @@ var pageCleanerJS = `(() => {
       } else {
         const t = directTextOf(child);
         if (t) md.push('\n\n' + t);
-        walk(child, depth + 1, hiddenOK, inHidden || hid);
+        walk(child, depth + 1, hiddenOK, inHidden || hid, skipAds);
       }
     }
   }
@@ -266,23 +298,45 @@ var pageCleanerJS = `(() => {
   // bloat the unbounded read).
   const hiddenOK = sel !== '';
   // The guard must test sel BEFORE calling querySelector (an empty string
-  // is a SELECTOR SYNTAX ERROR, not a no-match).
-  const root = sel ? document.querySelector(sel) : document.body;
-  if (!root) return JSON.stringify({ error: 'selector not found: ' + sel, title: document.title, url: location.href, markdown: '', elements: elements });
-  // The ROOT'S OWN direct text: a drill-in to a heading/paragraph (the
-  // element's text is a direct text node — walk() below only sees ELEMENT
-  // children, so without this a read of an h1/p selector comes back
-  // EMPTY). A no-op for the default root (body's text lives in its
-  // element children).
-  {
+  // is a SELECTOR SYNTAX ERROR, not a no-match). A comma list is a UNION
+  // of roots (the model writes comma lists by habit — the old
+  // querySelector silently cleaned only the FIRST match): each part is
+  // resolved on its own, an invalid part is rejected immediately naming
+  // the part (no 5s wait, no raw SyntaxError), a root contained in
+  // another root is dropped (the union must not clean a nesting twice),
+  // and identical elements are deduped.
+  let roots;
+  if (sel) {
+    roots = [];
+    for (const part of sel.split(',').map(s => s.trim()).filter(s => s)) {
+      let els;
+      try { els = Array.from(document.querySelectorAll(part)); }
+      catch (e) { return JSON.stringify({ error: 'bad selector part: ' + part + ' — a comma list unions valid CSS selector parts; this one does not parse', title: document.title, url: location.href, markdown: '', elements: elements }); }
+      for (const el of els) roots.push(el);
+    }
+    const seen = new Set();
+    roots = roots.filter(el => seen.has(el) ? false : (seen.add(el), true));
+    roots = roots.filter(el => !roots.some(o => o !== el && o.contains(el)));
+  } else {
+    roots = [document.body];
+  }
+  if (roots.length === 0) return JSON.stringify({ error: 'selector not found: ' + sel, title: document.title, url: location.href, markdown: '', elements: elements });
+  for (const root of roots) {
+    // The ROOT'S OWN direct text: a drill-in to a heading/paragraph (the
+    // element's text is a direct text node — walk() below only sees
+    // ELEMENT children, so without this a read of an h1/p selector comes
+    // back EMPTY). A no-op for the default root (body's text lives in
+    // its element children).
     const t = directTextOf(root);
     if (t) {
       const h = /^H([1-6])$/.exec(root.tagName);
       if (h) md.push('\n\n' + '#'.repeat(+h[1]) + ' ' + t);
       else md.push('\n\n' + t);
     }
+    // A scope that IS an ad widget is honored (the ad filter stays off
+    // for that root — a deliberate query sees what it asks for).
+    walk(root, 0, hiddenOK, false, !inAdBox(root));
   }
-  walk(root, 0, hiddenOK, false);
   const markdown = md.join('').replace(/\n{3,}/g, '\n\n').trim();
   return JSON.stringify({
     title: document.title,
@@ -307,7 +361,11 @@ var pageCleanerJS = `(() => {
 // conversation's LATEST read are what that conversation's click/type/select
 // resolve — one conversation's table never leaks into another's).
 func (i *Instance) Read(ctx context.Context, convID, tabID, selector string) (*PageRead, error) {
-	settled, took, err := i.Settle(ctx, tabID)
+	// A scoped read settles on ITS region (the observed Amazon gap:
+	// page-level ad churn kept every read churning, so a stable region
+	// read as "the page never went quiet"); an unscoped read keeps the
+	// page-wide rule.
+	settled, took, err := i.Settle(ctx, tabID, selector)
 	if err != nil {
 		return nil, err
 	}
@@ -360,6 +418,7 @@ func (i *Instance) Read(ctx context.Context, convID, tabID, selector string) (*P
 	}
 	pr.Settle = settled
 	pr.Took = took
+	pr.Scoped = selector != ""
 	if pr.Elements == nil {
 		pr.Elements = []elementRef{}
 	}
@@ -384,8 +443,12 @@ func FormatRead(pr *PageRead) string {
 		els += fmt.Sprintf("#%d %s %q <%s>\n", e.N, e.Role, e.Name, e.Tag)
 	}
 	out := fmt.Sprintf("title: %s\nurl: %s\n", pr.Title, pr.URL)
-	if pr.Settle != SettleSettled {
-		out += "(" + settleNote(pr.Settle, pr.Took) + ")\n"
+	// A scoped read always carries its settle note — even when settled,
+	// the wording says the REGION settled (the page around it may still
+	// be churning); an unscoped settled read carries none (settled is
+	// the expected state — the note is for the surprises).
+	if pr.Settle != SettleSettled || pr.Scoped {
+		out += "(" + settleNote(pr.Settle, pr.Took, pr.Scoped) + ")\n"
 	}
 	if pr.Aborted {
 		out += "(the clean hit its node ceiling — content may be PARTIAL; read with a selector for a subtree)\n"

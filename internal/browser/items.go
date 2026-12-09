@@ -93,7 +93,7 @@ func (i *Instance) ReadItems(ctx context.Context, tabID, selector string) (*Page
 	if selector == "" {
 		return nil, fmt.Errorf("readItems needs a selector (the item's CSS selector — read the page first to find one)")
 	}
-	settled, took, err := i.Settle(ctx, tabID)
+	settled, took, err := i.Settle(ctx, tabID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (i *Instance) ReadItems(ctx context.Context, tabID, selector string) (*Page
 // and the empty view.
 func BoundItems(pi *PageItems) string {
 	out := fmt.Sprintf("items: %d (%d duplicates dropped; page %s)",
-		len(pi.Items), pi.Dups, settleNote(pi.Settle, pi.Took))
+		len(pi.Items), pi.Dups, settleNote(pi.Settle, pi.Took, false))
 	for _, it := range pi.Items {
 		if it.URL != "" {
 			out += fmt.Sprintf("\n%d. %s (%s)", it.N, it.Text, it.URL)

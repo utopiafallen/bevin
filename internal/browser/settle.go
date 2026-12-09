@@ -51,25 +51,60 @@ const (
 	SettleChurning
 )
 
-// settleProbeJS installs the mutation observer ONCE PER DOCUMENT (a fresh
-// document has no window.__bevinSettle and reinstalls it — no document-
-// identity plumbing needed) and reports {t: the last mutation's
-// performance.now, now: the current performance.now}. The window global
-// carries INSTRUMENTATION ONLY (a timestamp) — never page content (the
-// stateless boundary). The observer watches
+// settleProbeJS builds the mutation probe for one settle wait. It
+// installs the observer ONCE PER DOCUMENT (a fresh document has no
+// window.__bevinSettle and reinstalls it — no document-identity
+// plumbing needed) and reports {t: the last mutation's performance.now,
+// st: the last mutation INSIDE the scope element (null when no scope,
+// or the scope is not in the DOM), now: the current performance.now}.
+// The window global carries INSTRUMENTATION ONLY (timestamps) — never
+// page content (the stateless boundary). The observer watches
 // childList + characterData (true content): attribute-only churn (class
 // toggles, style updates) deliberately does NOT restart the quiet window
 // — attribute animation would keep a settling page unsettled forever.
-const settleProbeJS = `(() => {
+//
+// scopeSel ("" = page-wide, the read/readItems/collect/scroll
+// contract) is the SELECTOR of a scoped read: the region it settles on.
+// The observed Amazon gap: constant page-level ad churn kept every read
+// churning for the full cap, so a stable buybox region read as "the
+// page never went quiet" — a scoped read settles on ITS region going
+// quiet (the network counter stays page-wide: a stalled request stalls
+// the region as much as the page). The scope element is re-resolved
+// when the selector changes and refreshed when a re-render replaces it
+// (a detached node would otherwise go quiet forever).
+// %s = the scope selector (a JSON string literal, "" when absent).
+func settleProbeJS(scopeSel string) string {
+	sel, _ := json.Marshal(scopeSel)
+	return fmt.Sprintf(`(() => {
+  const sel = %s;
   if (!window.__bevinSettle) {
-    window.__bevinSettle = { t: performance.now() };
-    new MutationObserver(() => { window.__bevinSettle.t = performance.now(); }).observe(
+    window.__bevinSettle = { t: performance.now(), sel: null, el: null, st: null };
+    new MutationObserver((recs) => {
+      const s = window.__bevinSettle;
+      s.t = performance.now();
+      if (s.el) {
+        for (const r of recs) {
+          if (r.target === s.el || s.el.contains(r.target)) { s.st = performance.now(); break; }
+        }
+      }
+    }).observe(
       document.documentElement,
       { subtree: true, childList: true, characterData: true }
     );
   }
-  return JSON.stringify({ t: window.__bevinSettle.t, now: performance.now() });
-})()`
+  const s = window.__bevinSettle;
+  if (s.sel !== sel) {
+    s.sel = sel;
+    s.el = null;
+    if (sel !== "") { try { s.el = document.querySelector(sel); } catch (e) {} }
+    s.st = s.el ? s.t : null;
+  } else if (s.sel && s.el && !s.el.isConnected) {
+    try { s.el = document.querySelector(s.sel); } catch (e) { s.el = null; }
+    s.st = s.el ? s.t : null;
+  }
+  return JSON.stringify({ t: s.t, st: s.st, now: performance.now() });
+})()`, sel)
+}
 
 // netCounter is one session's in-flight request count (CDP Network
 // events: requestWillBeSent +1, loadingFinished/loadingFailed -1 — each
@@ -248,26 +283,40 @@ func settleOutcome(now, lastMut float64, inFlight int, elapsed time.Duration) Se
 // and polls the probe + the Network counter. Returns (state, took); an
 // abandoned wait is a STATE, not an error (a churning or stalled page is
 // a condition the report speaks to, not a failure).
-func (i *Instance) Settle(ctx context.Context, tabID string) (SettleState, time.Duration, error) {
+//
+// scope ("" = page-wide): the selector of a SCOPED read — the ready
+// indicator is measured on mutations inside that region, not the whole
+// document (see settleProbeJS; the observed Amazon gap: page-level ad
+// churn kept every read churning, so a stable region read as unsettled).
+// A scope that is not in the DOM falls back to the page-wide rule.
+func (i *Instance) Settle(ctx context.Context, tabID, scope string) (SettleState, time.Duration, error) {
 	session, err := i.SessionFor(ctx, tabID)
 	if err != nil {
 		return SettleWaiting, 0, err
 	}
 	c := i.netCounterFor(session)
 	start := time.Now()
+	probe := settleProbeJS(scope)
 	for {
-		body, err := i.evaluateString(ctx, session, settleProbeJS)
+		body, err := i.evaluateString(ctx, session, probe)
 		if err != nil {
 			return SettleWaiting, time.Since(start), err
 		}
 		var p struct {
-			T   float64 `json:"t"`
-			Now float64 `json:"now"`
+			T   float64  `json:"t"`
+			St  *float64 `json:"st"` // the scope's last mutation (null = no scope / scope not in the DOM)
+			Now float64  `json:"now"`
 		}
 		if err := json.Unmarshal([]byte(body), &p); err != nil {
 			return SettleWaiting, time.Since(start), fmt.Errorf("parsing the settle probe: %w", err)
 		}
-		if out := settleOutcome(p.Now, p.T, c.count(), time.Since(start)); out != SettleWaiting {
+		var out SettleState
+		if scope == "" || p.St == nil {
+			out = settleOutcome(p.Now, p.T, c.count(), time.Since(start))
+		} else {
+			out = settleOutcomeScoped(p.Now, *p.St, p.T, c.count(), time.Since(start))
+		}
+		if out != SettleWaiting {
 			return out, time.Since(start), nil
 		}
 		select {
@@ -278,17 +327,49 @@ func (i *Instance) Settle(ctx context.Context, tabID string) (SettleState, time.
 	}
 }
 
+// settleOutcomeScoped is the ready-indicator rule for a SCOPED read (a
+// selector was given): the QUIET WINDOW is measured on mutations inside
+// the scope element (region), not the whole document — the observed
+// Amazon gap: constant page-level ad churn kept every read churning, so
+// a stable buybox region read as "the page never went quiet". The
+// network counter stays page-wide (a stalled request stalls the region
+// as much as the page). The order mirrors settleOutcome: the ready
+// indicator first, then the two abandonment conditions.
+func settleOutcomeScoped(now, region, pageMut float64, inFlight int, elapsed time.Duration) SettleState {
+	if inFlight == 0 && now-region >= float64(settleQuiet.Milliseconds()) {
+		return SettleSettled
+	}
+	if inFlight > 0 && now-region >= float64(settleStallQuiet.Milliseconds()) {
+		return SettleStalled
+	}
+	if elapsed >= settleChurnCap {
+		return SettleChurning
+	}
+	return SettleWaiting
+}
+
 // settleNote is the settle state's wording for the read/item/scroll
 // reports (shared by FormatRead, BoundItems, and ScrollReport) — three
 // states, three wordings, and the settled state says only how long it
-// took.
-func settleNote(state SettleState, took time.Duration) string {
+// took. scoped (a selector read) wordings say the REGION settled — the
+// page around it may still be moving, and the report says so instead
+// of claiming a page-wide settle that did not happen.
+func settleNote(state SettleState, took time.Duration, scoped bool) string {
 	switch state {
 	case SettleSettled:
+		if scoped {
+			return fmt.Sprintf("region settled in %s; page-level churn ignored", took.Round(time.Millisecond))
+		}
 		return fmt.Sprintf("settled in %s", took.Round(time.Millisecond))
 	case SettleStalled:
+		if scoped {
+			return "the region stopped changing but the page's network is still busy — treat the content as complete unless it loads more on interaction"
+		}
 		return "content stopped changing but the page's network is still busy — treat the content as complete unless it loads more on interaction"
 	default: // SettleChurning (and SettleWaiting, defensive)
+		if scoped {
+			return "the region never went quiet — content is a snapshot; a later read may differ"
+		}
 		return "the page never went quiet — content is a snapshot; a later read may differ"
 	}
 }

@@ -129,7 +129,7 @@ func (i *Instance) Scroll(ctx context.Context, tabID, direction string, viewport
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	settled, took, err := i.Settle(ctx, tabID)
+	settled, took, err := i.Settle(ctx, tabID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +154,7 @@ func ScrollReport(sr *ScrollResult) string {
 	} else {
 		out += " (more content may be below)"
 	}
-	out += fmt.Sprintf(" — page %s", settleNote(sr.Settle, sr.Took))
+	out += fmt.Sprintf(" — page %s", settleNote(sr.Settle, sr.Took, false))
 	if sr.Nudge {
 		out += "\nNOTE: " + LargeScrollNudge
 	}

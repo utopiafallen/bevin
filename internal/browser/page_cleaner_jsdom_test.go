@@ -9,9 +9,13 @@ package browser
 // INCLUDED in a SCOPED read, marked [collapsed section] (the spec tables
 // live in collapsed expander containers — in the DOM, unreachable by
 // every read); a scoped read whose selector matched but extracted
-// nothing says so (scopeEmpty) instead of printing a bare content: line.
-// Gated like the node --check tests: skipped where node or jsdom are
-// unavailable (BEVIN_NODE / BEVIN_JSDOM_DIR point at them).
+// nothing says so (scopeEmpty) instead of printing a bare content: line;
+// a comma list is a UNION of roots (nested roots cleaned once, no
+// duplicates); invalid selector parts are rejected immediately with the
+// bad part named (no 5s wait, no raw SyntaxError); sponsored ad widgets
+// are filtered from the unscoped view but honored when explicitly
+// scoped. Gated like the node --check tests: skipped where node or jsdom
+// are unavailable (BEVIN_NODE / BEVIN_JSDOM_DIR point at them).
 
 import (
 	"context"
@@ -188,9 +192,9 @@ func TestPageCleanerUnscopedKeepsVisibleOnly(t *testing.T) {
 			t.Errorf("unscoped markdown missing %q:\n%s", want, co.Markdown)
 		}
 	}
-	for _, absent := range []string{"12 cm", "Hidden tail note.", "Inner hidden text.", "Visibility hidden block."} {
+	for _, absent := range []string{"12 cm", "Hidden tail note.", "Inner hidden text.", "Visibility hidden block.", "Sponsored product link", "Leave feedback on Sponsored ad"} {
 		if strings.Contains(co.Markdown, absent) {
-			t.Errorf("unscoped markdown must not carry %q (hidden subtree):\n%s", absent, co.Markdown)
+			t.Errorf("unscoped markdown must not carry %q (hidden subtree or ad widget):\n%s", absent, co.Markdown)
 		}
 	}
 	if strings.Contains(co.Markdown, "[collapsed section]") {
@@ -265,5 +269,56 @@ func TestPageCleanerScopedNotFound(t *testing.T) {
 	co := runCleaner(t, node, dir, "#missing")
 	if !strings.HasPrefix(co.Error, "selector not found:") {
 		t.Fatalf("want the selector-not-found error, got %q (markdown %q)", co.Error, co.Markdown)
+	}
+}
+
+// TestPageCleanerCommaUnion: a comma list unions the roots — both
+// regions extracted; a nested root is cleaned ONCE (no duplicated
+// content); an invalid part is rejected immediately naming the part.
+func TestPageCleanerCommaUnion(t *testing.T) {
+	node, dir := jsdomCleaner(t)
+	co := runCleaner(t, node, dir, "#sec-a, #sec-b")
+	if co.Error != "" {
+		t.Fatalf("union read error: %q", co.Error)
+	}
+	for _, want := range []string{"Alpha content.", "Bravo content."} {
+		if !strings.Contains(co.Markdown, want) {
+			t.Errorf("union markdown missing %q:\n%s", want, co.Markdown)
+		}
+	}
+	if strings.Contains(co.Markdown, "Visible heading") {
+		t.Errorf("union must not carry content outside the listed roots:\n%s", co.Markdown)
+	}
+	// Containment: the inner root inside the outer — once, not twice.
+	co = runCleaner(t, node, dir, "#union-nest, #union-inner")
+	if n := strings.Count(co.Markdown, "Nested inner."); n != 1 {
+		t.Errorf("nested union root cleaned %d times, want 1:\n%s", n, co.Markdown)
+	}
+	if n := strings.Count(co.Markdown, "Outer after."); n != 1 {
+		t.Errorf("union outer content cleaned %d times, want 1:\n%s", n, co.Markdown)
+	}
+	// Invalid part: immediate, names the part. A bare "]" does not
+	// parse — a space-separated type chain ("bad part here") WOULD be
+	// valid CSS that matches nothing, so the unparseable shape is what
+	// is rejected here.
+	co = runCleaner(t, node, dir, "#sec-a, ]")
+	if !strings.Contains(co.Error, "bad selector part") || !strings.Contains(co.Error, "]") {
+		t.Errorf("invalid part must be rejected naming the part, got error %q", co.Error)
+	}
+}
+
+// TestPageCleanerScopedAdFilterHonored: the ad filter is the UNSCOPED
+// view's default; an explicit scope for the ad widget is honored
+// (readItems-style explicit queries see what they ask for).
+func TestPageCleanerScopedAdFilterHonored(t *testing.T) {
+	node, dir := jsdomCleaner(t)
+	co := runCleaner(t, node, dir, "#sp-carousel")
+	if co.Error != "" {
+		t.Fatalf("scoped ad-widget read error: %q", co.Error)
+	}
+	for _, want := range []string{"Sponsored product link", "Leave feedback on Sponsored ad"} {
+		if !strings.Contains(co.Markdown, want) {
+			t.Errorf("explicit scope for the ad widget must carry %q:\n%s", want, co.Markdown)
+		}
 	}
 }

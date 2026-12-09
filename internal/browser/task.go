@@ -42,7 +42,7 @@ type CollectReport struct {
 // extraction at collect's higher item cap — the full pre-truncation text
 // rides along as each item's dedupe key).
 func (i *Instance) collectItems(ctx context.Context, tabID, selector string) (*PageItems, error) {
-	settled, took, err := i.Settle(ctx, tabID)
+	settled, took, err := i.Settle(ctx, tabID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +277,7 @@ func (i *Instance) Fill(ctx context.Context, convID, tabID string, fields map[st
 		// so it is exempt.
 		if !strings.HasSuffix(text, "\n") {
 			settled := false
-			if _, _, serr := i.Settle(ctx, tabID); serr == nil {
+			if _, _, serr := i.Settle(ctx, tabID, ""); serr == nil {
 				settled = true
 			}
 			if settled {
