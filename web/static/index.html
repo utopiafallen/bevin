@@ -5545,6 +5545,10 @@ function closeThreadPane() {
   threadDraft = null; // a draft closes without a trace (there was nothing to commit)
   if (threadParentConv) forgetThread(threadParentConv);
   threadParentConv = null;
+  // A pane close triggers no other list re-render (nothing persists, no
+  // event fires) — re-render so the closed thread's row sheds the .open
+  // highlight the id reset alone can't remove from an already-rendered row.
+  refreshHistory();
 }
 
 // Opening a conversation in the MAIN view: (a) a THREAD landing in the
