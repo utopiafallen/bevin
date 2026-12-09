@@ -1436,6 +1436,38 @@ body.page-chat .column { max-width: none; }
 .fr-reasoning summary { cursor: pointer; color: var(--text-muted); font-size: .78rem; }
 .fr-reasoning pre { margin: .3rem 0 0; padding: .5rem .6rem; background: var(--surface-2); border: 1px dashed var(--border); border-radius: var(--radius); font-family: var(--font-mono); font-size: .78rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
 
+/* The inspect view (2026-12-08): the summary strip above the raw log
+   (workspace / model+effort / created / active / rows / tool calls /
+   egress) — a read at a glance. Empty = hidden (the :empty guard; the
+   strip only exists once the load settles). */
+.forensics-summary { margin: 0 0 .8rem; }
+.forensics-summary:empty { display: none; }
+.fs-row { display: flex; gap: .6rem; padding: .08rem 0; font-size: .85rem; }
+.fs-k { width: 8.5rem; flex: none; color: var(--text-muted); }
+.fs-v { color: var(--text); overflow-wrap: anywhere; }
+
+/* The tool-call sub-rows: nested under the CARRIER row in the raw log
+   (every call + its result; the in-flight marker when the call
+   persisted and never completed). Dashed = a sub-record, not a row. */
+.fr-toolcall { margin: .35rem 0 0; padding: .45rem .6rem; border: 1px dashed var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.fr-tc-head { display: flex; align-items: baseline; gap: .5rem; }
+.fr-tc-name { font-family: var(--font-mono); font-size: .8rem; font-weight: 700; }
+.fr-tc-chip { font-family: var(--font-mono); font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: .04rem .4rem; border-radius: var(--radius-pill); border: 1px solid var(--border); }
+.fr-tc-chip-ok { background: #e4f0e0; border-color: #c2dcc0; color: #33632c; }
+.fr-tc-chip-bad { background: #f9e3dc; border-color: #ecc5b4; color: var(--danger); }
+.fr-tc-chip-inflight { background: var(--surface-2); border-color: var(--border); color: var(--text-muted); }
+.fr-tc-args, .fr-tc-result { margin: .4rem 0 0; padding: .45rem .6rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); font-family: var(--font-mono); font-size: .78rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; }
+.fr-tc-args::before, .fr-tc-result::before { content: ""; display: block; font-size: .68rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--text-muted); margin-bottom: .2rem; }
+.fr-tc-args::before { content: "args"; }
+.fr-tc-result::before { content: "result"; }
+
+/* The security page's conversations zone (the inspect entry — a row
+   per chat, a click opens the forensics view for it). */
+.audit-conv-row { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: .5rem .7rem; cursor: pointer; }
+.audit-conv-row:hover { border-color: var(--brand-soft); }
+.acr-label { font-weight: 600; font-size: .9rem; }
+.acr-meta { font-size: .78rem; color: var(--text-muted); margin-top: .15rem; }
+
 /* ---- The audit page (the design log's AUDIT): zone 1 (the egress
      trail) + zone 2 (the review). The trail rows read like a ledger:
      lane + kind chips, the destination, the detail, the conversation

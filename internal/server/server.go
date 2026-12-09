@@ -1173,7 +1173,15 @@ func (a *App) getRawMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"conversation_id": r.PathValue("id"), "messages": msgs})
+	// The tool calls (EVERY call + its result): a separate table from the
+	// message rows — the payload carries them so the inspect view shows
+	// the full record (a call is not a row; its carrier's seq is the join).
+	calls, err := a.ag.ConversationToolCalls(u.Handle, r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversation_id": r.PathValue("id"), "messages": msgs, "tool_calls": calls})
 }
 
 // getAttachment serves one stored attachment's bytes (the disk half of P20 —

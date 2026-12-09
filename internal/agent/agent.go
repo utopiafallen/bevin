@@ -2784,6 +2784,22 @@ func (a *Agent) RawConversationMessages(handle, convID string) ([]store.Message,
 	return us.ListMessages(convID)
 }
 
+// ConversationToolCalls returns the conversation's tool calls (EVERY
+// call + its result, joined to the carrier's seq) — the "all tool
+// calls + tool results" half of the raw forensics payload (the calls
+// are not message rows). Same store scoping + conversation check as
+// RawConversationMessages (a missing conversation is store.ErrNotFound).
+func (a *Agent) ConversationToolCalls(handle, convID string) ([]store.ConversationToolCall, error) {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := us.GetConversation(convID); err != nil {
+		return nil, err
+	}
+	return us.ToolCallsForConversation(convID)
+}
+
 // ConversationMessagesPaged returns one page of the displayable history (the
 // lazy-loading path): the most recent limit messages in seq order, optionally
 // restricted to seq < beforeSeq (the scroll-up cursor). hasMore reports

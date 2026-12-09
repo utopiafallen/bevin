@@ -404,17 +404,32 @@ func TestForensicsWiring(t *testing.T) {
 	for _, want := range []string{
 		`id="forensicsPage"`,
 		`id="forensicsLog"`,
-		`class="icon-btn forensics-btn"`,
 		`$("forensicsPage").style.display = name === "forensics"`,
 		`function openForensics(convId, seq)`,
 		`function loadForensics(convId, focusSeq)`,
 		`fetch("/api/conversations/" + convId + "/raw")`,
 		`.get("forensics")`,
-		`forensicsBtnEl.addEventListener("click"`,
-		`if (forensicsBtnEl) forensicsBtnEl.disabled = false`,
+		// The inspect interface (2026-12-08): the forensics view is the
+		// security page's inspect surface — the conversation summary strip
+		// (workspace/model/effort/egress counts), the per-carrier tool-call
+		// rows (every call + result, incl. the in-flight), and the back
+		// button returning to the security page.
+		`id="forensicsSummary"`,
+		`Back to Security`,
+		`/api/audit/egress?conversation=`,
+		`fr-toolcall`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the forensics wiring: %s", want)
+		}
+	}
+	// The button is GONE from the chat composer: the inspect entry is the
+	// security page's conversation list (the forensics view is zone 3 of
+	// the audit page, not a chat affordance). Negative pin: no trace of
+	// the old button in the page.
+	for _, gone := range []string{`forensics-btn`, `forensicsBtnEl`} {
+		if bytes.Contains(page, []byte(gone)) {
+			t.Errorf("index.html still carries the chat's forensics button wiring: %s", gone)
 		}
 	}
 	// The non-interactivity pin: the forensics PAGE SECTION carries no
@@ -487,6 +502,12 @@ func TestAuditPageWiring(t *testing.T) {
 		`JSON.stringify({ archived: true })`,
 		`confirmDialog({ title: label`,
 		`audit-review-action`,
+		// The conversations zone (2026-12-08): the list of conversations
+		// to inspect — a row per chat, a click opens the forensics view
+		// (the raw forensics button moved here out of the chat composer).
+		`id="auditConvZone"`,
+		`id="auditConvList"`,
+		`function loadAuditConversations()`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the audit page wiring: %s", want)

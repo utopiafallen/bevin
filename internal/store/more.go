@@ -69,6 +69,41 @@ func (s *UserStore) UpdateToolCallText(id int64, args, result string) error {
 	return nil
 }
 
+// ConversationToolCall: a tool-call row + the seq of the message that
+// carries it (the CARRIER — the assistant row the model issued the call
+// in). The raw forensics payload joins the call to its carrier so the
+// inspect view renders the call under the message it belongs to.
+type ConversationToolCall struct {
+	ToolCall
+	CarrierSeq int `json:"carrier_seq"`
+}
+
+// ToolCallsForConversation returns EVERY tool-call row of the
+// conversation (call + its result — a call is not a message row, it
+// lives in the separate tool_calls table), joined to the carrier's seq.
+// Order: the carrier's seq, then the call's id (the order the model
+// requested the calls). The audit inspect view's full record.
+func (s *UserStore) ToolCallsForConversation(convID string) ([]ConversationToolCall, error) {
+	rows, err := s.db.Query(`SELECT tc.id, tc.message_id, tc.tool, tc.args, tc.result, tc.success, tc.created_at, m.seq
+		FROM tool_calls tc JOIN messages m ON m.id = tc.message_id
+		WHERE m.conversation_id = ? ORDER BY m.seq, tc.id`, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ConversationToolCall
+	for rows.Next() {
+		var ctc ConversationToolCall
+		var ok int
+		if err := rows.Scan(&ctc.ID, &ctc.MessageID, &ctc.Tool, &ctc.Args, &ctc.Result, &ok, &ctc.CreatedAt, &ctc.CarrierSeq); err != nil {
+			return nil, err
+		}
+		ctc.Success = ok == 1
+		out = append(out, ctc)
+	}
+	return out, rows.Err()
+}
+
 func (s *UserStore) ToolCallsForMessage(messageID int64) ([]ToolCall, error) {
 	rows, err := s.db.Query(`SELECT id, message_id, tool, args, result, success, created_at FROM tool_calls WHERE message_id = ? ORDER BY id`, messageID)
 	if err != nil {

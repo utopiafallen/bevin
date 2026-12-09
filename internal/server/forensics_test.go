@@ -372,3 +372,96 @@ func TestAuditReviewEndpoint(t *testing.T) {
 		t.Fatalf("unauthenticated code = %d, want 401", w.Code)
 	}
 }
+
+// TestRawMessagesToolCalls — the raw payload carries the conversation's
+// tool calls (EVERY call + its result, the separate tool_calls table —
+// a call is not a message row): joined to the carrier's seq so the
+// inspect view renders the call under its message, in carrier-seq then
+// call-id order (the order the model requested). The chat's /messages
+// is untouched (the tool rows ride the assistant's carrier there).
+func TestRawMessagesToolCalls(t *testing.T) {
+	a := forensicsApp(t)
+	us, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("tool forensics", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(conv.ID, "user", "run the check", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Two calls on the first reply (one ok, one failing), one on the
+	// second — the ordering is by the CARRIER's seq, then call id.
+	m1, err := us.AppendMessage(conv.ID, "assistant", "checking now", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.RecordToolCall(m1.ID, "exec", "{\"command\": \"go test ./...\"}", "ok: all pass", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := us.RecordToolCall(m1.ID, "web_search", "{\"query\": \"bevin kv cache\"}", "boom: rate limited", false); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := us.AppendMessage(conv.ID, "assistant", "done — here is the summary", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.RecordToolCall(m2.ID, "remember", "{\"statement\": \"the suite is green\"}", "", true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+conv.ID+"/raw", "tok-bob", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("raw code = %d body=%s", w.Code, w.Body.String())
+	}
+	var rawResp struct {
+		ConversationID string `json:"conversation_id"`
+		Messages       []rawMsg
+		ToolCalls      []struct {
+			Tool       string `json:"tool"`
+			Args       string `json:"args"`
+			Result     string `json:"result"`
+			Success    bool   `json:"success"`
+			MessageID  int64  `json:"message_id"`
+			CarrierSeq int    `json:"carrier_seq"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(rawResp.Messages) != 3 {
+		t.Fatalf("raw message count = %d, want 3 (the calls are NOT rows): %+v", len(rawResp.Messages), rawResp.Messages)
+	}
+	if len(rawResp.ToolCalls) != 3 {
+		t.Fatalf("tool_calls count = %d, want 3 (every call, results included): %s", len(rawResp.ToolCalls), w.Body.String())
+	}
+	// Carrier-seq order, then call id: the first reply's two calls
+	// (in request order) before the second reply's.
+	if got := []string{rawResp.ToolCalls[0].Tool, rawResp.ToolCalls[1].Tool, rawResp.ToolCalls[2].Tool}; got[0] != "exec" || got[1] != "web_search" || got[2] != "remember" {
+		t.Fatalf("tool order = %v, want [exec web_search remember]", got)
+	}
+	if rawResp.ToolCalls[0].CarrierSeq != int(rawResp.Messages[1].Seq) || rawResp.ToolCalls[2].CarrierSeq != int(rawResp.Messages[2].Seq) {
+		t.Fatalf("carrier seqs = [%d %d], want [%d %d]", rawResp.ToolCalls[0].CarrierSeq, rawResp.ToolCalls[2].CarrierSeq, rawResp.Messages[1].Seq, rawResp.Messages[2].Seq)
+	}
+	// The RESULT is the record: the failing call carries its failure,
+	// the others their output.
+	if rawResp.ToolCalls[0].Result != "ok: all pass" || rawResp.ToolCalls[0].Success != true {
+		t.Fatalf("exec call = %+v, want the recorded result + success", rawResp.ToolCalls[0])
+	}
+	if rawResp.ToolCalls[1].Success != false || rawResp.ToolCalls[1].Result != "boom: rate limited" {
+		t.Fatalf("web_search call = %+v, want success=false + its failure result", rawResp.ToolCalls[1])
+	}
+	// The chat's /messages keeps its shape (the calls ride their
+	// carriers there — the raw payload is the full-record seam).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+conv.ID+"/messages", "tok-bob", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("messages code = %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "carrier_seq") {
+		t.Fatalf("the display payload leaked the raw-only field: %s", w.Body.String())
+	}
+}
