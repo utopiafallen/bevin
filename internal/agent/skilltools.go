@@ -557,12 +557,12 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	// prompt; this is how skills are found).
 	if err := r.Register(Tool{
 		Name:        "skill_search",
-		Description: "Search the user's skills by name/description/content (substring terms). The harness skills that ship with bevin are always available, as are global skills; a loaded workspace's skills too. No skill list is injected — this is the way to find skills.",
+		Description: "Search the user's skills by name/description/content (space-separated substring terms, ranked by weighted term hits: name > description > content). An empty q (or \"*\") lists the WHOLE catalog (tier + name + description, no limit). Content-only matches carry a one-line snippet of the matched passage. The harness skills that ship with bevin are always available, as are global skills; a loaded workspace's skills too. No skill list is injected — this is the way to find skills.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"q":     map[string]any{"type": "string", "description": "the search text (space-separated terms)"},
-				"limit": map[string]any{"type": "integer", "description": "max results (default 10)"},
+				"q":     map[string]any{"type": "string", "description": "the search text (space-separated terms); empty or \"*\" lists everything"},
+				"limit": map[string]any{"type": "integer", "description": "max results (default 10; list mode ignores it)"},
 			},
 			"required": []string{"q"},
 		},
@@ -679,9 +679,11 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 		return "invalid arguments: " + err.Error(), nil
 	}
 	q := strings.TrimSpace(ca.Q)
-	if q == "" {
-		return "q is required", nil
-	}
+	// List mode: an empty q (or "*") skips the search and lists the
+	// WHOLE catalog (tier + name + description, no limit — the corpus is
+	// small enough to judge in full; this is the mode that makes semantic
+	// search unnecessary — the model reads the descriptions and picks).
+	listAll := q == "" || q == "*"
 	limit := ca.Limit
 	if limit <= 0 {
 		limit = searchToolDefaultTop
@@ -690,50 +692,74 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 		limit = searchToolMaxTop
 	}
 	terms := strings.Fields(strings.ToLower(q))
-	// rank: 0 name hit, 1 description hit, 2 content-only hit.
-	matchRank := func(f wsSkillFile) (int, bool) {
-		hitName, hitDesc, hitContent := false, false, false
+	// score: per-TERM per-field hit weights (name 4, description 2,
+	// content 1) summed across all terms — every term the name matches
+	// compounds, so a full-name multi-term match outranks a one-term
+	// body mention, and a 1-of-5-term match no longer ties a 5-of-5 one.
+	// ok = any hit at all (score > 0). The snippet is the matched
+	// passage for CONTENT-ONLY matches (no name or description hit at
+	// all): a window around the first term hit, so the caller can judge
+	// WHY a body match came up without loading the skill.
+	matchSkill := func(f wsSkillFile) (int, bool, string) {
+		n, d, c := strings.ToLower(f.Name), strings.ToLower(f.Description), strings.ToLower(f.Content)
+		score, nameHit, descHit := 0, false, false
+		firstStart, firstLen := 0, 0
 		for _, t := range terms {
-			hitName = hitName || strings.Contains(strings.ToLower(f.Name), t)
-			hitDesc = hitDesc || strings.Contains(strings.ToLower(f.Description), t)
-			hitContent = hitContent || strings.Contains(strings.ToLower(f.Content), t)
+			if strings.Contains(n, t) {
+				score += 4
+				nameHit = true
+			}
+			if strings.Contains(d, t) {
+				score += 2
+				descHit = true
+			}
+			if i := strings.Index(c, t); i >= 0 {
+				score += 1
+				if firstLen == 0 {
+					firstStart, firstLen = i, len(t)
+				}
+			}
 		}
-		switch {
-		case hitName:
-			return 0, true
-		case hitDesc:
-			return 1, true
-		case hitContent:
-			return 2, true
-		default:
-			return 0, false
+		if score == 0 {
+			return 0, false, ""
 		}
+		snippet := ""
+		if !nameHit && !descHit && firstLen > 0 {
+			snippet = skillSnippet(f.Content, firstStart, firstStart+firstLen)
+		}
+		return score, true, snippet
 	}
 
 	type hit struct {
-		rank    int
+		label   string      // "[global]" | "[harness]" | "[workspace <id>]"
 		f       wsSkillFile // name + description (the listing surface)
-		ws      string      // "" for global / harness
-		harness bool        // the tier is the build's (not a store row)
+		score   int
+		snippet string // the matched passage (content-only matches)
 	}
 	var hits []hit
 	convID := conversationFromContext(ctx)
 	loadedWS := a.loadedWorkspace(handle, convID)
 	tierNote := ""
+	offer := func(f wsSkillFile, label string) {
+		if listAll {
+			hits = append(hits, hit{label: label, f: wsSkillFile{Name: f.Name, Description: f.Description}})
+			return
+		}
+		score, ok, snippet := matchSkill(f)
+		if ok {
+			hits = append(hits, hit{label: label, f: wsSkillFile{Name: f.Name, Description: f.Description}, score: score, snippet: snippet})
+		}
+	}
 	if us, _ := a.userStoreOrResult(handle); us != nil {
 		if skills, err := us.ListSkills(); err == nil {
 			for _, sk := range skills {
-				if r, ok := matchRank(wsSkillFile{Name: sk.Name, Description: sk.Description, Content: sk.Content}); ok {
-					hits = append(hits, hit{rank: r, f: wsSkillFile{Name: sk.Name, Description: sk.Description}})
-				}
+				offer(wsSkillFile{Name: sk.Name, Description: sk.Description, Content: sk.Content}, "[global]")
 			}
 		}
 	}
 	if loadedWS != "" {
 		for _, f := range listWsSkills(a.wsSkillsDir(handle, loadedWS)) {
-			if r, ok := matchRank(f); ok {
-				hits = append(hits, hit{rank: r, f: wsSkillFile{Name: f.Name, Description: f.Description}, ws: loadedWS})
-			}
+			offer(f, "[workspace "+loadedWS+"]")
 		}
 	} else {
 		tierNote = "(no workspace is loaded in this conversation — no workspace skills are available; the global + harness skills are)"
@@ -746,32 +772,32 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 		if hidden[hs.Name] {
 			continue
 		}
-		if r, ok := matchRank(wsSkillFile{Name: hs.Name, Description: hs.Description, Content: hs.Content}); ok {
-			hits = append(hits, hit{rank: r, f: wsSkillFile{Name: hs.Name, Description: hs.Description}, harness: true})
-		}
+		offer(wsSkillFile{Name: hs.Name, Description: hs.Description, Content: hs.Content}, "[harness]")
 	}
 	if len(hits) == 0 {
-		return fmt.Sprintf("SKILLS\n(no skill matches %q) %s", q, tierNote), nil
-	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].rank != hits[j].rank {
-			return hits[i].rank < hits[j].rank
+		empty := fmt.Sprintf("(no skill matches %q)", q)
+		if listAll {
+			empty = "(no skills yet — the catalog is empty)"
 		}
-		return hits[i].f.Name < hits[j].f.Name
-	})
-	if len(hits) > limit {
-		hits = hits[:limit]
+		return fmt.Sprintf("SKILLS\n%s %s", empty, tierNote), nil
+	}
+	if !listAll {
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].score != hits[j].score {
+				return hits[i].score > hits[j].score
+			}
+			return hits[i].f.Name < hits[j].f.Name
+		})
+		if len(hits) > limit {
+			hits = hits[:limit]
+		}
 	}
 	var b strings.Builder
 	b.WriteString("SKILLS\n")
 	for _, h := range hits {
-		switch {
-		case h.ws != "":
-			fmt.Fprintf(&b, "- [workspace %s] %s: %s\n", h.ws, h.f.Name, h.f.Description)
-		case h.harness:
-			fmt.Fprintf(&b, "- [harness] %s: %s\n", h.f.Name, h.f.Description)
-		default:
-			fmt.Fprintf(&b, "- [global] %s: %s\n", h.f.Name, h.f.Description)
+		fmt.Fprintf(&b, "- %s %s: %s\n", h.label, h.f.Name, h.f.Description)
+		if h.snippet != "" {
+			fmt.Fprintf(&b, "  (matched: %s)\n", h.snippet)
 		}
 	}
 	if tierNote != "" {
@@ -779,6 +805,29 @@ func (a *Agent) execSkillSearch(ctx context.Context, handle string, args json.Ra
 	}
 	b.WriteString("skill_load {name} for the full content (it then joins this conversation).")
 	return b.String(), nil
+}
+
+// skillSnippet: the matched passage of a content-only hit — a single
+// line around the first term hit (newlines collapsed, "..." marks the
+// cut), so a body match can be judged from the search result itself.
+func skillSnippet(content string, start, end int) string {
+	const span = 40
+	s := start - span
+	if s < 0 {
+		s = 0
+	}
+	e := end + span
+	if e > len(content) {
+		e = len(content)
+	}
+	sub := strings.Join(strings.Fields(content[s:e]), " ")
+	if s > 0 {
+		sub = "..." + sub
+	}
+	if e < len(content) {
+		sub = sub + "..."
+	}
+	return sub
 }
 
 func (a *Agent) execSkillLoad(ctx context.Context, handle string, args json.RawMessage) (string, error) {
