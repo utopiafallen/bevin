@@ -5419,6 +5419,11 @@ function closeThreadPane() {
   threadPaneEl.classList.remove("open");
   $("stage").classList.remove("thread-open");
   if (threadView && threadView.getConvId()) threadView.abortStream(threadView.getConvId());
+  // The closed pane's view forgets its conversation: the list row's .open
+  // highlight renders from threadView.getConvId() (buildConvRow), and the
+  // watermark/sync paths key off it — a stale id would re-highlight the
+  // closed thread's row on every later render.
+  if (threadView) { threadView.setConvId(null); threadView.resetCursors(); }
   threadDraft = null; // a draft closes without a trace (there was nothing to commit)
   if (threadParentConv) forgetThread(threadParentConv);
   threadParentConv = null;
@@ -6791,10 +6796,20 @@ if (threadPaneEl) {
         return isNaN(v) ? -1 : v;
       } catch (e) { return -1; }
     }
+    // EVERY LIVE view advances its own watermark: the main view, and the
+    // thread pane when it holds a conversation (both are makeChatView
+    // instances — the pane's history load / sync pull / turn-done paths
+    // all call this). A watermark only ever moves forward.
     function markConvSeen() {
-      var cid = mainView.getConvId(), ns = mainView.newestSeq();
-      if (!cid || ns === null) return;
-      try { localStorage.setItem("bevin-seen-" + cid, String(ns)); } catch (e) {}
+      var views = [mainView];
+      if (typeof threadView !== "undefined" && threadView) views.push(threadView);
+      for (var vi = 0; vi < views.length; vi++) {
+        var cid = views[vi].getConvId();
+        var ns = views[vi].newestSeq();
+        if (!cid || ns === null) continue;
+        if (ns <= convSeenSeq(cid)) continue; // a watermark never walks backward
+        try { localStorage.setItem("bevin-seen-" + cid, String(ns)); } catch (e) {}
+      }
     }
 
     // Renders one conversation row (both sections share it) — a
