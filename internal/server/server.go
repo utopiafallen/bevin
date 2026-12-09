@@ -1963,6 +1963,11 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
 		MessageID int64 `json:"message_id"`
+		// The pane's pre-create picks (the draft commit carries them the
+		// way a new chat carries its pick on the create): empty
+		// inherits the parent's model / effort.
+		ModelID         string `json:"model_id"`
+		ReasoningEffort string `json:"reasoning_effort"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.MessageID == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message_id is required"})
@@ -2005,6 +2010,31 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 	if origin.Role != "user" && origin.Role != "assistant" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only user or assistant messages can be threaded"})
 		return
+	}
+	// The pinned picks, validated like the create / PATCH: the model must
+	// be available right now; the effort against the model the thread
+	// will actually take (the pinned one, else the parent's).
+	if req.ModelID != "" && !a.ag.ModelAvailable(req.ModelID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model not available"})
+		return
+	}
+	if req.ReasoningEffort != "" {
+		target := req.ModelID
+		if target == "" {
+			target = conv.ActiveModelID
+		}
+		efforts := a.ag.ReasoningEffortsFor(target)
+		ok := false
+		for _, e := range efforts {
+			if e == req.ReasoningEffort {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unsupported reasoning effort %q for this model (supported: %s)", req.ReasoningEffort, strings.Join(efforts, ", "))})
+			return
+		}
 	}
 	// One thread per message: a row that
 	// already carries a thread gets a 409 — its badge is the entry point
@@ -2061,7 +2091,7 @@ func (a *App) createThread(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// The fork (one transaction — a failure leaves no partial thread).
-	conv, originSeq, err := a.ag.ForkThread(r.Context(), u.Handle, id, req.MessageID)
+	conv, originSeq, err := a.ag.ForkThread(r.Context(), u.Handle, id, req.MessageID, req.ModelID, req.ReasoningEffort)
 	if err != nil {
 		_ = writeEvent("error", map[string]string{"error": err.Error()})
 		return

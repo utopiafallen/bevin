@@ -3874,7 +3874,19 @@
       queuedEls = [];
       queueEditRow = null; // a re-render ends any in-progress edit
       if (editing != null) queueHold(editing, false); // release the abandoned hold
-      rows.forEach(function (row) {
+      // While a local stream owns this conversation's tail and the turn
+      // has not started yet (the "user" event never tagged the row), the
+      // queue's HEAD is this send's own message — the untagged optimistic
+      // row on screen IS its live render (delivery pops the head when the
+      // turn starts, which is what fires the event). Rendering the head
+      // again as a queued row would show the same message twice (sent +
+      // queued) for as long as the turn waits for a model slot.
+      var shown = rows;
+      if (rows.length && streamingConvs[convID]) {
+        var optRow = lastUserRow();
+        if (optRow && !optRow.getAttribute("data-seq")) shown = rows.slice(1);
+      }
+      shown.forEach(function (row) {
         var el = queuedRowEl(row);
         queuedEls.push(el);
         chatLog.appendChild(el); // the wrapper keeps the tail invariant
@@ -3882,7 +3894,7 @@
       // Scroll only when rows actually appeared (not an edit re-render)
       // and the user was following the tail: a queue nudge from another
       // client must not yank a reader mid-history back to the bottom.
-      if (rows.length && wasAtBottom && !noAutoScroll) scrollChat();
+      if (shown.length && wasAtBottom && !noAutoScroll) scrollChat();
       return undefined;
     }
 
@@ -4070,7 +4082,12 @@
             var created = null;
             var commitErr = null;
             try {
-              created = await forkThreadCommit(fd.parentId, fd.msgId);
+              // The pane's pre-create picks ride on the fork (the same
+              // way a new chat rides its pick on the create): the model
+              // explicitly picked in the pane, else the inherited one;
+              // the effort select's value (the pane mirrors the parent's
+              // until the user changes it).
+              created = await forkThreadCommit(fd.parentId, fd.msgId, currentModelID || pendingModelID || "", effortSelectEl.hidden ? "" : effortSelectEl.value);
               convID = created.id;
               threadOriginSeq = created.origin_seq;
               // The cloned origin row carries the parent's seq; the
@@ -4665,7 +4682,16 @@
         var r = await fetch("/api/conversations/" + convID + "/messages?limit=" + HISTORY_PAGE_SIZE);
         if (!r.ok) return;
         var d = await r.json();
-        if (chatLog.children.length > 0) return; // chat started meanwhile
+        // A queued row alone is not "the chat started": a conversation
+        // opened with a non-empty queue (another device's queued row, or
+        // this one's own pre-send render) must still get its history.
+        // The history rows land above the queued rows (the append
+        // wrapper keeps the tail invariant).
+        var preExisting = 0;
+        for (var hi = 0; hi < chatLog.children.length; hi++) {
+          if (!chatLog.children[hi].classList.contains("msg-queued")) { preExisting = 1; break; }
+        }
+        if (preExisting) return; // chat started meanwhile
         (d.messages || []).forEach(renderHistoryMessage);
         // The undelivered inbound queue (agent messaging v2, spec §10):
         // the faded pending rows (a pure UI read — the solid bubble
@@ -5863,11 +5889,11 @@ function openThreadPaneDraft(draft, originRow) {
 // animates live in the pane like the old instant-fork path did. A 409
 // (the thread now exists — another tab forked it in the meantime)
 // resolves to the EXISTING thread: the send goes there instead.
-async function forkThreadCommit(parentId, msgId) {
+async function forkThreadCommit(parentId, msgId, modelID, effort) {
   var r = await fetch("/api/conversations/" + parentId + "/threads", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message_id: msgId })
+    body: JSON.stringify({ message_id: msgId, model_id: modelID, reasoning_effort: effort })
   });
   if (r.status === 413) { // over the disk cap (the send path's redirect)
     var j13 = {}; try { j13 = await r.json(); } catch (e) {}

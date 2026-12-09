@@ -46,7 +46,7 @@ func TestDeleteConversationSweepsVectors(t *testing.T) {
 	}
 	// A THREAD forked from the conversation: the cascade deletes it with
 	// its parent, so its vectors must go too.
-	thread, _, err := us.ForkConversation(conv.ID, m1.ID, "Payment rollout (thread)", "")
+	thread, _, err := us.ForkConversation(conv.ID, m1.ID, "Payment rollout (thread)", "", "", "")
 	if err != nil {
 		t.Fatalf("ForkConversation: %v", err)
 	}

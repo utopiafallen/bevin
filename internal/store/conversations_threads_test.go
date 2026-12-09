@@ -66,7 +66,7 @@ func TestForkConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	thread, originSeq, err := s.ForkConversation(parent.ID, m2.ID, "thread: answer one", "fresh prompt")
+	thread, originSeq, err := s.ForkConversation(parent.ID, m2.ID, "thread: answer one", "fresh prompt", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +99,15 @@ func TestForkConversation(t *testing.T) {
 	// Inherited fields.
 	if thread.ActiveModelID != "m1" || thread.ReasoningEffort != "high" || thread.WorkspaceID != "ws1" {
 		t.Fatalf("thread inherited fields = %q/%q/%q, want m1/high/ws1", thread.ActiveModelID, thread.ReasoningEffort, thread.WorkspaceID)
+	}
+	// Pinned picks (the draft pane's model selection rides on the fork):
+	// they override the inherited values; empty inherits (the call above).
+	pinned, _, err := s.ForkConversation(parent.ID, m0.ID, "thread: question one", "fresh prompt", "m9", "low")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned.ActiveModelID != "m9" || pinned.ReasoningEffort != "low" {
+		t.Fatalf("thread pinned fields = %q/%q, want m9/low", pinned.ActiveModelID, pinned.ReasoningEffort)
 	}
 	if got := ParseSkillSet(thread.SkillSet); len(got) != 1 || got[0] != "global:g1" {
 		t.Fatalf("thread skill set = %v, want [global:g1]", got)
@@ -204,20 +213,20 @@ func TestForkConversationRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Missing parent.
-	if _, _, err := s.ForkConversation("nope", mu.ID, "t", "p"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.ForkConversation("nope", mu.ID, "t", "p", "", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing parent = %v, want ErrNotFound", err)
 	}
 	// Missing origin row (an id from another conversation).
 	other, _ := s.CreateConversation("o", "m1")
 	om, _ := s.AppendMessage(other.ID, "user", "over there", "", "", nil)
-	if _, _, err := s.ForkConversation(parent.ID, om.ID, "t", "p"); !errors.Is(err, ErrThreadOrigin) {
+	if _, _, err := s.ForkConversation(parent.ID, om.ID, "t", "p", "", ""); !errors.Is(err, ErrThreadOrigin) {
 		t.Fatalf("foreign origin = %v, want ErrThreadOrigin", err)
 	}
 	// Non-threadable origins.
-	if _, _, err := s.ForkConversation(parent.ID, msum.ID, "t", "p"); !errors.Is(err, ErrThreadOrigin) {
+	if _, _, err := s.ForkConversation(parent.ID, msum.ID, "t", "p", "", ""); !errors.Is(err, ErrThreadOrigin) {
 		t.Fatalf("summary origin = %v, want ErrThreadOrigin", err)
 	}
-	if _, _, err := s.ForkConversation(parent.ID, mv.ID, "t", "p"); !errors.Is(err, ErrThreadOrigin) {
+	if _, _, err := s.ForkConversation(parent.ID, mv.ID, "t", "p", "", ""); !errors.Is(err, ErrThreadOrigin) {
 		t.Fatalf("card origin = %v, want ErrThreadOrigin", err)
 	}
 	// A task-owned parent.
@@ -226,22 +235,22 @@ func TestForkConversationRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	tm, _ := s.AppendMessage(taskConv.ID, "assistant", "run output", "", "", nil)
-	if _, _, err := s.ForkConversation(taskConv.ID, tm.ID, "t", "p"); !errors.Is(err, ErrThreadTaskConversation) {
+	if _, _, err := s.ForkConversation(taskConv.ID, tm.ID, "t", "p", "", ""); !errors.Is(err, ErrThreadTaskConversation) {
 		t.Fatalf("task parent = %v, want ErrThreadTaskConversation", err)
 	}
 	// Nesting: fork the parent, then try to fork the THREAD.
-	thread, _, err := s.ForkConversation(parent.ID, mu.ID, "t1", "p")
+	thread, _, err := s.ForkConversation(parent.ID, mu.ID, "t1", "p", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ForkConversation(thread.ID, mu.ID, "t2", "p"); !errors.Is(err, ErrThreadNesting) {
+	if _, _, err := s.ForkConversation(thread.ID, mu.ID, "t2", "p", "", ""); !errors.Is(err, ErrThreadNesting) {
 		t.Fatalf("nested fork = %v, want ErrThreadNesting", err)
 	}
 	// One thread per message: the parent row mu already carries t1 —
 	// a second fork off the same origin is refused (the badge is the
 	// single entry point). Forking a DIFFERENT row of the same parent
 	// stays allowed.
-	if _, _, err := s.ForkConversation(parent.ID, mu.ID, "t3", "p"); !errors.Is(err, ErrThreadExists) {
+	if _, _, err := s.ForkConversation(parent.ID, mu.ID, "t3", "p", "", ""); !errors.Is(err, ErrThreadExists) {
 		t.Fatalf("second fork off one row = %v, want ErrThreadExists", err)
 	}
 	if _, err := s.AppendMessage(parent.ID, "assistant", "answer", "", "", nil); err != nil {
@@ -252,7 +261,7 @@ func TestForkConversationRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Forking a DIFFERENT row of the same parent stays allowed.
-	if _, _, err := s.ForkConversation(parent.ID, ma.ID, "t4", "p"); err != nil {
+	if _, _, err := s.ForkConversation(parent.ID, ma.ID, "t4", "p", "", ""); err != nil {
 		t.Fatalf("fork off a different row = %v, want success", err)
 	}
 }
@@ -270,7 +279,7 @@ func TestForkConversationDeleteCascade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	thread, _, err := s.ForkConversation(parent.ID, mu.ID, "t", "p")
+	thread, _, err := s.ForkConversation(parent.ID, mu.ID, "t", "p", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +299,7 @@ func TestForkConversationDeleteCascade(t *testing.T) {
 	// A fresh pair: deleting the THREAD alone leaves the parent intact.
 	p2, _ := s.CreateConversation("p2", "m1")
 	m2, _ := s.AppendMessage(p2.ID, "user", "hi", "", "", nil)
-	t2, _, err := s.ForkConversation(p2.ID, m2.ID, "t2", "p")
+	t2, _, err := s.ForkConversation(p2.ID, m2.ID, "t2", "p", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +330,7 @@ func TestThreadsByOriginAndCounts(t *testing.T) {
 	mu, _ := s.AppendMessage(parent.ID, "user", "question", "", "", nil)
 	ma, _ := s.AppendMessage(parent.ID, "assistant", "answer", "", "", ptrStr("m1"))
 	// The thread forks off the assistant row.
-	t1, _, err := s.ForkConversation(parent.ID, ma.ID, "t1", "p")
+	t1, _, err := s.ForkConversation(parent.ID, ma.ID, "t1", "p", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +372,7 @@ func TestThreadsByOriginAndCounts(t *testing.T) {
 	// refused — the badge is the single entry point to the thread (the
 	// map's per-origin slice is kept for the query's shape; a row
 	// surfaces at most one thread).
-	if _, _, err := s.ForkConversation(parent.ID, ma.ID, "t2", "p"); !errors.Is(err, ErrThreadExists) {
+	if _, _, err := s.ForkConversation(parent.ID, ma.ID, "t2", "p", "", ""); !errors.Is(err, ErrThreadExists) {
 		t.Fatalf("second fork off one row = %v, want ErrThreadExists", err)
 	}
 	byOrigin, err = s.ThreadsByOrigin(parent.ID)
@@ -376,7 +385,7 @@ func TestThreadsByOriginAndCounts(t *testing.T) {
 	}
 	// A thread whose origin was the USER row has no thread pointer data
 	// on the assistant row (the badge is per origin row).
-	t3, _, err := s.ForkConversation(parent.ID, mu.ID, "t3", "p")
+	t3, _, err := s.ForkConversation(parent.ID, mu.ID, "t3", "p", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

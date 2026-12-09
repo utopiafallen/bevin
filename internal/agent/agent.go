@@ -1338,7 +1338,7 @@ func threadTitle(originContent string) string {
 // emits the "created" event between the two, so the pane can open and load
 // the thread's history while the compaction's "Compacting…" row animates on
 // top.
-func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64) (*store.Conversation, int, error) {
+func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64, modelRef, effort string) (*store.Conversation, int, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return nil, 0, err
@@ -1351,7 +1351,19 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 	if err != nil {
 		return nil, 0, err
 	}
-	return us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt))
+	// The pane's pre-create model pick (a display name or a concrete
+	// model ID): resolved to a concrete model ID like every other model
+	// write (a display name takes the least-loaded available provider).
+	// The thread has no KV-cache holder of its own — the plain rule.
+	modelID := ""
+	if modelRef != "" {
+		resolved, ok := a.resolveModelRefTracked(modelRef, "")
+		if !ok {
+			return nil, 0, fmt.Errorf("model not available")
+		}
+		modelID = resolved
+	}
+	return us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt), modelID, effort)
 }
 
 // CompactThread runs the FORK-TIME COMPACTION on a freshly forked thread

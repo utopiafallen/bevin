@@ -40,7 +40,7 @@ func TestForkThread(t *testing.T) {
 		}
 	}
 
-	conv, originSeq, err := a.ForkThread(ctx, "u1", parent, originMsg)
+	conv, originSeq, err := a.ForkThread(ctx, "u1", parent, originMsg, "", "")
 	if err != nil {
 		t.Fatalf("ForkThread: %v", err)
 	}
@@ -96,20 +96,20 @@ func TestForkThread(t *testing.T) {
 	// summary role), and one thread per message (the origin row already
 	// carries the fork above). A nonexistent row is a store-level 404
 	// (the server maps it before the stream).
-	if _, _, err := a.ForkThread(ctx, "u1", conv.ID, originMsg); err != store.ErrThreadNesting {
+	if _, _, err := a.ForkThread(ctx, "u1", conv.ID, originMsg, "", ""); err != store.ErrThreadNesting {
 		t.Fatalf("fork from a thread = %v, want ErrThreadNesting", err)
 	}
-	if _, _, err := a.ForkThread(ctx, "u1", parent, originMsg); err != store.ErrThreadExists {
+	if _, _, err := a.ForkThread(ctx, "u1", parent, originMsg, "", ""); err != store.ErrThreadExists {
 		t.Fatalf("second fork off one row = %v, want ErrThreadExists", err)
 	}
 	sumMsg, err := us.AppendMessage(parent, "summary", "a compacted summary", "", "", nil)
 	if err != nil {
 		t.Fatalf("append summary: %v", err)
 	}
-	if _, _, err := a.ForkThread(ctx, "u1", parent, sumMsg.ID); err != store.ErrThreadOrigin {
+	if _, _, err := a.ForkThread(ctx, "u1", parent, sumMsg.ID, "", ""); err != store.ErrThreadOrigin {
 		t.Fatalf("fork from a summary row = %v, want ErrThreadOrigin", err)
 	}
-	if _, _, err := a.ForkThread(ctx, "u1", parent, originMsg+1000); err == nil {
+	if _, _, err := a.ForkThread(ctx, "u1", parent, originMsg+1000, "", ""); err == nil {
 		t.Fatal("fork from a nonexistent row should fail")
 	}
 }

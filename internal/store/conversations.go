@@ -260,7 +260,11 @@ var ErrThreadExists = errors.New("this message already has a thread")
 // returns the new conversation + the origin row's seq — the pane's split
 // point (the copied prefix below it renders hidden, the row itself pins
 // as the origin header, the rows above are thread content).
-func (s *UserStore) ForkConversation(parentID string, originMessageID int64, title, systemPrompt string) (*Conversation, int, error) {
+// modelID + effort pin a pre-create selection onto the new thread (the
+// draft pane's model pick rides on the fork, the same way the main
+// pane's first send rides its pick on the create); empty inherits the
+// parent's value.
+func (s *UserStore) ForkConversation(parentID string, originMessageID int64, title, systemPrompt, modelID, effort string) (*Conversation, int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, 0, err
@@ -304,9 +308,16 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 	}
 	id := newID()
 	now := nowUTC()
+	amID, eff := parent.ActiveModelID, parent.ReasoningEffort
+	if modelID != "" {
+		amID = modelID
+	}
+	if effort != "" {
+		eff = effort
+	}
 	if _, err := tx.Exec(`INSERT INTO conversations (id, title, created_at, last_activity_at, state, frozen_system_prompt, active_model_id, reasoning_effort, workspace_id, skill_set, skill_block, skill_block_agents_hash, parent_conversation_id, origin_message_id, origin_seq)
 		VALUES (?,?,?,?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, title, now, now, systemPrompt, parent.ActiveModelID, parent.ReasoningEffort, parent.WorkspaceID, parent.SkillSet, parent.SkillBlock, parent.SkillBlockAgentsHash, parentID, originMessageID, originSeq); err != nil {
+		id, title, now, now, systemPrompt, amID, eff, parent.WorkspaceID, parent.SkillSet, parent.SkillBlock, parent.SkillBlockAgentsHash, parentID, originMessageID, originSeq); err != nil {
 		return nil, 0, err
 	}
 	// The copied prefix: every parent row up to and including the origin
