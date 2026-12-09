@@ -1058,6 +1058,89 @@ func TestWsPreviewWiring(t *testing.T) {
 	}
 }
 
+// TestWsFileRefLinksWiring pins the chat file-reference auto-links
+// (the user's ask: a workspace file referenced in a reply becomes a
+// link that opens the preview modal — no navigation to the file
+// browser). Pinned: the candidate core + the render-time pass (the
+// link is a SPAN — BevinMD's http(s)-only link contract stands and
+// the stored text is never rewritten), the disk-verified resolution
+// (the /files/resolve stat + the listing's unique-basename rule for
+// bare names), the idempotent scan guard, the document-delegated
+// click, the openWsPreviewAt entry (the modal works with the
+// workspace panel closed), and the cache invalidation. The behavior
+// is pinned in web/test/wsfileref.test.mjs (the pure candidate core
+// + the live pass); the resolve endpoint itself is pinned in
+// internal/server/workspace_resolve_test.go.
+func TestWsFileRefLinksWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The candidate core + the pass (the pure core's behavior is
+		// pinned in web/test/wsfileref.test.mjs).
+		`function wsFileRefCandidates(text) {`,
+		`function wsFileRefLocate(bubble, start, len) {`,
+		`function linkifyWsFileRefs(bubble, wsId) {`,
+		`function wsRefInvalidate() {`,
+		// The resolution: the stat endpoint + the listing's UNIQUE
+		// basename rule (a candidate that misses stays plain text —
+		// a renamed/deleted file never 404s behind a stale link).
+		`/files/resolve?path=`,
+		`return n === 1 ? hit : null;`,
+		// The link is a SPAN (not an <a>) — the settled DOM is scanned
+		// once, and a BevinMD http link's text is never a candidate.
+		`span.className = "ws-file-ref";`,
+		`data-wsref-scanned`,
+		`pa.closest("a")) continue;`,
+		// The click: ONE document-delegated listener (the thread pane
+		// clones the card — a per-element handler would not survive
+		// the clone), opening the SAME preview modal via the
+		// explicit-workspace entry (the file browser's rows keep
+		// calling it with the open workspace).
+		`openWsPreviewAt(span.getAttribute("data-wsid"), {`,
+		`async function openWsPreviewAt(wsId, f) {`,
+		`return openWsPreviewAt(ws.current, f);`,
+		// The render hooks: the history render, the done event, the
+		// sync adoption — and the cache invalidation.
+		`linkifyWsFileRefs(a.bubble, currentWorkspaceID)`,
+		`linkifyWsFileRefs(ab, currentWorkspaceID)`,
+		`linkifyWsFileRefs(ss.asst.bubble, currentWorkspaceID)`,
+		`wsRefInvalidate();`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the ws file-ref wiring: %s", want)
+		}
+	}
+	// The three render hooks + the function declaration itself.
+	if got := bytes.Count(page, []byte("linkifyWsFileRefs(")); got < 4 {
+		t.Errorf("expected the 3 render hooks + the function, got %d linkifyWsFileRefs( occurrences", got)
+	}
+	// The link reads like the bubble's markdown links (the .md-bubble
+	// a vocabulary in brand.css: the same color + underline).
+	css := read("app.css")
+	for _, want := range []string{
+		`.ws-file-ref {`,
+		`color: var(--brand-strong);`,
+		`cursor: pointer;`,
+		`text-decoration: underline;`,
+	} {
+		if !bytes.Contains(css, []byte(want)) {
+			t.Errorf("app.css missing the ws file-ref styling: %s", want)
+		}
+	}
+}
+
 // TestNewChatWorkspaceChipWiring pins the new-chat reset of the
 // workspace selector: a draft chat has no workspace pointer, so the
 // chip must show "no workspace" — not the previous conversation's

@@ -1204,6 +1204,51 @@ hr{border:none;border-top:1px solid #ddd;margin:1.2em 0}
 	return "<!doctype html>\n<html><head><meta charset=\"utf-8\">" + style + "</head>\n<body>" + fragment + "</body></html>\n"
 }
 
+// GET /api/workspaces/{id}/files/resolve?path=... — STAT one workspace
+// file: the chat's file-reference auto-linking resolves every reference
+// (a path the assistant wrote) against the disk BEFORE linking, so only
+// real files become links (a renamed or deleted file simply stops
+// resolving — the link never 404s behind stale text). Same path
+// discipline as the raw + preview endpoints (safeRelPath/joinSafe/
+// resolveInside — the same traversal and symlink escapes are refused);
+// the response is the entry in the listing's shape (the size feeds the
+// previewer's 1MB note, the dir flag lets the client link files only).
+func (a *App) workspaceFileResolve(w http.ResponseWriter, r *http.Request) {
+	_, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	rel, err := safeRelPath(r.URL.Query().Get("path"))
+	if err != nil || rel == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "path (a workspace-relative file path) is required"})
+		return
+	}
+	target, err := joinSafe(ws.FolderPath, rel)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := resolveInside(ws.FolderPath, target); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	e := wsEntry{Name: path.Base(rel), Path: rel, Dir: st.IsDir()}
+	if !st.IsDir() {
+		e.Size = st.Size()
+		e.Mod = st.ModTime().UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, e)
+}
+
 // DELETE /api/workspaces/{id}/files?path=... — delete a file or
 // directory from the workspace (disk first, then the metadata rows for
 // the path and everything beneath it).

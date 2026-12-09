@@ -3622,6 +3622,12 @@
           if (ss.asst.raf) ss.asst.raf = 0;
           if (ss.asst.cut < ss.asst.buf.length) paint(ss.asst);
         }
+        // The turn's files may be NEW on disk (the agent just wrote
+        // them): drop the cached resolutions, then linkify the settled
+        // reply (its final text — the done event is the only point
+        // where the whole bubble is provably static).
+        wsRefInvalidate();
+        linkifyWsFileRefs(ss.asst.bubble, currentWorkspaceID);
         finalStats(ss.asst, p);
         // Settle the context usage from the API's own report (the total
         // the final call used — the same value the live "usage" events
@@ -4654,6 +4660,7 @@
           if (m.content) {
             a.buf = m.content;
             paint(a);
+            linkifyWsFileRefs(a.bubble, currentWorkspaceID); // settled history: the pass runs once
           } else if (m.reasoning) {
             a.bubble.remove(); // thinking-only carrier: no content bubble
           } else {
@@ -5067,6 +5074,7 @@
           lastEst: 0,
           stats: ael.querySelector(".msg-stats")
         });
+        linkifyWsFileRefs(ab, currentWorkspaceID); // settled content re-rendered in place
       }
       var st = ael.querySelector(".msg-stats");
       if (st) { st.hidden = true; st.textContent = ""; }
@@ -5367,6 +5375,7 @@
       // view (the turn continues server-side and is persisted).
       abortStream(convID);
       convID = null;
+      wsRefInvalidate(); // no conversation: no reference frame
       resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
       queuedEls.forEach(function (el) { el.remove(); });
       queuedEls = []; // a new conversation has no queue
@@ -5445,6 +5454,7 @@
       var old = convID;
       if (old && old !== id) abortStream(old);
       convID = id;
+      wsRefInvalidate(); // a different conversation: a different workspace is the reference frame
       resetSkillsPop(); // the previous conversation's list is stale until the meta load lands
       pendingModelID = "";
       pendingWorkspaceID = ""; // the opened conversation's own pointer takes over
@@ -9260,8 +9270,13 @@ if (threadPaneEl) {
       }
       return body;
     }
-    async function openWsPreview(f) {
-      if (!ws.current || !f) return;
+    // openWsPreviewAt: the preview modal for ONE file in a KNOWN
+    // workspace (the explicit-workspace variant — the file browser's
+    // rows call it with the open workspace, the chat's file-reference
+    // links with the workspace their reference resolved to, even when
+    // the workspace panel is closed).
+    async function openWsPreviewAt(wsId, f) {
+      if (!wsId || !f) return;
       var info = wsPreviewKind(f.name);
       var note = null;
       var text = null;
@@ -9272,7 +9287,7 @@ if (threadPaneEl) {
           // markdown needs no fetch — its iframe loads the render
           // endpoint directly (the server enforces the same 1MB cap).
           try {
-            var r = await fetch(wsPreviewUrl(ws.current, f.path, false));
+            var r = await fetch(wsPreviewUrl(wsId, f.path, false));
             if (!r.ok) throw new Error("HTTP " + r.status);
             text = await r.text();
           } catch (err) {
@@ -9285,10 +9300,14 @@ if (threadPaneEl) {
       $("wsPreviewName").textContent = f.name;
       var bodyEl = $("wsPreviewBody");
       bodyEl.innerHTML = "";
-      bodyEl.appendChild(buildWsPreview(ws.current, f, text, note));
+      bodyEl.appendChild(buildWsPreview(wsId, f, text, note));
       $("wsPreviewModal").hidden = false;
       wsPreviewOpen = true;
       $("wsPreviewClose").focus();
+    }
+    async function openWsPreview(f) {
+      // The file browser's entry: the open workspace's rows.
+      return openWsPreviewAt(ws.current, f);
     }
     function closeWsPreview() {
       if (!wsPreviewOpen) return;
@@ -9305,6 +9324,256 @@ if (threadPaneEl) {
     });
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && wsPreviewOpen) closeWsPreview();
+    });
+
+    // ---- Chat file-reference auto-linking ----------------------------
+    // The assistant references workspace files in its replies ("the
+    // plan is in screenshot-boundingboxes-plan.md", "see
+    // C:\data\workspaces\<id>\.dni\bevin\internal\server\workspace.go").
+    // The harness turns each reference into a link so the user can read
+    // the file WITHOUT navigating to the workspace file browser: the
+    // reference is resolved against the DISK before it is linked (the
+    // /files/resolve stat for paths; the workspace listing — a UNIQUE
+    // basename match — for a bare name), so a renamed or deleted file
+    // simply stops resolving and no link 404s behind stale text.
+    // BevinMD is untouched (its http(s)-only link contract stands): the
+    // reference is wrapped in a SPAN (the file browser's row-name
+    // pattern) whose click opens the SAME preview modal (the
+    // openWsPreviewAt above, which works with the workspace panel
+    // closed — no file-browser navigation).
+    var wsRefCache = {};    // "wsId/path" -> the resolve fetch's promise (the entry or null)
+    var wsRefListings = {}; // wsId -> the listing fetch's promise (the files array)
+    var wsRefLinkCap = 20;  // links per bubble (a fence full of names is not a reference)
+
+    // wsRefInvalidate: the disk moved — a turn finished (the agent may
+    // have written or renamed files) or the conversation switched (a
+    // different workspace is the reference frame). Cached answers are
+    // dropped before the next render pass.
+    function wsRefInvalidate() {
+      wsRefCache = {};
+      wsRefListings = {};
+    }
+
+    // wsFileRefCandidates(text) -> [{start, len, kind, wsId, path, raw}]
+    // — the reference candidates in one text (the pure core, pinned in
+    // web/test/wsfileref.test.mjs):
+    //   kind "abs"  — a container path that carries its own workspace
+    //                 id: [A-Za-z]:\data\workspaces\<24-hex>\<rel>
+    //                 (Windows) or /data/workspaces/<24-hex>/<rel>
+    //                 (Linux) — self-resolving, no listing needed.
+    //   kind "rel"  — a workspace-relative path with at least one
+    //                 separator (internal/server/workspace.go).
+    //   kind "bare" — a bare file name with an extension (the model
+    //                 references workspace-root documents by name).
+    // A candidate must END in a 2-8 char file extension; the char
+    // BEFORE it must not extend the token (URLs, "my.file.txt"
+    // fragments, v1.2.3 version strings never match) — and the DISK is
+    // the final filter (a candidate that misses is dropped, never
+    // linked).
+    function wsFileRefCandidates(text) {
+      var out = [];
+      if (!text) return out;
+      var taken = [];
+      function overlaps(s, e) {
+        for (var i = 0; i < taken.length; i++) {
+          if (s < taken[i][1] && e > taken[i][0]) return true;
+        }
+        return false;
+      }
+      function prevOk(s) {
+        var c = s > 0 ? text.charAt(s - 1) : "";
+        return !/[A-Za-z0-9_.\-:]/.test(c); // start / a real boundary
+      }
+      var seen = {};
+      // Pass 1: the container paths (the workspace id is IN the path).
+      var ABS = [
+        /[A-Za-z]:[\\/](?:[A-Za-z0-9_\-]+[\\/])*data[\\/]workspaces[\\/][a-f0-9]{24}(?:[\\/](?:\.)?[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9]{2,8})?)*[.,;:!?'")\]]?/g,
+        /\/data\/workspaces\/[a-f0-9]{24}(?:\/(?:\.)?[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9]{2,8})?)*[.,;:!?'")\]]?/g
+      ];
+      for (var ai = 0; ai < ABS.length; ai++) {
+        var are = ABS[ai];
+        var am;
+        while ((am = are.exec(text)) !== null) {
+          var as = am.index, ae = as + am[0].length;
+          if (!prevOk(as)) continue;
+          var rest = am[0].replace(/[.,;:!?'")\]]+$/, "");
+          var segs = rest.split(/[\\/]+/);
+          var wi = -1;
+          for (var si = 0; si < segs.length; si++) {
+            if (segs[si] === "workspaces") { wi = si; break; }
+          }
+          // wi === segs.length - 1 means "…/workspaces" with no id —
+          // the regex requires the id after it, so wi + 1 < length.
+          if (wi < 0 || wi + 1 >= segs.length) continue;
+          var id = segs[wi + 1];
+          if (!/^[a-f0-9]{24}$/.test(id)) continue;
+          var rel = segs.slice(wi + 2).join("/");
+          if (!rel || overlaps(as, ae)) continue;
+          var k1 = "abs:" + id + "/" + rel;
+          if (seen[k1]) continue;
+          seen[k1] = 1;
+          taken.push([as, ae]);
+          out.push({ start: as, len: rest.length, kind: "abs", wsId: id, path: rel, raw: rest });
+          if (out.length >= wsRefLinkCap) return out;
+        }
+      }
+      // Pass 2: the relative + bare tokens (the caller's workspace is
+      // the reference frame — resolved against the disk / listing).
+      var TK = /(?:\.)?[A-Za-z0-9_\-]+(?:[\\/](?:\.)?[A-Za-z0-9_\-]+)*\.[A-Za-z0-9]{2,8}/g;
+      var tm;
+      while ((tm = TK.exec(text)) !== null) {
+        var ts = tm.index, te = ts + tm[0].length;
+        if (!prevOk(ts)) continue;
+        var tnext = te < text.length ? text.charAt(te) : "";
+        if (/[A-Za-z0-9_\-\\/]/.test(tnext)) continue; // a longer token / URL tail
+        if ((tnext === "." || tnext === "-") && te + 1 < text.length && /[A-Za-z0-9_\-]/.test(text.charAt(te + 1))) continue; // my.file.txt / plan.md-v2
+        if (overlaps(ts, te)) continue;
+        var tok = tm[0];
+        var kind = tok.indexOf("/") !== -1 || tok.indexOf("\\") !== -1 ? "rel" : "bare";
+        var path = tok.replace(/[\\]+/g, "/").replace(/[.,;:!?'")\]]+$/, "");
+        if (!path) continue;
+        var k2 = kind + ":" + path;
+        if (seen[k2]) continue;
+        seen[k2] = 1;
+        out.push({ start: ts, len: te - ts, kind: kind, wsId: null, path: path, raw: tok });
+        if (out.length >= wsRefLinkCap) break;
+      }
+      out.sort(function (a, b) { return a.start - b.start; });
+      return out;
+    }
+
+    // wsFileRefEntry: the stat fetch for one (workspace, path) — the
+    // listing's entry shape (name/path/size/modified_at/dir) or null.
+    // Cached per conversation (wsRefInvalidate drops it).
+    function wsFileRefEntry(wsId, p) {
+      var key = wsId + "/" + p;
+      if (!wsRefCache[key]) {
+        wsRefCache[key] = fetch("/api/workspaces/" + encodeURIComponent(wsId) + "/files/resolve?path=" + encodeURIComponent(p))
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (e) { return e && e.path ? e : null; })
+          .catch(function () { return null; });
+      }
+      return wsRefCache[key];
+    }
+
+    // wsFileRefListing: the workspace's file listing (the bare names'
+    // resolution frame) — one fetch per workspace per conversation.
+    function wsFileRefListing(wsId) {
+      if (!wsRefListings[wsId]) {
+        wsRefListings[wsId] = fetch("/api/workspaces/" + encodeURIComponent(wsId) + "/files")
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) { return d && d.files ? d.files : []; })
+          .catch(function () { return []; });
+      }
+      return wsRefListings[wsId];
+    }
+
+    // wsFileRefResolveBare: a bare file name against the listing — a
+    // UNIQUE basename match (the name in two folders is an ambiguous
+    // reference: it stays plain text).
+    function wsFileRefResolveBare(wsId, name) {
+      return wsFileRefListing(wsId).then(function (files) {
+        var hit = null, n = 0;
+        for (var i = 0; i < files.length; i++) {
+          if (files[i].dir) continue;
+          if (files[i].name === name) { hit = files[i]; n++; if (n > 1) break; }
+        }
+        return n === 1 ? hit : null;
+      });
+    }
+
+    // wsFileRefLocate: the [start, len) range inside the bubble's text
+    // nodes — a FRESH walk each call (an earlier wrap split nodes; the
+    // concatenated text is stable, the candidate's offsets stand). The
+    // range must sit in ONE text node (a reference split across inline
+    // markup stays plain — conservative).
+    function wsFileRefLocate(bubble, start, len) {
+      var doc = bubble.ownerDocument;
+      var nodes = [];
+      var off = 0;
+      var walker = doc.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, null, false);
+      var tn;
+      while ((tn = walker.nextNode()) !== null) {
+        var pa = tn.parentNode;
+        if (pa && pa.closest && pa.closest("a")) continue; // a BevinMD http link's text
+        nodes.push({ node: tn, start: off, end: off + (tn.nodeValue || "").length });
+        off += (tn.nodeValue || "").length;
+      }
+      for (var i = 0; i < nodes.length; i++) {
+        var m = nodes[i];
+        if (start >= m.start && start + len <= m.end) {
+          return { node: m.node, s: start - m.start, e: start + len - m.start };
+        }
+      }
+      return null;
+    }
+
+    // linkifyWsFileRefs(bubble, wsId): ONE pass over a settled assistant
+    // bubble (called after the final paint of a reply — the done event,
+    // the history render, the sync adoption). Idempotent: the
+    // data-wsref-scanned guard marks the bubble (the settled DOM is
+    // never touched by the renderer again). wsId = the conversation's
+    // loaded workspace (the reference frame for the relative + bare
+    // candidates; the absolute ones carry their own).
+    function linkifyWsFileRefs(bubble, wsId) {
+      if (!bubble || bubble.getAttribute("data-wsref-scanned")) return;
+      bubble.setAttribute("data-wsref-scanned", "1");
+      var doc = bubble.ownerDocument;
+      // The candidate text: the bubble's text nodes in document order
+      // (the SAME walk wsFileRefLocate does — the offsets line up).
+      var parts = [];
+      var off = 0;
+      var walker = doc.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, null, false);
+      var tn;
+      while ((tn = walker.nextNode()) !== null) {
+        var pa = tn.parentNode;
+        if (pa && pa.closest && pa.closest("a")) continue;
+        parts.push(tn.nodeValue);
+        off += (tn.nodeValue || "").length;
+      }
+      var cands = wsFileRefCandidates(parts.join(""));
+      if (!cands.length) return;
+      var linked = 0;
+      for (var i = 0; i < cands.length; i++) {
+        (function (c) {
+          var wid = c.wsId || wsId;
+          if (!wid) return; // relative / bare without a loaded workspace
+          var p = (c.kind === "bare") ? wsFileRefResolveBare(wid, c.path) : wsFileRefEntry(wid, c.path);
+          p.then(function (e) {
+            if (!e || e.dir || linked >= wsRefLinkCap) return;
+            var loc = wsFileRefLocate(bubble, c.start, c.len);
+            if (!loc) return;
+            var mid = loc.node.splitText(loc.s);
+            mid.splitText(loc.e - loc.s);
+            var span = doc.createElement("span");
+            span.className = "ws-file-ref";
+            span.setAttribute("data-wsid", wid);
+            span.setAttribute("data-path", e.path);
+            span.setAttribute("data-name", e.name);
+            span.setAttribute("data-size", String(e.size || 0));
+            span.title = "workspace file — open the preview";
+            mid.parentNode.insertBefore(span, mid);
+            span.appendChild(mid);
+            linked++;
+          });
+        })(cands[i]);
+      }
+    }
+
+    // The click: ONE delegated listener on the document (the thread
+    // pane clones the card — a per-element handler would not survive
+    // the clone; the spans carry everything the modal needs).
+    document.addEventListener("click", function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      var span = t.closest(".ws-file-ref");
+      if (!span) return;
+      e.preventDefault();
+      openWsPreviewAt(span.getAttribute("data-wsid"), {
+        name: span.getAttribute("data-name") || span.textContent,
+        path: span.getAttribute("data-path"),
+        size: parseInt(span.getAttribute("data-size") || "0", 10) || 0
+      });
     });
 
     async function deleteSkill(scope, s) {

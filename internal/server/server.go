@@ -495,6 +495,7 @@ func (a *App) routes() {
 	mux.HandleFunc("DELETE /api/workspaces/{id}/files/upload", a.chatGate(a.uploadCancel))
 	mux.HandleFunc("GET /api/workspaces/{id}/files/raw", a.chatGate(a.workspaceFileRaw))
 	mux.HandleFunc("GET /api/workspaces/{id}/files/preview", a.chatGate(a.workspaceFilePreview))
+	mux.HandleFunc("GET /api/workspaces/{id}/files/resolve", a.chatGate(a.workspaceFileResolve))
 	mux.HandleFunc("DELETE /api/workspaces/{id}/files", a.chatGate(a.deleteWorkspaceFile))
 	mux.HandleFunc("POST /api/workspaces/{id}/folders", a.chatGate(a.newWorkspaceFolder))
 	mux.HandleFunc("GET /api/workspaces/skills", a.chatGate(a.allWorkspaceSkills))

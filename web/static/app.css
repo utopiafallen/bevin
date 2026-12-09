@@ -1468,6 +1468,20 @@ body.page-chat .column { max-width: none; }
    separate elements, the handler is on the span only). */
 .ws-file-row.file .ws-file-path { cursor: pointer; }
 .ws-file-row.file .ws-file-path:hover { color: var(--accent); text-decoration: underline; }
+/* A workspace-file reference auto-linkified in a chat bubble (the
+   render-time pass in index.html — the span carries data-wsid/
+   data-path, the click opens the preview modal via the document-
+   delegated handler). It reads EXACTLY like the bubble's markdown
+   links (the .md-bubble a rule in brand.css) so a reply that mixes
+   URLs and file references looks uniform; the hover keeps the same
+   vocabulary (the underline thickens — no new color step). */
+.ws-file-ref {
+  color: var(--brand-strong);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.ws-file-ref:hover { text-decoration-thickness: 2px; }
 /* The attachment thumbs are buttons now (they open the viewer instead of
    a new tab): the reset keeps the img the visual — no button chrome of
    its own (the img already carries the border + radius + the zoom-in
