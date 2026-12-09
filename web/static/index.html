@@ -1648,7 +1648,6 @@
     var chatLog = root.querySelector(".chat-log");
     var chatForm = root.querySelector(".chat-form");
     var messageEl = root.querySelector(".msg-input");
-    var sendBtn = root.querySelector(".send-btn");
     var attachBtn = root.querySelector(".attach-btn");
     var attachInput = root.querySelector(".attach-file");
     var attachPickerEl = root.querySelector(".attach-picker");
@@ -1780,6 +1779,7 @@
       }
       chatLog.appendChild(m);
       if (!noAutoScroll) chatScroll.scrollTop = chatScroll.scrollHeight;
+      return m;
     }
 
     // Creates the assistant message element (head + optional reasoning +
@@ -3807,9 +3807,10 @@
 
 
     async function sendChat() {
-      // (The double-send guard is the in-flight POST flag below: a send
-      // made while a turn is pending or running ENQUEUEs - it is not
-      // blocked, the queue absorbs it.)
+      // (The double-send guard is the composer clear below: by the time
+      // the round trip returns the input is empty and a second Enter is
+      // a no-op. A send made while a turn is pending or running
+      // ENQUEUEs - it is not blocked, the queue absorbs it.)
       // A draft commit in flight (the pane's first send is forking the
       // thread): with threadDraft already cleared, a second send would
       // fall through to a plain new-chat create - block it.
@@ -3840,20 +3841,26 @@
       var userText = text || "";
       if (sentImages.length) userText = userText ? userText + "\n" + attachedMarker(sentImages.length) : attachedMarker(sentImages.length);
       if (sentLocation) userText = userText ? userText + "\n" + locationMarkerText(sentLocation) : locationMarkerText(sentLocation);
-      // The in-flight POST flag (the busy check is the server's - a
-      // queued send answers with the queue state, not a stream).
-      sendBtn.disabled = true;
-
-      // The optimistic user row + the Thinking... bubble are created
-      // AFTER the POST's content-type check (the SSE branch only - a
-      // BUSY conversation's send answers with the queue state, JSON,
-      // and shows as a chip, not a row). The bubble is still feedback
-      // while the model thinks, not on the first token; a turn that
-      // fails before any content lands discards the placeholder. All of
-      // this DOM prep is INSIDE the try: a failure here must take the
-      // catch/finally path (error note + state reset), never an
-      // unhandled rejection that leaves the Send button disabled and
-      // the in-flight state stuck.
+      // The optimistic user row renders the instant the user presses
+      // send (the pre-queue behavior; creating it after the round trip
+      // left a blank window and the row popped in late - the send
+      // flicker). It is only correct when the queue is (as far as this
+      // view knows) EMPTY: otherwise the turn's input is the queue's
+      // HEAD (a survivor row, e.g. after an errored turn), not this
+      // send, and rendering it would show the wrong text - a
+      // known-pending queue defers the render to the busy answer's
+      // queue state (styled queued from the start). A failed send
+      // persisted nothing: the "user" stream event (which tags the row)
+      // never arrived, so the catch removes an untagged row (the ghost).
+      var optimisticRow = null;
+      if (!queuedEls.length) {
+        try { optimisticRow = addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) { optimisticRow = null; }
+      }
+      // The Thinking... bubble is created AFTER the POST's content-type
+      // check (the SSE branch only - a BUSY conversation's send answers
+      // with the queue state, JSON, not a stream). The bubble is
+      // feedback while the model thinks, not on the first token; a turn
+      // that fails before any content lands discards the placeholder.
       var streamConvID = null; // set once the conversation exists (a new chat creates it mid-send)
       // (The in-flight bubble state is module-level - streamAsst /
       // streamReasoning, shared with the re-attach path: this stream
@@ -3997,40 +4004,28 @@
         var ctype = resp.headers.get("content-type") || "";
         if (ctype.indexOf("application/json") >= 0) {
           var qj = {}; try { qj = await resp.json(); } catch (e) {}
+          if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove(); // it becomes the queue's row
           renderQueuedRows(qj.queue || []);
-          return; // the finally re-enables the composer (no stream state was set)
+          return; // no stream state was set
         }
         // The stream's records (set on the SSE branch only - the busy
         // answer above returned before any stream existed).
         streamConvID = convID;
         streamingConvs[convID] = true;
         streamAborts[convID] = ac;
-        // The optimistic user row (the chip is the queued alternative) +
-        // the Thinking... bubble: the follow state is measured BEFORE
+        // The Thinking... bubble: the follow state is measured BEFORE
         // the append (the append grows the log and would trip the
         // pinScroll threshold by itself), then the new bubble scrolls
         // into view (without this, the Thinking... animation sits below
         // the fold until the first content delta).
-        // The optimistic user row: only when the queue is (as far as this
-        // view knows) EMPTY — otherwise the turn's input is the queue's
-        // HEAD (a survivor row, e.g. after an errored turn), not this
-        // send, and rendering it would show the wrong text. The sent row
-        // then lands via the queue's delivery + sync pull. A render
-        // failure: the row still lands via the delivery nudge + sync.
-        if (!queuedEls.length) {
-          try { addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) {}
-        }
         var wasAtBottom = pinScroll(chatScroll);
         streamAsst = startAssistantMsg();
         streamReasoning = ""; // a prior stream's thinking must not leak in
         earlyToolRows = []; // ...nor a prior stream's unadopted early rows
         if (wasAtBottom) scrollChat();
         streamAsst.t0 = 0;
-        // The POST is resolved and the stream is ours: the Send button is
-        // free again (the line above's disabled flag guarded the in-flight
-        // POST only) - a send made mid-stream ENQUEUEs (the queue strip),
-        // it is never blocked by a running turn.
-        sendBtn.disabled = false;
+        // (A send made mid-stream ENQUEUEs - the queue absorbs it; the
+        // composer was released when the send started.)
         var reader = resp.body.getReader();
         var dec = new TextDecoder();
         var buf = "";
@@ -4078,6 +4073,10 @@
           }
         }
       } catch (err) {
+        // A send that never reached the turn (the "user" stream event
+        // never tagged the row) persisted nothing: drop the optimistic
+        // row (the ghost), whatever the failure.
+        if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove();
         // An intentional abort (the user navigated away mid-turn) is NOT an
         // error: the turn continues server-side (its context is detached)
         // and is persisted — loadHistory renders it when the user returns.
@@ -4115,7 +4114,6 @@
         // button only if the CURRENT conversation is not streaming;
         // refocus the composer only if we're still on this conversation.
         if (streamConvID) { delete streamingConvs[streamConvID]; delete streamAborts[streamConvID]; }
-        sendBtn.disabled = false; // the queue absorbs mid-turn sends (the SSE path re-enabled it before the stream read; this is the error-path net)
         if (convID === streamConvID) input.focus();
         // The turn may have moved conversation-level state the composer
         // bar shows: the workspace (the assistant's set_workspace) is the
@@ -4921,7 +4919,6 @@
       abortStream(convID);
       convID = null;
       resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
-      sendBtn.disabled = false; // a new conversation is not streaming
       queuedEls.forEach(function (el) { el.remove(); });
       queuedEls = []; // a new conversation has no queue
       try { localStorage.removeItem("bevin-conv"); } catch (e) {}
@@ -5001,7 +4998,6 @@
       pendingModelID = "";
       pendingWorkspaceID = ""; // the opened conversation's own pointer takes over
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
-      sendBtn.disabled = false; // the queue absorbs mid-turn sends (an in-flight turn never blocks the composer)
       renderQueuedRows(); // the conversation's queued rows (the log's tail)
       if (!transcriptMode) { try { localStorage.setItem("bevin-conv", id); } catch (e) {} }
       chatLog.innerHTML = "";
