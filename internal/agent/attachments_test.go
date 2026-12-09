@@ -68,7 +68,7 @@ func TestPersistTurnAttachments(t *testing.T) {
 		{Name: "b.jpg", MimeType: "image/jpeg", Data: []byte("BBB")},
 	}
 	loc := &TurnLocation{Lat: 47.62, Lon: -122.35, AccuracyM: 10}
-	a.persistTurnAttachments(handle, conv.ID, msg, images, loc)
+	a.persistTurnAttachments(handle, conv.ID, msg, images, loc, 0)
 
 	// The files: deterministic path, EXACT bytes.
 	for i, im := range images {
@@ -149,7 +149,7 @@ func TestPersistTurnAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.persistTurnAttachments(handle, conv.ID, msg2, nil, nil)
+	a.persistTurnAttachments(handle, conv.ID, msg2, nil, nil, 0)
 	rows2, err := us.AttachmentsForMessage(msg2.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -189,18 +189,22 @@ func TestPersistTurnAttachmentsDeviceCapture(t *testing.T) {
 	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet([]TurnImage{
 		{Name: "a.png", MimeType: "image/png", Data: []byte("AAA")},
 	}))
+
+	// The runTurn persist seam, TWO PASSES: the turn-start snapshot (the
+	// user's message — the tool calls haven't run, so the set is the
+	// upload), then the tail at turn end (the mid-turn additions).
+	a.persistTurnAttachments(handle, conv.ID, msg, turnImagesFromContext(ctx), nil, 0)
+
 	n, ok := addTurnImage(ctx, TurnImage{Name: "screenshot-studio", MimeType: "image/png", Data: []byte("SCREEN"), Source: "device"})
 	if !ok || n != 2 {
 		t.Fatalf("mid-turn capture: n=%d ok=%v, want 2/true", n, ok)
 	}
 
-	// The runTurn persist seam: the FULL set from the ctx (not just the
-	// turn-start slice).
+	a.persistMidTurnAttachments(ctx, handle, conv.ID, msg, 1)
 	full := turnImagesFromContext(ctx)
 	if len(full) != 2 {
 		t.Fatalf("full set = %d, want 2 (upload + capture)", len(full))
 	}
-	a.persistTurnAttachments(handle, conv.ID, msg, full, nil)
 
 	rows, err := us.AttachmentsForMessage(msg.ID)
 	if err != nil {
@@ -232,6 +236,51 @@ func TestPersistTurnAttachmentsDeviceCapture(t *testing.T) {
 	}
 }
 
+// TestPersistMidTurnAttachmentsNoop pins the tail pass's no-op path: a
+// turn with NO mid-turn additions (the common case — most turns never
+// capture) persists nothing on the tail, and the turn-start rows are
+// untouched (a double-persist would show up as a duplicate file or row).
+func TestPersistMidTurnAttachmentsNoop(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+
+	const handle = "u1"
+	us, err := a.userStore(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("t", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := us.AppendMessage(conv.ID, roleUser, "hi", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet([]TurnImage{
+		{Name: "a.png", MimeType: "image/png", Data: []byte("AAA")},
+	}))
+
+	a.persistTurnAttachments(handle, conv.ID, msg, turnImagesFromContext(ctx), nil, 0)
+	a.persistMidTurnAttachments(ctx, handle, conv.ID, msg, 1)
+
+	rows, err := us.AttachmentsForMessage(msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1 (the turn-start upload only): %+v", len(rows), rows)
+	}
+	rel := filepath.Join(conv.ID, fmt.Sprintf("%d-1.png", msg.Seq))
+	data, err := os.ReadFile(filepath.Join(dir, "users", handle, "attachments", rel))
+	if err != nil {
+		t.Fatalf("turn-start file missing: %v", err)
+	}
+	if string(data) != "AAA" {
+		t.Fatalf("turn-start bytes = %q, want AAA (untouched by the no-op tail)", data)
+	}
+}
+
 // TestDeleteConversationRemovesAttachments pins the delete sweep: removing
 // the conversation removes its attachment directory (the disk half) — the
 // P20 rows go with the conversation via the cascade (store test).
@@ -252,7 +301,7 @@ func TestDeleteConversationRemovesAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.persistTurnAttachments(handle, conv.ID, msg, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: []byte("AAA")}}, nil)
+	a.persistTurnAttachments(handle, conv.ID, msg, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: []byte("AAA")}}, nil, 0)
 
 	convDir := filepath.Join(dir, "users", handle, "attachments", conv.ID)
 	if _, err := os.Stat(convDir); err != nil {

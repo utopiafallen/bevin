@@ -18,6 +18,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -69,8 +70,12 @@ func imageExt(mime string) string {
 // there is no disk file for a location, and the store sits in the user's
 // data dir; the marker line in the user row's content is the model-facing
 // form). Files are named <seq>-<ord>.<ext>: the user row's conversation
-// sequence + the image's 1-based position in the message.
-func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message, images []TurnImage, loc *TurnLocation) {
+// sequence + the image's 1-based position. ordOffset is that position's
+// origin — the TAIL pass (persistMidTurnAttachments) passes the count the
+// turn-start pass already covered, so a mid-turn capture keeps its GLOBAL
+// ordinal in the turn's image set (the turn's third image is <seq>-3, not
+// <seq>-1 of the tail) and its P20 Ord stays unique under the row.
+func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message, images []TurnImage, loc *TurnLocation, ordOffset int) {
 	if len(images) == 0 && loc == nil {
 		return
 	}
@@ -80,7 +85,7 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 		return
 	}
 	for i, im := range images {
-		ord := i + 1
+		ord := ordOffset + i + 1
 		rel := filepath.Join(convID, fmt.Sprintf("%d-%d.%s", msg.Seq, ord, imageExt(im.MimeType)))
 		abs := filepath.Join(a.dataDir, "users", handle, "attachments", rel)
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
@@ -134,4 +139,26 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 			log.Printf("bevin: persist location attachment: %v", err)
 		}
 	}
+}
+
+// persistMidTurnAttachments is the TAIL pass (runTurn's turn-end defer):
+// the turn image set's additions AFTER the turn-start snapshot — a
+// device_screen capture, a browser screenshot (the model's own mid-turn
+// captures; the turn-start pass ran before any tool call, so it could
+// never see them) — commit to the persistent store so the conversation
+// replays the whole turn (a capture is part of the turn; its P7 result
+// line is the model-facing record, this is the durable one). The turn-
+// start pass covered the first startCount images (the user's message);
+// the tail covers the rest under the SAME user row, with the global
+// ordinals (see persistTurnAttachments' ordOffset). No-op when nothing
+// joined; best effort, like the turn-start pass. A WAKE turn never runs
+// it — its turn-start snapshot didn't either (there is no user row for
+// a wake turn to ride on), so a wake turn's mid-turn captures stay
+// with their P7 line.
+func (a *Agent) persistMidTurnAttachments(ctx context.Context, handle, convID string, msg *store.Message, startCount int) {
+	imgs := turnImagesFromContext(ctx)
+	if len(imgs) <= startCount {
+		return
+	}
+	a.persistTurnAttachments(handle, convID, msg, imgs[startCount:], nil, startCount)
 }

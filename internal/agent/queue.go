@@ -122,7 +122,7 @@ func (a *Agent) persistDeliveredHead(ctx context.Context, us *store.UserStore, h
 		return err
 	}
 	a.indexMessage(ctx, handle, userMsg, conv.Title)
-	a.persistTurnAttachments(handle, convID, userMsg, images, loc)
+	a.persistTurnAttachments(handle, convID, userMsg, images, loc, 0)
 	if err := us.MarkQueuedUserMessageDelivered(head.ID); err != nil {
 		// The row is durable (the transcript is consistent); the mark
 		// failing would re-deliver the row next time — log, don't fail

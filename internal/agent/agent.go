@@ -3090,12 +3090,20 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 		a.indexMessage(ctx, handle, userMsg, conv.Title)
 		// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
-		// persistent store now (the disk file + P20 row per image, the P20
+		// persistent store (the disk file + P20 row per image, the P20
 		// location row for a shared location — best-effort, see
-		// persistTurnAttachments). THE FULL SET: turn-start uploads plus any
-		// device_screen captures that joined mid-turn (the conversation must
-		// be replayable, not just inspectable — a capture is part of the turn).
-		a.persistTurnAttachments(handle, convID, userMsg, turnImagesFromContext(ctx), loc)
+		// persistTurnAttachments). This pass covers the TURN-START SNAPSHOT —
+		// the user's uploads + location; the mid-turn captures (a
+		// device_screen, a browser screenshot) join the turn image set LATER,
+		// during the tool calls, and commit at turn end (the tail pass below —
+		// the conversation must replay the whole turn: a capture is part of
+		// it, and the turn-start pass ran before any tool call could add one).
+		startImgs := turnImagesFromContext(ctx)
+		a.persistTurnAttachments(handle, convID, userMsg, startImgs, loc, 0)
+		// The TAIL pass (a defer — every exit path, including a turn that
+		// errors after a capture, persists the capture): the mid-turn
+		// additions the snapshot above could not see.
+		defer a.persistMidTurnAttachments(ctx, handle, convID, userMsg, len(startImgs))
 		if queueID != 0 {
 			// The P23 idiom: the delivered mark follows the persisted
 			// row (a store failure here never affects the turn — the row
