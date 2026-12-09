@@ -448,6 +448,12 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerImageAnalyzeTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register image_analyze: %w", err)
 	}
+	// image_regions (the aux perception loop, stage 2): the crop
+	// pipeline's coordinate source — same visionOn offer gate as
+	// image_analyze (see imageregions.go).
+	if err := registerImageRegionsTool(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register image_regions: %w", err)
+	}
 	// The device tools (the BEVIN NODE design): the user's paired
 	// machines. Registered unconditionally like the others; OFFERED only
 	// while the user has a paired device (the wireTools filter — devicetools.go).
@@ -608,7 +614,7 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 		if !wsOn && t.Name == "web_search" {
 			continue
 		}
-		if !visionOn && t.Name == "image_analyze" {
+		if !visionOn && (t.Name == "image_analyze" || t.Name == "image_regions") {
 			continue
 		}
 		if isGeoToolName(t.Name) && (geoCaps == nil || !geoCaps[t.Name]) {

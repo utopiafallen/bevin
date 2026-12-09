@@ -225,38 +225,10 @@ func (a *Agent) imageAnalyze(ctx context.Context, handle string, args json.RawMe
 	if !ok {
 		return "no vision model is configured right now — the image cannot be analyzed.", nil
 	}
-	// Pool choice (see the file header): the perception request submits to
-	// the aux's pool id — EXCEPT the self-deadlock case (the aux exactly
-	// matches the conversation's active model and that pool has 1 slot):
-	// there the turn holds the pool's only slot, so the perception runs
-	// inline in the turn instead.
-	run := func(ctx context.Context) (string, error) {
+	// Pool choice: see perceptionRun (the self-deadlock case runs inline).
+	desc, err := a.perceptionRun(ctx, handle, aux, func(ctx context.Context) (string, error) {
 		return a.perceiveImage(ctx, aux, img, ia.Focus)
-	}
-	var (
-		desc string
-		err  error
-	)
-	convID := conversationFromContext(ctx)
-	inline := convID == ""
-	if !inline {
-		us, uerr := a.userStore(handle)
-		if uerr != nil {
-			inline = true
-		} else if conv, cerr := us.GetConversation(convID); cerr != nil {
-			inline = true
-		} else if aux.PoolID == conv.ActiveModelID && a.modelSlots(aux.PoolID) == 1 {
-			inline = true // the turn holds the pool's only slot (see above)
-		} else {
-			err = a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: aux.PoolID}, func(jobCtx context.Context) error {
-				desc, err = run(jobCtx)
-				return err
-			})
-		}
-	}
-	if inline {
-		desc, err = run(ctx)
-	}
+	})
 	if err != nil {
 		return "", fmt.Errorf("the vision model call failed: %v", err)
 	}
@@ -297,4 +269,38 @@ func (a *Agent) perceiveImage(ctx context.Context, aux config.AuxModel, img Turn
 		return "", err
 	}
 	return res.Text, nil
+}
+
+// perceptionRun runs one perception request (image_analyze's description
+// pass or image_regions' box pass) under the aux pool's scheduling — the
+// pool choice is the file header's rule: submit to the aux's pool id,
+// EXCEPT the self-deadlock case (the aux exactly matches the
+// conversation's active model and that pool has 1 slot: the turn holds the
+// pool's only slot, so the perception runs inline in the turn instead).
+func (a *Agent) perceptionRun(ctx context.Context, handle string, aux config.AuxModel, run func(ctx context.Context) (string, error)) (string, error) {
+	var (
+		desc string
+		err  error
+	)
+	convID := conversationFromContext(ctx)
+	inline := convID == ""
+	if !inline {
+		us, uerr := a.userStore(handle)
+		if uerr != nil {
+			inline = true
+		} else if conv, cerr := us.GetConversation(convID); cerr != nil {
+			inline = true
+		} else if aux.PoolID == conv.ActiveModelID && a.modelSlots(aux.PoolID) == 1 {
+			inline = true // the turn holds the pool's only slot (see above)
+		} else {
+			err = a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: aux.PoolID}, func(jobCtx context.Context) error {
+				desc, err = run(jobCtx)
+				return err
+			})
+		}
+	}
+	if inline {
+		desc, err = run(ctx)
+	}
+	return desc, err
 }
