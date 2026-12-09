@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +35,7 @@ Commands:
 - readItems (selector) — the items matching selector, in VISUAL order (not DOM order), deduped, text + first link, after the page settles (boilerplate — nav/header/footer/dialogs — is excluded).
 - collect (selector) — EVERY item matching selector on the page, lazy-loaded ones included: scrolls + settles + dedupes until the bottom or nothing new; ONE call, and the result says exactly how it stopped.
 - scroll (direction?, viewports?) — move whole viewports (direction down|up|top|bottom, default: down 1) and wait for settle; reports position + bottom reached.
+- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path + the capture attached as image N (for send_agent_mail attachments, image_analyze, image_regions)
 - click (element|selector) — click #N, a CSS selector, or the element's visible text (when it is not in the table)
 - type (element|selector, text) — click + type (a trailing newline = Enter)
 - select (element|selector, value) — pick a <select> option (value or visible text)
@@ -51,9 +57,9 @@ func webBrowserWireDescription(wsEnabled bool) string {
 }
 
 // registerWebBrowser registers the web_browser tool (the plan's WS5): ONE
-// tool, a single `command` arg over a fixed surface (openTab, navigate,
-// read, readItems, collect, scroll, click, type, select, waitFor,
-// listTabs, closeTab). NO model-controlled JS execution (the evaluate
+// tool, a single `command` arg over a fixed surface (the command list is
+// webBrowserDescriptionBase — the enum and the dispatch switch are its
+// implementation). NO model-controlled JS execution (the evaluate
 // command and waitFor's expression mode were removed — a prompt-injected
 // page could route attacker code into the user's logged-in profile). It is
 // registered
@@ -75,11 +81,12 @@ func registerWebBrowser(r *ToolRegistry, bm *browser.Manager, a *Agent) error {
 			"properties": map[string]any{
 				"command": map[string]any{
 					"type": "string",
-					"enum": []string{"openTab", "navigate", "read", "readItems", "collect", "scroll", "click", "type", "select", "fill", "waitFor", "listTabs", "closeTab"},
+					"enum": []string{"openTab", "navigate", "read", "readItems", "collect", "scroll", "screenshot", "click", "type", "select", "fill", "waitFor", "listTabs", "closeTab"},
 				},
 				"url":        map[string]any{"type": "string", "description": "openTab / navigate (http/https only)"},
 				"element":    map[string]any{"type": "string", "description": "click/type/select and each key of fill: #N id from the last read (click: also a CSS selector or the element's visible text)"},
-				"selector":   map[string]any{"type": "string", "description": "a CSS selector — fallback for click/type/select, scope for read, item selector for readItems/collect (ONE item in the list), wait target for waitFor"},
+				"selector":   map[string]any{"type": "string", "description": "a CSS selector — fallback for click/type/select, scope for read, item selector for readItems/collect (ONE item in the list), wait target for waitFor, element scope for screenshot"},
+				"full_page":  map[string]any{"type": "boolean", "description": "screenshot: the whole scrollable page (default false = the current viewport; long pages are multi-MB)"},
 				"text":       map[string]any{"type": "string", "description": "type: text to type (trailing newline = Enter)"},
 				"value":      map[string]any{"type": "string", "description": "select: option value or visible text"},
 				"fields":     map[string]any{"type": "object", "description": "fill: a map of field (a #N id or selector) → text to type"},
@@ -109,6 +116,7 @@ type webBrowserArgs struct {
 	Submit    string            `json:"submit"`
 	Direction string            `json:"direction"`
 	Viewports int               `json:"viewports"`
+	FullPage  bool              `json:"full_page"`
 	Tab       string            `json:"tab"`
 	TimeoutMS int               `json:"timeout_ms"`
 }
@@ -120,7 +128,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 	return func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 		var a webBrowserArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return fmt.Sprintf("invalid arguments: %v — the only required field is \"command\" (one of openTab, navigate, read, readItems, collect, scroll, click, type, select, fill, waitFor, listTabs, closeTab).", err), nil
+			return fmt.Sprintf("invalid arguments: %v — the only required field is \"command\" (one of openTab, navigate, read, readItems, collect, scroll, screenshot, click, type, select, fill, waitFor, listTabs, closeTab).", err), nil
 		}
 		// The browser-flow lockout: while
 		// the user's browser is handed to the USER (a pending flow from
@@ -242,6 +250,48 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 				return unavailable("scroll", err), nil
 			}
 			return browser.ScrollReport(sr), nil
+		case "screenshot":
+			tab, err := inst.ResolveTab(ctx, convID, a.Tab)
+			if err != nil {
+				return unavailable("screenshot", err), nil
+			}
+			opts := browser.ScreenshotOptions{FullPage: a.FullPage}
+			if a.Selector != "" {
+				// Element scope: the fixed-snippet box (a selector that is
+				// not found or has no visible box is a PAGE answer, not
+				// infrastructure — no relaunch hint).
+				box, err := inst.ElementBox(ctx, tab, a.Selector)
+				if err != nil {
+					return fmt.Sprintf("screenshot: %v (selector %q).", err, a.Selector), nil
+				}
+				opts = browser.ScreenshotOptions{Clip: box}
+			}
+			sc, err := inst.Screenshot(ctx, tab, opts)
+			if err != nil {
+				return unavailable("screenshot", err), nil
+			}
+			pageURL := inst.TabURL(ctx, tab)
+			if pageURL == "" {
+				pageURL = "the current tab" // a tab gone mid-call or an unreadable target list — the capture itself succeeded
+			}
+			n, ok := addTurnImage(ctx, TurnImage{
+				Name:     "screenshot-" + shotName(pageURL),
+				MimeType: "image/png",
+				Data:     sc.Data,
+				Source:   "browser", // provenance for the turn's image record; the host rides in Name
+			})
+			if !ok {
+				return "", fmt.Errorf("the screenshot could not be attached to this turn (no turn context)")
+			}
+			// The scratch file is load-bearing, not belt-and-suspenders: a
+			// SAME-turn send_agent_mail references the FILE (the turn-start
+			// persist cannot cover a mid-turn capture). A write failure is
+			// reported honestly — no invented path.
+			path, err := saveBrowserShot(ag.dataDir, convID, sc.Data)
+			if err != nil {
+				return fmt.Sprintf("Screenshot of %s captured: %s, but saving the scratch file FAILED (%v) — no path, so no mail attachment; the capture is attached as image %d.", pageURL, screenshotDims(sc), err, n), nil
+			}
+			return screenshotResultLine(pageURL, sc, path, n), nil
 		case "click", "type", "select":
 			return doElementAction(ctx, inst, convID, a)
 		case "waitFor":
@@ -287,7 +337,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			}
 			return fmt.Sprintf("closed tab %s.", id), nil
 		default:
-			return fmt.Sprintf("unknown command %q — the commands are: openTab, navigate, read, readItems, collect, scroll, click, type, select, fill, waitFor, listTabs, closeTab.", a.Command), nil
+			return fmt.Sprintf("unknown command %q — the commands are: openTab, navigate, read, readItems, collect, scroll, screenshot, click, type, select, fill, waitFor, listTabs, closeTab.", a.Command), nil
 		}
 	}
 }
@@ -435,4 +485,111 @@ func unavailable(command string, err error) string {
 		return msg + " (page/network error — the URL or network is the problem; retrying the same call fails the same way)"
 	}
 	return msg + " (a dead browser relaunches on the next call — retry the command)"
+}
+
+// shotName is the URL's host (screenshot-amazon.com) — the turn image's
+// human-facing name (the Tab ID is a CDP target id, opaque).
+func shotName(pageURL string) string {
+	u, err := url.Parse(pageURL)
+	if err != nil || u.Host == "" {
+		return "tab"
+	}
+	return u.Host
+}
+
+// saveBrowserShot writes a capture to <dataDir>/browser-shots/<conv-id>/
+// <unix-ts>-<n>.png and returns the path. <n> bumps while the name is
+// taken — two same-second captures across a restart — no counter state
+// needed (a stat is cheaper than a map to keep in sync).
+func saveBrowserShot(dataDir, convID string, data []byte) (string, error) {
+	dir := filepath.Join(dataDir, "browser-shots", convID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	ts := time.Now().Unix()
+	var path string
+	for n := 1; ; n++ {
+		path = filepath.Join(dir, fmt.Sprintf("%d-%d.png", ts, n))
+		if _, err := os.Stat(path); err != nil { // a stat error (absent) is a free name
+			break
+		}
+		if n >= 999 {
+			return "", fmt.Errorf("no free screenshot name in %s", dir)
+		}
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// sweepBrowserShotsOnBoot deletes browser-shots captures older than 7 days
+// (the files, then the conv dirs left empty). A boot pass, not a loop —
+// the scratch PNGs are 0.1-1 MB hygiene, not pressure. Best effort: a
+// failure is logged and skipped, never a boot failure (the dir is
+// hygiene, not state).
+func sweepBrowserShotsOnBoot(dataDir string) {
+	root := filepath.Join(dataDir, "browser-shots")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return // no dir yet (or an unreadable host) — nothing to sweep
+	}
+	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		convDir := filepath.Join(root, e.Name())
+		files, err := os.ReadDir(convDir)
+		if err != nil {
+			log.Printf("bevin: browser-shots sweep: %v", err)
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() {
+				continue
+			}
+			info, err := f.Info()
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Before(cutoff) {
+				if err := os.Remove(filepath.Join(convDir, f.Name())); err != nil {
+					log.Printf("bevin: browser-shots sweep: %v", err)
+				}
+			}
+		}
+		// The conv dir goes only when it is now empty — Remove on a
+		// non-empty dir is a silent no-op (the guard; a still-populated
+		// dir is a normal state, not an error to log).
+		_ = os.Remove(convDir)
+	}
+	_ = os.Remove(root)
+}
+
+// screenshotDims is the dimensions half of the screenshot result line
+// ("W x H px (viewport VW px @ DPR)"); the frame is omitted when the
+// layout metrics were unavailable (a degraded host).
+func screenshotDims(sc *browser.ScreenshotCapture) string {
+	s := fmt.Sprintf("%d x %d px", sc.Width, sc.Height)
+	if sc.ViewportW > 0 {
+		s += fmt.Sprintf(" (viewport %d px @ %s)", int(sc.ViewportW), strconv.FormatFloat(sc.Scale, 'f', -1, 64))
+	}
+	return s
+}
+
+// screenshotResultLine is the screenshot command's result contract (the
+// device_screen shape plus the file path):
+//
+//	Screenshot of <url> captured: W x H px (viewport VW px @ DPR), saved to PATH, attached as image N.
+//
+// The path is the load-bearing half — a same-turn send_agent_mail
+// references it. The large-file note rides only for ≥1 MB captures (the
+// full_page-on-a-long-page risk).
+func screenshotResultLine(pageURL string, sc *browser.ScreenshotCapture, path string, n int) string {
+	dims := screenshotDims(sc)
+	if mb := float64(len(sc.Data)) / (1024 * 1024); mb >= 1 {
+		dims += fmt.Sprintf(", a %.1f MB file", mb)
+	}
+	return fmt.Sprintf("Screenshot of %s captured: %s, saved to %s, attached as image %d.", pageURL, dims, path, n)
 }

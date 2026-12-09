@@ -320,6 +320,23 @@ func (i *Instance) Navigate(ctx context.Context, tabID, url string) error {
 	return err
 }
 
+// TabURL returns the tab's current URL from the CDP target list (the
+// screenshot result names the page). Best-effort like Title: a lookup
+// failure or a tab gone mid-call yields "" (the caller renders the plain
+// form — by the time a capture succeeds, the URL is present in practice).
+func (i *Instance) TabURL(ctx context.Context, tabID string) string {
+	tabs, err := i.ListTabs(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, t := range tabs {
+		if t.ID == tabID {
+			return t.URL
+		}
+	}
+	return ""
+}
+
 // Title reads the tab's current document.title (the openTab/navigate
 // results carry it — a 404's title is visible without burning a read).
 // Best-effort: a probe failure yields "" (the result renders the plain

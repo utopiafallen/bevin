@@ -2,8 +2,14 @@ package agent
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/utopiafallen/bevin/internal/browser"
 )
 
 // TestUnavailableHint pins the failure-wording split (the observed
@@ -87,4 +93,125 @@ func TestActionResultNamesTheElement(t *testing.T) {
 	if note := actionNote(field, "type"); note != "" {
 		t.Errorf("a real text field must carry no type note: %q", note)
 	}
+}
+
+// TestScreenshotResultLine pins the screenshot command's result contract
+// (the device_screen shape plus the file path — the path is what a
+// SAME-turn send_agent_mail references, so the wording is load-bearing):
+// url + dimensions + the viewport frame + the path + the attachment
+// number; the frame is omitted when the metrics were unavailable; the
+// size note rides only for a >=1 MB capture.
+func TestScreenshotResultLine(t *testing.T) {
+	sc := &browser.ScreenshotCapture{Width: 1280, Height: 800, ViewportW: 1280, Scale: 1.25}
+	got := screenshotResultLine("https://www.amazon.com/dp/B0FFRZSF17", sc, `C:\data\browser-shots\u1\1700000000-1.png`, 2)
+	want := "Screenshot of https://www.amazon.com/dp/B0FFRZSF17 captured: 1280 x 800 px (viewport 1280 px @ 1.25), saved to C:\\data\\browser-shots\\u1\\1700000000-1.png, attached as image 2."
+	if got != want {
+		t.Errorf("screenshotResultLine = %q, want %q", got, want)
+	}
+
+	// A whole-DPR scale formats without the .0 (a 2x host must read "2",
+	// not "2.0").
+	sc2 := &browser.ScreenshotCapture{Width: 2560, Height: 1600, ViewportW: 1280, Scale: 2}
+	if got := screenshotResultLine("https://x.test", sc2, "p.png", 1); !strings.Contains(got, "(viewport 1280 px @ 2),") {
+		t.Errorf("whole scale must format bare: %q", got)
+	}
+
+	// Metrics unavailable (a degraded host) — the frame is omitted, the
+	// rest of the contract stands.
+	noVp := &browser.ScreenshotCapture{Width: 1280, Height: 800}
+	if got := screenshotResultLine("https://x.test", noVp, "p.png", 1); !strings.Contains(got, "captured: 1280 x 800 px, saved to p.png, attached as image 1.") {
+		t.Errorf("missing-metrics line must drop only the frame: %q", got)
+	}
+
+	// The size note only for a >=1 MB capture.
+	big := &browser.ScreenshotCapture{Width: 1440, Height: 10000, ViewportW: 1440, Scale: 2, Data: make([]byte, 2*1024*1024)}
+	if got := screenshotResultLine("https://x.test", big, "p.png", 1); !strings.Contains(got, ", a 2.0 MB file,") {
+		t.Errorf("a 2 MB capture must carry the size note: %q", got)
+	}
+	if got := screenshotResultLine("https://x.test", sc, "p.png", 1); strings.Contains(got, "MB") {
+		t.Errorf("a small capture must carry no size note: %q", got)
+	}
+}
+
+// TestSaveBrowserShot pins the scratch-path contract (<dataDir>/
+// browser-shots/<conv-id>/<unix-ts>-<n>.png — the path a same-turn
+// send_agent_mail references; plan V1) and the same-second collision: a
+// second save in the same second bumps <n> instead of overwriting.
+func TestSaveBrowserShot(t *testing.T) {
+	dir := t.TempDir()
+	p1, err := saveBrowserShot(dir, "u1", []byte("png-one"))
+	if err != nil {
+		t.Fatalf("saveBrowserShot: %v", err)
+	}
+	if !strings.Contains(p1, filepath.Join("browser-shots", "u1")) {
+		t.Errorf("the path must ride under browser-shots/<conv-id>: %q", p1)
+	}
+	base := filepath.Base(p1)
+	if !strings.HasSuffix(base, ".png") {
+		t.Errorf("the path must be a .png: %q", p1)
+	}
+	if m := regexp.MustCompile(`^\d+-\d+\.png$`).FindString(base); m == "" {
+		t.Errorf("the file name must be <unix-ts>-<n>.png: %q", base)
+	}
+	data, err := os.ReadFile(p1)
+	if err != nil || string(data) != "png-one" {
+		t.Errorf("the written file must carry the bytes: %v %q", err, data)
+	}
+
+	p2, err := saveBrowserShot(dir, "u1", []byte("png-two"))
+	if err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	if p1 == p2 {
+		t.Errorf("two same-second saves must not collide: %q", p1)
+	}
+	if data, _ := os.ReadFile(p2); string(data) != "png-two" {
+		t.Errorf("the bumped file must carry the new bytes: %q", data)
+	}
+}
+
+// TestSweepBrowserShotsOnBoot pins the janitor's age cutoff (7 days): an
+// old capture and its now-empty conv dir go, a fresh capture and its dir
+// stay, and a missing browser-shots dir is a no-op (not an error).
+func TestSweepBrowserShotsOnBoot(t *testing.T) {
+	dir := t.TempDir()
+	oldDir := filepath.Join(dir, "browser-shots", "u1")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := filepath.Join(oldDir, "1000-1.png")
+	if err := os.WriteFile(oldFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(oldFile, old, old); err != nil {
+		t.Fatal(err)
+	}
+	freshDir := filepath.Join(dir, "browser-shots", "u2")
+	if err := os.MkdirAll(freshDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	freshFile := filepath.Join(freshDir, "2000-1.png")
+	if err := os.WriteFile(freshFile, []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sweepBrowserShotsOnBoot(dir)
+
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Errorf("an 8-day-old capture must be swept")
+	}
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Errorf("an emptied conv dir must be removed")
+	}
+	if _, err := os.Stat(freshFile); err != nil {
+		t.Errorf("a fresh capture must survive: %v", err)
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Errorf("a populated conv dir must survive: %v", err)
+	}
+
+	// A dataDir with no browser-shots yet: a clean no-op.
+	empty := t.TempDir()
+	sweepBrowserShotsOnBoot(empty) // must not panic
 }

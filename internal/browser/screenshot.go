@@ -27,10 +27,21 @@ type ScreenshotOptions struct {
 // ScreenshotCapture is one capture: the lossless PNG bytes + the true file
 // dimensions, read from the decoded header (not clip x scale — that rounds,
 // and the host DPR can differ from any assumed scale).
+//
+// ViewportW/Scale ride along so the caller can report the capture's frame
+// of reference ("W x H px (viewport VW px @ DPR)") from the ONE
+// layout-metrics call Screenshot already makes (a second round trip per
+// capture would be pure waste).
 type ScreenshotCapture struct {
 	Data   []byte
 	Width  int
 	Height int
+	// ViewportW: layout viewport width in CSS px (0 = metrics unavailable,
+	// a degraded host — the caller then omits the frame). Scale: DPR times
+	// visual zoom (file px = CSS px * Scale; 1 when unavailable — the
+	// correct answer at 100% scaling, PageInputScale's degraded value).
+	ViewportW float64
+	Scale     float64
 }
 
 // Screenshot captures the tab as a lossless PNG (CDP Page.captureScreenshot).
@@ -53,13 +64,14 @@ func (i *Instance) Screenshot(ctx context.Context, tabID string, opts Screenshot
 	if err != nil {
 		return nil, err
 	}
+	vpW, vpH, scale := i.viewportCSS(ctx, session)
 	params := map[string]any{
 		"format":                "png",
 		"captureBeyondViewport": opts.FullPage && opts.Clip == nil,
 	}
 	if opts.Clip != nil {
 		c := *opts.Clip
-		if vpW, vpH := i.viewportCSS(ctx, session); vpW > 0 {
+		if vpW > 0 {
 			if c.X < 0 {
 				c.X = 0
 			}
@@ -102,27 +114,38 @@ func (i *Instance) Screenshot(ctx context.Context, tabID string, opts Screenshot
 	if err != nil {
 		return nil, fmt.Errorf("the screenshot is not a decodable image: %w", err)
 	}
-	return &ScreenshotCapture{Data: raw, Width: cfg.Width, Height: cfg.Height}, nil
+	return &ScreenshotCapture{Data: raw, Width: cfg.Width, Height: cfg.Height, ViewportW: vpW, Scale: scale}, nil
 }
 
-// viewportCSS returns the layout viewport in CSS pixels (Page.getLayoutMetrics);
-// (0, 0) when the metrics are unavailable — the clamp is then skipped (a
-// degraded host, not a new failure).
-func (i *Instance) viewportCSS(ctx context.Context, session string) (float64, float64) {
+// viewportCSS returns the layout viewport in CSS pixels + the capture scale
+// (DPR times visual zoom — the same quantity PageInputScale reports, parsed
+// from the SAME Page.getLayoutMetrics response, so Screenshot needs one
+// round trip for both the clamp and the frame report); (0, 0, 1) when the
+// metrics are unavailable — the clamp is then skipped (a degraded host, not
+// a new failure).
+func (i *Instance) viewportCSS(ctx context.Context, session string) (float64, float64, float64) {
 	raw, err := i.cdp.Call(ctx, session, "Page.getLayoutMetrics", map[string]any{})
 	if err != nil {
-		return 0, 0
+		return 0, 0, 1
 	}
 	var m struct {
 		CSSLayoutViewport struct {
 			Width  float64 `json:"width"`
 			Height float64 `json:"height"`
 		} `json:"cssLayoutViewport"`
+		CSSVisualViewport struct {
+			DevicePixelRatio float64 `json:"devicePixelRatio"`
+			Scale            float64 `json:"scale"`
+		} `json:"cssVisualViewport"`
 	}
 	if err := json.Unmarshal(raw, &m); err != nil || m.CSSLayoutViewport.Width <= 0 {
-		return 0, 0
+		return 0, 0, 1
 	}
-	return m.CSSLayoutViewport.Width, m.CSSLayoutViewport.Height
+	s := m.CSSVisualViewport.DevicePixelRatio * m.CSSVisualViewport.Scale
+	if s <= 0 {
+		s = 1
+	}
+	return m.CSSLayoutViewport.Width, m.CSSLayoutViewport.Height, s
 }
 
 // elementBoxJS is the fixed snippet behind ElementBox (the model supplies the

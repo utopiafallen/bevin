@@ -312,6 +312,10 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	a.browserMgr.SetEgressSink(func(handle string, ev browser.EgressEvent) {
 		a.recordEgressConv(handle, ev.ConvID, "browser", store.KindObserved, egressHostFor(ev.URL), ev.Method+" "+ev.URL)
 	})
+	// The browser-scratch age sweep (a boot pass — the PNGs the
+	// web_browser screenshot command writes): a capture older than 7 days
+	// is dead weight (a mail attach happened or it didn't). Best effort.
+	sweepBrowserShotsOnBoot(dataDir)
 	a.flows = map[string]*browserFlow{}
 	a.flowByUser = map[string]string{}
 	a.vaultFlows = map[string]*vaultFlow{}
