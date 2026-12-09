@@ -618,19 +618,8 @@ func (a *Agent) execVaultList(ctx context.Context, handle string, args json.RawM
 		if m.Label != "" {
 			fmt.Fprintf(&b, " — %s", m.Label)
 		}
-		if bl := m.BindingList(); len(bl) > 0 {
-			descs := make([]string, 0, len(bl))
-			for _, bb := range bl {
-				switch bb.Kind {
-				case vault.KindBinary:
-					descs = append(descs, "binary "+bb.Target)
-				case vault.KindDomain:
-					descs = append(descs, "host "+bb.Target)
-				case vault.KindService:
-					descs = append(descs, "service "+bb.Target+" ("+strings.Join(bb.Targets, ", ")+")")
-				}
-			}
-			fmt.Fprintf(&b, " [allowlist: %s]", strings.Join(descs, " · "))
+		if s := vaultBindingSummary(m); s != "" {
+			fmt.Fprintf(&b, " [allowlist: %s]", s)
 		}
 		if m.UsedCount > 0 {
 			fmt.Fprintf(&b, " (used %d time%s)", m.UsedCount, pluralS(m.UsedCount))

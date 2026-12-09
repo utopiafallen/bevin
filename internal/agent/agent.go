@@ -1938,6 +1938,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 		"workspace":     []any{},
 		"file_content":  []any{},
 		"workspaces":    []any{},
+		"vault":         []any{},
 	}
 	if conversationID != "" {
 		if hits, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
@@ -2004,6 +2005,17 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// has no conversation/workspace scope of its own.
 	if wsHits := a.searchWorkspaces(ctx, us, query, limit); len(wsHits) > 0 {
 		out["workspaces"] = wsHits
+	}
+	// THE VAULT leg: the stored credentials' name + label (the
+	// description), hybrid — the workspaces precedent (a handful of
+	// rows, scored in Go; the nudge's vault leg rides this same
+	// function, re-gated at its own floor). Always global, like the
+	// profile: a credential has no conversation/workspace dimension
+	// of its own. Names/labels/bindings only — never a value (the
+	// leg reads the public shape; the section's reader renders
+	// @vault: usage, not secrets).
+	if vHits := a.searchVault(ctx, handle, query, limit); len(vHits) > 0 {
+		out["vault"] = vHits
 	}
 	return out, nil
 }

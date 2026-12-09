@@ -145,14 +145,24 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	hasSkills := len(globalSkills) > 0 || len(wsSkills) > 0
 	// The data-presence gate (don't pay a per-turn embed + search for an
 	// empty store): skip when there are no memories AND no user skills
-	// (global or in the loaded workspace) AND no ingested file chunks
-	// AND fewer than nudgeMsgGate indexed messages.
+	// (global or in the loaded workspace) AND no vault entries AND no
+	// ingested file chunks AND fewer than nudgeMsgGate indexed
+	// messages. The vault opens the gate on its own: a user whose only
+	// data is credentials is not an empty store (a turn that touches
+	// those credentials is worth the hint — the leg searches names +
+	// labels only, never values).
 	var hasMem bool
 	if mems, err := us.ListActiveMemories(); err == nil {
 		hasMem = len(mems) > 0
 	}
+	hasVault := false
+	if a.vaultSvc != nil {
+		if metas, err := a.vaultSvc.ListMeta(handle); err == nil {
+			hasVault = len(metas) > 0
+		}
+	}
 	ingestedDocs, _ := us.IngestedDocCount()
-	if !hasMem && !hasSkills && ingestedDocs == 0 {
+	if !hasMem && !hasSkills && !hasVault && ingestedDocs == 0 {
 		if n, err := us.IndexedMessageCount(); err == nil && n < nudgeMsgGate {
 			return nil
 		}
@@ -223,13 +233,13 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			}
 		}
 	}
-	// THE QUERY VECTOR, shared by the Go-side legs (memory + skills) —
-	// embedded once when a Go-side leg needs it (memory rows, user-skill
-	// rows, or the build's harness set — the Qdrant legs embed
-	// internally; an embed blip skips the Go legs only — best-effort, as
-	// always).
+	// THE QUERY VECTOR, shared by the Go-side legs (memory + skills +
+	// vault) — embedded once when a Go-side leg needs it (memory rows,
+	// user-skill rows, the build's harness set, or the user's vault
+	// entries — the Qdrant legs embed internally; an embed blip skips
+	// the Go legs only — best-effort, as always).
 	var qvec []float32
-	if hasMem || hasSkills || len(harnessSkills) > 0 {
+	if hasMem || hasSkills || len(harnessSkills) > 0 || hasVault {
 		if v, err := vi.embedInputs(ctx, []string{query}); err == nil {
 			qvec = v
 		}
@@ -314,6 +324,35 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		for _, hs := range harnessSkills {
 			scoreSkill(hs.Name, hs.Description, hs.Content,
 				"skill:harness:"+hs.Name, fmt.Sprintf("skill %q (harness)", hs.Name), true)
+		}
+	}
+	// THE VAULT leg: the user's stored credentials — name + label (the
+	// description), NEVER a value (the leg reads the public shape; the
+	// invariant is structural, not a rendering discipline). It rides
+	// the core search's own vault leg (searchVault — the workspaces
+	// precedent, hybrid, Go-side) and RE-GATES each hit at the
+	// caller's floor over the COSINE (the memory leg's division of
+	// labor: the search floor 0.50 lists candidates, the hint floor
+	// 0.75/0.85 gates an unsolicited nudge — a lexical-only hit is a
+	// search candidate, not a hint). The action names the usage path
+	// (the skill leg's precedent): @vault:NAME in a command — the
+	// allowlist still gates the run.
+	if hasVault && qvec != nil {
+		for _, h := range a.searchVault(ctx, handle, query, nudgeMaxHits*2) {
+			if h.Score < threshold {
+				continue
+			}
+			text := strings.TrimSpace(h.Entry.Label)
+			if text == "" {
+				text = h.Entry.Name
+			}
+			out = append(out, nudgeHit{
+				key:      "vault:" + h.Entry.Name,
+				identity: fmt.Sprintf("vault entry %q", h.Entry.Name),
+				text:     text,
+				score:    h.Score,
+				action:   fmt.Sprintf("use @vault:%s in a command that satisfies its binding", h.Entry.Name),
+			})
 		}
 	}
 	if len(out) == 0 {

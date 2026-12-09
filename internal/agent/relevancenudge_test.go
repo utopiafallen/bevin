@@ -13,6 +13,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/qdrant"
 	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
+	"github.com/utopiafallen/bevin/internal/vault"
 )
 
 // mapEmbedder returns a per-input vector (cosine control for the nudge's
@@ -707,6 +708,86 @@ func TestNudgeThresholdSplit(t *testing.T) {
 	}
 	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); hits != nil {
 		t.Fatalf("assistant-floor nudge hits = %v, want nil (0.80 is below the 0.85 floor)", hits)
+	}
+}
+
+// The VAULT leg: the user's stored credentials — name + label (the
+// description), NEVER the value — ride the core search's own vault
+// leg (searchVault), re-gated at the caller's floor over the COSINE.
+// A store whose only data is credentials is NOT an empty store: the
+// data-presence gate opens on the vault alone (the per-turn embed is
+// paid — a user whose credentials the turn touches is worth the hint).
+func TestNudgeVaultLeg(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	svc := newFakeVaultSvc()
+	svc.entries["GH_PAT"] = vault.Entry{
+		Name:     "GH_PAT",
+		Label:    "GitHub PAT fine-grained repo read",
+		Bindings: []vault.Binding{{Kind: vault.KindBinary, Target: "gh"}},
+	}
+	svc.values["GH_PAT"] = "ghp_SUPERSECRETVALUE"
+	a.vaultSvc = svc
+	query := "github personal access token for the repo today" // 8 words — clears the word gate
+	emb.vecs[query] = unitVec(0.1)
+	emb.vecs["GH_PAT\nGitHub PAT fine-grained repo read"] = unitVec(0.0)
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
+	if len(hits) != 1 {
+		t.Fatalf("vault-leg nudge hits = %v, want 1 (the vault alone opens the data gate)", hits)
+	}
+	h := hits[0]
+	if h.key != "vault:GH_PAT" {
+		t.Errorf("hit key = %q, want vault:GH_PAT (the delta tracker's identity)", h.key)
+	}
+	if h.identity != `vault entry "GH_PAT"` {
+		t.Errorf("hit identity = %q, want vault entry \"GH_PAT\"", h.identity)
+	}
+	if want := math.Cos(0.1); math.Abs(h.score-want) > 1e-6 {
+		t.Errorf("hit score = %v, want %v", h.score, want)
+	}
+	if !strings.Contains(h.action, "@vault:GH_PAT") {
+		t.Errorf("hit action = %q, want the @vault: usage hint", h.action)
+	}
+	line := renderNudge(query, hits, nudgeThresholdUser)
+	if strings.Contains(line, svc.values["GH_PAT"]) {
+		t.Errorf("the nudge line carries a vault value (the invariant):\n%s", line)
+	}
+	if !strings.Contains(line, "GitHub PAT fine-grained repo read") {
+		t.Errorf("the nudge line is missing the entry's label:\n%s", line)
+	}
+}
+
+// The re-gate: searchVault (the core search's leg) admits both hits —
+// the 0.5403 cosine clears its 0.50 candidate floor, the lexical-only
+// entry qualifies on words — but the nudge's 0.75 floor gates the
+// COSINE, so neither nudges (the memory leg's division of labor: the
+// search lists candidates, the hint needs a strong match).
+func TestNudgeVaultLegCosineGate(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	svc := newFakeVaultSvc()
+	svc.entries["GH_PAT"] = vault.Entry{
+		Name:     "GH_PAT",
+		Label:    "GitHub PAT fine-grained repo read",
+		Bindings: []vault.Binding{{Kind: vault.KindBinary, Target: "gh"}},
+	}
+	// Lexical-only: the label carries EVERY query token; the embedding
+	// is un-keyed (the fall vector — cosine 0 against the xy-plane
+	// query).
+	svc.entries["GHTOK"] = vault.Entry{
+		Name:     "GHTOK",
+		Label:    "github personal access token for the repo today",
+		Bindings: []vault.Binding{{Kind: vault.KindDomain, Target: "github.com"}},
+	}
+	a.vaultSvc = svc
+	query := "github personal access token for the repo today"
+	emb.vecs[query] = unitVec(0.0)
+	// cos(1.0) ≈ 0.5403 — above the search floor (0.50), below the
+	// nudge floor (0.75).
+	emb.vecs["GH_PAT\nGitHub PAT fine-grained repo read"] = unitVec(1.0)
+	if cands := a.searchVault(context.Background(), "u1", query, 10); len(cands) != 2 {
+		t.Fatalf("searchVault candidates = %v, want 2 (the search floor admits both — the nudge's floor is the gate)", cands)
+	}
+	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser); hits != nil {
+		t.Fatalf("vault-leg nudge hits = %v, want nil (cosine below the nudge floor; lexical-only is not a hint)", hits)
 	}
 }
 

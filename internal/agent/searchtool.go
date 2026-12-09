@@ -39,7 +39,7 @@ const (
 func registerSearchTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "user_data_search",
-		Description: `Search the user's own data. Memory results carry the memory id (#N) — the id forget and remember's supersede_id need. Searches file CONTENT (ingested docs — what they say), not just file names; the WORKSPACES section answers "does a workspace already cover this?" (file domain knowledge under the matching workspace before creating a new one). Optional scopes: "conversation" (a conversation id) restricts the conversation and memory results to that conversation; "workspace" (a workspace id) restricts the file results to that workspace.`,
+		Description: `Search the user's own data. Memory results carry the memory id (#N) — the id forget and remember's supersede_id need. Searches file CONTENT (ingested docs — what they say), not just file names; the WORKSPACES section answers "does a workspace already cover this?" (file domain knowledge under the matching workspace before creating a new one); the VAULT section lists matching stored credentials by name + label (values are never shown — use @vault:NAME in a command that satisfies the entry's allowlist). Optional scopes: "conversation" (a conversation id) restricts the conversation and memory results to that conversation; "workspace" (a workspace id) restricts the file results to that workspace.`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -212,6 +212,31 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 			fmt.Fprintf(&b, "- %q (%s)%s\n", h.Workspace.Title, sig, desc)
 		}
 		b.WriteString("\n")
+	}
+	if vHits := anySlice[vaultHit](out["vault"]); len(vHits) > 0 {
+		// The vault section NAMES the entry (name, label, allowlist)
+		// and tells the model how to USE it (@vault:NAME in a command
+		// — the allowlist still gates the run). It never carries a
+		// value: the hits are the public shape (no value field), and
+		// the section's closing line says so out loud.
+		b.WriteString("VAULT CREDENTIALS (name/label match — values are never shown)\n")
+		for _, h := range vHits {
+			anyHit = true
+			sig := fmt.Sprintf("%.0f%%", h.Score*100)
+			if h.Lexical {
+				sig += ", words matched"
+			}
+			line := "- " + h.Entry.Name
+			if h.Entry.Label != "" {
+				line += " — " + h.Entry.Label
+			}
+			line += " (" + sig + ")"
+			if s := vaultBindingSummary(h.Entry); s != "" {
+				line += " [allowlist: " + s + "]"
+			}
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("Use one by writing @vault:NAME in the command text — the harness substitutes it at run time (the command must satisfy at least one allowlist entry, or the run is refused).\n\n")
 	}
 	if !anyHit {
 		return "no matches for \"" + q + "\" in the user's data" + scopeNote(p.Conversation, p.Workspace) + ".", nil
