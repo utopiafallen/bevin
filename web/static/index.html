@@ -7417,11 +7417,10 @@ if (threadPaneEl) {
           e.stopPropagation();
           if (convListLocked) return; // an op is already in flight
           setConvListLocked(true);
-          // The move is the point — make it visible: the row lands in the
-          // archived section, so open that section and flash the row in its
-          // new place (otherwise the list looks unchanged and the chat
-          // appears to have vanished).
-          archivedOpen = true;
+          // The section stays in the state the user left it: the row
+          // leaving the active list + the count bump are the feedback,
+          // and a collapsed section is not force-opened (the flash below
+          // no-ops when the row is not on screen).
           patchConv(c.id, { archived: true }).then(function (ok) {
             setConvListLocked(false);
             if (ok) flashConvRow(c.id);
