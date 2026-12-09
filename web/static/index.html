@@ -871,6 +871,22 @@
             <button id="imageModalClose" class="btn btn-ghost" type="button" title="Close (Esc)" aria-label="Close image preview">&times;</button>
           </div>
 
+          <!-- The workspace file preview modal (the file browser's
+               native renderers — see openWsPreview for the per-kind
+               contract). OUTSIDE #chatCard for the same reason the
+               image viewer is (the thread pane clones the card, an id
+               in it would duplicate). Close: the close button, a
+               backdrop click, or Escape. -->
+          <div id="wsPreviewModal" hidden role="dialog" aria-modal="true" aria-label="File preview">
+            <div class="ws-preview">
+              <div class="ws-preview-head">
+                <span id="wsPreviewName" class="ws-preview-name"></span>
+                <button id="wsPreviewClose" class="btn btn-ghost" type="button" title="Close (Esc)" aria-label="Close file preview">&times;</button>
+              </div>
+              <div id="wsPreviewBody" class="ws-preview-body"></div>
+            </div>
+          </div>
+
           <section class="page-card" id="profilePage" style="display:none;">
             <div class="eyebrow">Profile</div>
             <h3 style="margin:.3rem 0 .2rem;">Your profile</h3>
@@ -8643,6 +8659,172 @@ if (threadPaneEl) {
       if (e.key === "Escape" && imageViewerOpen) closeImageViewer();
     });
 
+    // ---- The workspace file previewer (the file browser's rows) ----
+    // The file browser opens supported formats in the NATIVE renderers
+    // (no hand-rolled media rendering): <img>/<video>/<audio> for media,
+    // an <iframe> for pdf (the browser's PDF viewer) and for html
+    // (sandboxed — an agent-saved page's scripts run, but without the
+    // app's origin: no session cookie, no bevin API access), BevinMD
+    // for markdown (the chat's own renderer — DOM-safe by construction),
+    // and <pre> for text. The raw endpoint takes ?inline=1 for the
+    // iframe kinds (a bare attachment disposition downloads instead of
+    // rendering); the row's download anchor stays a plain attachment.
+    // Text + markdown are fetched first, capped at 1MB — a 50MB log is
+    // a download, not a preview. One global instance, OUTSIDE #chatCard
+    // (the thread pane clones the card, an id in it would duplicate —
+    // the image viewer's rule). Close: the close button, a backdrop
+    // click, or Escape.
+    var wsPreviewOpen = false;
+    var wsPreviewReturn = null;
+    var wsPreviewMaxTextBytes = 1024 * 1024;
+    var wsPreviewKinds = {
+      png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", avif: "image", ico: "image", svg: "image",
+      mp4: "video", webm: "video", m4v: "video", ogv: "video", mov: "video",
+      mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", flac: "audio",
+      pdf: "pdf",
+      html: "html", htm: "html",
+      md: "markdown", markdown: "markdown",
+      txt: "text", log: "text", csv: "text", tsv: "text", json: "text",
+      js: "text", mjs: "text", cjs: "text", ts: "text", tsx: "text", jsx: "text", css: "text", scss: "text",
+      xml: "text", yaml: "text", yml: "text", toml: "text", ini: "text", cfg: "text", conf: "text", env: "text",
+      sh: "text", bash: "text", zsh: "text", bat: "text", ps1: "text",
+      py: "text", rb: "text", go: "text", rs: "text", c: "text", h: "text", hpp: "text", cpp: "text", cc: "text",
+      java: "text", swift: "text", kt: "text", scala: "text", sql: "text", ipynb: "text", diff: "text", patch: "text"
+    };
+    // wsPreviewKind: the file name's extension -> the renderer family.
+    // {kind:"none"} carries the ext for the message; a leading dot
+    // (.gitignore) or a trailing dot is not an extension.
+    function wsPreviewKind(name) {
+      var n = String(name || "");
+      var dot = n.lastIndexOf(".");
+      if (dot <= 0 || dot === n.length - 1) return { kind: "none" };
+      var ext = n.slice(dot + 1).toLowerCase();
+      var kind = wsPreviewKinds[ext];
+      return kind ? { kind: kind } : { kind: "none", ext: ext };
+    }
+    // wsPreviewUrl: the raw endpoint's URL for this file. inline adds
+    // ?inline=1 (the disposition switch — the preview's iframe kinds
+    // render in place; the download stays an attachment).
+    function wsPreviewUrl(wsId, path, inline) {
+      var url = "/api/workspaces/" + encodeURIComponent(wsId) + "/files/raw?path=" + encodeURIComponent(path);
+      return inline ? url + "&inline=1" : url;
+    }
+    // buildWsPreview: the modal body for one file. The element is
+    // native per kind (see the block comment above). text = the
+    // fetched content for markdown/text (null otherwise); note = a
+    // rendered message that REPLACES the kind handling (too large /
+    // unsupported) — the download link is always offered with it.
+    function buildWsPreview(wsId, f, text, note) {
+      var info = wsPreviewKind(f.name);
+      var body = document.createElement("div");
+      body.className = "ws-preview-kind " + info.kind;
+      if (note) {
+        var nd = document.createElement("div");
+        nd.className = "ws-preview-note";
+        nd.textContent = note;
+        body.appendChild(nd);
+        var da = document.createElement("a");
+        da.className = "ws-file-dl ws-preview-dl";
+        da.href = wsPreviewUrl(wsId, f.path, false);
+        da.textContent = "download " + f.name;
+        body.appendChild(da);
+        return body;
+      }
+      if (info.kind === "none") {
+        return buildWsPreview(wsId, f, null, "No built-in preview for " + f.name + (info.ext ? " (." + info.ext + ")" : "") + ".");
+      }
+      if (info.kind === "image") {
+        var img = document.createElement("img");
+        img.src = wsPreviewUrl(wsId, f.path, true);
+        img.alt = f.name;
+        body.appendChild(img);
+      } else if (info.kind === "video") {
+        var v = document.createElement("video");
+        v.src = wsPreviewUrl(wsId, f.path, true);
+        v.setAttribute("controls", "");
+        body.appendChild(v);
+      } else if (info.kind === "audio") {
+        var av = document.createElement("div");
+        av.className = "ws-preview-audio";
+        var an = document.createElement("div");
+        an.className = "ws-preview-audio-name";
+        an.textContent = f.name;
+        av.appendChild(an);
+        var au = document.createElement("audio");
+        au.src = wsPreviewUrl(wsId, f.path, true);
+        au.setAttribute("controls", "");
+        av.appendChild(au);
+        body.appendChild(av);
+      } else if (info.kind === "pdf") {
+        var pf = document.createElement("iframe");
+        pf.src = wsPreviewUrl(wsId, f.path, true);
+        pf.setAttribute("title", f.name);
+        body.appendChild(pf);
+      } else if (info.kind === "html") {
+        // sandbox WITHOUT allow-same-origin (see the block comment).
+        var hf = document.createElement("iframe");
+        hf.src = wsPreviewUrl(wsId, f.path, true);
+        hf.setAttribute("sandbox", "allow-scripts allow-popups");
+        hf.setAttribute("title", f.name);
+        body.appendChild(hf);
+      } else if (info.kind === "markdown") {
+        var md = document.createElement("div");
+        md.className = "md-bubble ws-preview-md";
+        BevinMD.render(text || "", md);
+        body.appendChild(md);
+      } else if (info.kind === "text") {
+        var pre = document.createElement("pre");
+        pre.className = "ws-preview-pre";
+        pre.textContent = text || "";
+        body.appendChild(pre);
+      }
+      return body;
+    }
+    async function openWsPreview(f) {
+      if (!ws.current || !f) return;
+      var info = wsPreviewKind(f.name);
+      var note = null;
+      var text = null;
+      if (info.kind === "markdown" || info.kind === "text") {
+        if (f.size > wsPreviewMaxTextBytes) {
+          note = "That file is too large to preview (" + wsSize(f.size) + ") — download it instead.";
+        } else {
+          try {
+            var r = await fetch(wsPreviewUrl(ws.current, f.path, false));
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            text = await r.text();
+          } catch (err) {
+            wsMsg("⚠ " + err.message, true);
+            return;
+          }
+        }
+      }
+      wsPreviewReturn = document.activeElement;
+      $("wsPreviewName").textContent = f.name;
+      var bodyEl = $("wsPreviewBody");
+      bodyEl.innerHTML = "";
+      bodyEl.appendChild(buildWsPreview(ws.current, f, text, note));
+      $("wsPreviewModal").hidden = false;
+      wsPreviewOpen = true;
+      $("wsPreviewClose").focus();
+    }
+    function closeWsPreview() {
+      if (!wsPreviewOpen) return;
+      $("wsPreviewModal").hidden = true;
+      wsPreviewOpen = false;
+      $("wsPreviewBody").innerHTML = ""; // the iframe (if any) stops loading
+      var ret = wsPreviewReturn;
+      wsPreviewReturn = null;
+      if (ret && ret.focus) { try { ret.focus(); } catch (e) {} }
+    }
+    $("wsPreviewClose").addEventListener("click", closeWsPreview);
+    $("wsPreviewModal").addEventListener("click", function (e) {
+      if (e.target === this) closeWsPreview(); // the backdrop, not the content
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && wsPreviewOpen) closeWsPreview();
+    });
+
     async function deleteSkill(scope, s) {
       if (!confirm("Delete the skill \u201c" + s.name + "\u201d? bevin can write it again if it needs it.")) return;
       try {
@@ -8739,7 +8921,7 @@ if (threadPaneEl) {
       });
       files.forEach(function (f) {
         var row = document.createElement("div");
-        row.className = "ws-file-row";
+        row.className = "ws-file-row file";
         var dl = '<a class="ws-file-dl" href="/api/workspaces/' + ws.current + '/files/raw?path=' + encodeURIComponent(f.path) + '">download</a>';
         var actions = '<span class="ws-file-actions">' + dl +
           '<button class="ws-file-del" type="button" title="Delete ' + wsEsc(f.name) + '">&#215;</button></span>';
@@ -8747,6 +8929,13 @@ if (threadPaneEl) {
         // NAME, not full path — you are already there; the breadcrumb
         // carries the path.
         row.innerHTML = '<span class="ws-file-path">' + wsEsc(f.name) + "</span>" + size + actions;
+        // The name is the preview affordance (the row keeps its own
+        // download + delete controls): supported formats open in the
+        // native renderers (the preview modal), everything else gets
+        // the honest no-preview note + the download.
+        var pEl = row.querySelector(".ws-file-path");
+        pEl.title = "Preview " + f.name;
+        pEl.addEventListener("click", function () { openWsPreview(f); });
         row.querySelector(".ws-file-del").addEventListener("click", function () { deleteWsFile(f.path); });
         box.appendChild(row);
       });

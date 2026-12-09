@@ -866,3 +866,65 @@ func TestSkillsPopoverWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestWsPreviewWiring pins the workspace file previewer (the user's ask:
+// the file browser opens supported formats in the NATIVE renderers —
+// <img>/<video>/<audio> for media, <iframe> for pdf (the browser PDF
+// viewer) and html (sandboxed, opaque origin), BevinMD for markdown,
+// <pre> for text, an honest no-preview note + download for the rest).
+// Pinned: the modal markup, the classification/URL/body builders, the
+// row affordance (the file's name is the preview target), the
+// disposition switch (?inline=1 — attachment would download instead of
+// render in the iframe), and the sandbox WITHOUT allow-same-origin.
+func TestWsPreviewWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The modal (OUTSIDE #chatCard, like the image viewer).
+		`id="wsPreviewModal"`,
+		`id="wsPreviewName"`,
+		`id="wsPreviewBody"`,
+		`id="wsPreviewClose"`,
+		// The classification + URL + body builders.
+		`function wsPreviewKind(name) {`,
+		`function wsPreviewUrl(wsId, path, inline) {`,
+		`function buildWsPreview(wsId, f, text, note) {`,
+		`async function openWsPreview(f) {`,
+		`function closeWsPreview() {`,
+		// The native renderers (no hand-rolled media rendering).
+		`v.setAttribute("controls", "");`,
+		`au.setAttribute("controls", "");`,
+		`hf.setAttribute("sandbox", "allow-scripts allow-popups");`,
+		`md.className = "md-bubble ws-preview-md";`,
+		`pre.className = "ws-preview-pre";`,
+		// The disposition switch: ?inline=1 (the preview's iframe kinds
+		// render in place; the row's download anchor stays attachment).
+		`url + "&inline=1"`,
+		// The row affordance: the name is the preview target.
+		`row.className = "ws-file-row file";`,
+		`pEl.title = "Preview " + f.name;`,
+		`pEl.addEventListener("click", function () { openWsPreview(f); });`,
+		// The 1MB text cap + the honest no-preview note.
+		`var wsPreviewMaxTextBytes = 1024 * 1024;`,
+		`"No built-in preview for " + f.name`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the ws preview wiring: %s", want)
+		}
+	}
+}

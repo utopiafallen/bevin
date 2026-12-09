@@ -645,8 +645,16 @@ func (a *App) workspaceFileRaw(w http.ResponseWriter, r *http.Request) {
 	if ctype == "" {
 		ctype = http.DetectContentType(head[:n])
 	}
+	// inline=1: the file browser's previewer (pdf/html through an <iframe>)
+	// renders in place. The default stays attachment — a bare link to the
+	// endpoint is a download, not a render.
+	qinline := r.URL.Query().Get("inline")
+	dispo := "attachment"
+	if qinline == "1" || qinline == "true" {
+		dispo = "inline"
+	}
 	w.Header().Set("Content-Type", ctype)
-	w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(path.Base(rel)))
+	w.Header().Set("Content-Disposition", dispo+"; filename="+strconv.Quote(path.Base(rel)))
 	// ServeContent sets Content-Length + handles Range requests.
 	http.ServeContent(w, r, path.Base(rel), st.ModTime(), f)
 }

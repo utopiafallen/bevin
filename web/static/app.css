@@ -1369,6 +1369,82 @@ body.page-chat .column { max-width: none; }
   position: fixed; top: 0.9rem; right: 1rem; z-index: 1;
   font-size: 1.45rem; line-height: 1; padding: 0.15rem 0.7rem;
 }
+/* The workspace file preview modal (the file browser's native
+   renderers — the per-kind contract lives in openWsPreview,
+   index.html). The same chrome as the image viewer (z 90, the
+   backdrop, a corner close) with a header (the file's name) and a
+   body that holds ONE .ws-preview-kind wrapper: media centered,
+   iframes filling, text/markdown scrolling, the no-preview note
+   top-left. The wrapper is flex so the body's flex-1 reaches it
+   (min-height:0 — the flex item must be allowed to shrink or the
+   tall pre/md overflow would escape the scroll). */
+#wsPreviewModal {
+  position: fixed; inset: 0; z-index: 90;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(15, 12, 7, .82);
+}
+#wsPreviewModal[hidden] { display: none; }
+.ws-preview {
+  display: flex; flex-direction: column;
+  width: 94vw; max-width: 1100px; height: 92vh;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, .45);
+  overflow: hidden;
+}
+.ws-preview-head {
+  flex: none; display: flex; align-items: center; gap: 0.5rem;
+  padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border);
+}
+.ws-preview-name {
+  flex: 1; font-family: var(--font-mono); font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#wsPreviewClose { font-size: 1.35rem; line-height: 1; padding: 0.1rem 0.6rem; }
+.ws-preview-body { flex: 1; min-height: 0; display: flex; }
+.ws-preview-kind { flex: 1; min-width: 0; min-height: 0; display: flex; }
+/* Media: fit the viewport (the image viewer's contract). */
+.ws-preview-kind.image,
+.ws-preview-kind.video,
+.ws-preview-kind.audio { align-items: center; justify-content: center; }
+.ws-preview-kind.image img,
+.ws-preview-kind.video video {
+  max-width: 100%; max-height: 100%; object-fit: contain;
+}
+/* Audio has no visual of its own — the name carries it. */
+.ws-preview-audio {
+  display: flex; flex-direction: column; align-items: center;
+  gap: 0.8rem; width: 100%; padding: 2rem;
+}
+.ws-preview-audio-name { font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted); }
+.ws-preview-audio audio { width: min(640px, 100%); }
+/* Iframe kinds (pdf / html): the frame IS the content. A white
+   backing — a pdf viewer's chrome is light either way. */
+.ws-preview-kind.pdf iframe,
+.ws-preview-kind.html iframe {
+  flex: 1; width: 100%; min-height: 0; border: 0; background: #fff;
+}
+/* Text: the pre is the content (mono, both-axis scroll on the
+   wrapper, not the pre — one scroll surface). */
+.ws-preview-kind.text { display: block; overflow: auto; }
+.ws-preview-pre {
+  margin: 0; padding: 1rem 1.25rem;
+  font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.5;
+  white-space: pre;
+}
+/* Markdown: the chat's own markdown styles (the md-bubble class
+   carries them — headings/tables/code render like the chat). */
+.ws-preview-kind.markdown { display: block; overflow: auto; }
+.ws-preview-md { padding: 1rem 1.25rem; }
+/* The no-preview / too-large note + its download link. */
+.ws-preview-kind.none { align-items: flex-start; justify-content: flex-start; padding: 1.25rem; }
+.ws-preview-note { font-size: 0.9rem; margin: 0 0 0.6rem; }
+/* The row affordance: a file's NAME is the preview target (the
+   download anchor + the delete keep their own clicks — they are
+   separate elements, the handler is on the span only). */
+.ws-file-row.file .ws-file-path { cursor: pointer; }
+.ws-file-row.file .ws-file-path:hover { color: var(--accent); text-decoration: underline; }
 /* The attachment thumbs are buttons now (they open the viewer instead of
    a new tab): the reset keeps the img the visual — no button chrome of
    its own (the img already carries the border + radius + the zoom-in
