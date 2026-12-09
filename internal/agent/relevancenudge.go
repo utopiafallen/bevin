@@ -57,10 +57,6 @@ const (
 	// nudgeMaxHits: the top hits the nudge carries (across all legs,
 	// score-ordered). Named tunable.
 	nudgeMaxHits = 3
-	// nudgeQueryMax: the query's display cap in the section (~1 line —
-	// the full message can be a paragraph; the hint needs its shape, not
-	// its text). Named tunable.
-	nudgeQueryMax = 160
 	// nudgeSnippetMax: a hit's snippet cap (~200 chars — recognition +
 	// context, not a copy). Named tunable.
 	nudgeSnippetMax = 200
@@ -370,16 +366,18 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	return out
 }
 
-// renderNudge renders the awareness-row section: the query that was run
-// (so the agent can judge the pre-emptive query itself and re-search
-// differently) + the fresh hits, identity + snippet + score. threshold
-// is the caller's floor — the header prints it so the model can weigh
-// how selective the pre-search was (the user-message and the
-// assistant-message nudges run at different floors).
-func renderNudge(query string, hits []nudgeHit, threshold float64) string {
+// renderNudge renders the awareness-row section: a REFERENCE to the
+// query's source (never the query text itself: the source already sits
+// in the transcript above this row, and re-quoting it in a user-role
+// checkin reads as the user resending the message) + the fresh hits,
+// identity + snippet + score. threshold is the caller's floor; the
+// header prints it so the model can weigh how selective the pre-search
+// was (the user-message and the assistant-message nudges run at
+// different floors).
+func renderNudge(querySource string, hits []nudgeHit, threshold float64) string {
 	var b strings.Builder
-	b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data with the query ")
-	b.WriteString(`"` + snippet(query, nudgeQueryMax) + `" and found these matches above each leg's relevance floor (` + fmt.Sprintf("%.0f%%", threshold*100) + `). If this turn touches them, run a targeted user_data_search (the query above, or a better one) first — these are hints, not answers.\n`)
+	b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data using ")
+	b.WriteString(querySource + " and found these matches above each leg's relevance floor (" + fmt.Sprintf("%.0f%%", threshold*100) + "). If this turn touches them, run a targeted user_data_search (a query over that source, or a better one) first — these are hints, not answers.\n")
 	for _, h := range hits {
 		if h.action != "" {
 			fmt.Fprintf(&b, "- [%s] %s (%.0f%%) — %s\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100, h.action)
@@ -405,7 +403,7 @@ func renderNudge(query string, hits []nudgeHit, threshold float64) string {
 // a mark without a row would suppress a hint the model never saw).
 // Best-effort throughout: a search or tracker blip is a missed hint,
 // never a failed turn.
-func (a *Agent) nudgeCheckinLine(ctx context.Context, us *store.UserStore, handle, convID, query string, threshold float64) (string, []string) {
+func (a *Agent) nudgeCheckinLine(ctx context.Context, us *store.UserStore, handle, convID, query, querySource string, threshold float64) (string, []string) {
 	hits := a.relevanceNudge(ctx, us, handle, convID, query, threshold)
 	if len(hits) == 0 {
 		return "", nil
@@ -430,5 +428,5 @@ func (a *Agent) nudgeCheckinLine(ctx context.Context, us *store.UserStore, handl
 	for i, h := range fresh {
 		keys[i] = h.key
 	}
-	return renderNudge(query, fresh, threshold), keys
+	return renderNudge(querySource, fresh, threshold), keys
 }

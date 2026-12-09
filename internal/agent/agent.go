@@ -3498,7 +3498,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// failed turn (the row append is a plain store write, fatal like
 		// every other in-loop persist).
 		if strings.TrimSpace(assistantMsg.Content) != "" {
-			if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, nudgeThresholdAssistant); nudgeLine != "" {
+			if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, "your last reply", nudgeThresholdAssistant); nudgeLine != "" {
 				if _, err := us.AppendMessage(convID, roleCheckin, nudgeLine, "", "", nil); err != nil {
 					return conv.ID, "", err
 				}

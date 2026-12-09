@@ -353,7 +353,7 @@ func TestRenderNudgeAction(t *testing.T) {
 		score:    0.9,
 		action:   "skill_load it",
 	}}
-	out := renderNudge("deploy my sycl build", hits, nudgeThresholdUser)
+	out := renderNudge("the user's last message", hits, nudgeThresholdUser)
 	if !strings.Contains(out, `skill "deploy-sycl"`) {
 		t.Fatalf("render missing the skill identity: %q", out)
 	}
@@ -393,32 +393,36 @@ func TestNudgeConversationLegExcludesSelf(t *testing.T) {
 	}
 }
 
-// renderNudge: the query that was run (so the agent can judge it and
-// re-search differently) + each hit's identity + snippet + score.
+// renderNudge: the query's source is REFERENCED, never re-quoted — the
+// source text already sits in the transcript above the checkin row, and
+// echoing it in a user-role row reads as the user resending the
+// message. Each hit's identity + snippet + score ride the row.
 func TestRenderNudgeShape(t *testing.T) {
-	query := strings.Repeat("long query ", 30) // > nudgeQueryMax
+	source := "the user's last message"
 	hits := []nudgeHit{{
 		key: "file:w:a.md:0", identity: `doc "W" / a.md`,
 		text:  strings.Repeat("snippet ", 40), // > nudgeSnippetMax
 		score: 0.82,
 	}}
-	out := renderNudge(query, hits, nudgeThresholdUser)
+	out := renderNudge(source, hits, nudgeThresholdUser)
 	if !strings.HasPrefix(out, "RELEVANCE HINT:") {
 		t.Fatalf("render = %q…, want the RELEVANCE HINT header", out[:30])
 	}
-	if !strings.Contains(out, `pre-searched your data with the query "`) {
-		t.Fatalf("render missing the run-query clause: %q", out)
+	if !strings.Contains(out, "pre-searched your data using the user's last message") {
+		t.Fatalf("render missing the source-reference clause: %q", out)
 	}
-	// The query is truncated (the full 300-char query must not ride the
-	// hint line).
+	// The source-text-never-rides invariant is pinned end-to-end in
+	// TestNudgeDeltaTurnStart (the query text only enters via
+	// nudgeCheckinLine, not here).
+	// The hit snippet is still capped.
 	if len(out) > 1000 {
-		t.Fatalf("render = %d chars, want bounded (query + snippet capped)", len(out))
+		t.Fatalf("render = %d chars, want bounded (snippet capped)", len(out))
 	}
 	if !strings.Contains(out, `[doc "W" / a.md]`) {
 		t.Fatalf("render missing the hit identity: %q", out)
 	}
 	if !strings.Contains(out, "82%") {
-		t.Fatalf("render missing the score: %q", out)
+		t.Fatalf("render missing the hit score: %q", out)
 	}
 }
 
@@ -480,6 +484,23 @@ func TestNudgeDeltaTurnStart(t *testing.T) {
 	}
 	if n := countHints(us); n != 1 {
 		t.Fatalf("after turn 1: %d hint checkins, want 1", n)
+	}
+	// The user message is referenced, not re-quoted: the hint line must
+	// not carry the message text (re-quoting it in a user-role row reads
+	// as the user resending the message).
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range msgs {
+		if m.Role == roleCheckin && strings.Contains(m.Content, "RELEVANCE HINT") {
+			if strings.Contains(m.Content, "deployment query about the docs") {
+				t.Fatalf("the hint checkin re-quotes the user message (the resend appearance):\n%s", m.Content)
+			}
+			if !strings.Contains(m.Content, "using the user's last message") {
+				t.Fatalf("the hint checkin lacks the source reference:\n%s", m.Content)
+			}
+		}
 	}
 	// Turn 2: the same hit set → nothing new (the delta tracker).
 	if err := a.announceTurnStart(ctx, us, "u1", convID, "deployment query about the docs we kept earlier", conv, nil); err != nil {
@@ -747,7 +768,7 @@ func TestNudgeVaultLeg(t *testing.T) {
 	if !strings.Contains(h.action, "@vault:GH_PAT") {
 		t.Errorf("hit action = %q, want the @vault: usage hint", h.action)
 	}
-	line := renderNudge(query, hits, nudgeThresholdUser)
+	line := renderNudge("the user's last message", hits, nudgeThresholdUser)
 	if strings.Contains(line, svc.values["GH_PAT"]) {
 		t.Errorf("the nudge line carries a vault value (the invariant):\n%s", line)
 	}

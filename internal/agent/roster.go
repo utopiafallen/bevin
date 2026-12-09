@@ -331,13 +331,14 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 
 	// The relevance nudge: a
 	// hint that possibly relevant data exists (memories, other
-	// conversations' turns, doc chunks), with the query that was run so
-	// the agent can re-search differently. Delta-only against the
+	// conversations' turns, doc chunks), pre-searched over the
+	// user's own message (referenced in the row, not re-quoted;
+	// see renderNudge). Delta-only against the
 	// conversation's PERSISTED tracker (nudge_seen on the row — survives
 	// a restart; the context compaction resets it): already-nudged hits
 	// are not re-nudged. Best-effort: a search or tracker failure is a
 	// missed hint, never a failed turn.
-	relevanceLine, freshKeys := a.nudgeCheckinLine(ctx, us, handle, convID, userText, nudgeThresholdUser)
+	relevanceLine, freshKeys := a.nudgeCheckinLine(ctx, us, handle, convID, userText, "the user's last message", nudgeThresholdUser)
 	if relevanceLine != "" {
 		if nudgeLine == "" {
 			nudgeLine = relevanceLine
