@@ -791,6 +791,64 @@ body.page-chat .column { max-width: none; }
   white-space: nowrap;
 }
 .agents-md-hint[hidden] { display: none; }
+/* The loaded-skills info popover (the context bar's info icon, right of
+   the usage bar): the button is a small .icon-btn; the popover anchors
+   under its .skills-pop-wrap (position:relative in the flex row), opens
+   upward, and is hidden by default (the display override keeps the
+   [hidden] attribute working, as for .ctx-viz). */
+.skills-pop-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.skills-pop-wrap .skills-btn { width: 2rem; height: 2rem; }
+.skills-popover {
+  position: absolute;
+  bottom: calc(100% + 0.45rem);
+  left: 0;
+  z-index: 30;
+  width: min(22rem, 70vw);
+  max-height: 16rem;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 0.5rem 0.6rem 0.6rem;
+}
+.skills-popover[hidden] { display: none; }
+.skills-pop-head {
+  font-size: 0.68rem; font-weight: 700; color: var(--text-muted);
+  text-transform: uppercase; letter-spacing: 0.04em;
+  margin-bottom: 0.3rem;
+}
+.skills-pop-empty {
+  font-size: 0.8rem; color: var(--text-muted);
+  padding: 0.1rem 0.2rem 0.2rem;
+}
+.skills-pop-row {
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  gap: 0.1rem 0.4rem;
+  padding: 0.3rem 0.25rem;
+  border-radius: 6px;
+}
+.skills-pop-row:hover { background: var(--surface-2); }
+.skills-pop-name {
+  flex: 1; min-width: 0;
+  font-size: 0.84rem; font-weight: 700; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.skills-pop-scope {
+  flex: none;
+  font-size: 0.62rem; color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 0.05rem 0.4rem;
+}
+.skills-pop-desc {
+  flex-basis: 100%;
+  font-size: 0.75rem; color: var(--text-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .ctx-bar {
   flex: 1; min-width: 6rem; height: 0.45rem;
   background: var(--surface-2); border: 1px solid var(--border);

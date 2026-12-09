@@ -261,6 +261,24 @@
                 <div class="ctx-bar"><div class="ctx-fill" id="ctxFill"></div></div>
                 <span class="ctx-label" id="ctxLabel"></span>
               </div>
+              <!-- The loaded-skills info popover (the context bar's info
+                   icon, right of the usage bar): one row per skill in the
+                   conversation's active skill set (name + one-line
+                   description + tier) — the same set the model sees in
+                   its active skill block (the server resolves it with the
+                   conversation meta; unresolvable keys pruned). The button
+                   is disabled until a conversation's meta has loaded (the
+                   makeChatView wiring mirrors the forensics button); the
+                   popover opens on click and closes on outside click /
+                   Escape. The thread pane is a clone of this card, so the
+                   binding is per-instance by class (like the forensics
+                   button), never by id. -->
+              <span class="skills-pop-wrap">
+                <button class="icon-btn skills-btn" type="button" disabled aria-haspopup="true" aria-expanded="false" aria-label="Loaded skills" title="Loaded skills — the skills this conversation has loaded (injected into the model's context).">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+                </button>
+                <div class="skills-popover" hidden></div>
+              </span>
               <!-- The AGENTS.md staleness hint (the design log's SKILL BLOCK
                    SNAPSHOT section): shown only while the workspace file
                    changed outside the agent since the last render — a
@@ -1510,6 +1528,8 @@
     var ctxFillEl = ctxVizEl.querySelector(".ctx-fill");
     var ctxLabelEl = ctxVizEl.querySelector(".ctx-label");
     var agentsMDHintEl = root.querySelector(".agents-md-hint");
+    var skillsBtnEl = root.querySelector(".skills-btn");
+    var skillsPopEl = root.querySelector(".skills-popover");
 
     var convID = null;
     // The thread-pane split point (the design log's CHAT THREADS section):
@@ -2486,7 +2506,7 @@
       // default) now decides — a pre-create pick is spent.
       pendingWorkspaceID = ""; // ditto — the conversation's own workspace
       // pointer now decides.
-      if (!convID) { buildModelSelect(null, ""); updateCtx(0, 0); setRoomLabel(""); currentWorkspaceID = ""; buildWorkspaceChip(); return; }
+      if (!convID) { buildModelSelect(null, ""); updateCtx(0, 0); setRoomLabel(""); currentWorkspaceID = ""; buildWorkspaceChip(); resetSkillsPop(); return; }
       var cid = convID; // captured: a modal close restores convID while this fetch is in flight
       try {
         var r = await fetch("/api/conversations/" + cid);
@@ -2508,6 +2528,7 @@
           setRoomLabel("");
           currentWorkspaceID = "";
           buildWorkspaceChip();
+          resetSkillsPop();
           return;
         }
         if (!r.ok) return;
@@ -2532,9 +2553,88 @@
           // (the workspace file changed outside the agent since the
           // last render; "none" / "ok" hide it).
           agentsMDHintEl.hidden = j.context.agents_md !== "stale";
+          // The loaded-skills popover rows (the info icon, right of the
+          // usage bar) — the server's resolved active set.
+          renderSkillsPop(j.context.skills || []);
         }
       } catch (e) { /* best-effort — the chat itself still works */ }
     }
+
+    // The loaded-skills popover (the context bar's info icon): the rows
+    // are the conversation's ACTIVE SKILL SET (the server resolves it
+    // with the conversation meta — the same per-key resolution the
+    // model's active skill block uses, unresolvable keys pruned). The
+    // button is disabled until the meta load (resetSkillsPop); the
+    // popover opens on click and closes on outside click / Escape. One
+    // instance per view (the thread pane is a clone) — each instance
+    // owns its own button + popover.
+    function openSkillsPop() {
+      if (!skillsBtnEl || !skillsPopEl || skillsBtnEl.disabled) return;
+      skillsPopEl.hidden = false;
+      skillsBtnEl.setAttribute("aria-expanded", "true");
+    }
+    function closeSkillsPop() {
+      if (!skillsBtnEl || !skillsPopEl || skillsPopEl.hidden) return;
+      skillsPopEl.hidden = true;
+      skillsBtnEl.setAttribute("aria-expanded", "false");
+    }
+    function resetSkillsPop() {
+      if (!skillsBtnEl || !skillsPopEl) return;
+      closeSkillsPop();
+      skillsBtnEl.disabled = true;
+      skillsPopEl.innerHTML = "";
+    }
+    function renderSkillsPop(skills) {
+      if (!skillsBtnEl || !skillsPopEl) return;
+      closeSkillsPop();
+      skillsPopEl.innerHTML = "";
+      var n = skills ? skills.length : 0;
+      var head = document.createElement("div");
+      head.className = "skills-pop-head";
+      head.textContent = n ? ("Loaded skills (" + n + ")") : "Loaded skills";
+      skillsPopEl.appendChild(head);
+      if (!n) {
+        var empty = document.createElement("div");
+        empty.className = "skills-pop-empty";
+        empty.textContent = "No skills loaded for this conversation.";
+        skillsPopEl.appendChild(empty);
+      } else {
+        for (var i = 0; i < n; i++) {
+          var s = skills[i] || {};
+          var row = document.createElement("div");
+          row.className = "skills-pop-row";
+          var name = document.createElement("div");
+          name.className = "skills-pop-name";
+          name.textContent = s.name || "";
+          var scope = document.createElement("span");
+          scope.className = "skills-pop-scope";
+          scope.textContent = s.scope || "";
+          var desc = document.createElement("div");
+          desc.className = "skills-pop-desc";
+          desc.textContent = s.description || "";
+          desc.title = s.description || "";
+          row.appendChild(name);
+          row.appendChild(scope);
+          row.appendChild(desc);
+          skillsPopEl.appendChild(row);
+        }
+      }
+      skillsBtnEl.disabled = false;
+    }
+    if (skillsBtnEl) {
+      skillsBtnEl.addEventListener("click", function (e) {
+        e.stopPropagation(); // the document handler below must not close it
+        if (skillsPopEl.hidden) openSkillsPop(); else closeSkillsPop();
+      });
+    }
+    // Outside click closes (one listener per view instance — each closes
+    // its own popover; the other's is already hidden).
+    document.addEventListener("click", function (e) {
+      if (skillsPopEl && skillsBtnEl && !skillsPopEl.hidden && !skillsBtnEl.contains(e.target)) closeSkillsPop();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closeSkillsPop();
+    });
 
     // Model switch: PATCH the conversation's active model. Takes effect
     // from the NEXT message (an in-flight turn keeps its model). On
@@ -4555,6 +4655,7 @@
       abortStream(convID);
       convID = null;
       if (forensicsBtnEl) forensicsBtnEl.disabled = true;
+      resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
       sendBtn.disabled = false; // a new conversation is not streaming
       renderQueueStrip([]); // a new conversation has no queue
       try { localStorage.removeItem("bevin-conv"); } catch (e) {}
@@ -4631,6 +4732,7 @@
       if (old && old !== id) abortStream(old);
       convID = id;
       if (forensicsBtnEl) forensicsBtnEl.disabled = false; // the forensics view is per-conversation
+      resetSkillsPop(); // the previous conversation's list is stale until the meta load lands
       pendingModelID = "";
       pendingWorkspaceID = ""; // the opened conversation's own pointer takes over
       clearPendingImages(); // staged attachments belong to the conversation they were composed in

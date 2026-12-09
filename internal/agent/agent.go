@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -2516,6 +2517,46 @@ func (a *Agent) AgentsMDStatus(handle, convID string) string {
 		return "ok"
 	}
 	return "stale"
+}
+
+// LoadedSkill — one row of the conversation's skill set in the form the
+// chat UI's loaded-skills popover (the context bar's info icon) renders
+// it: name + one-line description + which tier it comes from.
+type LoadedSkill struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Scope       string `json:"scope"` // "global" | "harness" | "workspace-local"
+}
+
+// LoadedSkills — the conversation's ACTIVE SET (the keys stored in the
+// conversation row) resolved against the live sources and sorted by
+// name: the same per-key resolution the model's active skill block
+// renders, so the popover never lists a row the model does not see. A
+// key whose source is gone (a deleted skill, a workspace-local skill
+// whose workspace the set no longer points at, a harness skill the
+// build no longer ships) is dropped here — the block's render point
+// prunes it from the stored set, and the popover simply never shows a
+// row it cannot serve.
+func (a *Agent) LoadedSkills(handle, convID string) []LoadedSkill {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return nil
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		return nil
+	}
+	keys := store.ParseSkillSet(conv.SkillSet)
+	out := make([]LoadedSkill, 0, len(keys))
+	for _, key := range keys {
+		sk, scope, ok := a.skillContentByKey(us, handle, conv.WorkspaceID, key)
+		if !ok {
+			continue
+		}
+		out = append(out, LoadedSkill{Name: sk.Name, Description: sk.Description, Scope: scope})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // ToolCallInfo is the display form of one tool call attached to an

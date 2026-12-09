@@ -966,6 +966,10 @@ func (a *App) getConversation(w http.ResponseWriter, r *http.Request) {
 	// "stale" (the workspace file changed outside the agent since the
 	// last render; a compaction refreshes the loaded copy).
 	ctxUsage["agents_md"] = a.ag.AgentsMDStatus(u.Handle, r.PathValue("id"))
+	// The loaded-skills list (the context bar's info popover): the
+	// conversation's active skill set resolved against the live sources
+	// (stale keys pruned) — name, one-line description, tier.
+	ctxUsage["skills"] = a.ag.LoadedSkills(u.Handle, r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]any{"conversation": summary, "context": ctxUsage})
 }
 

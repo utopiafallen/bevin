@@ -758,3 +758,72 @@ func TestStreamDropRepairWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestSkillsPopoverWiring pins the loaded-skills info popover: the
+// context bar's info icon (right of the context usage bar) opens a
+// popover listing the conversation's ACTIVE SKILL SET (name + one-line
+// description + tier) — the data the server resolves with the
+// conversation meta (the same per-key resolution the model's active
+// skill block uses; unresolvable keys pruned). The button is disabled
+// until a conversation's meta has loaded (new chat / vanished
+// conversation reset it); the popover closes on outside click /
+// Escape. The thread pane is a clone of the chat card, so every binding
+// is by CLASS (per instance), never by id — the pins below are the
+// class-based bindings.
+func TestSkillsPopoverWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The markup: the wrap + the info icon button + the hidden
+		// popover, a sibling right of the ctx usage bar.
+		`class="skills-pop-wrap"`,
+		`class="icon-btn skills-btn" type="button" disabled aria-haspopup="true"`,
+		`aria-label="Loaded skills"`,
+		`class="skills-popover" hidden`,
+		// The per-instance bindings (the thread pane clone has no ids —
+		// these are classes).
+		`var skillsBtnEl = root.querySelector(".skills-btn");`,
+		`var skillsPopEl = root.querySelector(".skills-popover");`,
+		// The render + lifecycle functions.
+		`function openSkillsPop()`,
+		`function closeSkillsPop()`,
+		`function resetSkillsPop()`,
+		`function renderSkillsPop(skills)`,
+		`head.textContent = n ? ("Loaded skills (" + n + ")") : "Loaded skills";`,
+		`empty.textContent = "No skills loaded for this conversation.";`,
+		// The click toggle (the stopPropagation keeps the document-level
+		// outside-click handler from closing it in the same event).
+		`skillsBtnEl.addEventListener("click", function (e) {`,
+		`e.stopPropagation(); // the document handler below must not close it`,
+		`document.addEventListener("keydown", function (e) {`,
+		`if (e.key === "Escape") closeSkillsPop();`,
+		// The data: the server's resolved set with the conversation meta.
+		`renderSkillsPop(j.context.skills || []);`,
+		// The lifecycle: new chat + vanished conversation disable the
+		// icon; opening a conversation clears the previous list until
+		// the meta load lands.
+		`buildWorkspaceChip(); resetSkillsPop(); return;`,
+		`buildWorkspaceChip();
+          resetSkillsPop();`,
+		`resetSkillsPop(); // the previous conversation's list is stale until the meta load lands`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the skills popover wiring: %s", want)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -607,5 +608,77 @@ func TestHarnessSkills(t *testing.T) {
 	out = skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"ghost","tier":"harness"}`)
 	if !strings.Contains(out, "no harness skill named") {
 		t.Fatalf("harness load of unknown = %s", out)
+	}
+}
+
+// TestLoadedSkills — the chat UI's loaded-skills popover data (the
+// context bar's info icon): the conversation's STORED set resolved
+// against the live sources, sorted by name — the same per-key
+// resolution the model's active skill block uses, so the popover never
+// lists a row the model does not see. Unresolvable keys (a global skill
+// that never existed, a harness skill the build no longer ships, a
+// workspace-local skill with no file) are dropped, not shown.
+func TestLoadedSkills(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	convID, us := newTestConversation(t, a, "u1")
+	ctx := skCtx(t, convID)
+
+	// Live sources: two global skills + one workspace-local skill.
+	if _, err := us.CreateSkill("alpha", "the first skill", "alpha body", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.CreateSkill("beta", "the second skill", "beta body", nil); err != nil {
+		t.Fatal(err)
+	}
+	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
+	wss, _ := us.ListWorkspaces()
+	w1 := wss[0].ID
+	if err := writeWsSkill(a.wsSkillsDir("u1", w1), wsSkillFile{Name: "local", Description: "a workspace-local skill", Content: "local body"}); err != nil {
+		t.Fatal(err)
+	}
+	skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"`+w1+`"}`)
+	// The stored set: the live keys (UNsorted, to pin the sort) + the
+	// build-shipped harness skill + three unresolvable keys.
+	if err := us.SetConversationSkillSet(convID, []string{
+		"global:beta", "ws:" + w1 + ":local", "harness:research", "global:alpha",
+		"global:ghost", "harness:nope", "ws:" + w1 + ":missing",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	researchDesc := ""
+	if s := skills.ByName("research"); s != nil {
+		researchDesc = s.Description
+	}
+	want := []struct {
+		name, desc, scope string
+	}{
+		{"alpha", "the first skill", "global"},
+		{"beta", "the second skill", "global"},
+		{"local", "a workspace-local skill", "workspace-local"},
+		{"research", researchDesc, "harness"},
+	}
+	got := a.LoadedSkills("u1", convID)
+	if len(got) != len(want) {
+		t.Fatalf("LoadedSkills = %+v (want %d rows)", got, len(want))
+	}
+	for i := range want {
+		if got[i].Name != want[i].name || got[i].Description != want[i].desc || got[i].Scope != want[i].scope {
+			t.Fatalf("row %d = %+v (want name=%q desc=%q scope=%q)", i, got[i], want[i].name, want[i].desc, want[i].scope)
+		}
+	}
+
+	// A source going away drops its row: deleting the global skill and
+	// the workspace (the cascade clears the pointer, so the ws key
+	// stops resolving) each prune the set the popover would show.
+	if err := us.DeleteSkill("beta"); err != nil {
+		t.Fatal(err)
+	}
+	if err := us.DeleteWorkspace(w1); err != nil {
+		t.Fatal(err)
+	}
+	got = a.LoadedSkills("u1", convID)
+	if len(got) != 2 || got[0].Name != "alpha" || got[0].Scope != "global" || got[1].Name != "research" || got[1].Scope != "harness" {
+		t.Fatalf("after deletes = %+v (want alpha + research only)", got)
 	}
 }
