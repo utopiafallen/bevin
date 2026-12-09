@@ -5,21 +5,24 @@ import (
 	"testing"
 )
 
-// TestCoreKnowledgeSkillBullet pins the core's skill bullet as an
-// UNCONDITIONAL load rule: it must name the mechanism (skill_load), the
-// coding skill ('code'), and the plan-driven case (the observed miss —
-// a plan-driven implementation that never loaded the 'code' skill,
-// because the old text made skill_search the trigger for 'editing
-// source files' only).
-func TestCoreKnowledgeSkillBullet(t *testing.T) {
+// TestCoreWorkOrientation pins the core's orientation rule as
+// UNCONDITIONAL: before any response the model checks both stored
+// surfaces, workspaces first (workspace-tier skills are invisible to
+// skill_search until their workspace is loaded), then skills, and
+// unloads a loaded skill when the work moves on (the observed misses:
+// a research-mode recommendation task that never ran skill_search, and
+// a workspace-tier skill missed because the search ran before the
+// workspace was loaded).
+func TestCoreWorkOrientation(t *testing.T) {
 	for _, want := range []string{
-		"before ANY coding work on a project",
-		"skill_load it",
-		"the 'code' skill",
-		"plan-driven implementation",
+		"Before starting a response",
+		"workspace_list",
+		"skill_search the shape of the work",
+		"Workspace before skill",
+		"unload when the work moves on",
 	} {
 		if !strings.Contains(Base, want) {
-			t.Errorf("Base missing %q — the skill bullet must stay an unconditional load rule (mechanism + the 'code' skill + the plan-driven case)", want)
+			t.Errorf("Base missing %q — the orientation rule must stay unconditional (workspaces first, then skills, with the unload discipline)", want)
 		}
 	}
 }

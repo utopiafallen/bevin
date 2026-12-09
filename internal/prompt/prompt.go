@@ -37,14 +37,15 @@ const (
 
 	coreUI = `Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose.`
 
-	coreWork = `Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Prefer grounding over memory: before it enters the work, check the claim against the world's own source — the model and the work can both be wrong, and they confirm each other, not the world. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
+	coreWork = `Before starting a response, orient against the user's stored surfaces: workspace_list — load the workspace the work belongs to when one clearly matches, keep the current pointer when ambiguous, since loading a different workspace evicts its loaded skills; then skill_search the shape of the work and load the match. Loaded skills persist into every later turn — unload when the work moves on. Workspace before skill: workspace-tier skills are invisible to skill_search until their workspace is loaded, so a skill search that runs first can miss the only matching skill. Both checks are local and cheap; skipping them means building on a surface you never saw.
+Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Prefer grounding over memory: before it enters the work, check the claim against the world's own source — the model and the work can both be wrong, and they confirm each other, not the world. Never present invented output (file contents, command results, fetched data) as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
 
 	coreVault = `Credentials never leave the vault: if you encounter a credential (a password, token, API key) — pasted into chat or found while working (in a file, in output, in a repo) — do not use, repeat, or write it anywhere: save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
 
 	coreKnowledge = `Knowledge stores — route what you learn to its store:
 - About the user or their world → remember, one self-contained sentence per fact — route by the fact's subject, not who voiced it: a tenet or convention of a project, even when the user said it, is project knowledge → the workspace markdown; remember holds the user themselves.
 - How a project, system, or domain works, including its conventions → plain markdown in the relevant workspace (create one if none matches); user_data_search finds it.
-- A procedure you repeat → a skill: skill_search before building or reusing a tool-like capability, and author one once a non-trivial procedure is worked out. The harness ships method skills for whole kinds of work — before ANY coding work on a project (a feature, a fix, a refactor, or a plan-driven implementation), skill_search for the matching one and skill_load it; the 'code' skill covers coding work; the skill states when its protocol does not apply.
+- A procedure you repeat → a skill: author one once a non-trivial procedure is worked out. The harness ships method skills for whole kinds of work — each states when its protocol does not apply.
 - One-off task context and tool results → context only: use them in the answer, then let them go.`
 )
 
@@ -79,7 +80,12 @@ const (
 // was observed or checked, prefer grounding over trained memory (recall is
 // a hypothesis, not evidence), never
 // present invented output as real, and review one's own work before
-// finishing (the review-verify loop — the work standard).
+// finishing (the review-verify loop — the work standard). It also
+// carries the orientation rule — stored surfaces checked before every
+// response, workspaces before skills (workspace-tier skills are
+// invisible to skill_search until their workspace is loaded) — which
+// supersedes the coding-only load mandate the skill bullet used to
+// carry; TestCoreWorkOrientation pins it.
 //
 // The credential standard (coreVault) is the same split for the vault
 //: any
