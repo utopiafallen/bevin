@@ -7280,6 +7280,79 @@ if (threadPaneEl) {
       return row;
     }
 
+    // The thread block (the design log's CHAT THREADS): a parent's
+    // threads render as a collapsed one-row header at the parent's
+    // sorted position — the thread count, and the unread dot (up when
+    // ANY thread has displayable messages beyond its read watermark —
+    // the same per-device unread test as the conversation rows). The
+    // individual thread rows render only when the block is expanded;
+    // collapsed is the list's default state for a busy conversation.
+    // The block's expanded state: per parent id, persisted on this
+    // device (the user's view preference, like the read watermarks).
+    // ABSENT = collapsed — the default for every parent, new and old.
+    function threadBlockExpanded(parentId) {
+      try {
+        var raw = localStorage.getItem("bevin-threadcollapse");
+        if (!raw) return false;
+        var m = JSON.parse(raw);
+        return !!(m && typeof m === "object" && m[parentId]);
+      } catch (e) { return false; }
+    }
+    function setThreadBlockExpanded(parentId, expanded) {
+      try {
+        var raw = localStorage.getItem("bevin-threadcollapse");
+        var m = raw ? JSON.parse(raw) : null;
+        if (!m || typeof m !== "object") m = {};
+        if (expanded) m[parentId] = true; else delete m[parentId];
+        localStorage.setItem("bevin-threadcollapse", JSON.stringify(m));
+      } catch (e) {}
+      renderConvLists();
+    }
+    function buildThreadHeadRow(parentId, threads, expanded) {
+      var row = document.createElement("div");
+      row.className = "conv-row conv-row-threadhead";
+      // NOT a conversation row: no data-conv (the archive/restore flash
+      // and the row actions target conversation rows only).
+      row.dataset.threadhead = parentId;
+      var line1 = document.createElement("div");
+      line1.className = "conv-line1";
+      var anyUnread = threads.some(function (t) {
+        var ms = typeof t.max_display_seq === "number" ? t.max_display_seq : -1;
+        return ms > convSeenSeq(t.id);
+      });
+      if (anyUnread) {
+        var dot = document.createElement("span");
+        dot.className = "conv-unread";
+        dot.title = "Unread updates in this conversation's threads";
+        line1.appendChild(dot);
+      }
+      var title = document.createElement("div");
+      title.className = "conv-label";
+      title.textContent = "🧵 " + threads.length + (threads.length === 1 ? " thread" : " threads");
+      title.title = "Threads of this conversation (click to " + (expanded ? "collapse" : "expand") + ")";
+      line1.appendChild(title);
+      var chev = document.createElement("span");
+      chev.className = "conv-threadhead-chev";
+      chev.textContent = expanded ? "▾" : "▸";
+      line1.appendChild(chev);
+      row.appendChild(line1);
+      row.addEventListener("click", function () {
+        setThreadBlockExpanded(parentId, !threadBlockExpanded(parentId));
+      });
+      return row;
+    }
+    // Both sections share the block: the header at the parent's position,
+    // the individual thread rows (indented) when the block is expanded.
+    function appendThreadBlock(box, parentId, threads, archived) {
+      var expanded = threadBlockExpanded(parentId);
+      box.appendChild(buildThreadHeadRow(parentId, threads, expanded));
+      if (expanded) {
+        threads.forEach(function (t) {
+          box.appendChild(buildConvRow(t, archived, { isThread: true, indent: true }));
+        });
+      }
+    }
+
     // The panel's search + sort controls.
     $("convSearchInput").addEventListener("input", function () {
       convSearchQ = this.value.trim();
@@ -7346,14 +7419,14 @@ if (threadPaneEl) {
       $("activeSortMode").textContent = convSortModeLabels[convSort.mode] || convSort.mode;
       $("activeSortDir").textContent = convSort.dir === "asc" ? "↑" : "↓";
       // The active list.
-      // The thread children (the design log's CHAT THREADS): a thread row
-      // renders UNDER its parent (indented, one level — threads can't
-      // nest), in both sections, at the PARENT's sorted position: a thread
-      // with newer activity than its parent stays nested under the parent
-      // instead of surfacing at its own position as a top-level row. A
-      // thread whose parent is absent from the section (deleted, in the
-      // other section, or filtered out by the search) renders at its own
-      // sorted position.
+      // The thread children (the design log's CHAT THREADS): a parent's
+      // threads render as a COLLAPSED one-row block (the count + the
+      // unread dot) under the parent, in both sections, at the PARENT's
+      // sorted position: threads with newer activity than their parent
+      // stay with the parent instead of surfacing at their own positions
+      // as top-level rows. A thread whose parent is absent from the
+      // section (deleted, in the other section, or filtered out by the
+      // search) renders at its own sorted position.
       activeBox.innerHTML = "";
       if (!activeHits.length) {
         var msg = q ? "no conversations match." : (convs.length ? "" : "no conversations yet.");
@@ -7377,14 +7450,13 @@ if (threadPaneEl) {
       });
       activeHits.forEach(function (c) {
         // A thread whose parent is IN this section is claimed by the
-        // parent's row (rendered nested under it, in whichever order the
-        // two sort) — its own top-level slot is skipped. A thread whose
+        // parent's block (rendered under it, in whichever order the two
+        // sort) — its own top-level slot is skipped. A thread whose
         // parent is absent renders at its own sorted position.
         if (c.parent_conversation_id && idInSection[c.parent_conversation_id]) return;
         activeBox.appendChild(buildConvRow(c, false, { isThread: !!c.parent_conversation_id }));
-        (threadsByParent[c.id] || []).forEach(function (t) {
-          activeBox.appendChild(buildConvRow(t, false, { isThread: true, indent: true }));
-        });
+        var kids = threadsByParent[c.id];
+        if (kids && kids.length) appendThreadBlock(activeBox, c.id, kids, false);
       });
       // The archived list.
       archBox.innerHTML = "";
@@ -7395,8 +7467,8 @@ if (threadPaneEl) {
         p2.textContent = q ? "no archived conversations match." : "nothing archived.";
         archBox.appendChild(p2);
       }
-      // The archived list: the same nesting rule (threads claim to their
-      // parent's row when the parent is in THIS section).
+      // The archived list: the same block rule (threads claim to their
+      // parent's block when the parent is in THIS section).
       var archThreadsByParent = {};
       var archIdInSection = {};
       archHits.forEach(function (c) {
@@ -7408,9 +7480,8 @@ if (threadPaneEl) {
       archHits.forEach(function (c) {
         if (c.parent_conversation_id && archIdInSection[c.parent_conversation_id]) return;
         archBox.appendChild(buildConvRow(c, true, { isThread: !!c.parent_conversation_id }));
-        (archThreadsByParent[c.id] || []).forEach(function (t) {
-          archBox.appendChild(buildConvRow(t, true, { isThread: true, indent: true }));
-        });
+        var akids = archThreadsByParent[c.id];
+        if (akids && akids.length) appendThreadBlock(archBox, c.id, akids, true);
       });
     }
 

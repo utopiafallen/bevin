@@ -142,6 +142,12 @@ const rowOpen = (id) => {
   const r = row(id);
   return !!r && r.classList.contains("open");
 };
+// The block's header (the parent "p"'s collapsed one-row thread surface).
+const threadHead = () => document.querySelector('#historyList .conv-row-threadhead[data-threadhead="p"]');
+const headHasDot = () => {
+  const h = threadHead();
+  return !!h && !!h.querySelector(".conv-unread");
+};
 
 // Let the boot's own fetches settle against the stub before the scenarios.
 await sleep(50);
@@ -165,26 +171,29 @@ state.messages = {
 window.localStorage.removeItem("bevin-seen-p");
 window.localStorage.removeItem("bevin-seen-t");
 
-console.log("scenario 1: baseline — both rows unread");
+console.log("scenario 1: baseline — parent and thread unread, the block collapsed");
 await window.__refreshHistory();
 check("the parent row carries the dot", hasDot("p"), true);
-check("the thread row carries the dot", hasDot("t"), true);
+check("the thread block is collapsed (no individual row)", !!row("t"), false);
+check("the block's header carries the dot (the thread is unread)", headHasDot(), true);
 
 console.log("scenario 2: opening the parent in the main view clears ITS dot (control)");
 window.mainView.open("p");
 await sleep(80);
 await window.__refreshHistory();
 check("the parent dot cleared after its history landed", hasDot("p"), false);
-check("the thread dot is still up (untouched)", hasDot("t"), true);
+check("the header dot is still up (the thread is untouched)", headHasDot(), true);
 
 console.log("scenario 3: opening the thread in the pane clears the THREAD's dot");
 window.openThreadPane("t", "p", 1, "thread");
 await sleep(80);
 await window.__refreshHistory();
 check("the pane's watermark advanced (bevin-seen-t)", window.localStorage.getItem("bevin-seen-t"), "2");
-check("the thread dot cleared after the pane's history landed", hasDot("t"), false);
+check("the header dot cleared after the pane's history landed", headHasDot(), false);
 
 console.log("scenario 4: the open highlight follows the pane (open -> close)");
+// The block must be expanded for the thread row to carry the highlight:
+threadHead().click();
 // The event-driven list render that happens live while the pane is open
 // gives the thread row its .open class:
 await window.__refreshHistory();

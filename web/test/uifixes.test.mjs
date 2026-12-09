@@ -185,12 +185,18 @@ const wsState = () => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const setInput = (text) => { document.querySelector("#message").value = text; };
 const sendBtnEl = () => document.querySelector("#chatCard .send-btn");
-// The history panel's active rows, in DOM order: id + the nested flag.
+// The history panel's active rows, in DOM order: a conversation row
+// (id + the nested flag) or a thread-block header (head: the parent
+// id the block belongs to).
 const activeRows = () =>
-  Array.from(document.querySelectorAll("#historyList > .conv-row")).map((r) => ({
-    id: r.dataset.conv,
-    indented: r.classList.contains("conv-row-indented")
-  }));
+  Array.from(document.querySelectorAll("#historyList > .conv-row")).map((r) =>
+    r.classList.contains("conv-row-threadhead")
+      ? { head: r.dataset.threadhead }
+      : { id: r.dataset.conv, indented: r.classList.contains("conv-row-indented") }
+  );
+// Expand the parent's thread block (the collapsed header's toggle).
+const expandHead = (parentId) =>
+  document.querySelector('#historyList .conv-row-threadhead[data-threadhead="' + parentId + '"]').click();
 
 // Let the boot's own fetches settle against the stub before the scenarios.
 await sleep(50);
@@ -231,11 +237,14 @@ check("post-turn: the chip shows the workspace the assistant loaded", wsState().
 check("post-turn: the Send button is free again", sendBtnEl().disabled, false);
 state.streamEvents = [];
 
-// ---- scenario 3 (bug 3): threads always nest under their parent ----
+// ---- scenario 3 (bug 3): threads always stay with their parent ----
 // The repro: the thread has NEWER activity than its parent — the updated
-// sort places it first, and the old render gave it its own top-level
-// slot (with the 🧵 marker) instead of nesting it under the parent.
+// sort places it first. The old render gave it its own top-level slot
+// (with the 🧵 marker); the block keeps it at the parent's position
+// (collapsed to the header by default, nested + indented when the
+// block is expanded).
 console.log("scenario 3: a thread with newer activity than its parent");
+window.localStorage.removeItem("bevin-threadcollapse");
 state.list = [
   { id: "p", title: "parent", last_activity_at: "2026-12-08 10:00:00" },
   { id: "t", title: "thread", parent_conversation_id: "p", last_activity_at: "2026-12-08 12:00:00" },
@@ -243,16 +252,28 @@ state.list = [
 ];
 await window.__refreshHistory();
 check(
-  "the thread nests directly under the parent (at the parent's position)",
+  "the thread stays with the parent (the collapsed block, at the parent's position)",
   activeRows(),
   [
     { id: "p", indented: false },
+    { head: "p" },
+    { id: "r", indented: false }
+  ]
+);
+expandHead("p");
+check(
+  "expanded: the thread nests directly under the block's header",
+  activeRows(),
+  [
+    { id: "p", indented: false },
+    { head: "p" },
     { id: "t", indented: true },
     { id: "r", indented: false }
   ]
 );
 
-console.log("scenario 4: the usual order (parent newer) still nests");
+console.log("scenario 4: the usual order (parent newer) still stays with the parent");
+window.localStorage.removeItem("bevin-threadcollapse");
 state.list = [
   { id: "p", title: "parent", last_activity_at: "2026-12-08 12:00:00" },
   { id: "t", title: "thread", parent_conversation_id: "p", last_activity_at: "2026-12-08 10:00:00" },
@@ -260,10 +281,21 @@ state.list = [
 ];
 await window.__refreshHistory();
 check(
-  "parent first, thread nested below it",
+  "parent first, the block below it",
   activeRows(),
   [
     { id: "p", indented: false },
+    { head: "p" },
+    { id: "r", indented: false }
+  ]
+);
+expandHead("p");
+check(
+  "expanded: parent first, thread nested below the header",
+  activeRows(),
+  [
+    { id: "p", indented: false },
+    { head: "p" },
     { id: "t", indented: true },
     { id: "r", indented: false }
   ]

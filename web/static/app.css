@@ -515,6 +515,21 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 .conv-row-indented { margin-left: 1.1rem; }
 .conv-row-indented .conv-line1 { border-left: 2px solid var(--border); margin-left: 0.3rem; padding-left: 0.4rem; }
 
+/* The thread block's header row: a parent's threads collapse to this
+   one row (the count + the unread dot + the chevron) — indented under
+   the parent's row, the same nesting geometry as the expanded thread
+   rows. The row's click expands / collapses the block. */
+.conv-row-threadhead { margin-left: 1.1rem; }
+.conv-row-threadhead .conv-line1 { border-left: 2px solid var(--border); margin-left: 0.3rem; padding-left: 0.4rem; }
+.conv-row-threadhead .conv-threadhead-chev {
+  margin-left: auto;
+  flex: none;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  line-height: 1.3;
+  margin-top: 0.25rem;
+}
+
 /* Centered fixed-height cards (login, onboarding). */
 .center-card { margin: auto; width: 100%; max-width: 26rem; }
 
