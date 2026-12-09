@@ -68,18 +68,35 @@ type Inbound struct {
 	// rewrote the Message-ID and did not strip it).
 	PlainText string
 	HTML      string
-	// Attachments: the non-text parts (name/type/decoded size) — the
-	// wake text names them so the model knows something arrived that it
-	// cannot read (agent mail does not feed images to the model).
+	// Attachments: every part that is not the body (the first
+	// filename-less text/plain and text/html are the body, at any
+	// multipart depth). Image/* parts carry their decoded payload
+	// (ImageData — the wake layer attaches them to the conversation);
+	// text/* parts that carry a filename carry their decoded payload
+	// (TextData — the wake layer inlines them); everything else is
+	// named only.
 	Attachments []Attachment
 }
 
-// Attachment is the non-text metadata of one inbound part (the wake
-// summary's input — bevin does not read or store the payload).
+// Attachment is one inbound part that is not the body. The payload is
+// retained only for the kinds the wake layer can feed the model:
+// image/* parts carry their decoded bytes (ImageData), and text/* parts
+// that carry a filename (a text file the sender attached, not the
+// message body) carry their decoded text (TextData). Every other part
+// stays metadata-only (named in the wake summary, contents unread).
 type Attachment struct {
 	Name      string // the filename ("" when the part declares none)
 	MediaType string // the part's media type (e.g. "image/png")
 	Size      int    // the decoded byte count
+	// ImageData: the decoded payload of an image/* part (nil for every
+	// other part). Size is the decoded count either way, so an image the
+	// wake layer cannot attach (over the chat's per-image cap) still
+	// reports its true size in the named-only summary line.
+	ImageData []byte
+	// TextData: the decoded payload of a text/* part that carries a
+	// filename ("" for every other part — including text parts without
+	// a filename, which are the body, not attachments).
+	TextData string
 }
 
 // implicitTLSIMAP applies the port convention to IMAP: 993 = implicit
@@ -677,8 +694,17 @@ func extractParts(hdr mail.Header, body []byte) (plain, html string, attachments
 		return decoded, "", nil
 	}
 	// A non-multipart, non-text single part (a raw attachment with no
-	// Content-Disposition): report it, do not read it.
-	return "", "", []Attachment{{Name: "", MediaType: mediaType, Size: len(body)}}
+	// Content-Disposition): report it, and retain image payloads
+	// (decoded — the body bytes are the transfer-encoding form, not the
+	// image).
+	att := Attachment{Name: "", MediaType: mediaType, Size: len(body)}
+	if strings.HasPrefix(mediaType, "image/") {
+		if decoded, derr := decodeTextBody(hdr.Get("Content-Transfer-Encoding"), body); derr == nil {
+			att.ImageData = []byte(decoded)
+			att.Size = len(decoded)
+		}
+	}
+	return "", "", []Attachment{att}
 }
 
 // walkParts is extractParts' recursive descent over one multipart:
@@ -708,26 +734,77 @@ func walkParts(r io.Reader, boundary string, depth int, plain, html string, atta
 				plain, html, attachments = walkParts(bytes.NewReader(raw), bnd, depth+1, plain, html, attachments)
 			} // else: a nested multipart with no usable boundary — skipped
 		case strings.HasPrefix(ctype, "text/plain") && plain == "":
+			// A text part with a filename is a text ATTACHMENT (a .txt
+			// file), not the body — record it, and let the next
+			// filename-less text/plain part become the body.
+			if att, ok := textAttachmentPart(p, ctype); ok {
+				attachments = append(attachments, att)
+				continue
+			}
 			plain, _ = decodePart(p)
 		case strings.HasPrefix(ctype, "text/html") && html == "":
+			if att, ok := textAttachmentPart(p, ctype); ok {
+				attachments = append(attachments, att)
+				continue
+			}
 			html, _ = decodePart(p)
 		default:
-			// A non-text part: record its metadata (the payload is
+			// A non-body part: record its metadata (the payload is
 			// read for its size — these are personal-mailbox volumes,
 			// not bulk; the wake summary is what makes the attachment
-			// visible to the model at all).
+			// visible to the model at all) and retain the payloads the
+			// wake layer can feed the model (image/* bytes; text/* text
+			// with a filename).
 			raw, rerr := io.ReadAll(p)
 			if rerr != nil {
 				continue
 			}
-			attachments = append(attachments, Attachment{
+			att := Attachment{
 				Name:      attachmentName(p),
 				MediaType: baseMediaType(ctype),
 				Size:      len(raw),
-			})
+			}
+			switch {
+			case strings.HasPrefix(att.MediaType, "image/"):
+				// Part.Read does not apply the transfer encoding
+				// (decodePart exists for it) — a base64 part's raw
+				// bytes are the encoding, not the image.
+				if decoded, derr := decodeTextBody(p.Header.Get("Content-Transfer-Encoding"), raw); derr == nil {
+					att.ImageData = []byte(decoded)
+					att.Size = len(decoded)
+				}
+			case strings.HasPrefix(att.MediaType, "text/") && att.Name != "":
+				if text, terr := decodeTextBody(p.Header.Get("Content-Transfer-Encoding"), raw); terr == nil {
+					att.TextData = text
+				}
+			}
+			attachments = append(attachments, att)
 		}
 	}
 	return plain, html, attachments
+}
+
+// textAttachmentPart is the text/plain/text/html branch's attachment
+// check: a text part that carries a filename is an attached text file
+// (not the body), recorded with its decoded payload under TextData.
+// ok=false when the part declares no filename (the caller's body logic
+// handles it) or the payload cannot be read (like any other read
+// failure — nothing is recorded).
+func textAttachmentPart(p *multipart.Part, ctype string) (Attachment, bool) {
+	name := attachmentName(p)
+	if name == "" {
+		return Attachment{}, false
+	}
+	raw, rerr := io.ReadAll(p)
+	if rerr != nil {
+		return Attachment{}, false
+	}
+	att := Attachment{Name: name, MediaType: baseMediaType(ctype), Size: len(raw)}
+	if text, terr := decodeTextBody(p.Header.Get("Content-Transfer-Encoding"), raw); terr == nil {
+		att.TextData = text
+		att.Size = len(text)
+	}
+	return att, true
 }
 
 // attachmentName pulls the file name out of a part's Content-Disposition

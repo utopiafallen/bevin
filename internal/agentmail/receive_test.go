@@ -610,3 +610,96 @@ func TestFetchInboxGmailNestedReply(t *testing.T) {
 		t.Fatal("the reply must route via the thread headers")
 	}
 }
+
+// TestParseRetainsAttachmentPayloads — the parser retains the payloads
+// the wake layer feeds the model: an image/* part keeps its DECODED
+// bytes (ImageData), a text/* part that carries a filename keeps its
+// decoded text (TextData) and is NOT the body (the filename-less
+// text/plain part is), and every other part stays metadata-only (named,
+// contents unread).
+func TestParseRetainsAttachmentPayloads(t *testing.T) {
+	png := "PNG-BYTES"
+	msg := "From: Bob <bob@example.com>\r\n" +
+		"Subject: attachments\r\n" +
+		"Message-ID: <bevin-" + testConvID + "-1732700000000000000-abc123@utopiafallen.com>\r\n" +
+		"Content-Type: multipart/mixed; boundary=BOUND\r\n" +
+		"\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"Here is the file you asked for.\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: image/png\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"Content-Disposition: attachment; filename=\"photo.png\"\r\n" +
+		"\r\n" +
+		b64(png) + "\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Disposition: attachment; filename=\"notes.txt\"\r\n" +
+		"\r\n" +
+		"the notes content\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: application/pdf\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"Content-Disposition: attachment; filename=\"report.pdf\"\r\n" +
+		"\r\n" +
+		b64("%PDF-1.4 fake") + "\r\n" +
+		"--BOUND--\r\n"
+	m, err := parseIMAPMessage(1, []byte(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PlainText != "Here is the file you asked for." {
+		t.Errorf("the body must be the filename-less text/plain part: %q", m.PlainText)
+	}
+	if len(m.Attachments) != 3 {
+		t.Fatalf("want 3 attachments, got %d: %+v", len(m.Attachments), m.Attachments)
+	}
+	photo, notes, pdf := m.Attachments[0], m.Attachments[1], m.Attachments[2]
+	if photo.Name != "photo.png" || photo.MediaType != "image/png" ||
+		string(photo.ImageData) != png || photo.Size != len(png) || photo.TextData != "" {
+		t.Errorf("image part must keep its decoded bytes: %+v", photo)
+	}
+	if notes.Name != "notes.txt" || notes.MediaType != "text/plain" ||
+		notes.TextData != "the notes content" || notes.ImageData != nil {
+		t.Errorf("text part must keep its decoded text: %+v", notes)
+	}
+	if pdf.Name != "report.pdf" || pdf.MediaType != "application/pdf" ||
+		pdf.ImageData != nil || pdf.TextData != "" || pdf.Size <= 0 {
+		t.Errorf("binary part must stay metadata-only: %+v", pdf)
+	}
+}
+
+// TestParseTextAttachmentBeforeBody — a filename text/plain part that
+// arrives BEFORE the body (the text/plain branch's attachment check):
+// it must be recorded, not consume the body slot — the next
+// filename-less text/plain part becomes the body.
+func TestParseTextAttachmentBeforeBody(t *testing.T) {
+	msg := "From: Bob <bob@example.com>\r\n" +
+		"Subject: early attachment\r\n" +
+		"Message-ID: <bevin-" + testConvID + "-1732700000000000000-abc123@utopiafallen.com>\r\n" +
+		"Content-Type: multipart/mixed; boundary=BOUND\r\n" +
+		"\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"Content-Disposition: attachment; filename=\"early.txt\"\r\n" +
+		"\r\n" +
+		"early content\r\n" +
+		"--BOUND\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"the real body\r\n" +
+		"--BOUND--\r\n"
+	m, err := parseIMAPMessage(1, []byte(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PlainText != "the real body" {
+		t.Errorf("the body must be the filename-less part (the attachment must not consume the slot): %q", m.PlainText)
+	}
+	if len(m.Attachments) != 1 || m.Attachments[0].Name != "early.txt" ||
+		m.Attachments[0].MediaType != "text/plain" || m.Attachments[0].TextData != "early content" {
+		t.Errorf("the early text attachment must be recorded: %+v", m.Attachments)
+	}
+}
