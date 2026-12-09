@@ -3335,10 +3335,10 @@
         scrollChat();
         return false;
       }
-      // A re-attach with an empty snapshot (the bubble is fresh — the
-      // turn's last event was a tool call) has no bubble yet: the first
-      // event that needs a home creates it (the send path always has
-      // its placeholder from before the fetch).
+      // Both paths have a bubble by the time events arrive: the send
+      // path's placeholder (before the fetch) and the attach's seeded
+      // placeholder (the thinking phase — no snapshot event — included).
+      // Create a home only if there is none (defensive).
       if (!streamAsst) streamAsst = startAssistantMsg();
       if (evt === "message") {
         if (p.reasoning) {
@@ -3627,15 +3627,17 @@
 
     // The re-attach snapshot (turnstream.go): the in-flight bubble the
     // history pull does NOT have yet — the reasoning + text streamed since
-    // the turn's last tool call. An empty snapshot renders nothing (the
-    // next live event creates the bubble); otherwise the bubble gets the
-    // same state the live deltas would have left behind (thinking block
-    // expanded with its line preview, the tail painted) — minus the live
-    // stats (the snapshot is the past; the tok/s estimates resume with the
+    // the turn's last tool call. The server sends this event ONLY with
+    // content — an empty bubble (the thinking phase) gets no event, and
+    // the attach's seeded placeholder covers it (attachInflightTurn).
+    // A contented snapshot fills the seeded bubble with the same state
+    // the live deltas would have left behind (thinking block expanded
+    // with its line preview, the tail painted) — minus the live stats
+    // (the snapshot is the past; the tok/s estimates resume with the
     // next live delta).
     function applyTurnSnapshot(p) {
-      if (!p.reasoning && !p.text) return;
-      streamAsst = startAssistantMsg();
+      if (!p.reasoning && !p.text) return; // unreachable today (the server omits the empty event) — the guard stays
+      if (!streamAsst) streamAsst = startAssistantMsg(); // the attach's seeded placeholder — fill it, no second row
       streamReasoning = p.reasoning || "";
       var asst = streamAsst;
       if (p.reasoning) {
@@ -3701,6 +3703,17 @@
       streamAsst = null;
       streamReasoning = "";
       earlyToolRows = [];
+      // The THINKING-PHASE attach: the server OMITS the snapshot event
+      // when the in-flight bubble is empty (no reasoning/text yet — the
+      // model is still thinking), so without a seeded row the
+      // re-entering user sees a dead chat until the first live delta
+      // (prefill + thinking can be a while). Seed the animated
+      // "Thinking..." placeholder: a non-empty snapshot fills THIS
+      // bubble (applyTurnSnapshot reuses it — no second row), the
+      // first live delta adopts it, the done handler retires a bare
+      // one, and markStreamInterrupted drops a bare placeholder if the
+      // stream dies.
+      streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder
       pumpInflightTurn(id, ac, resp, depth || 0); // detached — the caller does not wait out the turn
       return true;
     }
@@ -5197,6 +5210,8 @@
       pendingWorkspaceID = ""; // the pre-create picks belong to the abandoned draft
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
       buildModelSelect(null, "");
+      currentWorkspaceID = ""; // a draft chat has no pointer — the chip must not keep showing the previous conversation's workspace
+      buildWorkspaceChip();
       updateCtx(0, 0);
       addNote("New conversation started.");
       setRoomLabel("");

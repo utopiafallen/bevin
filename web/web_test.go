@@ -197,6 +197,14 @@ func TestStreamRetryWiring(t *testing.T) {
 		// error and the clean EOF without a terminal event):
 		`reopened = await attachInflightTurn(sid);`,
 		`reopened2 = await attachInflightTurn(sid2);`,
+		// The THINKING-PHASE attach: the server omits the snapshot
+		// event when the in-flight bubble is empty (the model is still
+		// thinking), so the attach seeds the animated placeholder —
+		// without it, a re-entering user sees a dead chat until the
+		// first live delta. The snapshot FILLS the seeded bubble
+		// (no second row).
+		`streamAsst = startAssistantMsg(); // the attach's thinking-phase placeholder`,
+		`if (!streamAsst) streamAsst = startAssistantMsg(); // the attach's seeded placeholder — fill it, no second row`,
 		// The fallback-path cleanup: no recorded owner → clean + re-enable.
 		`if (streamAborts[id] === ac || !streamAborts[id]) {`,
 	} {
@@ -1011,6 +1019,38 @@ func TestWsPreviewWiring(t *testing.T) {
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the ws preview wiring: %s", want)
+		}
+	}
+}
+
+// TestNewChatWorkspaceChipWiring pins the new-chat reset of the
+// workspace selector: a draft chat has no workspace pointer, so the
+// chip must show "no workspace" — not the previous conversation's
+// workspace (the reported bug: switching from a chat WITH a workspace
+// to a new chat left the old workspace chip shown over the fresh
+// draft). The reset mirrors loadConvMeta's no-conv path (clear the
+// pointer, rebuild the chip).
+func TestNewChatWorkspaceChipWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	// CRLF normalization: a windows checkout (autocrlf) materializes
+	// the embedded asset as CRLF while git stores it LF.
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		// The draft clears BOTH picks — the pre-create one and the
+		// previous conversation's pointer — then rebuilds the chip.
+		`pendingWorkspaceID = ""; // the pre-create picks belong to the abandoned draft`,
+		"currentWorkspaceID = \"\"; // a draft chat has no pointer — the chip must not keep showing the previous conversation's workspace\n      buildWorkspaceChip();",
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the new-chat workspace reset: %s", want)
 		}
 	}
 }
