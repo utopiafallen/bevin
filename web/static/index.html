@@ -310,16 +310,6 @@
                 <span class="m-name">My location</span>
               </button>
             </div>
-            <!-- The queued messages strip (the user message queue): the
-                 messages sent while a turn was running, waiting in FIFO
-                 order for delivery (the running turn's boundary, or the
-                 next turn's start). Any row can be edited or deleted
-                 while queued - the in-progress edit (held) blocks
-                 delivery at the head (the turn continues, the queue
-                 waits). Class-scoped, no id: the thread pane's clone
-                 gets its own strip (the makeChatView binding is
-                 class-scoped). -->
-            <div class="queue-strip" hidden></div>
             <form id="chat" class="chat-form">
               <!-- The composer is a textarea (not an input): Enter sends,
                    Shift+Enter inserts a newline; it word-wraps and grows
@@ -1665,7 +1655,30 @@
     var attachPickImage = root.querySelector(".attach-pick-image");
     var attachPickLocation = root.querySelector(".attach-pick-location");
     var attachPreview = root.querySelector(".attach-preview");
-    var queueStripEl = root.querySelector(".queue-strip");
+    // The queued rows (the user message queue, P27) render in the log as
+    // user-message rows in their queued state (the render section below).
+    // They are the log's LAST children (the newest entries): every
+    // top-level append/insert therefore re-appends them after — the
+    // invariant is structural, not a reposition remembered at every
+    // render site. (Appends INTO a row — the stream's bubble, the attach
+    // grid — target the row's elements, never chatLog.)
+    var queuedEls = []; // this view's current .msg-queued rows
+    var _qAppendChild = chatLog.appendChild.bind(chatLog);
+    var _qInsertBefore = chatLog.insertBefore.bind(chatLog);
+    chatLog.appendChild = function (node) {
+      _qAppendChild(node);
+      for (var qi = 0; qi < queuedEls.length; qi++) {
+        if (queuedEls[qi] !== node && queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
+      }
+      return node;
+    };
+    chatLog.insertBefore = function (node, ref) {
+      _qInsertBefore(node, ref);
+      for (var qi = 0; qi < queuedEls.length; qi++) {
+        if (queuedEls[qi] !== node && queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
+      }
+      return node;
+    };
     var modelChipEl = root.querySelector(".model-chip-btn");
     var modelCardEl = root.querySelector(".model-picker-card");
     var modelFilterEl = modelCardEl.querySelector(".model-filter");
@@ -2231,6 +2244,7 @@
         var isUser = cls.indexOf("msg-user") !== -1;
         var isAsst = cls.indexOf("msg-assistant") !== -1;
         if (!isUser && !isAsst) continue;
+        if (cls.indexOf("msg-queued") !== -1) continue; // a queued row is not messageable (no mid/tid)
         var mid = row.getAttribute("data-mid") || "";
         var tid = row.getAttribute("data-tid") || "";
         // A row that carries a thread ALWAYS shows its live pill (the
@@ -3329,10 +3343,11 @@
           if (streamAsst.m) streamAsst.m.remove();
           var qcObs = chatLog.querySelectorAll(".msg-user");
           for (var qi = qcObs.length - 1; qi >= 0; qi--) {
+            if (qcObs[qi].classList.contains("msg-queued")) continue; // a queued row is re-rendered below
             if (!qcObs[qi].getAttribute("data-seq")) { qcObs[qi].remove(); break; }
           }
         }
-        loadQueueStrip();
+        renderQueuedRows(); // the deleted row's queued row drops (the re-render re-fetches)
         return true; // terminal (like "done")
       } else if (evt === "done") {
         settleAllToolRows(); // nothing may still be pulsing at stream end
@@ -3569,107 +3584,161 @@
       }
     }
 
-    // ---- The queued messages strip (the user message queue, P27). One
-    // chip per queued row (FIFO order): the messages sent while a turn
-    // was pending or running wait here, and a delivery (the running
-    // turn's boundary, or the next turn's start) removes the chip (the
-    // "queue" nudge re-renders; the delivery's message row arrives via
-    // the "message" nudge + sync). Any row can be edited or deleted
-    // while queued; the in-progress edit (held) blocks delivery at the
-    // head - the turn continues, the queue waits.
+    // ---- The queued rows in the log (the user message queue, P27). A
+    // send made while a turn is pending or running renders HERE, in the
+    // log, as a user-message row in its queued state: message-width like
+    // every other row, at the tail (the newest entries — the
+    // appendChild/insertBefore wrappers in the view binding keep it
+    // there), editable and deletable while queued. A delivery (the
+    // running turn's boundary, or the next turn's start) persists the
+    // row as a message row — the "message" nudge's sync pull, or the
+    // in-stream pull below, renders it — and this view's queued row for
+    // it drops on the next "queue" nudge re-render. The in-progress edit
+    // (held) blocks delivery at the head: the turn continues, the queue
+    // waits.
     var queueEditRow = null; // this view's in-progress edit (the hold owner)
-    function renderQueueStrip(rows) {
-      if (!queueStripEl) return;
-      var editing = queueEditRow;
-      queueStripEl.innerHTML = "";
-      queueEditRow = null; // a re-render ends any in-progress edit
-      if (editing != null) queueHold(editing, false); // release the abandoned hold (a re-render raced the editor)
-      if (!rows.length) { queueStripEl.hidden = true; return; }
-      queueStripEl.hidden = false;
-      rows.forEach(function (row) {
-        var chip = document.createElement("div");
-        chip.className = "queue-chip" + (row.held ? " queue-chip-held" : "");
-        chip.setAttribute("data-qid", String(row.id));
-        var txt = document.createElement("span");
-        txt.className = "queue-chip-text";
-        var content = String(row.content || "");
-        var first = content.split("\n")[0];
-        if (content.indexOf("\n") >= 0) first += " \u2026";
-        txt.textContent = first || "(empty)";
-        chip.appendChild(txt);
-        if (row.images && row.images.length) {
-          var im = document.createElement("span");
-          im.className = "queue-chip-meta";
-          im.textContent = "\u{1F5BC} " + row.images.length;
-          chip.appendChild(im);
-        }
-        if (row.location) {
-          var ll = document.createElement("span");
-          ll.className = "queue-chip-meta";
-          ll.textContent = "\u{1F4CD}";
-          chip.appendChild(ll);
-        }
-        var edit = document.createElement("button");
-        edit.type = "button";
-        edit.className = "queue-chip-btn";
-        edit.title = "Edit (while editing, the queue head waits)";
-        edit.textContent = "\u270E";
-        edit.addEventListener("click", function () { startQueueEdit(row, chip); });
-        var del = document.createElement("button");
-        del.type = "button";
-        del.className = "queue-chip-btn";
-        del.title = "Delete";
-        del.textContent = "\u00D7";
-        del.addEventListener("click", function () { deleteQueuedRow(row.id); });
-        chip.appendChild(edit);
-        chip.appendChild(del);
-        queueStripEl.appendChild(chip);
+
+    // One queued row, rendered as a user-message row in its queued state:
+    // the same head + bubble shape as a delivered user row (the markdown
+    // bubble, the attachment thumbs, the location chip), the "queued"
+    // state instead of a timestamp, and the edit/delete affordances.
+    function queuedRowEl(row) {
+      var m = document.createElement("div");
+      m.className = "msg msg-user msg-queued" + (row.held ? " msg-queued-held" : "");
+      m.setAttribute("data-qid", String(row.id));
+      var head = document.createElement("div");
+      head.className = "msg-head";
+      var who = document.createElement("span");
+      who.className = "who";
+      who.textContent = (me && (me.display_name || me.handle)) || "you";
+      var state = document.createElement("span");
+      state.className = "msg-queued-state";
+      state.textContent = row.held ? "editing \u2014 the queue waits" : "queued";
+      state.title = "Waiting for delivery: the running turn's next assistant-message boundary, or the next turn's start. Edit or delete it any time while it is queued.";
+      head.appendChild(who);
+      head.appendChild(state);
+      m.appendChild(head);
+      var bubble = document.createElement("div");
+      bubble.className = "bubble md-bubble";
+      BevinMD.render(row.content || "", bubble);
+      if (row.images && row.images.length) {
+        var grid = document.createElement("div");
+        grid.className = "msg-attach";
+        row.images.forEach(function (im) {
+          if (!im.data) return;
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "msg-attach-open";
+          b.title = (im.name || "image") + " \u2014 click to view";
+          var i = document.createElement("img");
+          i.src = "data:" + (im.mime_type || "image/*") + ";base64," + im.data;
+          i.alt = im.name || "image";
+          b.appendChild(i);
+          b.addEventListener("click", function () { openImageViewer(i.src, im.name || "image"); });
+          grid.appendChild(b);
+        });
+        if (grid.children.length) bubble.appendChild(grid);
+      }
+      if (row.location) {
+        var lc = document.createElement("span");
+        lc.className = "loc-chip";
+        var lct = "\u{1F4CD} " + row.location.lat.toFixed(5) + ", " + row.location.lon.toFixed(5);
+        if (row.location.accuracy_m > 0) lct += " (\u00B1" + Math.round(row.location.accuracy_m) + " m)";
+        lc.textContent = lct;
+        bubble.appendChild(lc);
+      }
+      m.appendChild(bubble);
+      var edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "msg-queued-btn";
+      edit.title = "Edit (while editing, this row blocks delivery at the head)";
+      edit.textContent = "\u270E";
+      edit.addEventListener("click", function () { startQueueEdit(row, m, bubble); });
+      var del = document.createElement("button");
+      del.type = "button";
+      del.className = "msg-queued-btn";
+      del.title = "Delete (it was never delivered)";
+      del.textContent = "\u00D7";
+      del.addEventListener("click", function () {
+        queueHold(row.id, false);
+        fetch("/api/conversations/" + convID + "/queue/" + row.id, { method: "DELETE" }).then(renderQueuedRows).catch(renderQueuedRows);
       });
+      head.appendChild(edit);
+      head.appendChild(del);
+      return m;
     }
-    function loadQueueStrip() {
-      if (!convID || !queueStripEl) return;
-      fetch("/api/conversations/" + convID + "/queue").then(function (r) {
-        if (!r.ok) return { queue: [] };
-        return r.json();
-      }).then(function (j) {
-        if (convID) renderQueueStrip((j && j.queue) || []); // the view may have moved
-      }).catch(function () {});
+
+    // Re-render this view's queued rows from the queue's state (rows
+    // omitted = a fresh GET). An in-progress edit is released first: a
+    // re-render racing the editor must not strand a held row.
+    function renderQueuedRows(rows) {
+      if (!convID) return;
+      if (rows === undefined) {
+        return fetch("/api/conversations/" + convID + "/queue").then(function (r) {
+          if (!r.ok) return { queue: [] };
+          return r.json();
+        }).then(function (j) {
+          if (convID) renderQueuedRows((j && j.queue) || []);
+        }).catch(function () {});
+      }
+      var wasAtBottom = pinScroll(chatScroll);
+      var editing = queueEditRow;
+      queuedEls.forEach(function (el) { el.remove(); });
+      queuedEls = [];
+      queueEditRow = null; // a re-render ends any in-progress edit
+      if (editing != null) queueHold(editing, false); // release the abandoned hold
+      rows.forEach(function (row) {
+        var el = queuedRowEl(row);
+        queuedEls.push(el);
+        chatLog.appendChild(el); // the wrapper keeps the tail invariant
+      });
+      // Scroll only when rows actually appeared (not an edit re-render)
+      // and the user was following the tail: a queue nudge from another
+      // client must not yank a reader mid-history back to the bottom.
+      if (rows.length && wasAtBottom && !noAutoScroll) scrollChat();
+      return undefined;
     }
+
     function queueHold(qid, held) {
       if (!convID) return Promise.resolve();
       return fetch("/api/conversations/" + convID + "/queue/" + qid + "/hold", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ held: held })
-      }).then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); }).catch(function () {});
+      }).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+      }).catch(function () {});
     }
-    function deleteQueuedRow(qid) {
-      if (!convID) return;
-      fetch("/api/conversations/" + convID + "/queue/" + qid, { method: "DELETE" })
-        .then(loadQueueStrip).catch(function () { loadQueueStrip(); });
-    }
-    function startQueueEdit(row, chip) {
+
+    // The inline edit: the row's bubble becomes a textarea (the hold is
+    // set on open — a held HEAD blocks delivery, the turn keeps running —
+    // and released when the edit commits or is abandoned). Enter
+    // commits, Escape cancels.
+    function startQueueEdit(row, el, bubble) {
       if (queueEditRow != null) return; // one editor per view
       queueEditRow = row.id;
-      queueHold(row.id, true); // the edit holds the row (the head blocks delivery)
-      chip.classList.add("queue-chip-held");
-      chip.innerHTML = "";
+      queueHold(row.id, true);
+      el.classList.add("msg-queued-held");
       var ta = document.createElement("textarea");
-      ta.className = "queue-chip-edit";
-      ta.rows = 2;
+      ta.className = "msg-queued-edit";
+      ta.rows = Math.max(2, (row.content || "").split("\n").length);
       ta.value = row.content || "";
       ta.spellcheck = false;
       var save = document.createElement("button");
       save.type = "button";
-      save.className = "queue-chip-btn";
+      save.className = "btn btn-primary msg-queued-save";
       save.textContent = "Save";
       var cancel = document.createElement("button");
       cancel.type = "button";
-      cancel.className = "queue-chip-btn";
+      cancel.className = "btn btn-ghost msg-queued-cancel";
       cancel.textContent = "Cancel";
-      chip.appendChild(ta);
-      chip.appendChild(save);
-      chip.appendChild(cancel);
+      bubble.innerHTML = "";
+      bubble.appendChild(ta);
+      var acts = document.createElement("div");
+      acts.className = "msg-queued-acts";
+      acts.appendChild(save);
+      acts.appendChild(cancel);
+      bubble.appendChild(acts);
       ta.focus();
       ta.select();
       function commit() {
@@ -3683,13 +3752,13 @@
         }).then(function (r) {
           if (!r.ok) throw new Error("HTTP " + r.status);
           return queueHold(row.id, false); // release the hold AFTER the edit commits
-        }).then(loadQueueStrip).catch(loadQueueStrip);
+        }).then(renderQueuedRows).catch(renderQueuedRows);
       }
       function abort() {
         if (queueEditRow !== row.id) return;
         queueEditRow = null;
         queueHold(row.id, false);
-        loadQueueStrip();
+        renderQueuedRows();
       }
       save.addEventListener("click", commit);
       cancel.addEventListener("click", abort);
@@ -3698,6 +3767,44 @@
         else if (e.key === "Escape") { e.preventDefault(); abort(); }
       });
     }
+
+    // The in-stream pull: a queued row's DELIVERY persists a message row
+    // mid-turn, and doSync is gated while a local stream owns the tail —
+    // left alone, the delivery would stay off-screen until the turn
+    // ended. Pull the USER rows that outrank everything on screen (the
+    // delivered row is the newest persisted row; the stream's own rows
+    // are already on screen, tagged or untagged, and are skipped by the
+    // on-screen check — assistant rows are excluded outright: the
+    // in-flight bubble is the live render of the turn's own assistant
+    // rows, and a history render of one would duplicate it). Runs on the
+    // "queue" nudge while a stream is active.
+    function pullNewUserRows() {
+      if (!convID) return;
+      var wasAtBottom = pinScroll(chatScroll);
+      var onScreen = {};
+      for (var i = 0; i < chatLog.children.length; i++) {
+        var s = chatLog.children[i].getAttribute("data-seq");
+        if (s) onScreen[s] = true;
+      }
+      fetch("/api/conversations/" + convID + "/messages?limit=20").then(function (r) {
+        if (!r.ok) return [];
+        return r.json();
+      }).then(function (d) {
+        if (!convID) return; // the view moved while the pull was in flight
+        var pulled = 0;
+        (d.messages || []).forEach(function (m) {
+          if (m.role !== "user" || typeof m.seq !== "number" || onScreen[String(m.seq)]) return;
+          var before = chatLog.children.length;
+          renderHistoryMessage(m);
+          var groups = [];
+          collectPulledGroup(chatLog, before, m.seq, groups);
+          if (groups.length) placeRowGroup(m.seq, groups[0].els);
+          pulled++;
+        });
+        if (pulled && wasAtBottom && !noAutoScroll) scrollChat();
+      }).catch(function () {});
+    }
+
 
     async function sendChat() {
       // (The double-send guard is the in-flight POST flag below: a send
@@ -3890,7 +3997,7 @@
         var ctype = resp.headers.get("content-type") || "";
         if (ctype.indexOf("application/json") >= 0) {
           var qj = {}; try { qj = await resp.json(); } catch (e) {}
-          renderQueueStrip(qj.queue || []);
+          renderQueuedRows(qj.queue || []);
           return; // the finally re-enables the composer (no stream state was set)
         }
         // The stream's records (set on the SSE branch only - the busy
@@ -3904,7 +4011,15 @@
         // pinScroll threshold by itself), then the new bubble scrolls
         // into view (without this, the Thinking... animation sits below
         // the fold until the first content delta).
-        try { addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) {} // a render failure: the row lands via the delivery nudge + sync
+        // The optimistic user row: only when the queue is (as far as this
+        // view knows) EMPTY — otherwise the turn's input is the queue's
+        // HEAD (a survivor row, e.g. after an errored turn), not this
+        // send, and rendering it would show the wrong text. The sent row
+        // then lands via the queue's delivery + sync pull. A render
+        // failure: the row still lands via the delivery nudge + sync.
+        if (!queuedEls.length) {
+          try { addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) {}
+        }
         var wasAtBottom = pinScroll(chatScroll);
         streamAsst = startAssistantMsg();
         streamReasoning = ""; // a prior stream's thinking must not leak in
@@ -4337,6 +4452,7 @@
           if (m.role !== "user" && m.role !== "assistant") continue;
           var cls = rowEl.className || "";
           if (cls.indexOf("msg-user") === -1 && cls.indexOf("msg-assistant") === -1) continue;
+          if (cls.indexOf("msg-queued") !== -1) continue; // a queued row has no mid/tid (it is not a message yet)
           // The affordance pass's data (refreshThreadAffordances reads
           // these): the row's message id (the fork target), whether the
           // row already carries a thread (one thread per message — the
@@ -4806,7 +4922,8 @@
       convID = null;
       resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
       sendBtn.disabled = false; // a new conversation is not streaming
-      renderQueueStrip([]); // a new conversation has no queue
+      queuedEls.forEach(function (el) { el.remove(); });
+      queuedEls = []; // a new conversation has no queue
       try { localStorage.removeItem("bevin-conv"); } catch (e) {}
       chatLog.innerHTML = "";
       // A fresh conversation has no history: reset the lazy-load cursor.
@@ -4885,7 +5002,7 @@
       pendingWorkspaceID = ""; // the opened conversation's own pointer takes over
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
       sendBtn.disabled = false; // the queue absorbs mid-turn sends (an in-flight turn never blocks the composer)
-      loadQueueStrip(); // the conversation's queued rows (chips)
+      renderQueuedRows(); // the conversation's queued rows (the log's tail)
       if (!transcriptMode) { try { localStorage.setItem("bevin-conv", id); } catch (e) {} }
       chatLog.innerHTML = "";
       // Reset the lazy-load state for the new conversation (the cursor +
@@ -5253,7 +5370,8 @@
       loadConvMeta: loadConvMeta,
       setVisionAvailable: setVisionAvailable,
       scheduleSync: scheduleSync,
-      loadQueueStrip: loadQueueStrip,
+      renderQueuedRows: renderQueuedRows,
+      pullNewUserRows: pullNewUserRows,
       doSync: doSync,
       abortStream: abortStream,
       addNote: addNote,
@@ -6550,9 +6668,20 @@ if (threadPaneEl) {
       es.addEventListener("queue", function (e) {
         var d; try { d = JSON.parse(e.data); } catch (err) { return; }
         if (!d.conversation_id) return;
-        if (d.conversation_id === mainView.getConvId()) mainView.loadQueueStrip();
+        // The queue changed (an enqueue, an edit, a hold, a delivery, a
+        // delete — any client): re-render the queued rows. A delivery
+        // ALSO persisted a message row mid-turn (doSync is gated while a
+        // local stream owns the tail) — pull it in so the row is not
+        // invisible until the turn ends.
+        if (d.conversation_id === mainView.getConvId()) {
+          mainView.renderQueuedRows();
+          if (streamingConvs[d.conversation_id]) mainView.pullNewUserRows();
+        }
         var qconv = threadView && threadView.getConvId();
-        if (qconv && d.conversation_id === qconv) threadView.loadQueueStrip();
+        if (qconv && d.conversation_id === qconv) {
+          threadView.renderQueuedRows();
+          if (streamingConvs[qconv]) threadView.pullNewUserRows();
+        }
       });
       // A (re)connect is a catch-up point: the channel may have been down
       // while the tab slept (a phone in the pocket) — re-pull.
