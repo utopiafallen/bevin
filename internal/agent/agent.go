@@ -80,6 +80,12 @@ type Agent struct {
 	flowByUser         map[string]string
 	BrowserFlowTimeout time.Duration
 
+	// ReflectionNudgeMinToolCalls is the REFLECTION NUDGE's "real work"
+	// bar (a settled turn stamps the conversation when it issued at
+	// least this many tool calls — see reflectionnudge.go). Tests
+	// shorten it; 0 = the default (reflectionNudgeMinToolCalls).
+	ReflectionNudgeMinToolCalls int
+
 	// The user's pending vault cards (vault_set): cards by card id + the
 	// per-user active card
 	// (one card per user, the browser flow's rule). Guarded by flowMu
@@ -490,6 +496,11 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// sweep's passes are no-ops until a.vec exists.
 	a.ingestCtx, a.ingestCancel = context.WithCancel(context.Background())
 	a.startIngestSweep(a.ingestCtx)
+	// The idle reflection-nudge sweep (REFLECTION NUDGE — a stamp whose
+	// user never returns within the deadline is delivered anyway).
+	// Shares the ingest sweep's lifecycle: both are periodic background
+	// passes, and Close's cancel covers both.
+	a.startReflectionSweep(a.ingestCtx)
 	return a, nil
 }
 
@@ -2945,6 +2956,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if err != nil {
 		return "", "", err
 	}
+	// The reflection nudge's count (REFLECTION NUDGE): the tool calls
+	// the turn issues — when the turn settles after clearing the "real
+	// work" bar, it stamps the conversation for the next turn start
+	// (or the idle sweep).
+	turnToolCalls := 0
 	var queuedHeadID int64
 	if queueID != 0 {
 		// The INTERACTIVE turn: the turn's input is the head of the
@@ -3305,6 +3321,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 			continue // the next request: ... assistant answer, user steer
 		}
+		// The reflection nudge's count: from here the iteration's calls
+		// belong to the turn (the runaway stop and the normal path
+		// both — the len==0 branch above has already taken its way).
+		turnToolCalls += len(res.ToolCalls)
 		if np.stopped() {
 			// The stop: this call went out with NO tools on the wire, yet the
 			// model still returned tool calls (runaway). Executing them would
@@ -3344,6 +3364,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 					}
 				}
 			}
+			// The reflection nudge's signal (the runaway stop ends the
+			// turn here — the stamp rides the reply row this branch
+			// just persisted).
+			a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text)
 			persistedInLoop = true
 			break
 		}
@@ -3415,15 +3439,26 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// history, so it rides the NEXT call in this same turn. Delta-only
 		// against the same persisted tracker the turn-start nudge keeps
 		// (a hit the user nudge already surfaced is not re-nudged).
+		//
+		// FIRED ONLY for a row that has BOTH tool calls and a message
+		// body: this branch persists only tool-carrying rows, so the
+		// gate is the non-empty narration (the model's working text).
+		// The FINAL answer (no tool calls) never triggers it — the old
+		// final-reply edition nudged on the reply itself, and a strong
+		// match in the model's own conclusion text led to duplicate
+		// conclusion messages (a hint that re-invited the answer the
+		// turn had just finished giving).
 		// Best-effort: a search or tracker blip is a missed hint, never a
 		// failed turn (the row append is a plain store write, fatal like
 		// every other in-loop persist).
-		if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, nudgeThresholdAssistant); nudgeLine != "" {
-			if _, err := us.AppendMessage(convID, roleCheckin, nudgeLine, "", "", nil); err != nil {
-				return conv.ID, "", err
-			}
-			if len(nudgeKeys) > 0 {
-				_ = us.AddConversationNudgeSeen(convID, nudgeKeys)
+		if strings.TrimSpace(assistantMsg.Content) != "" {
+			if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, nudgeThresholdAssistant); nudgeLine != "" {
+				if _, err := us.AppendMessage(convID, roleCheckin, nudgeLine, "", "", nil); err != nil {
+					return conv.ID, "", err
+				}
+				if len(nudgeKeys) > 0 {
+					_ = us.AddConversationNudgeSeen(convID, nudgeKeys)
+				}
 			}
 		}
 		// Mid-loop delivery: a queued user message is injected at this
@@ -3498,21 +3533,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 	}
 	a.indexMessage(ctx, handle, assistantMsg, conv.Title)
-	// The relevance nudge, final-reply edition: the reply itself
-	// pre-searched at the ASSISTANT floor (same rationale as the
-	// model-loop edition — the reply is the turn's last assistant
-	// message, and a strong cross-data match in its own text is worth
-	// the hint). The row rides into the NEXT turn's context (this one
-	// is over); delta-only against the same persisted tracker. Best-
-	// effort as the model-loop edition.
-	if nudgeLine, nudgeKeys := a.nudgeCheckinLine(ctx, us, handle, convID, assistantMsg.Content, nudgeThresholdAssistant); nudgeLine != "" {
-		if _, err := us.AppendMessage(convID, roleCheckin, nudgeLine, "", "", nil); err != nil {
-			return conv.ID, "", err
-		}
-		if len(nudgeKeys) > 0 {
-			_ = us.AddConversationNudgeSeen(convID, nudgeKeys)
-		}
-	}
+	// The reflection nudge's signal (the normal settle): the turn
+	// cleared the "real work" bar — stamp the conversation so the next
+	// turn start (or the idle sweep, if the user doesn't return within
+	// the deadline) rides the capture check.
+	a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text)
 	// Post-compact: if the prompt (now including the reply) exceeds the
 	// budget, compact the older turns so the next call fits. Use the LARGER
 	// of the char/4 estimate (of the now-persisted reply) and the real

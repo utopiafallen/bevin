@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Conversation is a P2 row.
@@ -91,6 +92,14 @@ type Conversation struct {
 	// summary folds away — a fresh context may be nudged again).
 	NudgeSeen string `json:"-"`
 
+	// ReflectionNudge: the REFLECTION NUDGE's pending stamp (the v30
+	// migration) — a JSON payload {seq, at, calls, reply} set when a
+	// turn settles after clearing the "real work" bar, and taken
+	// (atomically, the Take* methods below) at the conversation's next
+	// turn start or by the idle sweep at the stamp's deadline.
+	// '' = nothing pending.
+	ReflectionNudge string `json:"-"`
+
 	// LastWakeAt: the wake's 5-minute spacing stamp for this
 	// conversation (R1 — human-facing; R2 lives on the owning task row).
 	// Fixed-width RFC3339 seconds ("" = never woken). A wake scheduled
@@ -123,10 +132,10 @@ func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversati
 	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at, parent_conversation_id, origin_message_id, origin_seq`
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at, parent_conversation_id, origin_message_id, origin_seq, reflection_nudge`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt, &c.ParentConversationID, &c.OriginMessageID, &c.OriginSeq)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt, &c.ParentConversationID, &c.OriginMessageID, &c.OriginSeq, &c.ReflectionNudge)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -719,6 +728,124 @@ func (s *UserStore) ResetConversationNudgeSeen(id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetConversationReflectionNudge stores (or, when payload is "", clears)
+// the conversation's pending REFLECTION NUDGE stamp (the v30 column).
+// The agent layer stamps it when a turn settles after clearing the
+// "real work" bar; it is consumed — never read in place — through the
+// atomic Take* methods below.
+func (s *UserStore) SetConversationReflectionNudge(id, payload string) error {
+	res, err := s.db.Exec(`UPDATE conversations SET reflection_nudge = ? WHERE id = ?`, payload, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// TakeReflectionNudge atomically takes the pending stamp — the read and
+// the clear are a compare-and-swap on the payload itself, so the
+// turn-start delivery and the idle sweep (which take the same flag) can
+// never both deliver it. Returns ("", false, nil) when nothing is
+// pending or a concurrent taker won.
+func (s *UserStore) TakeReflectionNudge(id string) (string, bool, error) {
+	var payload string
+	if err := s.db.QueryRow(`SELECT reflection_nudge FROM conversations WHERE id = ?`, id).Scan(&payload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if payload == "" {
+		return "", false, nil
+	}
+	res, err := s.db.Exec(`UPDATE conversations SET reflection_nudge = '' WHERE id = ? AND reflection_nudge = ?`, id, payload)
+	if err != nil {
+		return "", false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", false, nil
+	}
+	return payload, true, nil
+}
+
+// TakeDueReflectionNudges returns the pending stamps whose deadline has
+// passed — at least delay old AND no user row after the stamped seq
+// (the user hasn't come back; their next turn start takes the flag
+// first) — and atomically clears them (the per-row take is the same
+// CAS as TakeReflectionNudge, so a turn that starts in the gap cannot
+// double-deliver). convID -> payload.
+func (s *UserStore) TakeDueReflectionNudges(delay time.Duration) (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT id, reflection_nudge FROM conversations WHERE reflection_nudge != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type pending struct{ id, payload string }
+	var list []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.id, &p.payload); err != nil {
+			return nil, err
+		}
+		list = append(list, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	out := map[string]string{}
+	for _, p := range list {
+		var meta struct {
+			At  string `json:"at"`
+			Seq int    `json:"seq"`
+		}
+		if err := json.Unmarshal([]byte(p.payload), &meta); err != nil || meta.At == "" {
+			continue // corrupt stamp — leave it (a blip, never a wedge)
+		}
+		at, err := time.Parse(time.RFC3339, meta.At)
+		if err != nil || now.Sub(at) < delay {
+			continue
+		}
+		var userSince bool
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = ? AND role = 'user' AND seq > ?)`, p.id, meta.Seq).Scan(&userSince); err != nil {
+			continue
+		}
+		if userSince {
+			continue
+		}
+		if payload, ok, err := s.TakeReflectionNudge(p.id); err == nil && ok {
+			out[p.id] = payload
+		}
+	}
+	return out, nil
+}
+
+// AppendSystemRow appends a harness-internal (UI-filtered) row WITHOUT
+// touching the conversation's last_activity_at and WITHOUT firing the
+// AfterAppend hook: the idle reflection sweep's nudge targets an IDLE
+// conversation — counting it as activity would make a dead conversation
+// show "recent activity", and the tab nudge is moot (the UI filters the
+// row anyway). The in-turn nudge paths use AppendMessage (their
+// activity bump is the user turn's own).
+func (s *UserStore) AppendSystemRow(convID, role, content string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var next int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE conversation_id = ?`, convID).Scan(&next); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, seq, created_at) VALUES (?,?,?,?,?)`,
+		convID, role, content, next, nowUTC()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetConversationOwnerTask links a conversation to the task that owns it

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -342,6 +343,30 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 			nudgeLine = relevanceLine
 		} else {
 			nudgeLine += "\n\n" + relevanceLine
+		}
+	}
+
+	// The reflection nudge (REFLECTION NUDGE): the previous turn's
+	// stamp — taken atomically (the idle sweep takes the same flag at
+	// its deadline; the store's CAS makes a double delivery
+	// impossible). Prepend: the bounded capture check runs before
+	// anything else this turn. The work is still verbatim in context
+	// (the highest-fidelity identification) — and if the stamp is
+	// already past its deadline, the line says to re-read it from
+	// history first.
+	if payload, ok, terr := us.TakeReflectionNudge(convID); terr == nil && ok {
+		var p reflectionNudgePayload
+		if json.Unmarshal([]byte(payload), &p) == nil {
+			delayed := false
+			if at, perr := time.Parse(time.RFC3339, p.At); perr == nil {
+				delayed = time.Since(at) > reflectionNudgeDelay
+			}
+			line := renderReflectionNudge(p, delayed)
+			if nudgeLine == "" {
+				nudgeLine = line
+			} else {
+				nudgeLine = line + "\n\n" + nudgeLine
+			}
 		}
 	}
 

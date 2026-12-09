@@ -607,6 +607,23 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		CREATE INDEX IF NOT EXISTS idx_queued_user_messages ON queued_user_messages(conversation_id, state, id);
 		`,
 	},
+	{
+		// v30: conversations.reflection_nudge — the REFLECTION NUDGE's
+		// pending stamp (internal/agent/reflectionnudge.go): a JSON
+		// payload {seq, at, calls, reply} set when a turn settles after
+		// clearing the "real work" bar (at least
+		// reflectionNudgeMinToolCalls issued tool calls). Consumed at
+		// the conversation's NEXT turn start (the agent is nudged to a
+		// bounded capture check while the work is still in context) —
+		// or, if the user doesn't return within reflectionNudgeDelay,
+		// by the idle sweep (appended as a checkin row; the payload's
+		// reply snippet is the re-reading anchor). '' = nothing
+		// pending.
+		version: 30,
+		up: `
+			ALTER TABLE conversations ADD COLUMN reflection_nudge TEXT NOT NULL DEFAULT '';
+		`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

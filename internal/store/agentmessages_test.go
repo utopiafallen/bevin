@@ -272,6 +272,12 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 	if _, err := us.db.Exec(`ALTER TABLE messages DROP COLUMN checkpoint_state`); err != nil {
 		t.Fatalf("dropping messages.checkpoint_state: %v", err)
 	}
+	// v30 (reflection nudge) sits above v29 the same way (v29 is a
+	// CREATE TABLE — idempotent, nothing to strip): the rollback drops
+	// its column or the re-open's v30 ALTER hits a duplicate.
+	if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN reflection_nudge`); err != nil {
+		t.Fatalf("dropping conversations.reflection_nudge: %v", err)
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {

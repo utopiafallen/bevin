@@ -873,7 +873,7 @@ func TestTurnAssistantNudgeMidLoop(t *testing.T) {
 	}
 	hints := hintRows(t, us, convID)
 	if len(hints) != 1 {
-		t.Fatalf("hint checkins = %d, want 1 (the mid-loop narration nudge; the final reply's is delta-suppressed)", len(hints))
+		t.Fatalf("hint checkins = %d, want 1 (the mid-loop narration nudge; the final reply never fires — no tool calls)", len(hints))
 	}
 	if !strings.Contains(hints[0].Content, "85%") {
 		t.Fatalf("mid-loop hint floor = %q, want the 85%% assistant floor", hints[0].Content)
@@ -916,11 +916,15 @@ func TestTurnAssistantNudgeMidLoop(t *testing.T) {
 	}
 }
 
-// FINAL-REPLY assistant nudge: a turn with no tool calls — the reply is
-// the only assistant message, and its strong doc match gets the RELEVANCE
-// HINT checkin AFTER the reply row (the turn is over; the hint rides
-// into the next turn's context). The short user message is word-gated.
-func TestTurnAssistantNudgeFinalReply(t *testing.T) {
+// FINAL-REPLY assistant nudge — REMOVED (the user's fix): the old
+// final-reply edition nudged on the reply itself, and a strong match
+// in the model's own conclusion text led to duplicate conclusion
+// messages (a hint that re-invited the answer the turn had just
+// finished giving). The assistant edition fires only for a tool-loop
+// row with BOTH tool calls and a message body. The pin: a text-only
+// final reply never leaves a hint row — even when the reply text is a
+// strong match. The short user message is word-gated (no user nudge).
+func TestTurnAssistantNudgeFinalReplyNeverFires(t *testing.T) {
 	a, us, _, emb, convID, sp := turnNudgeSetup(t, 0.9)
 	finalReply := "the deployment check finished and the service is healthy now" // 11 words — over the word gate
 	emb.vecs[finalReply] = unitVec(0)
@@ -932,48 +936,41 @@ func TestTurnAssistantNudgeFinalReply(t *testing.T) {
 	if reply != finalReply {
 		t.Fatalf("reply = %q, want the final answer", reply)
 	}
-	hints := hintRows(t, us, convID)
-	if len(hints) != 1 {
-		t.Fatalf("hint checkins = %d, want 1 (the final-reply nudge)", len(hints))
-	}
-	if !strings.Contains(hints[0].Content, "85%") {
-		t.Fatalf("final-reply hint floor = %q, want the 85%% assistant floor", hints[0].Content)
-	}
-	// The hint row is the LAST row — after the reply it annotates.
-	msgs, err := us.ListMessages(convID)
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-	last := msgs[len(msgs)-1]
-	if last.Role != roleCheckin || !strings.Contains(last.Content, "RELEVANCE HINT") {
-		t.Fatalf("last row = %s %q, want the hint checkin after the reply", last.Role, last.Content)
+	if hints := hintRows(t, us, convID); len(hints) != 0 {
+		t.Fatalf("hint checkins = %d, want 0 — the final reply (no tool calls) never triggers the assistant nudge", len(hints))
 	}
 }
 
 // SHARED TRACKER ACROSS DRIVERS: the turn-start user nudge (0.75 floor)
-// surfaces the hit and marks its key; the final-reply assistant nudge
-// (0.85 floor — the hit clears it too) must NOT re-nudge it (the same
-// persisted tracker the user nudge advanced). Exactly one hint, at the
-// user floor, before the reply.
+// surfaces the hit and marks its key; the MID-LOOP assistant nudge
+// (0.85 floor — the same strong narration clears it too) must NOT
+// re-nudge it (the same persisted tracker the user nudge advanced).
+// Exactly one hint, at the user floor, before the narration row. (The
+// assistant driver is the tool-loop narration — the final reply
+// never fires, so the mid-loop row is the assistant edition's only
+// driver.)
 func TestTurnNudgeTrackerSharedAcrossDrivers(t *testing.T) {
 	a, us, _, emb, convID, sp := turnNudgeSetup(t, 0.9)
-	userText := "please deploy the staging service right now for me" // 9 words — over the word gate
-	finalReply := "the deployment finished and the service is healthy now" // 10 words — over the word gate
+	userText := "please deploy the staging service right now for me"      // 9 words — over the word gate
+	narration := "the deployment finished and the service is healthy now" // 10 words — over the word gate
 	emb.vecs[userText] = unitVec(0)
-	emb.vecs[finalReply] = unitVec(0)
-	sp.script = []provider.Result{{Text: finalReply}}
+	emb.vecs[narration] = unitVec(0)
+	sp.script = []provider.Result{
+		{Text: narration, ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "fake_echo", Arguments: `{"x":1}`}}},
+		{Text: "done"},
+	}
 	if _, _, err := a.Turn(context.Background(), "u1", convID, userText, nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
 	hints := hintRows(t, us, convID)
 	if len(hints) != 1 {
-		t.Fatalf("hint checkins = %d, want 1 (the user nudge; the assistant nudge is delta-suppressed by the shared tracker)", len(hints))
+		t.Fatalf("hint checkins = %d, want 1 (the user nudge; the mid-loop assistant nudge is delta-suppressed by the shared tracker)", len(hints))
 	}
 	if !strings.Contains(hints[0].Content, "75%") {
 		t.Fatalf("hint floor = %q, want the 75%% user floor (the turn-start nudge)", hints[0].Content)
 	}
-	iUser, iReply := rowIndex(t, us, convID, roleUser, userText), rowIndex(t, us, convID, roleAssistant, finalReply)
-	if !(iUser < rowIndex(t, us, convID, roleCheckin, hints[0].Content) && rowIndex(t, us, convID, roleCheckin, hints[0].Content) < iReply) {
-		t.Fatalf("the user-nudge hint must sit between the user message and the reply")
+	iUser, iNarr := rowIndex(t, us, convID, roleUser, userText), rowIndex(t, us, convID, roleAssistant, narration)
+	if !(iUser < rowIndex(t, us, convID, roleCheckin, hints[0].Content) && rowIndex(t, us, convID, roleCheckin, hints[0].Content) < iNarr) {
+		t.Fatalf("the user-nudge hint must sit between the user message and the narration row")
 	}
 }
