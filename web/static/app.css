@@ -826,10 +826,20 @@ body.page-chat .column { max-width: none; }
   padding: 0.1rem 0.2rem 0.2rem;
 }
 .skills-pop-row {
+  /* A real <button> (the row click opens the skill-viewer modal,
+     Enter / Space do too) — the UA button chrome reset to the row's
+     flat vocabulary (border, background, font, alignment, width). */
   display: flex; flex-wrap: wrap; align-items: baseline;
   gap: 0.1rem 0.4rem;
+  width: 100%;
   padding: 0.3rem 0.25rem;
+  border: none;
   border-radius: 6px;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 .skills-pop-row:hover { background: var(--surface-2); }
 .skills-pop-name {

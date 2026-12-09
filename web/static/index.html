@@ -2860,6 +2860,30 @@
       if (!skillsBtnEl || !skillsPopEl || skillsBtnEl.disabled) return;
       skillsPopEl.hidden = false;
       skillsBtnEl.setAttribute("aria-expanded", "true");
+      // Viewport clamp, re-measured on every open (opening a thread
+      // pane or resizing the window moves the wrap): the box is
+      // anchored to the wrap (opens upward, grows right) and in the
+      // thread pane the wrap sits close to the screen's right edge —
+      // the fixed 22rem width ran off-screen there. Shift the open
+      // box left until it fits (the 70vw width cap keeps the shift
+      // from overshooting the left edge), and cap the height to the
+      // space above when that is tighter than the 16rem max (the box
+      // already scrolls — .skills-popover's overflow-y).
+      skillsPopEl.style.left = "";
+      skillsPopEl.style.maxHeight = "";
+      var r = skillsPopEl.getBoundingClientRect();
+      var dx = 0;
+      var overR = r.right - (window.innerWidth - 8);
+      if (overR > 0) dx -= overR;
+      r = skillsPopEl.getBoundingClientRect();
+      var overL = 8 - r.left;
+      if (overL > 0) dx += overL;
+      if (dx !== 0) skillsPopEl.style.left = dx + "px";
+      r = skillsPopEl.getBoundingClientRect();
+      if (r.top < 8) {
+        var wrapTop = skillsPopEl.parentElement.getBoundingClientRect().top;
+        skillsPopEl.style.maxHeight = Math.max(60, wrapTop - 12) + "px";
+      }
     }
     function closeSkillsPop() {
       if (!skillsBtnEl || !skillsPopEl || skillsPopEl.hidden) return;
@@ -2894,25 +2918,52 @@
       } else {
         for (var i = 0; i < n; i++) {
           var s = skills[i] || {};
-          var row = document.createElement("div");
+          // A row is a real button (keyboard focus + Enter open the
+          // viewer too): clicking it opens the skill-viewer modal —
+          // the same modal the skills page's "View" button opens. The
+          // rows carry name + scope only (no content — the payload
+          // stays slim), so the content is fetched on click; the
+          // popover closes once the modal is up (a failed fetch or a
+          // vanished skill keeps the list open to retry).
+          var row = document.createElement("button");
+          row.type = "button";
           row.className = "skills-pop-row";
-          var name = document.createElement("div");
+          row.title = "View " + (s.name || "");
+          var name = document.createElement("span");
           name.className = "skills-pop-name";
           name.textContent = s.name || "";
           var scope = document.createElement("span");
           scope.className = "skills-pop-scope";
           scope.textContent = s.scope || "";
-          var desc = document.createElement("div");
+          var desc = document.createElement("span");
           desc.className = "skills-pop-desc";
           desc.textContent = s.description || "";
           desc.title = s.description || "";
           row.appendChild(name);
           row.appendChild(scope);
           row.appendChild(desc);
+          // The loop's `var s` is shared across iterations — the
+          // handler runs later, so the skill rides in as a parameter
+          // (skillRowClick's closure) instead of being captured.
+          row.addEventListener("click", skillRowClick(s));
           skillsPopEl.appendChild(row);
         }
       }
       skillsBtnEl.disabled = false;
+    }
+    // skillRowClick — one handler factory per row (see the comment at
+    // the call site for the parameter capture). The viewer takes the
+    // row's own scope value: "global" / "harness" render their own
+    // labels, anything else renders "workspace: <title>" (the row's
+    // "workspace-local" + the fetched skill's workspace_title).
+    function skillRowClick(s) {
+      return function () {
+        fetchSkillByScope(s.scope, s).then(function (full) {
+          if (!full) return; // the skill vanished since the popover rendered
+          closeSkillsPop();
+          openSkillModal(s.scope, full);
+        }).catch(function () { /* best-effort — the rows re-render on the next meta load */ });
+      };
     }
     if (skillsBtnEl) {
       skillsBtnEl.addEventListener("click", function (e) {
@@ -8661,6 +8712,36 @@ if (threadPaneEl) {
     // (BevinMD builds the DOM from createElement/textContent only —
     // XSS-safe by construction, the same renderer the chat uses).
     var skillModalOpen = false;
+    // fetchSkillByScope — the skill-viewer content fetch for the
+    // LOADED-SKILLS POPOVER's row click (the chat's info icon): the
+    // popover's rows carry the server-resolved name + scope only
+    // (the stream/meta payloads stay slim — no content), so on click
+    // the full object comes from the skills page's OWN sources —
+    // global + harness from /api/skills, workspace-local from
+    // /api/workspaces/skills, matched by name AND workspace id (the
+    // same skill name can exist in two workspaces; the row's
+    // workspace_id is the server's resolution of the conversation's
+    // pointer). Resolves to the full skill object, or undefined when
+    // the skill is gone (deleted or its workspace switched since the
+    // popover rendered) — nothing to view then.
+    function fetchSkillByScope(scope, s) {
+      if (scope === "workspace-local") {
+        return fetch("/api/workspaces/skills").then(function (r) { return r.json(); }).then(function (d) {
+          var list = d.skills || [];
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].name === s.name && list[i].workspace_id === s.workspace_id) return list[i];
+          }
+          return undefined;
+        });
+      }
+      return fetch("/api/skills").then(function (r) { return r.json(); }).then(function (d) {
+        var list = (scope === "harness" ? d.harness : d.skills) || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].name === s.name) return list[i];
+        }
+        return undefined;
+      });
+    }
     function openSkillModal(scope, s) {
       $("skillModalName").textContent = s.name;
       $("skillModalScope").textContent = scope === "global" ? "global"

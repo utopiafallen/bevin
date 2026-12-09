@@ -848,9 +848,16 @@ func TestStreamDropRepairWiring(t *testing.T) {
 // shows on the next call's event — the render is an in-place rebuild
 // (an open popover stays open) with a JSON-signature guard against
 // identical per-call churn (it would reset the scroll in an open
-// popover). The thread pane is a clone of the chat card, so every
-// binding is by CLASS (per instance), never by id — the pins below are
-// the class-based bindings.
+// popover). Each row is a real button: clicking it opens the
+// skill-viewer modal (the skills page's "View" target) — the rows
+// carry name + scope only, so the content is fetched on click from
+// the skills page's own sources (name + workspace match for
+// workspace-local skills). The open box is viewport-clamped on every
+// open (in the thread pane the wrap sits close to the screen's right
+// edge and the 22rem width used to run off-screen). The thread pane
+// is a clone of the chat card, so every binding is by CLASS (per
+// instance), never by id — the pins below are the class-based
+// bindings.
 func TestSkillsPopoverWiring(t *testing.T) {
 	read := func(name string) []byte {
 		t.Helper()
@@ -907,6 +914,26 @@ func TestSkillsPopoverWiring(t *testing.T) {
 		`if (sig === skillsPopSig) { skillsBtnEl.disabled = false; return; } // a sig hit means an earlier render enabled the button`,
 		`skillsPopSig = sig;`,
 		`skillsPopSig = null; // else a new conversation with the SAME set skips its render`,
+		// The row click → the skill-viewer modal (the skills page's
+		// "View" target): real buttons, the content fetched on click
+		// (name + workspace match for workspace-local skills), the
+		// popover closed only once the modal is up.
+		`var row = document.createElement("button");`,
+		`row.title = "View " + (s.name || "");`,
+		`row.addEventListener("click", skillRowClick(s));`,
+		`function skillRowClick(s) {`,
+		`fetchSkillByScope(s.scope, s).then(function (full) {`,
+		`if (!full) return; // the skill vanished since the popover rendered`,
+		`function fetchSkillByScope(scope, s) {`,
+		`if (list[i].name === s.name && list[i].workspace_id === s.workspace_id) return list[i];`,
+		`var list = (scope === "harness" ? d.harness : d.skills) || [];`,
+		// The viewport clamp (the pane's off-screen fix): re-measured
+		// per open, shifted left until it fits, height capped to the
+		// space above.
+		`skillsPopEl.style.left = "";`,
+		`var overR = r.right - (window.innerWidth - 8);`,
+		`if (dx !== 0) skillsPopEl.style.left = dx + "px";`,
+		`skillsPopEl.style.maxHeight = Math.max(60, wrapTop - 12) + "px";`,
 		// The lifecycle: new chat + vanished conversation disable the
 		// icon; opening a conversation clears the previous list until
 		// the meta load lands.

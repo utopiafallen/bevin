@@ -651,20 +651,20 @@ func TestLoadedSkills(t *testing.T) {
 		researchDesc = s.Description
 	}
 	want := []struct {
-		name, desc, scope string
+		name, desc, scope, wsid string
 	}{
-		{"alpha", "the first skill", "global"},
-		{"beta", "the second skill", "global"},
-		{"local", "a workspace-local skill", "workspace-local"},
-		{"research", researchDesc, "harness"},
+		{"alpha", "the first skill", "global", ""},
+		{"beta", "the second skill", "global", ""},
+		{"local", "a workspace-local skill", "workspace-local", w1},
+		{"research", researchDesc, "harness", ""},
 	}
 	got := a.LoadedSkills("u1", convID)
 	if len(got) != len(want) {
 		t.Fatalf("LoadedSkills = %+v (want %d rows)", got, len(want))
 	}
 	for i := range want {
-		if got[i].Name != want[i].name || got[i].Description != want[i].desc || got[i].Scope != want[i].scope {
-			t.Fatalf("row %d = %+v (want name=%q desc=%q scope=%q)", i, got[i], want[i].name, want[i].desc, want[i].scope)
+		if got[i].Name != want[i].name || got[i].Description != want[i].desc || got[i].Scope != want[i].scope || got[i].WorkspaceID != want[i].wsid {
+			t.Fatalf("row %d = %+v (want name=%q desc=%q scope=%q wsid=%q)", i, got[i], want[i].name, want[i].desc, want[i].scope, want[i].wsid)
 		}
 	}
 

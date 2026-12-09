@@ -2549,6 +2549,11 @@ type LoadedSkill struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Scope       string `json:"scope"` // "global" | "harness" | "workspace-local"
+	// WorkspaceID — workspace-local skills only: the workspace the skill
+	// resolves from. The chat popover's row click opens the skill-viewer
+	// modal, and the workspace's skills are matched by name AND workspace
+	// (the same skill name can exist in two workspaces).
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 // LoadedSkills — the conversation's ACTIVE SET (the keys stored in the
@@ -2576,7 +2581,15 @@ func (a *Agent) LoadedSkills(handle, convID string) []LoadedSkill {
 		if !ok {
 			continue
 		}
-		out = append(out, LoadedSkill{Name: sk.Name, Description: sk.Description, Scope: scope})
+		row := LoadedSkill{Name: sk.Name, Description: sk.Description, Scope: scope}
+		if scope == "workspace-local" {
+			// A workspace skill only resolves against the conversation's
+			// own pointer (the workspace switch evicts the other
+			// workspaces' skills from the set) — the pointer IS the
+			// row's match key for the popover's viewer.
+			row.WorkspaceID = conv.WorkspaceID
+		}
+		out = append(out, row)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
