@@ -317,7 +317,7 @@ func (cs *cronSystem) runCommand(ctx context.Context, handle string, j *store.Cr
 	// with an unresolved ref).
 	command := cfg.Command
 	if cs.a.vaultSvc != nil && strings.Contains(command, vault.RefToken) {
-		sub, _, err := cs.a.vaultSvc.Resolve(handle, "cron:"+j.ID, command)
+		sub, _, err := cs.a.vaultSvc.Resolve(handle, command)
 		if err != nil {
 			cs.closeCommandRun(us, handle, j.ID, "error",
 				"vault substitution refused — the command was not run: "+err.Error(), "", "", oneShot)

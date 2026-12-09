@@ -32,7 +32,7 @@ type fakeVaultSvc struct {
 	mu       sync.Mutex
 	entries  map[string]vault.Entry
 	values   map[string]string
-	audit    []string // "name:conversation" per resolution
+	audit    []string // the entry name per resolution
 	refusals []string // the refusal errors (the test asserts on them)
 }
 
@@ -53,7 +53,7 @@ func (f *fakeVaultSvc) ListMeta(handle string) ([]VaultMeta, error) {
 	return out, nil
 }
 
-func (f *fakeVaultSvc) Resolve(handle, conversation, command string) (string, []string, error) {
+func (f *fakeVaultSvc) Resolve(handle, command string) (string, []string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	resolve := func(name string) (vault.Entry, string, bool) {
@@ -65,11 +65,11 @@ func (f *fakeVaultSvc) Resolve(handle, conversation, command string) (string, []
 	}
 	sub, used, err := vault.Substitute(command, resolve, true)
 	if err != nil {
-		f.refusals = append(f.refusals, conversation+"/"+command+" → "+err.Error())
+		f.refusals = append(f.refusals, command+" → "+err.Error())
 		return "", nil, err
 	}
 	for _, n := range used {
-		f.audit = append(f.audit, n+":"+conversation)
+		f.audit = append(f.audit, n)
 	}
 	return sub, used, nil
 }
@@ -112,7 +112,7 @@ func (f *fakeVaultSvc) Save(handle, name, label string, bindings []vault.Binding
 // ResolveData is the real PTY SEAM input path (the vault package's
 // SubstituteData — the raw substitution + the allowlist check against
 // the session's launch command).
-func (f *fakeVaultSvc) ResolveData(handle, conversation, text, checkText string) (string, []string, error) {
+func (f *fakeVaultSvc) ResolveData(handle, text, checkText string) (string, []string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	resolve := func(name string) (vault.Entry, string, bool) {
@@ -124,11 +124,11 @@ func (f *fakeVaultSvc) ResolveData(handle, conversation, text, checkText string)
 	}
 	sub, used, err := vault.SubstituteData(text, checkText, resolve)
 	if err != nil {
-		f.refusals = append(f.refusals, conversation+"/"+text+" → "+err.Error())
+		f.refusals = append(f.refusals, text+" → "+err.Error())
 		return "", nil, err
 	}
 	for _, n := range used {
-		f.audit = append(f.audit, n+":"+conversation)
+		f.audit = append(f.audit, n)
 	}
 	return sub, used, nil
 }

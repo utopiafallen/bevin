@@ -191,3 +191,17 @@ func TestMigrationsIdempotentReopen(t *testing.T) {
 	defer s2.Close()
 	checkPostMigration(t, dir)
 }
+
+// migrationsThrough returns the server steps up to and including
+// version n (the backfill tests' "simulate an older build" — a
+// slice-to-length stop only works while the simulated step is the
+// newest one).
+func migrationsThrough(n int) []migration {
+	out := []migration{}
+	for _, m := range serverMigrations {
+		if m.version <= n {
+			out = append(out, m)
+		}
+	}
+	return out
+}

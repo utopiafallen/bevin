@@ -1,13 +1,15 @@
 package store
 
-// The credential vault's store contract (server store migrations v6–v7):
+// The credential vault's store contract (server store migrations
+// v6–v7, the v9 drop of the v6 audit table):
 // CRUD on the user's entries
 // (ciphertext in, ciphertext out — the store never decrypts), rotation
 // (a re-save replaces the value, keeps created_at, moves updated_at),
 // the multi-entry allowlist (v7: the bindings column — one or more
 // targets, any one suffices at substitution time), the v7 backfill
 // (a pre-v3.1 row's legacy triple wraps into a one-entry array), the
-// use counters, and the audit trail (append-only, newest-first, capped).
+// use counters, and the v9 drop (a pre-v9 file's audit table is gone
+// on open).
 
 import (
 	"database/sql"
@@ -117,23 +119,6 @@ func TestVaultCRUD(t *testing.T) {
 		t.Fatalf("counters = %d/%q, want 2 + a last-used stamp", rot.UsedCount, rot.LastUsedAt)
 	}
 
-	// The audit trail (append-only, newest first, capped).
-	for i, n := range []string{"GH_PAT", "EXA", "SVC"} {
-		if err := srv.LogVaultAccess("alice", n, "cron:job1", "cmd="+string('a'+byte(i))); err != nil {
-			t.Fatalf("LogVaultAccess(%d): %v", i, err)
-		}
-	}
-	acc, err := srv.ListVaultAccess("alice", 0)
-	if err != nil {
-		t.Fatalf("ListVaultAccess: %v", err)
-	}
-	if len(acc) != 3 || acc[0].Name != "SVC" || acc[2].Name != "GH_PAT" {
-		t.Fatalf("access = %+v, want 3 rows newest-first", acc)
-	}
-	if acc[0].Conversation != "cron:job1" {
-		t.Fatalf("access conversation = %q, want the cron stamp", acc[0].Conversation)
-	}
-
 	// Delete (the user's button + the agent's vault_delete).
 	if err := srv.DeleteVault("alice", "EXA"); err != nil {
 		t.Fatalf("DeleteVault: %v", err)
@@ -144,36 +129,50 @@ func TestVaultCRUD(t *testing.T) {
 	if err := srv.DeleteVault("alice", "EXA"); !errors.Is(err, ErrVaultNotFound) {
 		t.Fatalf("double delete = %v, want ErrVaultNotFound", err)
 	}
-	// The audit trail survives a delete (the history of a removed
-	// entry is still the owner's to read).
-	acc, _ = srv.ListVaultAccess("alice", 0)
-	if len(acc) != 3 {
-		t.Fatalf("access after delete = %d rows, want the 3 (the audit survives)", len(acc))
-	}
 }
 
-// TestVaultAccessCap pins the audit read's cap (an audit trail, not a
-// data channel: the read is bounded, the append is not).
-func TestVaultAccessCap(t *testing.T) {
-	srv := openVaultStore(t)
-	_ = srv.PutVault("alice", "K", "", []vault.Binding{{Kind: "binary", Target: "git"}}, []byte("ct"))
-	for i := 0; i < 10; i++ {
-		_ = srv.LogVaultAccess("alice", "K", "", "d")
-	}
-	rows, err := srv.ListVaultAccess("alice", 5)
+// TestVaultAccessMigrationDrop pins the v9 drop: a pre-v9 server.db
+// (v1..v8 — the vault_access table, with rows) opens clean and the
+// table is gone (its endpoint is retired; the egress trail's vault
+// lane carries the substitution, the entry's counter stays).
+func TestVaultAccessMigrationDrop(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dir, "server.db")))
 	if err != nil {
-		t.Fatalf("ListVaultAccess: %v", err)
+		t.Fatal(err)
 	}
-	if len(rows) != 5 {
-		t.Fatalf("capped read = %d rows, want 5", len(rows))
+	defer db.Close()
+	// Stop the migration at v8 (the pre-v9 schema — the table exists).
+	if err := migrateSchema(db, serverSchema, migrationsThrough(8), "server.db"); err != nil {
+		t.Fatal(err)
 	}
-	// An out-of-range cap falls back to the default (never unbounded).
-	rows, err = srv.ListVaultAccess("alice", 10000)
+	_, err = db.Exec(`INSERT INTO users (handle, display_name, role, status, created_at) VALUES ('alice','Alice','user','active','2026-01-01T00:00:00Z')`)
 	if err != nil {
-		t.Fatalf("ListVaultAccess (default): %v", err)
+		t.Fatal(err)
 	}
-	if len(rows) != 10 {
-		t.Fatalf("default read = %d rows, want all 10 (under the cap)", len(rows))
+	_, err = db.Exec(`INSERT INTO vault_access (ts, handle, name, conversation, detail) VALUES ('2026-01-01T00:00:00Z','alice','GH_PAT','cron:job1','cmd=deadbeef')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reopen through the store: the v9 migration (the drop) runs.
+	srv := &ServerStore{db: db, dir: dir}
+	if err := srv.migrate(); err != nil {
+		t.Fatalf("migrate (v9): %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_list WHERE name = 'vault_access'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("vault_access still present after v9 (table rows: %d)", n)
+	}
+	// The entries table (and its counters) survive the drop.
+	var m int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_list WHERE name = 'vault_entries'`).Scan(&m); err != nil {
+		t.Fatal(err)
+	}
+	if m != 1 {
+		t.Fatal("vault_entries table missing (the drop is the access table only)")
 	}
 }
 
@@ -192,7 +191,7 @@ func TestVaultBindingsMigrationBackfill(t *testing.T) {
 	defer db.Close()
 	// Stop the migration at v6 (the pre-v3.1 schema — no bindings
 	// column yet).
-	if err := migrateSchema(db, serverSchema, serverMigrations[:len(serverMigrations)-1], "server.db"); err != nil {
+	if err := migrateSchema(db, serverSchema, migrationsThrough(6), "server.db"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = db.Exec(`INSERT INTO users (handle, display_name, role, status, created_at) VALUES ('alice','Alice','user','active','2026-01-01T00:00:00Z')`)

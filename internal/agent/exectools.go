@@ -122,7 +122,7 @@ func (a *Agent) execExec(ctx context.Context, handle string, args json.RawMessag
 	// secret the command doesn't get.
 	var audit string
 	if a.vaultSvc != nil && strings.Contains(ea.Command, vault.RefToken) {
-		sub, used, err := a.vaultSvc.Resolve(handle, conversationFromContext(ctx), ea.Command)
+		sub, used, err := a.vaultSvc.Resolve(handle, ea.Command)
 		if err != nil {
 			return "vault substitution refused — the command was NOT run: " + err.Error() + ". Check vault_list for the entry's binding.", nil
 		}

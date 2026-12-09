@@ -167,7 +167,7 @@ func TestServerStoreMigrationV8Backfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Stop the migration at v7 (the pre-v8 schema — one watermark).
-	if err := migrateSchema(db, serverSchema, serverMigrations[:len(serverMigrations)-1], "server.db"); err != nil {
+	if err := migrateSchema(db, serverSchema, migrationsThrough(7), "server.db"); err != nil {
 		t.Fatalf("migrate to v7: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO users (handle, display_name, role, status, created_at) VALUES ('one', 'one', 'user', 'active', '2026-12-01T00:00:00Z')`); err != nil {

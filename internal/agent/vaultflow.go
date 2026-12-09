@@ -83,7 +83,7 @@ type VaultService interface {
 	// result's audit line). A REFUSAL (the entry's allowlist — ANY ONE
 	// of its bindings — is not satisfied by the command) is an error —
 	// the caller must not run the command.
-	Resolve(handle, conversation, command string) (substituted string, used []string, err error)
+	Resolve(handle, command string) (substituted string, used []string, err error)
 	// ResolveData is the PTY SEAM's input path (the CREDENTIAL VAULT —
 	// PTY SEAM design): the substitution for a pty's INPUT (the bytes
 	// that go to the session's stdin — a prompt answer, not a command
@@ -91,7 +91,7 @@ type VaultService interface {
 	// each entry's allowlist against checkText — the session's LAUNCH
 	// COMMAND, the program that owns the terminal. A refusal is an
 	// error — the caller must send the input NOTHING.
-	ResolveData(handle, conversation, text, checkText string) (substituted string, used []string, err error)
+	ResolveData(handle, text, checkText string) (substituted string, used []string, err error)
 	// Redact removes the user's vault values from text before it
 	// reaches the model (the harness's result guard — the CREDENTIAL
 	// VAULT design): every occurrence of a known value is replaced by

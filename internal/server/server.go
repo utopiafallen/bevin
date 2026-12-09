@@ -424,7 +424,7 @@ func (a *App) routes() {
 	// The credential vault: the
 	// user's own surface (the vault section in the side nav) — the
 	// entry list (metadata only), the add form (the card's form,
-	// reused), mask→show reveal, delete, the audit trail — and the
+	// reused), mask→show reveal, delete — and the
 	// vault_set card's buttons (complete/cancel; the complete endpoint
 	// is the harness's save: form → encrypt → store → resolve, the
 	// value never touches the agent).
@@ -432,7 +432,6 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/vault", a.requireAuth(a.postVault))
 	mux.HandleFunc("DELETE /api/vault/{name}", a.requireAuth(a.deleteVault))
 	mux.HandleFunc("GET /api/vault/{name}/reveal", a.requireAuth(a.revealVault))
-	mux.HandleFunc("GET /api/vault/access", a.requireAuth(a.listVaultAccess))
 	mux.HandleFunc("POST /api/conversations/{id}/vault-flows/{flow}/complete", a.chatGate(a.postVaultFlowComplete))
 	mux.HandleFunc("POST /api/conversations/{id}/vault-flows/{flow}/cancel", a.chatGate(a.postVaultFlowCancel))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", a.chatGate(a.diskGate(a.sendMessage)))

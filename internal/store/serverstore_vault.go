@@ -1,4 +1,7 @@
-// The credential vault store (server store migrations v6–v7). The vault holds the user-supplied
+// The credential vault store (server store migrations v6–v7; the v6
+// vault_access audit table is dropped at v9 — the endpoint that read it
+// is retired, the egress trail's vault lane carries the substitution).
+// The vault holds the user-supplied
 // API/token-class secrets: one row per (user, name). The VALUE column is
 // ciphertext (AES-256-GCM under the server's vault key — see the
 // vault package); nothing in this file decrypts or renders a value
@@ -48,7 +51,9 @@ type VaultRow struct {
 	LastUsedAt   string
 }
 
-// vaultSchema is the v6 DDL.
+// vaultSchema is the v6 DDL (the vault_access table it creates is
+// dropped at v9 — the DDL stays for the chain's integrity: a fresh DB
+// creates and drops it in one open).
 const vaultSchema = `
 CREATE TABLE IF NOT EXISTS vault_entries (
 	handle     TEXT NOT NULL REFERENCES users(handle) ON DELETE CASCADE,
@@ -182,55 +187,12 @@ func (s *ServerStore) DeleteVault(handle, name string) error {
 }
 
 // TouchVaultUse bumps the entry's use counters (at substitution time —
-// the audit's summary view).
+// the summary view the vault section renders: used N× + last used).
 func (s *ServerStore) TouchVaultUse(handle, name string) error {
 	_, err := s.db.Exec(`
 UPDATE vault_entries SET used_count = used_count + 1, last_used_at = ?
 WHERE handle = ? AND name = ?`, time.Now().UTC().Format(time.RFC3339), handle, name)
 	return err
-}
-
-// VaultAccess is a vault_access row (the audit trail: WHEN a secret was
-// substituted into WHICH command's environment — the detail carries a
-// command DIGEST, never the value and never the full command line).
-type VaultAccess struct {
-	TS           string `json:"ts"`
-	Handle       string `json:"handle"`
-	Name         string `json:"name"`
-	Conversation string `json:"conversation,omitempty"`
-	Detail       string `json:"detail,omitempty"`
-}
-
-// LogVaultAccess appends an audit row (one per substitution).
-func (s *ServerStore) LogVaultAccess(handle, name, conversation, detail string) error {
-	_, err := s.db.Exec(`
-INSERT INTO vault_access (ts, handle, name, conversation, detail) VALUES (?,?,?,?,?)`,
-		time.Now().UTC().Format(time.RFC3339), handle, name, conversation, detail)
-	return err
-}
-
-// ListVaultAccess returns the user's recent access rows (newest first),
-// capped (an audit trail, not a data channel).
-func (s *ServerStore) ListVaultAccess(handle string, limit int) ([]VaultAccess, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	rs, err := s.db.Query(`
-SELECT ts, handle, name, conversation, detail FROM vault_access
-WHERE handle = ? ORDER BY id DESC LIMIT ?`, handle, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rs.Close()
-	var out []VaultAccess
-	for rs.Next() {
-		var a VaultAccess
-		if err := rs.Scan(&a.TS, &a.Handle, &a.Name, &a.Conversation, &a.Detail); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, nil
 }
 
 // ErrVaultNotFound is returned for an unknown (handle, name).

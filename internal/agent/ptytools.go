@@ -452,7 +452,7 @@ func (a *Agent) execPtyStart(ctx context.Context, handle string, args json.RawMe
 	cmd := pa.Command
 	var audit string
 	if a.vaultSvc != nil && strings.Contains(cmd, vault.RefToken) {
-		sub, used, err := a.vaultSvc.Resolve(handle, convID, cmd)
+		sub, used, err := a.vaultSvc.Resolve(handle, cmd)
 		if err != nil {
 			return "vault substitution refused — the session was NOT started: " + err.Error() + ". Check vault_list for the entry's allowlist.", nil
 		}
@@ -569,13 +569,17 @@ func (a *Agent) execPtyInput(ctx context.Context, handle string, args json.RawMe
 			err  error
 		)
 		if ptySessionIsShell(launch) {
-			sub, used, err = a.vaultSvc.Resolve(handle, convID, text)
+			sub, used, err = a.vaultSvc.Resolve(handle, text)
 		} else {
-			sub, used, err = a.vaultSvc.ResolveData(handle, convID, text, launch)
+			sub, used, err = a.vaultSvc.ResolveData(handle, text, launch)
 		}
 		if err != nil {
 			return "vault substitution refused — the input was NOT sent: " + err.Error() + ". Check vault_list for the entry's allowlist.", nil
 		}
+		// Egress audit (vault lane): the input seam's resolutions —
+		// the session's launch command anchors the host (the hook is
+		// a no-op when nothing resolved).
+		a.recordVaultEgressConv(handle, convID, launch, used)
 		text = sub
 		audit = vaultAuditLine(used)
 	}

@@ -3,7 +3,7 @@
 // the exec substitution seam's resolver); the endpoints are the user's
 // own surface (the vault section in the side nav): the entry list
 // (metadata only), the add form (the card's form, reused), mask→show
-// reveal, delete, and the audit trail.
+// reveal, delete.
 //
 // The card's write path (vault_set): the agent's blocking tool renders
 // the card (the agent package's vaultFlow); the card's Complete button
@@ -21,8 +21,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,20 +119,11 @@ func (s *vaultService) resolveClosure(byName map[string]*store.VaultRow) func(na
 	}
 }
 
-// auditVaultUse writes the substitution's audit + counters (one row per
-// name: WHEN, WHICH entry, WHERE, a command DIGEST — never the value,
-// never the command text).
-func (s *vaultService) auditVaultUse(handle, conversation, text string, byName map[string]*store.VaultRow, used []string, source string) {
-	digest := sha256.Sum256([]byte(text))
+// touchVaultUse bumps each used entry's use counter (at substitution
+// time — the summary view the vault section renders: used N× + last
+// used; the per-substitution audit rides the egress trail's vault lane).
+func (s *vaultService) touchVaultUse(handle string, used []string) {
 	for _, name := range used {
-		via := ""
-		if r := byName[name]; r != nil && len(r.Bindings) > 0 {
-			via = r.Bindings[0].Kind + ":" + r.Bindings[0].Target
-			if len(r.Bindings) > 1 {
-				via += fmt.Sprintf(" +%d more", len(r.Bindings)-1)
-			}
-		}
-		_ = s.srv.LogVaultAccess(handle, name, conversation, source+"="+hex.EncodeToString(digest[:8])+" via="+via)
 		_ = s.srv.TouchVaultUse(handle, name)
 	}
 }
@@ -147,7 +136,7 @@ func (s *vaultService) auditVaultUse(handle, conversation, text string, byName m
 // rides in the command text; the shell binds it to an env var only if
 // the command itself assigns one). A refusal is an error — the caller
 // must not run the command.
-func (s *vaultService) Resolve(handle, conversation, command string) (string, []string, error) {
+func (s *vaultService) Resolve(handle, command string) (string, []string, error) {
 	byName, err := s.resolveRows(handle)
 	if err != nil {
 		return "", nil, err
@@ -164,7 +153,7 @@ func (s *vaultService) Resolve(handle, conversation, command string) (string, []
 	if len(used) == 0 {
 		return sub, nil, nil
 	}
-	s.auditVaultUse(handle, conversation, command, byName, used, "cmd")
+	s.touchVaultUse(handle, used)
 	return sub, used, nil
 }
 
@@ -177,7 +166,7 @@ func (s *vaultService) Resolve(handle, conversation, command string) (string, []
 // program that owns the terminal must be what at least one of the
 // entry's bindings covers). A refusal is an error — the caller must
 // send the input NOTHING.
-func (s *vaultService) ResolveData(handle, conversation, text, checkText string) (string, []string, error) {
+func (s *vaultService) ResolveData(handle, text, checkText string) (string, []string, error) {
 	byName, err := s.resolveRows(handle)
 	if err != nil {
 		return "", nil, err
@@ -192,7 +181,7 @@ func (s *vaultService) ResolveData(handle, conversation, text, checkText string)
 	if len(used) == 0 {
 		return sub, nil, nil
 	}
-	s.auditVaultUse(handle, conversation, checkText, byName, used, "pty-launch")
+	s.touchVaultUse(handle, used)
 	return sub, used, nil
 }
 
@@ -374,23 +363,6 @@ func (a *App) revealVault(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "value": value})
-}
-
-// listVaultAccess is the vault section's audit trail (the recent
-// resolutions: when, which entry, where — command digests, never
-// values).
-func (a *App) listVaultAccess(w http.ResponseWriter, r *http.Request) {
-	if a.srv == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
-		return
-	}
-	u := auth.UserFromContext(r.Context())
-	rows, err := a.srv.ListVaultAccess(u.Handle, 50)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"access": rows})
 }
 
 // vaultForm is the add form's payload (the card's complete payload +
