@@ -74,6 +74,20 @@ func (a *App) enqueueChatMessage(handle, convID, content string, images []agent.
 	if err != nil {
 		return nil, err
 	}
+	// A user post reopens a closed (archived) conversation: the archive is
+	// the list's visibility state (no send path checks it), so the post IS
+	// the restore — the row landed in a stamped conversation, clear the
+	// stamp and nudge the list (every tab of the user moves the row back
+	// to the active section). A stamp-clear failure never fails the send
+	// (the row is in; the chat just stays listed as archived until the
+	// next restore).
+	if conv, cerr := us.GetConversation(convID); cerr == nil && conv.ArchivedAt != nil {
+		if aerr := us.SetConversationArchived(convID, false); aerr != nil {
+			log.Printf("reopen on send %s %s: %v", handle, convID, aerr)
+		} else {
+			a.events.broadcast(handle, event{Type: "conversation", ConversationID: convID, Action: "updated"})
+		}
+	}
 	a.queueNudge(handle, convID)
 	return row, nil
 }

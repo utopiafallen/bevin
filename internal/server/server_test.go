@@ -1192,6 +1192,92 @@ func TestConversationArchive(t *testing.T) {
 	}
 }
 
+// TestArchiveAutoReopenOnSend — a user post to a closed (archived)
+// conversation reopens it: both send paths funnel the row through the
+// enqueue, and the stamp is cleared the moment the row lands (the list
+// nudge moves the row back to the active section in every tab of the
+// user). The turn itself is unaffected — archiving never blocked a send.
+func TestArchiveAutoReopenOnSend(t *testing.T) {
+	a, _, _ := twoModelApp(t)
+
+	mkConv := func(title string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]string{"title": title}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("create %q code = %d body=%s", title, w.Code, w.Body.String())
+		}
+		var res map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		return res["id"].(string)
+	}
+	c := mkConv("reopen me")
+
+	listStamp := func() string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations", "tok-bob", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("list code = %d body=%s", w.Code, w.Body.String())
+		}
+		var list struct {
+			Conversations []struct {
+				ID         string `json:"id"`
+				ArchivedAt string `json:"archived_at"`
+			} `json:"conversations"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range list.Conversations {
+			if r.ID == c {
+				return r.ArchivedAt
+			}
+		}
+		t.Fatalf("conversation %s missing from the list", c)
+		return ""
+	}
+
+	// Close it (the chat list's archived section).
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPatch, "/api/conversations/"+c, "tok-bob", map[string]any{"archived": true}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive code = %d body=%s", w.Code, w.Body.String())
+	}
+	if at := listStamp(); at == "" {
+		t.Fatal("row not stamped after archive")
+	}
+
+	// Subscribe before the send: the reopen broadcasts the list nudge.
+	ch, cancel := a.events.subscribe("bob")
+	defer cancel()
+
+	// A user post reopens it: the send completes, the stamp is gone, and
+	// the list nudge fired (the sender's other tabs move the row back).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations/"+c+"/messages/stream", "tok-bob", map[string]string{"message": "back"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("send to archived code = %d body=%s", w.Code, w.Body.String())
+	}
+	if at := listStamp(); at != "" {
+		t.Fatalf("row still stamped after a user post: %q", at)
+	}
+	reopened := false
+	for i := 0; i < 16 && !reopened; i++ {
+		select {
+		case e := <-ch:
+			if e.Type == "conversation" && e.ConversationID == c && e.Action == "updated" {
+				reopened = true
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("no conversation nudge among the first %d events", i)
+		}
+	}
+	if !reopened {
+		t.Fatal("no conversation-updated nudge for the reopen")
+	}
+}
+
 // reasoningModelApp builds twoModelApp's setup with m2 under the qwen3.8
 // profile (the one with the low/medium/xhigh reasoning-effort control) —
 // the create-with-effort tests need a model with a real effort set.
