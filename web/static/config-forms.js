@@ -558,7 +558,7 @@ function renderEmailForm(){
 // on save keeps the stored one — the form shows it as a placeholder).
 function renderAgentMailForm(){
   if(!S.agent_mail){
-    S.agent_mail = { enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", smtp_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024, send_interval_seconds:5, recipient_cooldown_seconds:60, send_cap_per_window:5, send_window_seconds:600 };
+    S.agent_mail = { enabled:false, provider:"mailcow", base_url:"", api_key:"", has_api_key:false, domain:"", local_part_template:"{handle}", imap_host:"", smtp_host:"", imap_port:993, smtp_port:465, poll_interval_seconds:120, mailbox_quota_mib:1024, send_interval_seconds:5, recipient_cooldown_seconds:120, send_cap_per_window:5, send_window_seconds:600 };
   }
   const a = S.agent_mail;
   const d = el("div",{});
@@ -603,7 +603,7 @@ function renderAgentMailForm(){
   quota.addEventListener("input",()=>{ a.mailbox_quota_mib=quota.value; });
   const sendInt = el("input",{id:"am_sendint", type:"number", min:"0", value:a.send_interval_seconds!=null?a.send_interval_seconds:5});
   sendInt.addEventListener("input",()=>{ a.send_interval_seconds=sendInt.value; });
-  const cool = el("input",{id:"am_cool", type:"number", min:"0", value:a.recipient_cooldown_seconds!=null?a.recipient_cooldown_seconds:60});
+  const cool = el("input",{id:"am_cool", type:"number", min:"0", value:a.recipient_cooldown_seconds!=null?a.recipient_cooldown_seconds:120});
   cool.addEventListener("input",()=>{ a.recipient_cooldown_seconds=cool.value; });
   const cap = el("input",{id:"am_cap", type:"number", min:"1", value:a.send_cap_per_window!=null?a.send_cap_per_window:5});
   cap.addEventListener("input",()=>{ a.send_cap_per_window=cap.value; });
@@ -620,7 +620,7 @@ function renderAgentMailForm(){
     el("div",{class:"row"}, field("Send cap (per window)", cap), field("Send window (seconds)", win)),
     el("p",{class:"field-help"},"The domain must already exist in the provider with MX/SPF/DKIM/DMARC set up — bevin never creates domains or touches DNS. bevin creates one mailbox per user in that domain (default bevin-{handle} → bevin-xinli@yourdomain), tagged bevin, and re-checks them on the interval (a new user's box appears on the next pass)."),
     el("p",{class:"field-help"},"Ports follow the convention: 465 (the SMTP default) and 993 (the IMAP default) speak TLS from the first byte; any other port dials plain and upgrades to STARTTLS when the server offers it — 587, for example, works as-is."),
-    el("p",{class:"field-help"},"Send pacing protects your domain's reputation (all users' agent mail leaves from ONE domain): at most one email is in flight at a time, no closer than the send interval between any two sends, a per-recipient cooldown blocks rapid repeats, and each conversation gets a send cap per window (exhausted sends get a structured stop-and-report result, never a silent failure).")
+    el("p",{class:"field-help"},"Send pacing protects your domain's reputation (all users' agent mail leaves from ONE domain): at most one email is in flight at a time, no closer than the send interval between any two sends, a per-recipient cooldown (default 120 s, always on) blocks rapid repeats, and each conversation gets a send cap per window (exhausted sends get a structured stop-and-report result, never a silent failure).")
   );
   // Test connection — verify the provider setup AS TYPED (before saving):
   // the draft goes with the request, the server tests it transiently

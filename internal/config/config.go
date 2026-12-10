@@ -485,8 +485,12 @@ type AgentMail struct {
 	SendIntervalSeconds int `toml:"send_interval_seconds" json:"send_interval_seconds"`
 	// RecipientCooldownSeconds: after a successful send, another send to
 	// the SAME recipient within this window is throttled (a structured
-	// result back to the model, no SMTP — the anti-repeat-spam guard).
-	// Default 60. 0 disables.
+	// result back to the model, no SMTP — the anti-repeat-spam guard:
+	// the duplicate-send shape, a resent draft landing 40 s after the
+	// original, is exactly what this catches). Default 120; 0 and
+	// negative normalize to it, so the guard is ALWAYS ON (the TOML
+	// cannot distinguish "unset" from "explicit 0" — a deliberate
+	// near-zero value, e.g. 1, is the escape hatch).
 	RecipientCooldownSeconds int `toml:"recipient_cooldown_seconds" json:"recipient_cooldown_seconds"`
 	// SendCapPerWindow: the max successful sends per conversation within
 	// SendWindowSeconds (the runaway guard — a looping task conversation
@@ -557,8 +561,8 @@ func (m *AgentMail) Normalize() error {
 	if m.SendIntervalSeconds < 0 {
 		m.SendIntervalSeconds = 5
 	}
-	if m.RecipientCooldownSeconds < 0 {
-		m.RecipientCooldownSeconds = 60
+	if m.RecipientCooldownSeconds <= 0 {
+		m.RecipientCooldownSeconds = 120
 	}
 	if m.SendCapPerWindow <= 0 {
 		m.SendCapPerWindow = 5

@@ -856,3 +856,37 @@ func TestAssignAuxPoolIDs(t *testing.T) {
 		t.Fatalf("PoolID after round-trip = %q, want m1 (re-derived at load)", got.Aux[0].PoolID)
 	}
 }
+
+// TestAgentMailNormalizeCooldownDefault pins the send-gate pacing default:
+// the recipient cooldown is ALWAYS ON — unset (0) and negative both
+// normalize to 120 s (the anti-repeat-spam guard: a duplicate send 40 s
+// after the original must be throttled even on a stock config), and an
+// explicit positive value passes through untouched (the admin tunes it).
+func TestAgentMailNormalizeCooldownDefault(t *testing.T) {
+	cases := []struct {
+		name string
+		cool int
+		want int
+	}{
+		{"unset defaults to 120", 0, 120},
+		{"negative normalizes to 120", -5, 120},
+		{"explicit positive passes through", 90, 90},
+		{"explicit near-zero passes through (the escape hatch)", 1, 1},
+	}
+	for _, tc := range cases {
+		m := AgentMail{
+			Enabled:  true,
+			Provider: AgentMailProviderMailcow,
+			BaseURL:  "https://mail.example.com",
+			APIKey:   "k",
+			Domain:   "bevin.example.com",
+		}
+		m.RecipientCooldownSeconds = tc.cool
+		if err := m.Normalize(); err != nil {
+			t.Fatalf("%s: Normalize: %v", tc.name, err)
+		}
+		if m.RecipientCooldownSeconds != tc.want {
+			t.Errorf("%s: RecipientCooldownSeconds = %d, want %d", tc.name, m.RecipientCooldownSeconds, tc.want)
+		}
+	}
+}

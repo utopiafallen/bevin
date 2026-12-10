@@ -214,7 +214,7 @@ function seedAgentMailFrom(a) {
     _hasApiKey: !!a.has_api_key,
     _loaded: true,
     send_interval_seconds: a.send_interval_seconds != null ? String(a.send_interval_seconds) : "5",
-    recipient_cooldown_seconds: a.recipient_cooldown_seconds != null ? String(a.recipient_cooldown_seconds) : "60",
+    recipient_cooldown_seconds: a.recipient_cooldown_seconds != null ? String(a.recipient_cooldown_seconds) : "120",
     send_cap_per_window: a.send_cap_per_window ? String(a.send_cap_per_window) : "5",
     send_window_seconds: a.send_window_seconds ? String(a.send_window_seconds) : "600",
   };

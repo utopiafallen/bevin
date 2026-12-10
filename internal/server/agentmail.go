@@ -279,7 +279,8 @@ func (a *App) adminAgentMailTest(w http.ResponseWriter, r *http.Request) {
 // sends (domain-wide), so a burst leaves the domain as a paced
 // stream, not a flood.
 // - RECIPIENT COOLDOWN — a repeat send to the same recipient within
-// RecipientCooldownSeconds is throttled (a structured result to the
+// RecipientCooldownSeconds (default 120 s, always on — Normalize maps
+// 0/negative to the default) is throttled (a structured result to the
 // model, no SMTP) — the anti-repeat-spam guard.
 // - CONVERSATION BUDGET — at most SendCapPerWindow successful sends
 // per conversation within the sliding SendWindowSeconds window — the
