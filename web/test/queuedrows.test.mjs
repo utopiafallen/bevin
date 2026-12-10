@@ -360,6 +360,34 @@ await sleep(50);
 check("the hold was released against the OLD conversation", [state.lastHoldConv, state.lastHold], ["c", false]);
 check("no editor survived into the new conversation", !!document.querySelector(".msg-queued-edit"), false);
 
+console.log("scenario 12: multiple queued rows keep queue order in the log");
+// The tail-invariant wrapper (chatLog.appendChild) re-appends the queued
+// elements after every append. With SEVERAL rows the pre-fix re-append
+// order scrambled them: the new node was appended BEFORE the re-appends,
+// and each re-append moves to the end — 3 rows landed 3,1,2 (functionally
+// latent: the in-stream pull disambiguates rows by content, so delivery
+// still worked — but the rows visibly rendered out of order). The fix:
+// re-append ALL queued elements unconditionally in array order (stable),
+// so the log's tail is always queue order.
+state.queueC2 = [
+  { id: 41, content: "first", images: [], location: null, held: false },
+  { id: 42, content: "second", images: [], location: null, held: false },
+  { id: 43, content: "third", images: [], location: null, held: false }
+];
+await window.__renderQueuedRows();
+const q12 = queuedRows();
+check("three queued rows rendered", q12.length, 3);
+check("the DOM order is queue order (41,42,43)",
+  q12.map((el) => el.getAttribute("data-qid")),
+  ["41", "42", "43"]);
+// An interposed append (a mid-turn tool row) keeps them in order below it.
+const toolRow12 = document.createElement("div");
+toolRow12.className = "msg msg-tool";
+log.appendChild(toolRow12);
+check("after an interposed append the rows are still 41,42,43 below it",
+  queuedRows().map((el) => el.getAttribute("data-qid")),
+  ["41", "42", "43"]);
+
 console.log("");
 if (failures) {
   console.log(failures + " check(s) FAILED");

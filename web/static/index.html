@@ -1782,15 +1782,21 @@
     var _qInsertBefore = chatLog.insertBefore.bind(chatLog);
     chatLog.appendChild = function (node) {
       _qAppendChild(node);
+      // Re-append ALL queued elements (the new node included) in array
+      // order: a stable re-append leaves the log's tail in queue order.
+      // Skipping `node` scrambled several rows (3 rows landed 3,1,2 —
+      // each re-append moves to the end, and the new node had already
+      // landed ahead of them).
       for (var qi = 0; qi < queuedEls.length; qi++) {
-        if (queuedEls[qi] !== node && queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
+        if (queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
       }
       return node;
     };
     chatLog.insertBefore = function (node, ref) {
       _qInsertBefore(node, ref);
+      // Same stable re-append as appendChild (queue order at the tail).
       for (var qi = 0; qi < queuedEls.length; qi++) {
-        if (queuedEls[qi] !== node && queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
+        if (queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
       }
       return node;
     };
