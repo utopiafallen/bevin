@@ -40,7 +40,7 @@ import (
 // agentMailDescription is the model-facing wire description (the brevity
 // contract: stands alone, no padding — arg details live in the parameter
 // descriptions).
-const agentMailDescription = `Send an email as the user's bevin agent: the recipient sees "<user>'s bevin" as the sender, and the user is NOT in the loop (no cc — the user asked you to send it, and replies land in this conversation). Use it when the user asks you to email someone, or when an action you took should notify an outside party by email. The body is markdown; the recipient gets plain text and HTML. Attach files by listing absolute paths in "attachments" (each goes out as a mail attachment — e.g. a screenshot you captured).`
+const agentMailDescription = `Send an email as the user's bevin agent: the recipient sees "<user>'s bevin" as the sender, and the user is NOT in the loop (no cc — the user asked you to send it, and replies land in this conversation). Use it when the user asks you to email someone, or when an action you took should notify an outside party by email. The body is markdown; the recipient gets plain text and HTML. Attach files by listing absolute paths in "attachments" (each goes out as a mail attachment — e.g. a screenshot you captured). Image attachments (png/jpg/jpeg/gif/webp) can ALSO be embedded in the body: reference one in the markdown with image syntax using a cid: URI — ![label](cid:NAME@bevin.local), where NAME is the attachment's filename without its extension, lower-cased, non-alphanumerics as hyphens (C:\shots\GAGAKU.png → ![GAGAKU](cid:gagaku@bevin.local)). Referenced images render in the HTML (a table with a photo per row works); every image also arrives as a named file.`
 
 // agentMailArgs is one send_agent_mail call's arguments (the model's JSON).
 type agentMailArgs struct {
@@ -94,7 +94,7 @@ func registerAgentMailTool(r *ToolRegistry, a *Agent) error {
 				"attachments": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "optional — absolute paths of files to send as mail attachments (e.g. a screenshot you captured; at most 5 files, each at most 10 MB)",
+					"description": "optional — absolute paths of files to send as mail attachments (e.g. a screenshot you captured; at most 5 files, each at most 10 MB; images can be embedded in the body — see the tool description)",
 				},
 			},
 			"required": []string{"to", "subject", "body"},

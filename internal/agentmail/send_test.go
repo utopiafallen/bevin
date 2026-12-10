@@ -134,11 +134,22 @@ func TestConvIDFromReplyChain(t *testing.T) {
 // ---- markdown → HTML ----
 
 func TestRenderHTML(t *testing.T) {
-	md := "# Title\n\nSome **bold** text.\n\n- one\n- two\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n~~gone~~\n\n<script>alert(1)</script>\n"
+	md := "# Title\n\nSome **bold** text.\n\n- one\n- two\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n~~gone~~\n\n<script>alert(1)</script>\n\n| pack | photo |\n| - | - |\n| GAGAKU | ![gagaku](cid:gagaku@bevin.local) |\n"
 	got := RenderHTML(md)
 	for _, want := range []string{"<h1>Title</h1>", "<strong>bold</strong>", "<li>one</li>", "<table>", "<th>a</th>", "<td>1</td>", "<del>gone</del>"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("RenderHTML missing %q in:\n%s", want, got)
+		}
+	}
+	// A cid: image link must survive the renderer UNCHANGED (the inline-
+	// image contract — RFC 2387: the HTML part references the CID part;
+	// goldmark escapes raw HTML but passes markdown image destinations
+	// through, so the model's ![alt](cid:x) is the embedding mechanism):
+	// a sanitized/dropped cid: URI would silently turn inline photos
+	// into broken images.
+	for _, want := range []string{"<img", `src="cid:gagaku@bevin.local"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("RenderHTML must pass the cid: image URI through (%q missing) in:\n%s", want, got)
 		}
 	}
 	// Raw HTML in the markdown is escaped, not passed through (untrusted
@@ -663,10 +674,18 @@ func TestSendAsWithAttachments(t *testing.T) {
 	if !strings.Contains(d, "Content-Type: multipart/alternative; boundary=") {
 		t.Errorf("the body must be the nested multipart/alternative in:\n%s", d)
 	}
+	// crop.png is an image: it is promoted to a CID-embeddable INLINE part
+	// under the multipart/related wrapper (RFC 2387) — the model's
+	// markdown can reference it as ![alt](cid:crop@bevin.local); the
+	// non-image notes.txt keeps the classic attachment disposition.
+	if !strings.Contains(d, "Content-Type: multipart/related; boundary=") {
+		t.Errorf("an image attachment must ride a multipart/related wrapper in:\n%s", d)
+	}
 	for _, want := range []string{
 		"Content-Type: image/png",
 		"Content-Type: text/plain",
-		`Content-Disposition: attachment; filename="crop.png"`,
+		"Content-ID: <crop@bevin.local>",
+		`Content-Disposition: inline; filename="crop.png"`,
 		`Content-Disposition: attachment; filename="notes.txt"`,
 		"Content-Transfer-Encoding: base64",
 	} {
@@ -782,6 +801,102 @@ func TestAttachmentMIMEType(t *testing.T) {
 		if got := attachmentMIMEType(name); got != want {
 			t.Errorf("attachmentMIMEType(%q) = %q, want %q", name, got, want)
 		}
+	}
+}
+
+// TestSendAsImagesOnlyRelatedEnvelope — a message whose attachments are
+// ALL images: the envelope is the multipart/related wrapper ITSELF (no
+// multipart/mixed — there is no non-image attachment to mix with), every
+// image part carries its deterministic Content-ID + the inline
+// disposition, and the inbound parser still round-trips all of them
+// (disposition-agnostic descent).
+func TestSendAsImagesOnlyRelatedEnvelope(t *testing.T) {
+	f := startFakeAgentSMTP(t, true)
+	photos := []OutboundAttachment{
+		{Name: "GAGAKU.png", Data: []byte("png-one")},
+		{Name: "photo.png", Data: []byte("png-two")},
+		{Name: "photo-2.png", Data: []byte("png-three")},
+	}
+	err := SendAs(context.Background(), testIdentity(f), Message{
+		To:          "r@example.com",
+		Subject:     "options",
+		Plain:       "see the photos",
+		HTML:        RenderHTML("| a | b |\n| - | - |\n| x | ![g](cid:gagaku@bevin.local) |"),
+		MessageID:   UnstampedMessageID("agentmail.test"),
+		FromName:    "n",
+		Attachments: photos,
+	})
+	if err != nil {
+		t.Fatalf("SendAs: %v", err)
+	}
+	f.mu.Lock()
+	d := f.data
+	f.mu.Unlock()
+	if !strings.Contains(d, "Content-Type: multipart/related; boundary=") {
+		t.Errorf("an all-image message must be a multipart/related envelope in:\n%s", d)
+	}
+	if strings.Contains(d, "multipart/mixed") {
+		t.Errorf("an all-image message must carry no multipart/mixed in:\n%s", d)
+	}
+	// The deterministic CIDs — including that photo-2.png maps to
+	// photo-2@bevin.local WITHOUT a collision suffix (only the literal
+	// duplicate photo.png would get one).
+	for _, want := range []string{
+		"Content-ID: <gagaku@bevin.local>",
+		"Content-ID: <photo@bevin.local>",
+		"Content-ID: <photo-2@bevin.local>",
+	} {
+		if !strings.Contains(d, want) {
+			t.Errorf("missing %q in:\n%s", want, d)
+		}
+	}
+	if strings.Contains(d, "Content-Disposition: attachment;") {
+		t.Errorf("an all-image message must carry no attachment disposition in:\n%s", d)
+	}
+	// Round-trip: the inbound parser sees all three, payloads intact.
+	in, err := parseIMAPMessage(1, []byte(d))
+	if err != nil {
+		t.Fatalf("the inbound parser must parse the related envelope: %v", err)
+	}
+	if len(in.Attachments) != 3 {
+		t.Fatalf("the round-trip must see all three images (saw %d: %+v)", len(in.Attachments), in.Attachments)
+	}
+	for i, want := range []string{"GAGAKU.png", "photo.png", "photo-2.png"} {
+		if in.Attachments[i].Name != want || in.Attachments[i].MediaType != "image/png" || len(in.Attachments[i].ImageData) == 0 {
+			t.Errorf("round-trip attachment %d = %+v — want %s / image/png / payload", i, in.Attachments[i], want)
+		}
+	}
+}
+
+// TestCIDFor pins the deterministic Content-ID mapping (the model computes
+// the cid: URI for its markdown from this rule — the send_agent_mail tool
+// description documents it): extension stripped, lower-cased, non-
+// [a-z0-9._] runs collapsed to hyphens, the @bevin.local domain, and a
+// positional suffix for duplicate names in one message.
+func TestCIDFor(t *testing.T) {
+	cases := []struct {
+		name, want string
+	}{
+		{"GAGAKU.png", "gagaku@bevin.local"},
+		{"My Photo (1).JPG", "my-photo-1@bevin.local"},
+		{"noext", "noext@bevin.local"},
+		{"deep/nested/name.png", "name@bevin.local"},
+		{"....png", "image@bevin.local"},
+		{"with.dots_and-dashes.png", "with.dots_and-dashes@bevin.local"},
+	}
+	for _, tc := range cases {
+		if got := cidFor(tc.name, map[string]bool{}); got != tc.want {
+			t.Errorf("cidFor(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// Duplicate names in one message: positional suffix in attachment
+	// order (photo, photo-2) — deterministic, so still computable.
+	used := map[string]bool{}
+	if a := cidFor("photo.png", used); a != "photo@bevin.local" {
+		t.Errorf("first photo.png = %q, want photo@bevin.local", a)
+	}
+	if b := cidFor("photo.png", used); b != "photo-2@bevin.local" {
+		t.Errorf("second photo.png = %q, want photo-2@bevin.local", b)
 	}
 }
 

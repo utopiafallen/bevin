@@ -543,7 +543,10 @@ func TestAgentMailSend(t *testing.T) {
 // the wire: the server maps the seam's MailAttachment onto the data
 // plane's OutboundAttachment (presentation is that layer's — the
 // send/receive round-trip is pinned there), and the body stays the
-// message's first, nested part.
+// message's first, nested part. The fixture is an image, so it rides the
+// CID-embeddable inline part (multipart/related envelope — the data
+// plane's promotion; a non-image fixture would ride the classic mixed
+// envelope, which TestSendAsWithAttachments pins).
 func TestAgentMailSendAttachments(t *testing.T) {
 	f := newFakeProviderMailcow()
 	api := f.serve(t)
@@ -562,12 +565,13 @@ func TestAgentMailSendAttachments(t *testing.T) {
 	smtp.mu.Lock()
 	data := smtp.data
 	smtp.mu.Unlock()
-	if !strings.Contains(data, "Content-Type: multipart/mixed; boundary=") {
-		t.Errorf("an attached send must ride a multipart/mixed envelope in:\n%s", data)
+	if !strings.Contains(data, "Content-Type: multipart/related; boundary=") {
+		t.Errorf("an image-attached send must ride a multipart/related envelope in:\n%s", data)
 	}
 	for _, want := range []string{
 		"Content-Type: image/png",
-		`Content-Disposition: attachment; filename="crop.png"`,
+		"Content-ID: <crop@bevin.local>",
+		`Content-Disposition: inline; filename="crop.png"`,
 		"Content-Transfer-Encoding: base64",
 	} {
 		if !strings.Contains(data, want) {

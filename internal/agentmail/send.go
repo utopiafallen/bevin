@@ -125,9 +125,12 @@ type Message struct {
 	// FromName is the From header's display name (the server composes
 	// "<user>'s bevin").
 	FromName string
-	// Attachments ride as one Content-Disposition: attachment part each,
-	// in order, under a multipart/mixed envelope; none = the classic
-	// multipart/alternative-only message.
+	// Attachments, in order: image/* ones ride as CID-embeddable inline
+	// parts (a multipart/related wrapper around the alternative — the
+	// model's markdown can reference them with ![alt](cid:<value>),
+	// value = cidFor the name), the rest as classic Content-Disposition:
+	// attachment parts under the multipart/mixed envelope; none = the
+	// classic multipart/alternative-only message.
 	Attachments []OutboundAttachment
 }
 
@@ -255,7 +258,14 @@ func SendAs(ctx context.Context, id Identity, m Message) error {
 // sends are unperturbed); with attachments the envelope becomes
 // multipart/mixed: the alternative first (the body is what a client —
 // and bevin's own inbound parser — reads as the message), then one
-// base64 part per attachment.
+// base64 part per attachment. With at least one image/* attachment the
+// alternative is wrapped in a multipart/related (RFC 2387) alongside
+// the image parts, which carry deterministic Content-IDs (cidFor) the
+// markdown body can reference with cid: URIs (goldmark renders
+// ![alt](cid:x) to <img src="cid:x">) and the inline disposition. The
+// inbound parser round-trips the new shape untouched: it descends ANY
+// multipart/* subtype and records every non-text part regardless of
+// Content-Disposition (TestSendAsWithAttachments pins the round-trip).
 func buildMultipart(id Identity, m Message, mid string) []byte {
 	fromName := strings.ReplaceAll(m.FromName, `"`, "'")
 	from := fmt.Sprintf("%q <%s>", fromName, id.Address)
@@ -281,16 +291,83 @@ func buildMultipart(id Identity, m Message, mid string) []byte {
 			"Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n" +
 			"\r\n" + alternative)
 	}
+	// Split the attachments: image/* parts are promoted to CID-embeddable
+	// inline images (the RFC 2387 multipart/related wrapper), the rest
+	// ride as classic attachments.
+	var inlines []inlineImage
+	var files []OutboundAttachment
+	used := map[string]bool{}
+	for _, att := range m.Attachments {
+		if strings.HasPrefix(attachmentMIMEType(att.Name), "image/") {
+			inlines = append(inlines, inlineImage{att: att, cid: cidFor(att.Name, used)})
+		} else {
+			files = append(files, att)
+		}
+	}
+	if len(inlines) == 0 {
+		// No images: the classic flat multipart/mixed (byte-identical to
+		// the pre-CID shape — attachment-only sends are unperturbed).
+		outer := "bevin-" + randHex(8)
+		var b strings.Builder
+		b.WriteString(headers)
+		b.WriteString("Content-Type: multipart/mixed; boundary=\"" + outer + "\"\r\n")
+		b.WriteString("\r\n")
+		b.WriteString("--" + outer + "\r\n")
+		b.WriteString("Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n")
+		b.WriteString("\r\n")
+		b.WriteString(alternative)
+		for _, att := range files {
+			b.WriteString("--" + outer + "\r\n")
+			b.WriteString("Content-Type: " + attachmentMIMEType(att.Name) + "\r\n")
+			b.WriteString("Content-Disposition: attachment; " + filenameParam(att.Name) + "\r\n")
+			b.WriteString("Content-Transfer-Encoding: base64\r\n")
+			b.WriteString("\r\n")
+			b.WriteString(base64Wrapped(att.Data))
+		}
+		b.WriteString("--" + outer + "--\r\n")
+		return []byte(b.String())
+	}
+	// At least one image: the related wrapper — the alternative FIRST
+	// (RFC 2387: the part that references the others), then one part per
+	// image with its deterministic Content-ID and the inline disposition
+	// (the client renders it in the body; the filename stays, so it is
+	// still a savable file; an UNreferenced image shows at the end of the
+	// body in most clients — the recipient still sees the photo even if
+	// the HTML table does not render).
+	relatedBoundary := "bevin-" + randHex(8)
+	var r strings.Builder
+	r.WriteString("--" + relatedBoundary + "\r\n")
+	r.WriteString("Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n")
+	r.WriteString("\r\n")
+	r.WriteString(alternative)
+	for _, in := range inlines {
+		r.WriteString("--" + relatedBoundary + "\r\n")
+		r.WriteString("Content-Type: " + attachmentMIMEType(in.att.Name) + "\r\n")
+		r.WriteString("Content-ID: <" + in.cid + ">\r\n")
+		r.WriteString("Content-Disposition: inline; " + filenameParam(in.att.Name) + "\r\n")
+		r.WriteString("Content-Transfer-Encoding: base64\r\n")
+		r.WriteString("\r\n")
+		r.WriteString(base64Wrapped(in.att.Data))
+	}
+	r.WriteString("--" + relatedBoundary + "--\r\n")
+	if len(files) == 0 {
+		// Images only: the related wrapper IS the envelope (there is no
+		// non-image attachment to mix with).
+		return []byte(headers +
+			"Content-Type: multipart/related; boundary=\"" + relatedBoundary + "\"\r\n" +
+			"\r\n" + r.String())
+	}
+	// Images + files: the mixed envelope, the related wrapper first.
 	outer := "bevin-" + randHex(8)
 	var b strings.Builder
 	b.WriteString(headers)
 	b.WriteString("Content-Type: multipart/mixed; boundary=\"" + outer + "\"\r\n")
 	b.WriteString("\r\n")
 	b.WriteString("--" + outer + "\r\n")
-	b.WriteString("Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n")
+	b.WriteString("Content-Type: multipart/related; boundary=\"" + relatedBoundary + "\"\r\n")
 	b.WriteString("\r\n")
-	b.WriteString(alternative)
-	for _, att := range m.Attachments {
+	b.WriteString(r.String())
+	for _, att := range files {
 		b.WriteString("--" + outer + "\r\n")
 		b.WriteString("Content-Type: " + attachmentMIMEType(att.Name) + "\r\n")
 		b.WriteString("Content-Disposition: attachment; " + filenameParam(att.Name) + "\r\n")
@@ -300,6 +377,52 @@ func buildMultipart(id Identity, m Message, mid string) []byte {
 	}
 	b.WriteString("--" + outer + "--\r\n")
 	return []byte(b.String())
+}
+
+// inlineImage is one image attachment promoted to a CID-embeddable part
+// (RFC 2387): the attachment + its deterministic Content-ID.
+type inlineImage struct {
+	att OutboundAttachment
+	cid string // the Content-ID value WITHOUT the <> angle brackets
+}
+
+// cidFor derives the Content-ID value for one inline image attachment:
+// the filename minus its extension, lower-cased, runs of non-[a-z0-9._]
+// collapsed to single hyphens, + the fixed "@bevin.local" domain (a
+// msg-id-shaped value — RFC 5322 wants the local@domain form for
+// Content-IDs, and clients match the raw value of a cid: URI against
+// exactly this string). The mapping is DETERMINISTIC from the filename,
+// so the model computes it from the attachment path it passed (the
+// send_agent_mail tool description documents the rule); duplicate names
+// in one message (two photo.png) get a positional suffix in attachment
+// order (photo, photo-2) — deterministic as well.
+func cidFor(name string, used map[string]bool) string {
+	base := strings.ToLower(filepath.Base(name))
+	base = strings.TrimSuffix(base, filepath.Ext(base))
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range base {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_':
+			b.WriteRune(r)
+			lastHyphen = false
+		default:
+			if !lastHyphen {
+				b.WriteRune('-')
+			}
+			lastHyphen = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-.")
+	if slug == "" {
+		slug = "image"
+	}
+	cid := slug + "@bevin.local"
+	for i := 2; used[cid]; i++ {
+		cid = fmt.Sprintf("%s-%d@bevin.local", slug, i)
+	}
+	used[cid] = true
+	return cid
 }
 
 // attachmentMIMEType resolves an attachment's Content-Type from its
