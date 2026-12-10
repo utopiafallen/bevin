@@ -43,8 +43,9 @@ func ingestDOCXUnits(data []byte) ([]IndexedUnit, bool) {
 			rc.Close()
 			if isJPEG(b) || isPNG(b) {
 				units = append(units, IndexedUnit{
-					Media: [][]byte{b},
-					Kind:  UnitImage,
+					Media:     [][]byte{b},
+					Kind:      UnitImage,
+					MediaMIME: imageMIME(b),
 				})
 			}
 		}

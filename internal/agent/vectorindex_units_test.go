@@ -46,7 +46,7 @@ func TestIndexUnitsMedia(t *testing.T) {
 	wf := store.WorkspaceFile{ID: 7, WorkspaceID: "ws1", Name: "podcast.mp3", RelativePath: "notes/podcast.mp3"}
 	units := []IndexedUnit{
 		{Text: "intro with the host", Kind: UnitAudioWindow, StartSec: 0, EndSec: 300},
-		{Text: "", Media: [][]byte{[]byte("fake-audio-bytes")}, Kind: UnitAudioWindow, StartSec: 300, EndSec: 600},
+		{Text: "", Media: [][]byte{[]byte("fake-audio-bytes")}, Kind: UnitAudioWindow, MediaMIME: "audio/wav", StartSec: 300, EndSec: 600},
 	}
 	if err := vi.IndexUnits(ctx, "alice", wf, units, "Research"); err != nil {
 		t.Fatal(err)
@@ -68,6 +68,12 @@ func TestIndexUnitsMedia(t *testing.T) {
 	}
 	if len(emb.units[1].Content) != 1 || string(emb.units[1].Content[0]) != "fake-audio-bytes" {
 		t.Fatalf("unit1 media = %q, want the raw bytes", emb.units[1].Content)
+	}
+	if emb.units[1].MIME != "audio/wav" {
+		t.Fatalf("unit1 MIME = %q, want the media MIME carried to the seam", emb.units[1].MIME)
+	}
+	if emb.units[0].MIME != "" {
+		t.Fatalf("unit0 MIME = %q, want empty (a text-only unit)", emb.units[0].MIME)
 	}
 	// One point per unit; the payload carries kind + window coordinates.
 	if len(qd.upserts) != 2 {

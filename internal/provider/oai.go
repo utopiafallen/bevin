@@ -344,14 +344,32 @@ type oaiEmbedResponse struct {
 	Data []oaiEmbedData `json:"data"`
 }
 
+// oaiEmbedPart is one typed part of a multimodal embeddings item — the
+// llama.cpp server's content-array shape (the same parts as
+// /v1/chat/completions): a text part, an image part (a base64 data URI),
+// or an audio part (a raw base64 payload).
+type oaiEmbedPart struct {
+	Type       string              `json:"type"`
+	Text       string              `json:"text,omitempty"`
+	ImageURL   *oaiEmbedImageURL   `json:"image_url,omitempty"`
+	InputAudio *oaiEmbedInputAudio `json:"input_audio,omitempty"`
+}
+
+type oaiEmbedImageURL struct {
+	URL string `json:"url"`
+}
+
+type oaiEmbedInputAudio struct {
+	Data string `json:"data"`
+}
+
 // oaiEmbedItem is one input item of the multimodal embeddings call
-// (the llama.cpp server's /v1/embeddings input-item shape): optional
-// text plus a list of base64 media payloads (images / audio). A
-// text-only unit serializes with text alone; the server embeds the
-// (text, media) pair as one unified input.
+// (the llama.cpp server's /v1/embeddings wrapped-content shape): a typed
+// content array — one text part (the unit's text) plus one media part
+// per payload. One item -> one embedding: the server concatenates the
+// text parts and embeds the (text, media) pair as one unified input.
 type oaiEmbedItem struct {
-	Text    string   `json:"text,omitempty"`
-	Content []string `json:"content,omitempty"`
+	Content []oaiEmbedPart `json:"content"`
 }
 
 type oaiEmbedUnitsRequest struct {

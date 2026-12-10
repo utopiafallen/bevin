@@ -12,7 +12,16 @@ func ingestImageUnits(data []byte) ([]IndexedUnit, bool) {
 	if !isJPEG(data) && !isPNG(data) {
 		return nil, false
 	}
-	return []IndexedUnit{{Media: [][]byte{data}, Kind: UnitImage}}, true
+	return []IndexedUnit{{Media: [][]byte{data}, Kind: UnitImage, MediaMIME: imageMIME(data)}}, true
+}
+
+// imageMIME is the MIME of a magic-gated image blob (image/jpeg or
+// image/png — the pipelines' only two image formats).
+func imageMIME(b []byte) string {
+	if isJPEG(b) {
+		return "image/jpeg"
+	}
+	return "image/png"
 }
 
 // isJPEG is the JPEG magic (FF D8 FF) — shared by the image and the

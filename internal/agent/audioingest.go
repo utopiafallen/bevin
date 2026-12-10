@@ -164,10 +164,11 @@ func ingestAudioUnits(ctx context.Context, ffmpegPath, p string) ([]IndexedUnit,
 		copy(window, wavHeader(e-s))
 		copy(window[44:], pcm[s:e])
 		units = append(units, IndexedUnit{
-			Media:    [][]byte{window},
-			Kind:     UnitAudioWindow,
-			StartSec: r[0],
-			EndSec:   r[1],
+			Media:     [][]byte{window},
+			Kind:      UnitAudioWindow,
+			MediaMIME: "audio/wav",
+			StartSec:  r[0],
+			EndSec:    r[1],
 		})
 	}
 	if len(units) == 0 {

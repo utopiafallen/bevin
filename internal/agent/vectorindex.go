@@ -315,12 +315,13 @@ const (
 // bytes — image bytes / 16 kHz mono WAV) and the unit's coordinates,
 // which ride the point's payload. One unit -> one point.
 type IndexedUnit struct {
-	Text     string
-	Media    [][]byte // nil = a text-only unit (N=1 image/audio; N≤29 video frames)
-	Kind     string   // one of the Unit* constants
-	StartSec float64
-	EndSec   float64
-	Page     int
+	Text      string
+	Media     [][]byte // nil = a text-only unit (N=1 image/audio; N≤29 video frames)
+	Kind      string   // one of the Unit* constants
+	MediaMIME string   // the MIME of every Media blob ("" = a text-only unit)
+	StartSec  float64
+	EndSec    float64
+	Page      int
 }
 
 // IndexUnits indexes one file's units (the multimodal ingest path):
@@ -363,7 +364,7 @@ func (v *vectorIndex) IndexUnits(ctx context.Context, handle string, wf store.Wo
 			} else {
 				text = prefix + text
 			}
-			pu[i] = provider.EmbedUnit{Text: text, Content: u.Media}
+			pu[i] = provider.EmbedUnit{Text: text, Content: u.Media, MIME: u.MediaMIME}
 		}
 		vecs, err = me.EmbedUnits(ctx, v.embModel, pu)
 	} else {

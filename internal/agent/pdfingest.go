@@ -125,9 +125,10 @@ func pdfImages(ctx context.Context, pdfimages, p string) []IndexedUnit {
 			continue
 		}
 		units = append(units, IndexedUnit{
-			Media: [][]byte{b},
-			Kind:  UnitImage,
-			Page:  rows[k].page,
+			Media:     [][]byte{b},
+			Kind:      UnitImage,
+			MediaMIME: "image/png",
+			Page:      rows[k].page,
 		})
 	}
 	return units

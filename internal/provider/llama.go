@@ -200,16 +200,22 @@ func (l *Llama) Embed(ctx context.Context, model string, inputs []string) ([][]f
 }
 
 // EmbedUnits is the multimodal embeddings path (the design log's
-// MULTIMODAL INGEST): the llama.cpp server's input-item shape, one item
-// per unit ({text, content:[base64]}), media inline. One unit -> one
-// embedding, returned in unit order (indexed by the response's index).
+// MULTIMODAL INGEST): the llama.cpp server's wrapped-content shape, one
+// item per unit ({content:[{type:"text"...},{type:"image_url"|"input_audio"...}]}),
+// media inline. One unit -> one embedding, returned in unit order
+// (indexed by the response's index).
 func (l *Llama) EmbedUnits(ctx context.Context, model string, units []EmbedUnit) ([][]float32, error) {
 	items := make([]oaiEmbedItem, len(units))
 	for i, u := range units {
-		items[i] = oaiEmbedItem{Text: u.Text}
+		parts := []oaiEmbedPart{{Type: "text", Text: u.Text}}
 		for _, c := range u.Content {
-			items[i].Content = append(items[i].Content, b64encode(c))
+			p, err := mediaPart(u.MIME, c)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, p)
 		}
+		items[i] = oaiEmbedItem{Content: parts}
 	}
 	b, _ := json.Marshal(oaiEmbedUnitsRequest{Model: model, Input: items})
 	var ev oaiEmbedResponse
@@ -224,4 +230,19 @@ func (l *Llama) EmbedUnits(ctx context.Context, model string, units []EmbedUnit)
 		out[d.Index] = d.Embedding
 	}
 	return out, nil
+}
+
+// mediaPart maps one media payload to its wire part by the unit's MIME
+// prefix: image/ -> an image_url data URI, audio/ -> an input_audio raw
+// base64 payload. Anything else is a builder bug (a unit carrying media
+// the wire cannot express) — a loud error, not a silent degrade.
+func mediaPart(mime string, b []byte) (oaiEmbedPart, error) {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		return oaiEmbedPart{Type: "image_url", ImageURL: &oaiEmbedImageURL{URL: "data:" + mime + ";base64," + b64encode(b)}}, nil
+	case strings.HasPrefix(mime, "audio/"):
+		return oaiEmbedPart{Type: "input_audio", InputAudio: &oaiEmbedInputAudio{Data: b64encode(b)}}, nil
+	default:
+		return oaiEmbedPart{}, fmt.Errorf("embed units: media MIME %q is not image/* or audio/*", mime)
+	}
 }

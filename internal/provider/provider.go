@@ -314,6 +314,12 @@ type EmbedUnit struct {
 	// Content: raw media payloads (N=1 for an image or an audio window;
 	// N≤29 for a video frame window); nil = a text-only unit.
 	Content [][]byte
+	// MIME: the MIME of every Content blob (a unit's media is
+	// homogeneous: image/jpeg|image/png for an image or a frame window,
+	// audio/wav for an audio window); "" = a text-only unit. The provider
+	// routes each blob to its wire part by prefix (image/ -> image_url,
+	// audio/ -> input_audio).
+	MIME string
 }
 
 // MediaEmbedder is the OPTIONAL multimodal embeddings capability:
