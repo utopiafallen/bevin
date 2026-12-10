@@ -581,3 +581,192 @@ func TestHostResolution(t *testing.T) {
 		t.Errorf("ImapHostFor(ported base URL) = %q, want the host without the port", got)
 	}
 }
+
+// ---- attachments (the send-side counterpart of the inbound Attachment) ----
+
+// TestSendAsWithAttachments — a message with attachments rides the wire as
+// multipart/mixed (the body's multipart/alternative nested first, then one
+// base64 part per file), and the INBOUND parser (parseIMAPMessage — the
+// same function that wakes the agent from a reply) reads it all back: the
+// body + every attachment's name, type, and payload. The send and receive
+// halves are pinned against each other the way the routing stamp is.
+func TestSendAsWithAttachments(t *testing.T) {
+	f := startFakeAgentSMTP(t, true)
+	conv := "0123456789abcdef01234567"
+	md := "Find the crop attached."
+	// A payload that would be ambiguous or fatal as raw DATA: NUL bytes,
+	// a leading-dot line, and a bare LF — proves the part is genuinely
+	// base64 (raw, the dot line could end the DATA stream early).
+	binary := []byte{0x89, 'P', 'N', 'G', 0x00, 0x01, 0xff, 0xfe, '\n', '.', '\r', '.'}
+	err := SendAs(context.Background(), testIdentity(f), Message{
+		To:        "r@example.com",
+		Subject:   "Crop",
+		Plain:     md,
+		HTML:      RenderHTML(md),
+		MessageID: StampedMessageID(conv, "agentmail.test"),
+		FromName:  "Alice's bevin",
+		Attachments: []OutboundAttachment{
+			{Name: "crop.png", Data: binary},
+			{Name: "notes.txt", Data: []byte("remember the milk\n")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendAs: %v", err)
+	}
+	f.mu.Lock()
+	d := f.data
+	f.mu.Unlock()
+	if !strings.Contains(d, "Content-Type: multipart/mixed; boundary=") {
+		t.Errorf("the envelope must be multipart/mixed in:\n%s", d)
+	}
+	if !strings.Contains(d, "Content-Type: multipart/alternative; boundary=") {
+		t.Errorf("the body must be the nested multipart/alternative in:\n%s", d)
+	}
+	for _, want := range []string{
+		"Content-Type: image/png",
+		"Content-Type: text/plain",
+		`Content-Disposition: attachment; filename="crop.png"`,
+		`Content-Disposition: attachment; filename="notes.txt"`,
+		"Content-Transfer-Encoding: base64",
+	} {
+		if !strings.Contains(d, want) {
+			t.Errorf("missing %q in:\n%s", want, d)
+		}
+	}
+	if strings.Contains(d, "\x00") {
+		t.Error("raw binary must not reach the wire (the attachment is base64)")
+	}
+	// CRLF discipline across the whole message (the base64 lines included).
+	if i := strings.Index(d, "\n"); i >= 0 && d[i-1] != '\r' {
+		t.Error("a bare LF was found on the wire (CRLF required)")
+	}
+	// Round-trip: the inbound parser reads the wire bytes back.
+	in, err := parseIMAPMessage(1, []byte(d))
+	if err != nil {
+		t.Fatalf("the inbound parser must parse bevin's own sent bytes: %v", err)
+	}
+	if in.Subject != "Crop" {
+		t.Errorf("the round-trip subject = %q", in.Subject)
+	}
+	if !strings.Contains(in.PlainText, "Find the crop attached.") {
+		t.Errorf("the round-trip body = %q", in.PlainText)
+	}
+	if len(in.Attachments) != 2 {
+		t.Fatalf("the round-trip must see both attachments (saw %d: %+v)", len(in.Attachments), in.Attachments)
+	}
+	if in.Attachments[0].Name != "crop.png" || in.Attachments[0].MediaType != "image/png" || string(in.Attachments[0].ImageData) != string(binary) {
+		t.Errorf("round-trip attachment 0 = %+v — want crop.png / image/png / the original bytes", in.Attachments[0])
+	}
+	if in.Attachments[1].Name != "notes.txt" || in.Attachments[1].TextData != "remember the milk\n" {
+		t.Errorf("round-trip attachment 1 = %+v — want notes.txt with its decoded text", in.Attachments[1])
+	}
+}
+
+// TestSendAsNonASCIIAttachmentName — a non-ASCII filename rides an RFC 2231
+// extended parameter (the header line stays ASCII), and the inbound parser
+// (mime.ParseMediaType) recovers the name.
+func TestSendAsNonASCIIAttachmentName(t *testing.T) {
+	f := startFakeAgentSMTP(t, true)
+	err := SendAs(context.Background(), testIdentity(f), Message{
+		To:        "r@example.com",
+		Subject:   "s",
+		Plain:     "b",
+		HTML:      "<p>b</p>",
+		MessageID: UnstampedMessageID("agentmail.test"),
+		FromName:  "n",
+		Attachments: []OutboundAttachment{
+			{Name: "résumé-crop.png", Data: []byte("x")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendAs: %v", err)
+	}
+	f.mu.Lock()
+	d := f.data
+	f.mu.Unlock()
+	if !strings.Contains(d, "filename*=utf-8''") {
+		t.Errorf("a non-ASCII filename must ride an RFC 2231 parameter in:\n%s", d)
+	}
+	in, err := parseIMAPMessage(1, []byte(d))
+	if err != nil {
+		t.Fatalf("the inbound parser must parse the message: %v", err)
+	}
+	if len(in.Attachments) != 1 || in.Attachments[0].Name != "résumé-crop.png" {
+		t.Errorf("the round-trip must recover the non-ASCII name (got %+v)", in.Attachments)
+	}
+}
+
+// TestSendAsRejectsBadAttachmentName — a filename is a header value: blank
+// or control-carrying names are rejected BEFORE the dial (a CRLF in a
+// filename would inject headers into the part).
+func TestSendAsRejectsBadAttachmentName(t *testing.T) {
+	f := startFakeAgentSMTP(t, true)
+	for _, name := range []string{"", "a\r\nBcc: evil@example.com"} {
+		err := SendAs(context.Background(), testIdentity(f), Message{
+			To:        "r@example.com",
+			Subject:   "s",
+			Plain:     "b",
+			HTML:      "b",
+			MessageID: UnstampedMessageID("agentmail.test"),
+			FromName:  "n",
+			Attachments: []OutboundAttachment{
+				{Name: name, Data: []byte("x")},
+			},
+		})
+		if err == nil {
+			t.Errorf("an attachment named %q must be rejected (no name / header injection)", name)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessions != 0 {
+		t.Errorf("rejected sends must not dial/deliver (sessions=%d)", f.sessions)
+	}
+}
+
+func TestAttachmentMIMEType(t *testing.T) {
+	cases := map[string]string{
+		"a.png":                "image/png",
+		"b.JPG":                "image/jpeg",
+		"c.jpeg":               "image/jpeg",
+		"d.gif":                "image/gif",
+		"e.webp":               "image/webp",
+		"f.txt":                "text/plain",
+		"g.md":                 "text/plain",
+		"h.bin":                "application/octet-stream",
+		"noext":                "application/octet-stream",
+		"deep/nested/name.png": "image/png",
+	}
+	for name, want := range cases {
+		if got := attachmentMIMEType(name); got != want {
+			t.Errorf("attachmentMIMEType(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestBase64Wrapped(t *testing.T) {
+	out := base64Wrapped(make([]byte, 0))
+	if out != "" {
+		t.Errorf("an empty payload must render empty, got %q", out)
+	}
+	payload := make([]byte, 1000)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	w := base64Wrapped(payload)
+	dec, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(w, "\r\n", ""))
+	if err != nil {
+		t.Fatalf("the wrapped output must be valid base64: %v", err)
+	}
+	if string(dec) != string(payload) {
+		t.Fatal("the wrapped output must decode back to the payload")
+	}
+	for _, line := range strings.Split(w, "\r\n") {
+		if len(line) > 76 {
+			t.Fatalf("a base64 line exceeds 76 characters: %d", len(line))
+		}
+		if strings.HasPrefix(line, ".") {
+			t.Fatal("a base64 line must not start with a dot (the DATA terminator)")
+		}
+	}
+}

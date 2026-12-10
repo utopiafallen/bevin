@@ -384,10 +384,12 @@ func (a *App) gatedSend(ctx context.Context, cfg config.AgentMail, handle, convI
 // tool (wired in NewNormal as a.ag.SendAgentMail): the live-config read,
 // the identity lookup, the 1-element Reconcile for a missing mailbox, and
 // the SMTP send (internal/agentmail's data plane — provider-agnostic).
+// attachments are the executor's read files (basename + bytes) — mapped
+// to the data plane's OutboundAttachment; presentation is that layer's.
 // Returns the from address (the tool's result text) and an error the tool
 // reports to the model. Runs on the turn's goroutine under the turn's
 // context — a dead SMTP relay must not hang the turn.
-func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bodyMarkdown string) (string, error) {
+func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bodyMarkdown string, attachments []agent.MailAttachment) (string, error) {
 	cfg := a.liveCfg().AgentMail
 	if !cfg.Configured() {
 		return "", fmt.Errorf("agent mail is not configured on this server")
@@ -454,14 +456,19 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 		mid = agentmail.StampedMessageID(convID, cfg.Domain)
 		html = agentmail.WithConversationStamp(html, convID)
 	}
+	atts := make([]agentmail.OutboundAttachment, len(attachments))
+	for i, at := range attachments {
+		atts[i] = agentmail.OutboundAttachment{Name: at.Name, Data: at.Data}
+	}
 	if err := a.gatedSend(ctx, cfg, handle, convID, to, func() error {
 		return agentmail.SendAs(ctx, identity, agentmail.Message{
-			To:        to,
-			Subject:   subject,
-			Plain:     bodyMarkdown,
-			HTML:      html,
-			MessageID: mid,
-			FromName:  fromName,
+			To:          to,
+			Subject:     subject,
+			Plain:       bodyMarkdown,
+			HTML:        html,
+			MessageID:   mid,
+			FromName:    fromName,
+			Attachments: atts,
 		})
 	}); err != nil {
 		return "", err

@@ -35,9 +35,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"mime"
 	"net"
 	"net/smtp"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -99,6 +101,16 @@ func baseURLHost(baseURL string) string {
 	return baseURL
 }
 
+// OutboundAttachment is one file attached to an outbound message (the
+// send-side twin of the inbound Attachment in receive.go): the filename
+// the recipient sees + the raw content. Presentation — MIME type,
+// transfer encoding, filename header form — is the data plane's; the
+// seam (the server's send path) hands raw bytes + name.
+type OutboundAttachment struct {
+	Name string
+	Data []byte
+}
+
 // Message is one outbound agent-mail message (single recipient — the tool
 // takes one `to` per call; multi-recipient is a future widening).
 type Message struct {
@@ -113,6 +125,10 @@ type Message struct {
 	// FromName is the From header's display name (the server composes
 	// "<user>'s bevin").
 	FromName string
+	// Attachments ride as one Content-Disposition: attachment part each,
+	// in order, under a multipart/mixed envelope; none = the classic
+	// multipart/alternative-only message.
+	Attachments []OutboundAttachment
 }
 
 // SendAs sends one message as the identity's mailbox: multipart/
@@ -134,6 +150,14 @@ func SendAs(ctx context.Context, id Identity, m Message) error {
 	}
 	if !email.NoControl(m.FromName) {
 		return fmt.Errorf("agent mail: the sender display name contains control characters")
+	}
+	for i, att := range m.Attachments {
+		if att.Name == "" {
+			return fmt.Errorf("agent mail: attachment %d has no filename", i+1)
+		}
+		if !email.NoControl(att.Name) {
+			return fmt.Errorf("agent mail: attachment %d's filename contains control characters (a CRLF there would inject headers)", i+1)
+		}
 	}
 	host := id.SmtpHost
 	if host == "" {
@@ -222,30 +246,140 @@ func SendAs(ctx context.Context, id Identity, m Message) error {
 // throughout — SMTP requires CRLF on the wire, so the body parts are
 // normalized too). The subject is RFC 2047-encoded when it is not plain
 // ASCII; the From display name is quoted with embedded quotes flattened.
+// With no attachments the output is the classic multipart/alternative
+// message (byte-identical to the pre-attachment shape — attachmentless
+// sends are unperturbed); with attachments the envelope becomes
+// multipart/mixed: the alternative first (the body is what a client —
+// and bevin's own inbound parser — reads as the message), then one
+// base64 part per attachment.
 func buildMultipart(id Identity, m Message, mid string) []byte {
-	boundary := "bevin-" + randHex(8)
 	fromName := strings.ReplaceAll(m.FromName, `"`, "'")
 	from := fmt.Sprintf("%q <%s>", fromName, id.Address)
-	return []byte(
-		"From: " + from + "\r\n" +
-			"To: " + m.To + "\r\n" +
-			"Reply-To: <" + id.Address + ">\r\n" +
-			"Subject: " + encodeHeader(m.Subject) + "\r\n" +
-			"Date: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\n" +
-			"Message-ID: " + mid + "\r\n" +
-			"MIME-Version: 1.0\r\n" +
-			"Content-Type: multipart/alternative; boundary=\"" + boundary + "\"\r\n" +
-			"\r\n" +
-			"--" + boundary + "\r\n" +
-			"Content-Type: text/plain; charset=UTF-8\r\n" +
-			"Content-Transfer-Encoding: 8bit\r\n" +
-			"\r\n" + toCRLF(m.Plain) + "\r\n" +
-			"--" + boundary + "\r\n" +
-			"Content-Type: text/html; charset=UTF-8\r\n" +
-			"Content-Transfer-Encoding: 8bit\r\n" +
-			"\r\n" + toCRLF(m.HTML) + "\r\n" +
-			"--" + boundary + "--\r\n",
-	)
+	headers := "From: " + from + "\r\n" +
+		"To: " + m.To + "\r\n" +
+		"Reply-To: <" + id.Address + ">\r\n" +
+		"Subject: " + encodeHeader(m.Subject) + "\r\n" +
+		"Date: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\n" +
+		"Message-ID: " + mid + "\r\n" +
+		"MIME-Version: 1.0\r\n"
+	altBoundary := "bevin-" + randHex(8)
+	alternative := "--" + altBoundary + "\r\n" +
+		"Content-Type: text/plain; charset=UTF-8\r\n" +
+		"Content-Transfer-Encoding: 8bit\r\n" +
+		"\r\n" + toCRLF(m.Plain) + "\r\n" +
+		"--" + altBoundary + "\r\n" +
+		"Content-Type: text/html; charset=UTF-8\r\n" +
+		"Content-Transfer-Encoding: 8bit\r\n" +
+		"\r\n" + toCRLF(m.HTML) + "\r\n" +
+		"--" + altBoundary + "--\r\n"
+	if len(m.Attachments) == 0 {
+		return []byte(headers +
+			"Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n" +
+			"\r\n" + alternative)
+	}
+	outer := "bevin-" + randHex(8)
+	var b strings.Builder
+	b.WriteString(headers)
+	b.WriteString("Content-Type: multipart/mixed; boundary=\"" + outer + "\"\r\n")
+	b.WriteString("\r\n")
+	b.WriteString("--" + outer + "\r\n")
+	b.WriteString("Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n")
+	b.WriteString("\r\n")
+	b.WriteString(alternative)
+	for _, att := range m.Attachments {
+		b.WriteString("--" + outer + "\r\n")
+		b.WriteString("Content-Type: " + attachmentMIMEType(att.Name) + "\r\n")
+		b.WriteString("Content-Disposition: attachment; " + filenameParam(att.Name) + "\r\n")
+		b.WriteString("Content-Transfer-Encoding: base64\r\n")
+		b.WriteString("\r\n")
+		b.WriteString(base64Wrapped(att.Data))
+	}
+	b.WriteString("--" + outer + "--\r\n")
+	return []byte(b.String())
+}
+
+// attachmentMIMEType resolves an attachment's Content-Type from its
+// filename. The curated floor map wins for the types the pipeline
+// depends on (the inbound parser retains image/* payloads by TYPE — a
+// misfiled .webp would lose its payload on the reply round-trip); the
+// stdlib extension table covers the rest (params stripped — charset and
+// friends are presentation this message does not need); unknown
+// extensions present as application/octet-stream (every client offers
+// to open/save it, and the payload still round-trips by size).
+var attachmentMIMEFloor = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+	".txt":  "text/plain",
+	".md":   "text/plain",
+}
+
+func attachmentMIMEType(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if t, ok := attachmentMIMEFloor[ext]; ok {
+		return t
+	}
+	if t := mime.TypeByExtension(ext); t != "" {
+		if i := strings.IndexByte(t, ';'); i >= 0 {
+			t = strings.TrimSpace(t[:i])
+		}
+		return t
+	}
+	return "application/octet-stream"
+}
+
+// filenameParam renders an attachment's filename for the part header.
+// Printable ASCII without quotes or backslashes rides a plain quoted
+// string; anything else (non-ASCII, quote, backslash) is an RFC 2231
+// extended parameter — the header line stays ASCII (raw non-ASCII in a
+// header parameter is where fragile relays break), and mime.ParseMedia-
+// Type decodes it back (bevin's inbound parser included). Control
+// characters never reach here (SendAs rejects them).
+func filenameParam(name string) string {
+	for _, r := range name {
+		if r < 0x20 || r > 0x7e || r == '"' || r == '\\' {
+			return "filename*=utf-8''" + rfc2231Escape(name)
+		}
+	}
+	return `filename="` + name + `"`
+}
+
+// rfc2231Escape percent-encodes a string as UTF-8 for an RFC 2231
+// extended parameter value (the unreserved set stays raw, %XX uppercase).
+func rfc2231Escape(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			strings.IndexByte("!#$&+^-_`.", byte(r)) >= 0 {
+			b.WriteRune(r)
+			continue
+		}
+		for _, c := range []byte(string(r)) {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// base64Wrapped renders a part body as RFC 2045 base64: 76-character
+// CRLF-terminated lines. The base64 alphabet has no ".", so a line can
+// never start with one — the DATA stream's terminator ("<CRLF>.<CRLF>")
+// stays unambiguous no matter what the file contains.
+func base64Wrapped(data []byte) string {
+	enc := base64.StdEncoding.EncodeToString(data)
+	var b strings.Builder
+	for len(enc) > 0 {
+		n := 76
+		if len(enc) < n {
+			n = len(enc)
+		}
+		b.WriteString(enc[:n])
+		b.WriteString("\r\n")
+		enc = enc[n:]
+	}
+	return b.String()
 }
 
 func toCRLF(s string) string {
