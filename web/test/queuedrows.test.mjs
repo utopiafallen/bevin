@@ -73,7 +73,7 @@ vc.on("error", (...a) => jsdomErrors.push(a.join(" ")));
 // queue state, JSON, not a stream).
 // state.queue: the conversation's queue (GET .../queue + the busy reply).
 // state.messages: the per-conversation history pages.
-const state = { busy: false, queue: [], messages: {}, lastHold: null };
+const state = { busy: false, queue: [], queueC2: [], messages: {}, lastHold: null, lastHoldConv: null };
 
 const jsonResp = (obj, ctype) => ({
   ok: true,
@@ -91,14 +91,21 @@ const fetchImpl = async (url, opts) => {
     const id = msgMatch[1];
     return jsonResp({ messages: state.messages[id] || [], pending_agent_messages: [] });
   }
-  if (method === "POST" && u === "/api/conversations/c/messages/stream") {
+  const streamMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages\/stream$/);
+  if (method === "POST" && streamMatch) {
     // The busy reply (the design: 200 JSON {queued, queue}, no stream).
-    return jsonResp({ queued: state.busy, queue: state.queue });
+    // Any conversation id — scenario 11 switches the view to "c2" and
+    // the stub must serve it (the orphaned-hold repro).
+    const sid = streamMatch[1];
+    return jsonResp({ queued: state.busy, queue: sid === "c2" ? state.queueC2 : state.queue });
   }
-  const queueMatch = u.match(/^\/api\/conversations\/c\/queue(\/\d+)?(\/hold)?$/);
+  const queueMatch = u.match(/^\/api\/conversations\/([^/?]+)\/queue(\/\d+)?(\/hold)?$/);
   if (queueMatch) {
-    if (method === "POST") state.lastHold = JSON.parse((opts && opts.body) || "{}").held;
-    return jsonResp({ queue: state.queue });
+    if (method === "POST") {
+      state.lastHold = JSON.parse((opts && opts.body) || "{}").held;
+      state.lastHoldConv = queueMatch[1]; // which conversation the hold went to
+    }
+    return jsonResp({ queue: queueMatch[1] === "c2" ? state.queueC2 : state.queue });
   }
   const metaMatch = u.match(/^\/api\/conversations\/([^/?]+)$/);
   if (metaMatch) {
@@ -290,6 +297,68 @@ await sleep(50);
 check("the old editor element left the log (the re-render rebuilt the rows)", el7.isConnected, false);
 check("the re-rendered row has no editor marker", queuedRows()[0].classList.contains("msg-queued-editing"), false);
 check("the hold was released on abandon", state.lastHold, false);
+
+console.log("scenario 8: the hold's own echo re-render must not tear down the editor");
+// The repro (user report: "the composer immediately flashes back to the
+// unedited state"): the server broadcasts the hold's own nudge to ALL
+// clients — including the one that sent the hold — and the "queue" nudge
+// handler re-renders the queue one round-trip after the editor opens.
+// The pre-fix renderQueuedRows tore the editor down there (released the
+// hold). The fix: an in-progress editor is repainted in place on a
+// re-render that still shows its row — value, caret, focus, hold.
+state.queue = [{ id: 21, content: "echo me", images: [], location: null, held: false }];
+await window.__renderQueuedRows();
+const el8 = queuedRows()[0];
+window.__startQueueEdit(state.queue[0], el8, el8.querySelector(".bubble"));
+await sleep(20);
+check("the editor is open (marker + hold)", el8.classList.contains("msg-queued-editing") && state.lastHold === true, true);
+state.queue[0].held = true; // the server marked the row held
+await window.__renderQueuedRows(); // the hold-echo nudge's body
+const q8 = queuedRows();
+const el8b = q8[0];
+const ta8 = el8b ? el8b.querySelector("textarea.msg-queued-edit") : null;
+check("the editor survived the hold-echo re-render", !!ta8, true);
+check("the editor marker survived", el8b ? el8b.classList.contains("msg-queued-editing") : null, true);
+check("the hold was NOT released (the editor still owns the row)", state.lastHold, true);
+check("exactly one queued row (rebuilt in place, no stray duplicate)", q8.length, 1);
+
+console.log("scenario 9: typed text + the caret survive the re-render");
+if (ta8) {
+  ta8.value = "echo me, with an edit";
+  ta8.focus();
+  ta8.setSelectionRange(11, 11);
+}
+await window.__renderQueuedRows(); // any nudge (any client) while typing
+const q9 = queuedRows();
+const ta9 = q9[0] ? q9[0].querySelector("textarea.msg-queued-edit") : null;
+check("the typed value survived", ta9 ? ta9.value : null, "echo me, with an edit");
+check("the caret position survived", ta9 ? [ta9.selectionStart, ta9.selectionEnd] : null, [11, 11]);
+
+console.log("scenario 10: the row leaving the queue releases the hold (delivery)");
+state.queue = []; // the head was delivered
+await window.__renderQueuedRows();
+check("the editor is gone with its row", !!document.querySelector("textarea.msg-queued-edit"), false);
+check("the hold was released on delivery", state.lastHold, false);
+check("no queued rows", queuedRows().length, 0);
+
+console.log("scenario 11: leaving the conversation releases the hold on the OLD conversation");
+// The secondary bug: the editor's hold belongs to the conversation being
+// LEFT — openConversation flips convID before the async re-render lands,
+// so the pre-fix release went to the NEW conversation (a 404, swallowed)
+// and the held head stayed held on every device. abandonQueueEdit
+// releases it directly against the old id, synchronously, on the way out.
+state.messages.c2 = [];
+state.queueC2 = [];
+state.queue = [{ id: 31, content: "conv one row", images: [], location: null, held: false }];
+await window.__renderQueuedRows();
+const el11 = queuedRows()[0];
+window.__startQueueEdit(state.queue[0], el11, el11.querySelector(".bubble"));
+await sleep(20);
+check("the editor is open on c", el11.classList.contains("msg-queued-editing") && state.lastHold === true, true);
+window.mainView.open("c2");
+await sleep(50);
+check("the hold was released against the OLD conversation", [state.lastHoldConv, state.lastHold], ["c", false]);
+check("no editor survived into the new conversation", !!document.querySelector(".msg-queued-edit"), false);
 
 console.log("");
 if (failures) {

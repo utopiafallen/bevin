@@ -3925,8 +3925,15 @@
     }
 
     // Re-render this view's queued rows from the queue's state (rows
-    // omitted = a fresh GET). An in-progress edit is released first: a
-    // re-render racing the editor must not strand a held row.
+    // omitted = a fresh GET). An in-progress editor SURVIVES a re-render
+    // that still shows its row: the hold's own echo (queueHold → server
+    // nudge → broadcast to all clients, this one included) re-renders
+    // the queue one round-trip after the editor opens, and tearing it
+    // down there is the "composer flashes back" bug. Its value + caret
+    // are captured before the rebuild and the row is repainted with
+    // them. The hold is released only when the row actually leaves the
+    // queue (delivered/deleted) — a re-render must not strand a held
+    // row either way.
     function renderQueuedRows(rows) {
       if (!convID) return;
       if (rows === undefined) {
@@ -3940,10 +3947,24 @@
       var wasAtBottom = pinScroll(chatScroll);
       var editing = queueEditRow;
       queueRows = rows; // the last rendered queue (the swap's match data)
+      // The live editor state (value + caret + focus) BEFORE the rebuild
+      // — null when no editor is open or its row element is not on screen.
+      var editState = null;
+      if (editing != null) {
+        for (var ei = 0; ei < queuedEls.length; ei++) {
+          if (queuedEls[ei].getAttribute("data-qid") !== String(editing)) continue;
+          var eTa = queuedEls[ei].querySelector("textarea.msg-queued-edit");
+          if (eTa) editState = {
+            value: eTa.value,
+            start: eTa.selectionStart,
+            end: eTa.selectionEnd,
+            focus: document.activeElement === eTa
+          };
+          break;
+        }
+      }
       queuedEls.forEach(function (el) { el.remove(); });
       queuedEls = [];
-      queueEditRow = null; // a re-render ends any in-progress edit
-      if (editing != null) queueHold(editing, false); // release the abandoned hold
       // While a local stream owns this conversation's tail and the turn
       // has not started yet (the "user" event never tagged the row), the
       // queue's HEAD is this send's own message — the untagged optimistic
@@ -3956,10 +3977,31 @@
         var optRow = lastUserRow();
         if (optRow && !optRow.getAttribute("data-seq")) shown = rows.slice(1);
       }
+      // The editor's row, if it is still shown: repainted below with the
+      // captured state, and the hold STAYS set (the editor still owns the
+      // row). Row gone (delivered/deleted/skipped head): release the hold
+      // it took with it.
+      var keepEdit = null;
+      if (editing != null) {
+        for (var ki = 0; ki < shown.length; ki++) {
+          if (shown[ki].id === editing) { keepEdit = shown[ki]; break; }
+        }
+      }
+      queueEditRow = keepEdit ? keepEdit.id : null;
+      if (editing != null && !keepEdit) queueHold(editing, false);
       shown.forEach(function (row) {
         var el = queuedRowEl(row);
         queuedEls.push(el);
         chatLog.appendChild(el); // the wrapper keeps the tail invariant
+        if (keepEdit && row.id === keepEdit.id) {
+          paintQueueEdit(keepEdit, el, el.querySelector(".bubble"),
+            editState ? editState.value : (keepEdit.content || ""),
+            editState
+              ? (editState.focus
+                  ? { focus: true, start: editState.start, end: editState.end }
+                  : { focus: false })
+              : { focus: true, selectAll: true });
+        }
       });
       // Scroll only when rows actually appeared (not an edit re-render)
       // and the user was following the tail: a queue nudge from another
@@ -3979,6 +4021,25 @@
       }).catch(function () {});
     }
 
+    // The view is leaving the conversation (openConversation /
+    // startNewChat): the in-progress editor's hold belongs to the OLD
+    // conversation, and queueHold reads the closure's convID, which the
+    // caller is about to flip — so release it directly against the old
+    // id. Without this the held head stays held on EVERY device (queue
+    // delivery blocks) until the user re-opens the conversation and
+    // commits or cancels. The 404 on an already-gone row is swallowed
+    // (same as queueHold).
+    function abandonQueueEdit(oldConv) {
+      if (queueEditRow == null || !oldConv) return;
+      var qid = queueEditRow;
+      queueEditRow = null; // the commit/abort closures inert out on this
+      fetch("/api/conversations/" + oldConv + "/queue/" + qid + "/hold", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ held: false })
+      }).catch(function () {});
+    }
+
     // The inline edit: the row's bubble becomes a textarea (the hold is
     // set on open — a held HEAD blocks delivery, the turn keeps running —
     // and released when the edit commits or is abandoned). Enter
@@ -3986,16 +4047,29 @@
     // editor (distinct from the held STATE, which another client's
     // editor also sets): its CSS stretches the bubble to the row's full
     // width, so the composer reads as a composer, not a ~20ch box.
+    // The opener only guards + sets the hold; the DOM build is
+    // paintQueueEdit so a re-render (renderQueuedRows) can repaint the
+    // editor in place — the hold's own echo re-renders the queue one
+    // round-trip after this opener runs.
     function startQueueEdit(row, el, bubble) {
       if (queueEditRow != null) return; // one editor per view
       queueEditRow = row.id;
       queueHold(row.id, true);
+      paintQueueEdit(row, el, bubble, row.content || "", { focus: true, selectAll: true });
+    }
+
+    // Build (or rebuild) the editor DOM on a queued row. value = the
+    // textarea content. focusState: {focus:true, selectAll:true} =
+    // initial open (focus + select all); {focus:true, start, end} =
+    // restore the caret (a re-render while the user is typing);
+    // {focus:false} = don't steal focus (the user had clicked away).
+    function paintQueueEdit(row, el, bubble, value, focusState) {
       el.classList.add("msg-queued-held");
       el.classList.add("msg-queued-editing");
       var ta = document.createElement("textarea");
       ta.className = "msg-queued-edit";
-      ta.rows = Math.max(2, (row.content || "").split("\n").length);
-      ta.value = row.content || "";
+      ta.rows = Math.max(2, String(value).split("\n").length);
+      ta.value = value;
       ta.spellcheck = false;
       var save = document.createElement("button");
       save.type = "button";
@@ -4012,8 +4086,11 @@
       acts.appendChild(save);
       acts.appendChild(cancel);
       bubble.appendChild(acts);
-      ta.focus();
-      ta.select();
+      if (focusState && focusState.focus) {
+        ta.focus();
+        if (focusState.selectAll) ta.select();
+        else if (typeof focusState.start === "number") ta.setSelectionRange(focusState.start, focusState.end);
+      }
       function commit() {
         if (queueEditRow !== row.id) return;
         queueEditRow = null;
@@ -5378,6 +5455,7 @@
       // Leaving a conversation that has an in-flight turn: abort the live
       // view (the turn continues server-side and is persisted).
       abortStream(convID);
+      abandonQueueEdit(convID); // an in-progress queued edit held THIS conversation's head
       convID = null;
       wsRefInvalidate(); // no conversation: no reference frame
       resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
@@ -5456,7 +5534,10 @@
       // loadHistory renders it when the user returns). A no-op for the
       // same conversation.
       var old = convID;
-      if (old && old !== id) abortStream(old);
+      if (old && old !== id) {
+        abortStream(old);
+        abandonQueueEdit(old); // an in-progress queued edit held the OLD conversation's head
+      }
       convID = id;
       wsRefInvalidate(); // a different conversation: a different workspace is the reference frame
       resetSkillsPop(); // the previous conversation's list is stale until the meta load lands
