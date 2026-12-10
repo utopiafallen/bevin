@@ -84,6 +84,12 @@ The app's `brand.css` cannot be loaded — every token is inlined as a raw
 value. The **light-theme** values are the email palette (mail has no dark
 mode).
 
+This is the **default** bevin brand — the fallback that keeps generated
+mail polished out of the box, not a law: when the user names a style of
+their own (a company or business brand doc, a saved template, "match the
+look of this mail"), that style governs the design — the email-safe
+constraints below stay the floor.
+
 ### Constraints (email-safe)
 - **Inline `style=""` only** — no `<style>` blocks, no classes, no media
   queries, no JS. Clients strip or ignore them.
