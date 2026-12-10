@@ -19,7 +19,7 @@
  */
 "use strict";
 
-const VERSION = "shell-v2";
+const VERSION = "shell-v3";
 const CACHE = "bevin-" + VERSION;
 
 // The app shell, precached at install so first open after install works
@@ -36,6 +36,7 @@ const SHELL = [
   "/icon-192.png",
   "/icon-512.png",
   "/icon-maskable-512.png",
+  "/badge-96.png",
   "/apple-touch-icon.png",
   "/fonts/nunito-variable.woff2",
 ];
@@ -129,8 +130,12 @@ self.addEventListener("push", (e) => {
       if (await anyClientVisible()) return; // the app is looking at it
       await self.registration.showNotification(payload.title || "bevin", {
         body: payload.body || undefined,
+        // icon = the notification's large artwork. badge = the small
+        // status-bar / stack glyph: Android reads ONLY its alpha channel
+        // and tints it with the system theme, so it is a dedicated 96px
+        // monochrome silhouette — the colour icon would render as a blob.
         icon: "/icon-192.png",
-        badge: "/icon-192.png",
+        badge: "/badge-96.png",
         // Same tag = the newest turn replaces the previous one (no
         // stack of "turn complete" notifications per tool loop).
         tag: "bevin-" + (payload.conv_id || payload.kind || "system"),
