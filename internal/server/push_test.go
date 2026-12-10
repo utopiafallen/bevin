@@ -166,6 +166,96 @@ func TestPushSubscribeEndpoint(t *testing.T) {
 	}
 }
 
+// TestPushSubscribeConfirmsOnlyNew — the confirmation (a test
+// notification on subscribe) fires for a NEW endpoint only. The
+// client's launch self-heal re-asserts the device's subscription —
+// the SAME endpoint — on every app open (it is how a device whose
+// server row was pruned after an endpoint rotation gets healed), so a
+// confirmation per POST would banner the user on every launch. The
+// rotated endpoint (a NEW row) confirms: the banner proves the heal
+// landed on the device.
+func TestPushSubscribeConfirmsOnlyNew(t *testing.T) {
+	a, _ := testAppWithPush(t)
+	srv := httptest.NewServer(a)
+	defer srv.Close()
+
+	var hits int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Consume the body (like TestPushSendDeliversAndPrunes' fake),
+		// and answer with an explicit Content-Length: a bodyless 201
+		// with no Content-Length makes the server close the connection
+		// after the response, and a keep-alive client racing that close
+		// fails the leg with an EOF (the fan-out spawns one goroutine
+		// per subscription — concurrent reuse of the pooled connection).
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(201) // FCM's accepted
+	}))
+	defer fake.Close()
+
+	body := fmt.Sprintf(`{"endpoint":%q,"keys":{"p256dh":%q,"auth":%q},"user_agent":"test"}`,
+		fake.URL+"/ep1", realP256dh(), realAuth())
+	post := func() {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/push/subscribe", strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "bevin_session", Value: "tok-test"})
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("subscribe status = %d, want 200", res.StatusCode)
+		}
+	}
+
+	post()
+	waitPush(t, func() bool { return atomic.LoadInt32(&hits) == 1 }) // the confirmation
+
+	// The re-assert (the launch self-heal): same endpoint, the row
+	// already exists — a confirmation per POST would banner the user
+	// on every app open.
+	post()
+	time.Sleep(300 * time.Millisecond) // a (buggy) second confirmation would land here
+	if n := atomic.LoadInt32(&hits); n != 1 {
+		t.Fatalf("re-assert sent %d pushes, want 0 (the confirmation is a new-endpoint event)", n)
+	}
+
+	// A ROTATED endpoint confirms — the heal's proof. The client's
+	// rotation flow deletes the old endpoint first, then posts the new
+	// one (sw.js / the page watch): the confirmation fans out to the
+	// NEW device only (the old row is gone, nothing left to deliver to).
+	del, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/push/subscribe", strings.NewReader(fmt.Sprintf(`{"endpoint":%q}`, fake.URL+"/ep1")))
+	del.AddCookie(&http.Cookie{Name: "bevin_session", Value: "tok-test"})
+	res, err := http.DefaultClient.Do(del)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("old-endpoint delete status = %d, want 200", res.StatusCode)
+	}
+	body2 := fmt.Sprintf(`{"endpoint":%q,"keys":{"p256dh":%q,"auth":%q},"user_agent":"test"}`,
+		fake.URL+"/ep2", realP256dh(), realAuth())
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/push/subscribe", strings.NewReader(body2))
+	req.AddCookie(&http.Cookie{Name: "bevin_session", Value: "tok-test"})
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("rotate subscribe status = %d, want 200", res.StatusCode)
+	}
+	waitPush(t, func() bool { return atomic.LoadInt32(&hits) >= 2 }) // the rotate confirmation (one leg — the old row is deleted)
+	us, _ := a.ag.UserStoreFor("admin")
+	subs, _ := us.ListPushSubscriptions()
+	if len(subs) != 1 || subs[0].Endpoint != fake.URL+"/ep2" {
+		t.Fatalf("after rotate: %+v, want only the new endpoint", subs)
+	}
+}
+
 // TestPushSendDeliversAndPrunes — a fake push service stands in for
 // FCM/Mozilla (the stored endpoint URL is what we POST to, so the test
 // points it at a local server): the wire format is a VAPID JWS, and a
@@ -188,7 +278,7 @@ func TestPushSendDeliversAndPrunes(t *testing.T) {
 	defer fake.Close()
 
 	us, _ := a.ag.UserStoreFor("admin")
-	if err := us.AddPushSubscription(storeSub(fake.URL + "/sub1")); err != nil {
+	if _, err := us.AddPushSubscription(storeSub(fake.URL + "/sub1")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -239,7 +329,7 @@ func TestPushSendUnconfiguredNoop(t *testing.T) {
 	defer fake.Close()
 
 	us, _ := a.ag.UserStoreFor("admin")
-	_ = us.AddPushSubscription(storeSub(fake.URL + "/sub1"))
+	_, _ = us.AddPushSubscription(storeSub(fake.URL + "/sub1"))
 	a.pushSend("admin", "T", "B", "c1", "", "turn")
 	time.Sleep(150 * time.Millisecond) // let a (buggy) send have time to arrive
 	if atomic.LoadInt32(&hits) != 0 {

@@ -251,18 +251,26 @@ func (a *App) pushSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
-	if err := us.AddPushSubscription(store.PushSubscription{
+	// A NEW subscription is a delivery grant: confirm it arrived with a
+	// test notification (the user sees the banner the moment they enable
+	// — and a broken keypair fails HERE, not on the first real turn). A
+	// RE-ASSERT of an already-subscribed endpoint (the client's launch
+	// self-heal — the server prunes the row when the push service reports
+	// the endpoint dead, and the browser's rotation event may have fired
+	// before any listener existed) must stay SILENT: the row already
+	// exists, and a banner on every app open is noise.
+	inserted, err := us.AddPushSubscription(store.PushSubscription{
 		Endpoint:  req.Endpoint,
 		P256dh:    req.Keys.P256dh,
 		Auth:      req.Keys.Auth,
 		UserAgent: req.UserAgent,
-	}); err != nil {
+	})
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	// A subscription is a delivery grant: confirm it arrived with a test
-	// notification (the user sees the banner the moment they enable —
-	// and a broken keypair fails HERE, not on the first real turn).
-	a.pushSend(u.Handle, "bevin", "Notifications are on for this device.", "", "", "system")
+	if inserted {
+		a.pushSend(u.Handle, "bevin", "Notifications are on for this device.", "", "", "system")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

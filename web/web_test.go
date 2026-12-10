@@ -374,6 +374,13 @@ func TestPwaPushWiring(t *testing.T) {
 		`visibilityState === "visible"`, // the double-notify gate
 		`e.data.json()`,                 // the UA-decrypted payload
 		`"/?conv="`,                     // the deep-link data
+		// The background subscription lifecycle: the OS rotates the
+		// device's endpoint (FCM token refresh) and fires
+		// pushsubscriptionchange ONCE — with the app usually closed.
+		// Without this handler a rotated device is pruned by the server
+		// and never re-registers (the phone loses push permanently).
+		`self.addEventListener("pushsubscriptionchange"`,
+		`bevin-push-off`, // the intent gate: a manual disable is never re-enabled
 	} {
 		if !bytes.Contains(sw, []byte(want)) {
 			t.Errorf("sw.js missing the push wiring: %s", want)
@@ -388,6 +395,13 @@ func TestPwaPushWiring(t *testing.T) {
 		`get("conv")`,
 		`applicationServerKey`,
 		`pushStatus`,
+		// The launch self-heal (the pruned-row repair — the server's
+		// row list is the fan-out's gate) + the page-side rotation
+		// watch + the intent marker the manual Disable sets.
+		`startPushLifecycle()`,
+		`reassertPushSub`,
+		`pushsubscriptionchange`,
+		`bevin-push-off`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the push wiring: %s", want)

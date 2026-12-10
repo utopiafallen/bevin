@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -22,21 +23,31 @@ type PushSubscription struct {
 }
 
 // AddPushSubscription upserts the subscription (the same endpoint
-// re-subscribing — the device's keys refresh in place).
-func (s *UserStore) AddPushSubscription(sub PushSubscription) error {
+// re-subscribing — the device's keys refresh in place). It reports
+// whether the row was NEW (inserted) versus refreshed: the subscribe
+// endpoint confirms a NEW device with a test notification, and a
+// re-assert of an already-subscribed endpoint (the client's launch
+// self-heal) must stay silent — a confirmation banner on every app
+// open is noise, not a grant.
+func (s *UserStore) AddPushSubscription(sub PushSubscription) (bool, error) {
 	if sub.Endpoint == "" || sub.P256dh == "" || sub.Auth == "" {
-		return fmt.Errorf("push subscription: endpoint, p256dh and auth are all required")
+		return false, fmt.Errorf("push subscription: endpoint, p256dh and auth are all required")
 	}
-	_, err := s.db.Exec(
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM push_subscriptions WHERE endpoint = ?`, sub.Endpoint).Scan(&one)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("add push subscription: %w", err)
+	}
+	inserted := errors.Is(err, sql.ErrNoRows)
+	if _, err := s.db.Exec(
 		`INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh,
 			auth = excluded.auth, user_agent = excluded.user_agent`,
-		sub.Endpoint, sub.P256dh, sub.Auth, sub.UserAgent, nowUTC())
-	if err != nil {
-		return fmt.Errorf("add push subscription: %w", err)
+		sub.Endpoint, sub.P256dh, sub.Auth, sub.UserAgent, nowUTC()); err != nil {
+		return false, fmt.Errorf("add push subscription: %w", err)
 	}
-	return nil
+	return inserted, nil
 }
 
 // RemovePushSubscription removes the device's subscription (unsubscribe).

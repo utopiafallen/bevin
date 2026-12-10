@@ -147,6 +147,68 @@ self.addEventListener("push", (e) => {
   );
 });
 
+// The subscription's BACKGROUND lifecycle (the pushsubscriptionchange
+// event): the OS rotates the device's endpoint (an FCM token refresh
+// after an OS/Chrome update, a reinstall) and fires this event ONCE —
+// at the rotation, on a phone usually with the app CLOSED. The old
+// endpoint is dead: the server prunes its row on the next push's 4xx,
+// and a device that never re-registers receives no notification again
+// (the pre-fix builds had no listener anywhere — a routine rotation
+// permanently killed the phone's push). Re-assert the NEW endpoint
+// here, in the background: same-origin fetch carries the session
+// cookie, the subscribe endpoint is an idempotent upsert, and it
+// confirms only a NEW endpoint (a routine re-assert raises no banner).
+// An admin keygen since the stored sub leaves the sub on the old VAPID
+// pair — the page's launch self-heal re-subscribes it against the
+// current key (the SW keeps this handler minimal). The page's launch
+// self-heal is also the backstop for a rotation that fired before
+// this code was running.
+self.addEventListener("pushsubscriptionchange", (e) => {
+  e.waitUntil(
+    (async () => {
+      try {
+        // The user's INTENT is the gate: a manual Disable (the Profile
+        // row) sets bevin-push-off — "disable = unsubscribe" is the only
+        // off switch, and a background handler that re-subscribed would
+        // break the contract.
+        let off = false;
+        try { off = self.localStorage.getItem("bevin-push-off") === "1"; } catch (err) {}
+        if (off) return;
+        const sub = (e && e.newSubscription) || (await self.registration.pushManager.getSubscription());
+        if (!sub) {
+          // Permission revoked: the device's sub is gone — drop the
+          // server's row (nothing left to deliver to).
+          if (e && e.oldSubscription) {
+            await fetch("/api/push/subscribe", {
+              method: "DELETE",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ endpoint: e.oldSubscription.endpoint }),
+            });
+          }
+          return;
+        }
+        // A rotation: the old endpoint's row is dead weight (the prune
+        // would take it on the next push's 4xx) — delete it explicitly,
+        // then upsert the new endpoint.
+        const old = e && e.oldSubscription;
+        if (old && old.endpoint !== sub.endpoint) {
+          await fetch("/api/push/subscribe", {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ endpoint: old.endpoint }),
+          });
+        }
+        const j = sub.toJSON();
+        await fetch("/api/push/subscribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, user_agent: "pwa-sw" }),
+        });
+      } catch (err) { /* best-effort — the page's launch self-heal is the backstop */ }
+    })()
+  );
+});
+
 // Click a notification: open (or focus) the app at the conversation.
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();

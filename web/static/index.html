@@ -6976,6 +6976,7 @@ if (threadPaneEl) {
       openEventChannel(); // multi-device sync: this tab's nudge channel (idempotent)
       refreshPwaPrompt(); // the one-shot install card (mobile, until dismissed)
       maybeAutoSubscribe(); // web push: first standalone launch subscribes (one-shot)
+      startPushLifecycle(); // web push: rotation watch + the launch self-heal (re-assert this device's sub)
       // ?conv= deep link (a web-push notification click): one-shot —
       // point the restore below at that conversation, strip the param.
       var _dl = new URLSearchParams(location.search).get("conv");
@@ -8197,6 +8198,12 @@ if (threadPaneEl) {
         btn.hidden = false;
         btn.onclick = async function () {
           btn.disabled = true;
+          // The INTENT marker: the launch self-heal and the SW's
+          // background rotation handler must NOT re-subscribe a device
+          // the user deliberately turned off ("disable = unsubscribe"
+          // is the only off switch — re-enabling it behind the user's
+          // back would break the contract).
+          try { localStorage.setItem("bevin-push-off", "1"); } catch (e) {}
           try {
             await fetch("/api/push/subscribe", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: sub.endpoint }) });
             await sub.unsubscribe();
@@ -8214,6 +8221,9 @@ if (threadPaneEl) {
             var perm = Notification.permission;
             if (perm === "default") perm = await Notification.requestPermission();
             if (perm !== "granted") { status.textContent = "permission not granted."; btn.disabled = false; return; }
+            // Re-enabling: lift the intent marker so the self-heal may
+            // keep this device registered from now on.
+            try { localStorage.removeItem("bevin-push-off"); } catch (e) {}
             var reg2 = await navigator.serviceWorker.ready;
             await doSubscribe(reg2, st);
           } catch (e) {
@@ -8256,6 +8266,110 @@ if (threadPaneEl) {
         }
         localStorage.setItem("bevin-push-auto", "1");
       } catch (e) { /* auto-subscribe is best-effort — the manual path remains */ }
+    }
+
+    // The subscription's SELF-HEAL (every launch): the server prunes a
+    // device's row when the push service reports its endpoint dead —
+    // an FCM token rotation after an OS/Chrome update — and the
+    // browser's pushsubscriptionchange event that carries the new
+    // endpoint fires ONCE, at the rotation. A device that missed it
+    // (the app was closed, or a pre-fix build with no listener at all)
+    // is left with a live LOCAL subscription and NO server row — the
+    // fan-out's recipient list is empty, and no notification can ever
+    // reach the device again. Every launch re-asserts the device's
+    // subscription (the endpoint is an idempotent upsert — a SILENT
+    // no-op while the row is there; the server confirms only a new
+    // endpoint): the next app open heals the lost row, no user action
+    // needed. The user's INTENT is the gate: a manual Disable (the
+    // Profile row) sets bevin-push-off — "disable = unsubscribe" is the
+    // only off switch, and a self-heal that re-enabled a disabled
+    // device would break the contract.
+    async function reassertPushSub(reg) {
+      try {
+        if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+        try { if (localStorage.getItem("bevin-push-off")) return; } catch (e) {}
+        var sub = await reg.pushManager.getSubscription();
+        if (!sub) return; // nothing local to assert (maybeAutoSubscribe / the manual row cover it)
+        var st = await (await fetch("/api/push/status")).json();
+        if (!st.configured) return;
+        // An admin keygen since the stored sub: the sub rides the OLD
+        // VAPID pair — re-asserting it would re-store a dead sub (the
+        // browser validates the VAPID signature against the sub's
+        // applicationServerKey). Re-subscribe against the current key,
+        // exactly like maybeAutoSubscribe's mismatch branch.
+        var saved = null;
+        try { saved = localStorage.getItem("bevin-push-pubkey"); } catch (e) {}
+        if (saved && saved !== st.public_key) {
+          var old = sub.toJSON();
+          await fetch("/api/push/subscribe", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: old.endpoint }) });
+          await sub.unsubscribe();
+          sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToUint8Array(st.public_key) });
+          try { localStorage.setItem("bevin-push-pubkey", st.public_key); } catch (e) {}
+        }
+        var j = sub.toJSON();
+        await fetch("/api/push/subscribe", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, user_agent: navigator.userAgent })
+        });
+      } catch (e) { /* self-heal is best-effort — the manual path remains */ }
+    }
+
+    // The page-side subscription-rotation watch: while this tab is
+    // open, a pushsubscriptionchange is handled immediately (the SW
+    // carries the same duty in the background when the app is closed —
+    // sw.js). The event fires ONCE at the rotation; handling it here
+    // means a rotation observed by an open tab re-registers in the
+    // same second, instead of waiting for the next launch.
+    async function watchPushSubChange(reg) {
+      try {
+        reg.pushManager.addEventListener("pushsubscriptionchange", async function (e) {
+          try {
+            var sub = (e && e.newSubscription) || (await reg.pushManager.getSubscription());
+            if (!sub) {
+              // Permission revoked: drop the server's row (the SW's
+              // background handler does the same — both fire when the
+              // page is open; the DELETE is idempotent).
+              var oldRev = e && e.oldSubscription;
+              if (oldRev) await fetch("/api/push/subscribe", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: oldRev.endpoint }) });
+              refreshPushRow();
+              return;
+            }
+            try { if (localStorage.getItem("bevin-push-off")) return; } catch (err) {}
+            var oldRot = e && e.oldSubscription;
+            if (oldRot && oldRot.endpoint !== sub.endpoint) {
+              await fetch("/api/push/subscribe", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: oldRot.endpoint }) });
+            }
+            var st = await (await fetch("/api/push/status")).json();
+            if (!st.configured) return;
+            var saved = null;
+            try { saved = localStorage.getItem("bevin-push-pubkey"); } catch (err) {}
+            if (saved && saved !== st.public_key) {
+              await sub.unsubscribe();
+              sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToUint8Array(st.public_key) });
+              try { localStorage.setItem("bevin-push-pubkey", st.public_key); } catch (err) {}
+            }
+            var j = sub.toJSON();
+            var r = await fetch("/api/push/subscribe", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, user_agent: navigator.userAgent })
+            });
+            if (r.ok) refreshPushRow();
+          } catch (err) { /* best-effort — the launch self-heal is the backstop */ }
+        });
+      } catch (e) { /* no usable registration — the launch self-heal covers it */ }
+    }
+
+    // Wire both: once the SW is active, watch its registration and
+    // re-assert this device's subscription. Any display mode (a
+    // desktop tab with a granted sub heals its own row too) — no
+    // permission prompt is involved, so maybeAutoSubscribe's
+    // standalone gate does not apply.
+    function startPushLifecycle() {
+      if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+      navigator.serviceWorker.ready.then(function (reg) {
+        watchPushSubChange(reg);
+        reassertPushSub(reg);
+      }).catch(function () {});
     }
 
     // openConversation switches the active conversation (from a history
