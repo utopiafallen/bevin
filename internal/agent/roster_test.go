@@ -596,6 +596,12 @@ func TestRosterPresenceOnly(t *testing.T) {
 	ctx := context.Background()
 	t.Cleanup(func() { rosterQuietGrace = 15 * time.Minute })
 
+	// Let the creation activity age out before the grace=0 phase: the wall
+	// clock is tick-quantized, so on a fast box both creations can land in
+	// the same tick as the check, where time.Since() is exactly 0 and
+	// `0 <= 0` classifies a just-created sibling as "active" (flake).
+	time.Sleep(100 * time.Millisecond)
+
 	// Grace 0: anything with past activity is idle → the roster is empty
 	// → all idle means nothing announced.
 	rosterQuietGrace = 0

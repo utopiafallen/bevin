@@ -55,9 +55,10 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { JSDOM, VirtualConsole } from "jsdom";
 
-const staticDir = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "static");
+const staticDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "static");
 let html = readFileSync(path.join(staticDir, "index.html"), "utf8");
 const md = readFileSync(path.join(staticDir, "markdown.js"), "utf8");
 html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "</script>");

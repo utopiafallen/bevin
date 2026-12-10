@@ -417,13 +417,19 @@ func TestCronCommandIntervalTaskHandoff(t *testing.T) {
 	waitTaskState(t, a, "u1", tasks[0].ID, "done")
 	// The settled task: the next due tick clears the mark and fires a
 	// fresh instance (spawn as soon as one finishes) — which hands the
-	// mark to ITS task again (the interval semantics).
+	// mark to ITS task again (the interval semantics). The rearm holds
+	// the FRESH task on a new gate: the handoff observation (the mark)
+	// is against a LIVE task, and the test settles its own work before
+	// ending (no in-flight run left for the store cleanup to race).
+	gp.rearm()
 	forceCronTick(t, a, "u1")
 	fresh := waitForCommandRun(t, a, "u1", "cmd-handoff")
 	if fresh.TaskID == "" || fresh.TaskID == run.TaskID {
 		t.Fatalf("fresh fire's task = %q, want a NEW task (the settled task's instance re-fired)", fresh.TaskID)
 	}
 	waitForMark(t, a, "cmd-handoff", fresh.TaskID)
+	close(gp.gate)
+	waitTaskState(t, a, "u1", fresh.TaskID, "done")
 }
 
 // TestCronCommandSkipWhileRunning: skip-while-running covers the WHOLE

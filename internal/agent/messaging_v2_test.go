@@ -662,14 +662,23 @@ func TestAgentMsgToRunningTaskDeliversAfterRun(t *testing.T) {
 		t.Fatal("task has no owned conversation")
 	}
 	taskConv := *tk.ConversationID
+	// A turn start DELIVERS whatever is already pending (announceTurnStart
+	// runs before the turn's model call), so "mid-run" is only well-defined
+	// once the running turn's history is fixed — the model call in flight.
+	// The task's in-progress state flips BEFORE the turn start, so sending
+	// on that observation would race the run's own turn start: a note that
+	// lands before announceTurnStart belongs to the run's turn (delivered
+	// at its start, in the model's history) — correct behavior, not an
+	// injection. The gate holds the call, so once it is in flight the
+	// turn cannot settle before the send.
+	waitFor(t, func() bool { return rg.requestCount() >= 1 }, "the run's turn to reach the model")
 	// A note to the RUNNING task: queued, deferred (in-flight guard).
 	got := sendAgentMsg(t, a, sender, taskConv, "FYI: the staging key rotated", store.AgentMsgNote, nil)
 	if !contains(got, "will wake") {
 		t.Fatalf("send confirmation = %q, want the wake notice for an agent conversation", got)
 	}
-	// While the run holds the conversation: exactly ONE model request
-	// (the run's own turn) — the message was not injected.
-	waitFor(t, func() bool { return rg.requestCount() >= 1 }, "the run's turn to reach the model")
+	// While the run holds the conversation: still exactly ONE model request
+	// (the run's own turn) — the message was not injected, no delivery row.
 	if row := findAgentMsgRow(t, us, taskConv, "staging key rotated"); row != nil {
 		t.Fatal("the message was delivered mid-run (it must queue, not inject)")
 	}
