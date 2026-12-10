@@ -83,7 +83,7 @@ func TestRankSearchLegLogs(t *testing.T) {
 		{Kind: UnitTextChunk, Cosine: 0.65},
 		{Cosine: 0.6},
 	}
-	a.rankSearchLeg("u1", RankLegFile, "dot product of two vectors", cands)
+	a.rankSearchLeg("u1", RankLegFile, "dot product of two vectors", 0, cands)
 	if cands[0].Fused != 0.8 || cands[2].Fused != 0.6 {
 		t.Fatalf("Fused = %v/%v, want the raw cosines", cands[0].Fused, cands[2].Fused)
 	}
@@ -155,5 +155,94 @@ func TestSearchAllRankWiring(t *testing.T) {
 	}
 	if convLines != 2 || fileLines != 1 {
 		t.Fatalf("logged legs: conversation=%d file=%d, want 2/1", convLines, fileLines)
+	}
+}
+
+// TestRelevanceNudgeRankWiring pins the nudge surface's wiring: the
+// conversation + file legs run through the ranker at the nudge's floor
+// — the nudge's behavior is UNCHANGED (the above-floor hits, in score
+// order, nil when nothing clears the floor), and the calibration
+// stream carries both legs at BOTH floors (the sub-floor candidates
+// logged as floor failures — the 0.75/0.85 operating point's data, the
+// FIT's input). The Go-side legs (memory/skill/vault) stay outside the
+// ranker for now — the follow-up wires them across both surfaces.
+func TestRelevanceNudgeRankWiring(t *testing.T) {
+	a, us, f, emb, convID := nudgeSetup(t)
+	other, err := us.CreateConversation("the earlier thread", "m1")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	ws, err := us.CreateWorkspace("Probe Docs", "", "")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if err := us.UpsertWorkspaceFile(ws.ID, "lecture.mp3", "lecture.mp3", 1000, "h", "agent", "audio", ""); err != nil {
+		t.Fatalf("UpsertWorkspaceFile: %v", err)
+	}
+	rows, _ := us.ListWorkspaceFiles(ws.ID)
+	if len(rows) != 1 {
+		t.Fatalf("files = %d, want 1", len(rows))
+	}
+	if err := us.SetWorkspaceFileIngested(rows[0].ID, true); err != nil {
+		t.Fatalf("SetWorkspaceFileIngested: %v", err)
+	}
+	// 9 words — clears the message-length gate.
+	query := "how does the lecture explain the dot product today"
+	emb.vecs[query] = unitVec(0)
+	f.canned = []qdrant.Hit{
+		{ID: 1, Score: 0.8, Payload: map[string]any{"conversation_id": other.ID, "seq": float64(1), "role": "user", "content": "the earlier dot-product discussion", "created_at": "2026-12-10T00:00:00Z"}},
+		{ID: 2, Score: 0.6, Payload: map[string]any{"conversation_id": other.ID, "seq": float64(2), "role": "user", "content": "a weaker earlier mention", "created_at": "2026-12-10T00:01:00Z"}},
+		{ID: 3, Score: 0.78, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "lecture.mp3", "name": "lecture.mp3", "unit": "audio-window", "t0": float64(0), "t1": float64(300)}},
+		{ID: 4, Score: 0.5, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "notes.md", "name": "notes.md", "chunk": float64(0), "content": "unrelated notes"}},
+	}
+
+	// THE USER floor (0.75): the above-floor hits, unchanged.
+	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
+	if len(hits) != 2 {
+		t.Fatalf("nudge hits = %+v, want the two above-floor hits (behavior unchanged)", hits)
+	}
+	if hits[0].score != 0.8 || hits[1].score != 0.78 {
+		t.Fatalf("order/scores = %v/%v, want 0.8 then 0.78 (the score order kept)", hits[0].score, hits[1].score)
+	}
+
+	// THE ASSISTANT floor (0.85): nothing clears it — nil, as pre-wiring.
+	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); hits != nil {
+		t.Fatalf("assistant-floor nudge hits = %+v, want nil (nothing clears 0.85)", hits)
+	}
+
+	// THE STREAM: both legs at both floors (the canned set is re-read
+	// per search call), the sub-floor candidates as floor failures, the
+	// unit kind tagged on the audio window.
+	lines := readRankLog(t, a.dataDir)
+	var conv, file int
+	for _, l := range lines {
+		if l.Floor != nudgeThresholdUser && l.Floor != nudgeThresholdAssistant {
+			t.Fatalf("line %+v: floor %v is not a nudge floor", l, l.Floor)
+		}
+		switch l.Leg {
+		case RankLegConversation:
+			conv++
+		case RankLegFile:
+			file++
+			if l.Fused == 0.78 && l.Kind != UnitAudioWindow {
+				t.Fatalf("file line %+v: the 0.78 audio window must carry its unit kind", l)
+			}
+			if l.Fused == 0.5 && l.Kind != "" {
+				t.Fatalf("file line %+v: the text chunk carries no kind (the axis is absent)", l)
+			}
+		default:
+			t.Fatalf("line %+v: leg %s is not wired (no stream row expected)", l, l.Leg)
+		}
+	}
+	if conv != 4 || file != 4 {
+		t.Fatalf("stream lines: conversation=%d file=%d, want 4/4 (2 candidates x 2 floors)", conv, file)
+	}
+	for _, l := range lines {
+		if l.FloorPass != (l.Fused >= l.Floor) {
+			t.Fatalf("line %+v: floor_pass = %v, want fused %v vs floor %v", l, l.FloorPass, l.Fused, l.Floor)
+		}
+		if !l.FloorPass && l.Rank != 0 {
+			t.Fatalf("line %+v: a floor-excluded candidate carries rank %d, want 0", l, l.Rank)
+		}
 	}
 }

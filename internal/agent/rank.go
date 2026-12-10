@@ -88,15 +88,17 @@ func Rank(w RankWeights, c RankCandidate) float64 {
 // in the order they were given (the index's cosine order — the fused
 // order under every single-channel row; a leg re-sorts on the fused
 // score once its second channel lands) and logs the run for the
-// calibration pass. The explicit search surface gates on no floor (0 —
-// the per-leg top-N is the recall contract); a nudge surface passes its
-// own threshold when it wires.
-func (a *Agent) rankSearchLeg(handle, leg, query string, cands []RankCandidate) []RankCandidate {
+// calibration pass at the SURFACE's floor: 0 on the explicit search
+// surface (the per-leg top-N is the recall contract), the nudge's
+// 0.75/0.85 on the nudge surface. Day-one the fused score IS the raw
+// cosine, so the logged floor verdict reproduces the surface's own
+// gate exactly.
+func (a *Agent) rankSearchLeg(handle, leg, query string, floor float64, cands []RankCandidate) []RankCandidate {
 	w := rankTable[leg]
 	for i := range cands {
 		cands[i].Fused = Rank(w, cands[i])
 	}
-	a.logRank(handle, leg, query, 0, cands)
+	a.logRank(handle, leg, query, floor, cands)
 	return cands
 }
 
@@ -110,7 +112,9 @@ func (a *Agent) rankFileLeg(handle, query string, hits []FileHit) {
 	for i, h := range hits {
 		cands[i] = RankCandidate{Cosine: h.Score, Kind: h.Unit}
 	}
-	ranked := a.rankSearchLeg(handle, RankLegFile, query, cands)
+	// 0 — the explicit search surface's floor (the top-N recall
+	// contract; the nudge surface passes its own threshold).
+	ranked := a.rankSearchLeg(handle, RankLegFile, query, 0, cands)
 	for i := range hits {
 		hits[i].Score = ranked[i].Fused
 	}

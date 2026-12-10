@@ -169,6 +169,14 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// point at what the model just said).
 	if hits, err := vi.SearchFilterEx(ctx, handle, query, nudgeMaxHits*2, nil, map[string]string{"conversation_id": convID}); err == nil {
 		swept := map[string]bool{}
+		// The instrument's candidates (the leg's raw consideration
+		// set — every non-file point, pre-gate: the sub-floor rows are
+		// the floor's data, the nudge's 0.75/0.85 operating point's
+		// calibration input). Orphans are swept only when they clear
+		// the floor (the pre-existing cost order), so a rare
+		// crash-window residue may ride a log line un-swept — the
+		// instrument tolerates its rank noise.
+		cands := make([]RankCandidate, 0, len(hits))
 		for _, h := range hits {
 			// File-chunk points carry no conversation_id — the file leg
 			// owns them (a mustNot exclusion can't express "kind !=
@@ -176,6 +184,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			if h.ConversationID == "" {
 				continue
 			}
+			cands = append(cands, RankCandidate{Cosine: h.Score})
 			if h.Score < threshold {
 				continue
 			}
@@ -202,12 +211,20 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				score:    h.Score,
 			})
 		}
+		a.rankSearchLeg(handle, RankLegConversation, query, threshold, cands)
 	}
 	// THE FILE leg: ingested doc chunks, all workspaces (the domain
 	// knowledge corpus — the nudge's flagship leg).
 	if ingestedDocs > 0 {
 		if hits, err := vi.SearchFiles(ctx, handle, query, "", nudgeMaxHits*2); err == nil {
+			// The instrument's candidates (the leg's raw consideration
+			// set — every hit, pre-gate: the sub-floor rows are the
+			// floor's data, the nudge's 0.75/0.85 operating point's
+			// calibration input; the unit kind tagged — the per-kind
+			// split's axis).
+			cands := make([]RankCandidate, 0, len(hits))
 			for _, h := range hits {
+				cands = append(cands, RankCandidate{Cosine: h.Score, Kind: h.Unit})
 				if h.Score < threshold {
 					continue
 				}
@@ -227,6 +244,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 					score:    h.Score,
 				})
 			}
+			a.rankSearchLeg(handle, RankLegFile, query, threshold, cands)
 		}
 	}
 	// THE QUERY VECTOR, shared by the Go-side legs (memory + skills +

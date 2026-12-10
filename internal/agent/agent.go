@@ -1866,7 +1866,9 @@ func (a *Agent) rankConversationLeg(handle, query string, hits []SearchHit) {
 	for i, h := range hits {
 		cands[i] = RankCandidate{Cosine: h.Score}
 	}
-	ranked := a.rankSearchLeg(handle, RankLegConversation, query, cands)
+	// 0 — the explicit search surface's floor (the top-N recall
+	// contract; the nudge surface passes its own threshold).
+	ranked := a.rankSearchLeg(handle, RankLegConversation, query, 0, cands)
 	for i := range hits {
 		hits[i].Score = ranked[i].Fused
 	}
