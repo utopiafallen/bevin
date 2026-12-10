@@ -338,6 +338,7 @@
                with independent scope selectors for a specific conversation
                and/or a specific workspace. -->
           <section class="page-card" id="searchPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Search</div>
             <h3 style="margin:.3rem 0 .2rem;">Search everything</h3>
             <p class="muted" style="margin-top:.2rem;">
@@ -356,6 +357,7 @@
               <button class="btn btn-primary" type="submit">Search</button>
             </form>
             <div id="searchResults" class="search-results" hidden></div>
+            </div>
           </section>
 
           <!-- The workspaces page: the user's working folders on the
@@ -373,6 +375,7 @@
                from the user; the UI says "environment", never
                "container"). -->
           <section class="page-card" id="workspacePage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Workspaces</div>
             <h3 style="margin:.3rem 0 .2rem;">Your workspaces</h3>
             <p class="muted" style="margin-top:.2rem;">
@@ -442,6 +445,7 @@
                 </div>
               </div>
             </div>
+            </div>
           </section>
 
           <!-- The new-workspace MODAL (the user: keep the button; the
@@ -470,6 +474,7 @@
                the user reads and deletes them; global skills are
                workspace-independent, the workspace list says whose). -->
           <section class="page-card" id="skillsPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Skills</div>
             <h3 style="margin:.3rem 0 .2rem;">bevin's skills</h3>
             <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
@@ -497,6 +502,7 @@
               </p>
               <div id="skillsHarnessPage"></div>
             </div>
+            </div>
           </section>
 
           <!-- The vault page (the design log's CREDENTIAL VAULT): the
@@ -507,6 +513,7 @@
                substitutes at run time, enforcing each entry's binding).
                The add form is the SAME form the vault_set card shows. -->
           <section class="page-card" id="vaultPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Vault</div>
             <h3 style="margin:.3rem 0 .2rem;">Credential vault</h3>
             <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
@@ -551,6 +558,7 @@
               </form>
             </div>
             <span id="vaultMsg" class="muted" style="font-size:.85rem;"></span>
+            </div>
           </section>
 
           <!-- The jobs page (design log: JOBS): the user-facing surface
@@ -564,6 +572,7 @@
                run's transcript opens in the modal conversation view above
                it. -->
           <section class="page-card" id="jobsPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Jobs</div>
             <h3 style="margin:.3rem 0 .2rem;">Jobs</h3>
             <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
@@ -580,6 +589,7 @@
               <div id="jobsFinishedList" class="jobs-list"></div>
             </div>
             <span id="jobsMsg" class="muted" style="font-size:.85rem;"></span>
+            </div>
           </section>
 
           <!-- The devices page (design log: NODE EMBED + DEVICES WIZARD):
@@ -593,6 +603,7 @@
                double-click, done. The page polls /api/devices while open
                (presence is live data). -->
           <section class="page-card" id="devicesPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Devices</div>
             <h3 style="margin:.3rem 0 .2rem;">Devices</h3>
             <p class="muted" style="margin:0 0 .8rem; font-size:.9rem;">
@@ -667,6 +678,7 @@
               <div id="devList" class="dev-list"></div>
             </div>
             <span id="devMsg" class="muted" style="font-size:.85rem;"></span>
+            </div>
           </section>
 
           <!-- The forensics view (the design log's AUDIT — zone 3): the
@@ -679,6 +691,7 @@
                the ?forensics=<conv>[&seq=<n>] deep link (the audit
                page's evidence links, step 5). -->
           <section class="page-card" id="forensicsPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Forensics</div>
             <div style="display:flex; align-items:baseline; gap:.6rem; flex-wrap:wrap;">
               <h3 style="margin:.3rem 0 0;" id="forensicsTitle">Raw conversation</h3>
@@ -694,6 +707,7 @@
             <div id="forensicsSummary" class="forensics-summary"></div>
             <div id="forensicsLog" class="forensics-log"></div>
             <span id="forensicsMsg" class="muted" style="font-size:.85rem;"></span>
+            </div>
           </section>
 
           <!-- The audit page (the design log's AUDIT): the egress trail
@@ -701,6 +715,7 @@
                (zone 2 — step 5). Zone 3 (the forensics view) is its own
                page, opened from the row/conversation links. -->
           <section class="page-card" id="auditPage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Security</div>
             <h3 style="margin:.3rem 0 0;">Audit</h3>
             <p class="muted" style="margin:.4rem 0 .8rem; font-size:.9rem;">
@@ -760,6 +775,7 @@
               </p>
               <div id="auditConvList"></div>
               <span id="auditConvMsg" class="muted" style="font-size:.85rem;"></span>
+            </div>
             </div>
           </section>
 
@@ -880,6 +896,7 @@
           </div>
 
           <section class="page-card" id="profilePage" style="display:none;">
+            <div class="page-content">
             <div class="eyebrow">Profile</div>
             <h3 style="margin:.3rem 0 .2rem;">Your profile</h3>
             <div class="profile-section">
@@ -904,6 +921,7 @@
               <h4>Personas</h4>
               <div id="personaList" class="persona-list"></div>
               <button class="btn btn-ghost" id="addPersonaBtn" type="button" disabled title="The persona editor is on its way">+ Add persona</button>
+            </div>
             </div>
           </section>
         </div>
