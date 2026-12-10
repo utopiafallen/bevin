@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/utopiafallen/bevin/internal/config"
+	"github.com/utopiafallen/bevin/internal/profile"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -33,6 +34,20 @@ func deliveryCount(n *int) int {
 		return 0
 	}
 	return *n
+}
+
+// headerRowBeforeUser reports whether the mid-turn steering header (the
+// midTurnSteerHeader roleCheckin row) lands IMMEDIATELY before the user
+// row with the given content in the persisted history (the MID-TURN
+// STEERING seam: the header precedes every mid-turn-delivered user row).
+func headerRowBeforeUser(msgs []store.Message, userContent string) bool {
+	for i, m := range msgs {
+		if m.Role == roleCheckin && m.Content == midTurnSteerHeader &&
+			i+1 < len(msgs) && msgs[i+1].Role == roleUser && msgs[i+1].Content == userContent {
+			return true
+		}
+	}
+	return false
 }
 
 // TestQueueTurnStartDelivery is the INTERACTIVE turn's start path: the turn
@@ -81,6 +96,13 @@ func TestQueueTurnStartDelivery(t *testing.T) {
 	}
 	if userText != "the queued question" {
 		t.Fatalf("user row = %q, want the queued row's content verbatim", userText)
+	}
+	// No steering header on the TURN-START delivery (the row is the turn's
+	// input, not mid-turn steering of in-flight work): no checkin row.
+	for _, m := range msgs {
+		if m.Role == roleCheckin {
+			t.Fatalf("unexpected checkin row %q — the turn-start delivery carries no steering header", m.Content)
+		}
 	}
 	// The queue row is marked delivered (the lifecycle record; the P3 row is
 	// the delivery).
@@ -210,19 +232,34 @@ func TestQueueMidLoopInjection(t *testing.T) {
 	if found != len(wantSub) {
 		t.Fatalf("rows = %v, want the injected row between the tool call and the final reply (%v)", rows, wantSub)
 	}
+	// The steering header (MID-TURN STEERING): a UI-hidden roleCheckin row
+	// immediately PRECEDES the injected user row — the harness's own
+	// instruction (respond + continue, stop only on an explicit stop
+	// request); the user's text is never rewritten.
+	if !headerRowBeforeUser(msgs, "steer: skip the tool") {
+		t.Fatalf("rows = %v, want the steering header checkin row immediately before the injected user row", rows)
+	}
 	// The SECOND model call (after the injection) carried the steering row.
 	calls := fp.allCalls()
 	if len(calls) < 2 {
 		t.Fatalf("%d model calls, want >= 2", len(calls))
 	}
 	sawSteer := false
-	for _, m := range calls[1].Messages {
+	sawHeaderBeforeSteer := false
+	for i, m := range calls[1].Messages {
 		if m.Role == provider.RoleUser && strings.Contains(m.Text, "steer: skip the tool") {
 			sawSteer = true
+		}
+		if m.Role == provider.RoleUser && m.Text == midTurnSteerHeader &&
+			i+1 < len(calls[1].Messages) && strings.Contains(calls[1].Messages[i+1].Text, "steer: skip the tool") {
+			sawHeaderBeforeSteer = true
 		}
 	}
 	if !sawSteer {
 		t.Fatalf("second model call did not carry the injected row — the steering was lost")
+	}
+	if !sawHeaderBeforeSteer {
+		t.Fatalf("second model call did not carry the steering header row before the injected row")
 	}
 	// The queue row is delivered (exactly one delivery, one signal).
 	row, err := us.GetQueuedUserMessage(q.ID)
@@ -297,23 +334,35 @@ func TestQueueFinalAnswerExtension(t *testing.T) {
 	if found != len(wantSub) {
 		t.Fatalf("rows = %v, want the extended sequence %v", rows, wantSub)
 	}
+	// The steering header (MID-TURN STEERING): the injected user row is
+	// mid-turn (the turn extended on it), so it is preceded by the
+	// hidden checkin header row.
+	if !headerRowBeforeUser(msgs, "actually, do this instead") {
+		t.Fatalf("rows = %v, want the steering header checkin row immediately before the injected user row", rows)
+	}
 	// The SECOND model call carried the extended prefix (the first answer as
 	// a plain assistant row + the injected steering row).
 	calls := fp.allCalls()
 	if len(calls) < 2 {
 		t.Fatalf("%d model calls, want >= 2 (the extension)", len(calls))
 	}
-	var sawFirst, sawSteer bool
-	for _, m := range calls[1].Messages {
+	var sawFirst, sawSteer, sawHeader bool
+	for i, m := range calls[1].Messages {
 		switch {
 		case m.Role == provider.RoleAssistant && m.Text == "first answer":
 			sawFirst = true
 		case m.Role == provider.RoleUser && strings.Contains(m.Text, "actually, do this instead"):
 			sawSteer = true
+		case m.Role == provider.RoleUser && m.Text == midTurnSteerHeader:
+			sawHeader = i+1 < len(calls[1].Messages) &&
+				strings.Contains(calls[1].Messages[i+1].Text, "actually, do this instead")
 		}
 	}
 	if !sawFirst || !sawSteer {
 		t.Fatalf("second call missing the extended prefix (sawFirst=%v sawSteer=%v)", sawFirst, sawSteer)
+	}
+	if !sawHeader {
+		t.Fatalf("second call did not carry the steering header row before the injected row")
 	}
 	// Exactly one delivery (the extension), and the row is marked.
 	if got := deliveryCount(delivered); got != 1 {
@@ -408,6 +457,16 @@ func TestQueueStopRescind(t *testing.T) {
 	// 5/10/5 — this just compresses the loop so the test is deterministic
 	// and fast).
 	cfg.NoProgress = config.NoProgress{RepeatN: 2, Window: 2, StateK: 2}
+	// Calibration: the scenario's estimate (frozen system prompt + tool
+	// schemas + the steering header row) must stay under the budget, so
+	// the loop never compacts mid-scenario (a mid-loop compaction would
+	// consume a reply from the fake's cycle and derail the rescind). If
+	// the base prompt or the tool set grows past the margin, raise
+	// MaxContext.
+	cfg.Models[0].MaxContext = 1500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
+		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	}
 
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {
@@ -480,6 +539,15 @@ func TestQueueStopRescind(t *testing.T) {
 	}
 	if lastAssistant != "the answer" {
 		t.Fatalf("last assistant row = %q, want the steering's answer", lastAssistant)
+	}
+	// The rescind is a MID-TURN delivery: the steering row is preceded by
+	// the hidden steering header row.
+	if !headerRowBeforeUser(msgs, "stop looping, answer") {
+		var all []string
+		for _, m := range msgs {
+			all = append(all, m.Role+":"+m.Content)
+		}
+		t.Fatalf("rows = %v, want the steering header checkin row immediately before the steering user row", all)
 	}
 	// The steering's queue row is delivered, and exactly one delivery
 	// happened (the rescind — the earlier batch boundaries saw an empty
@@ -558,8 +626,16 @@ func TestQueueTurnStartFIFO(t *testing.T) {
 		rows = append(rows, m.Role+": "+strings.SplitN(m.Content, "\n", 2)[0])
 	}
 	// (The tool RESULT is not a message row — it rides the P7 table under
-	// the assistant carrier row.)
-	want := []string{"user: survivor", "assistant: narration", "user: fresh", "assistant: final"}
+	// the assistant carrier row.) The fresh row's mid-turn delivery is
+	// preceded by the steering header (the checkin row); the survivor
+	// (the turn's input) is not.
+	want := []string{
+		"user: survivor",
+		"assistant: narration",
+		"checkin: " + midTurnSteerHeader,
+		"user: fresh",
+		"assistant: final",
+	}
 	if len(rows) != len(want) {
 		t.Fatalf("row sequence = %v, want %v", rows, want)
 	}

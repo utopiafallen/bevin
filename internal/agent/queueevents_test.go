@@ -102,12 +102,14 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 			seq = append(seq, ident{"reply_seq", *c.ReplySeq})
 		}
 	}
+	// Seqs: user input 0, the mid-turn answer row 1, the steering header
+	// (checkin) row 2, the delivered row 3, the extended final 4.
 	want := []ident{
-		{"user", 0},           // the turn's input (the conversation's first user row)
-		{"reply_start", -1},   // call 1
-		{"assistant", 1},      // the answer row (persisted on the extension)
-		{"reply_start", -1},   // call 2
-		{"reply_seq", 3},      // the extended final
+		{"user", 0},         // the turn's input (the conversation's first user row)
+		{"reply_start", -1}, // call 1
+		{"assistant", 1},    // the answer row (persisted on the extension)
+		{"reply_start", -1}, // call 2
+		{"reply_seq", 4},    // the extended final
 	}
 	if len(seq) != len(want) {
 		t.Fatalf("row-identity chunks = %v, want %v", seq, want)
@@ -118,27 +120,34 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 		}
 	}
 
-	// The store state: the answer row precedes the delivered row, which
-	// precedes the extended final (the wire order the KV cache holds).
+	// The store state: the answer row precedes the steering header row,
+	// which precedes the delivered row, which precedes the extended final
+	// (the wire order the KV cache holds).
 	msgs, err := us.ListMessages(convID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 4 {
-		t.Fatalf("messages = %d, want 4 (user, answer, delivered, extended final)", len(msgs))
+	if len(msgs) != 5 {
+		t.Fatalf("messages = %d, want 5 (user, answer, header, delivered, extended final)", len(msgs))
 	}
 	roles := ""
 	for _, m := range msgs {
-		if m.Role == "user" {
+		switch m.Role {
+		case "user":
 			roles += "u"
-		} else {
+		case "checkin":
+			roles += "c"
+		default:
 			roles += "a"
 		}
 	}
-	if roles != "uaua" {
-		t.Fatalf("role order = %q, want \"uaua\" (the answer precedes the delivered row)", roles)
+	if roles != "uacua" {
+		t.Fatalf("role order = %q, want \"uacua\" (the answer precedes the header, which precedes the delivered row)", roles)
 	}
-	if !strings.Contains(msgs[2].Content, "and now the extension") {
-		t.Fatalf("delivered row content = %q, want the queued row's content", msgs[2].Content)
+	if msgs[2].Role != "checkin" || msgs[2].Content != midTurnSteerHeader {
+		t.Fatalf("header row = %q/%q, want the steering header checkin row", msgs[2].Role, msgs[2].Content)
+	}
+	if !strings.Contains(msgs[3].Content, "and now the extension") {
+		t.Fatalf("delivered row content = %q, want the queued row's content", msgs[3].Content)
 	}
 }

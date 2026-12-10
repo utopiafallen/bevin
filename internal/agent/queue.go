@@ -8,10 +8,14 @@ package agent
 // The one delivery rule: at every assistant-message boundary of a running
 // turn (the tool-batch tail, the final-answer decision point, the
 // no-progress stop decision point), the head of the conversation's queue
-// is delivered unless it is held (an in-progress edit). A turn start also
-// delivers the queue's head (the interactive turns — strict FIFO, so a
-// survivor row from an earlier errored/aborted turn leads and the
-// just-sent row rides the first boundary). The next request build
+// is delivered unless it is held (an in-progress edit); each MID-TURN
+// delivery is preceded by the steering header row (midTurnSteerHeader —
+// the harness's own instruction to respond to the steering message and
+// continue the work). A turn start also delivers the queue's head (the
+// interactive turns — strict FIFO, so a survivor row from an earlier
+// errored/aborted turn leads and the just-sent row rides the first
+// boundary) — with no header (the row is the turn's input, not steering
+// of in-flight work). The next request build
 // re-reads history from the store, so a delivered row rides the next model
 // call with no builder change — the wire is a strict prefix extension and
 // the KV cache holds.
@@ -108,13 +112,33 @@ func deliverableHead(us *store.UserStore, convID string) (*store.QueuedUserMessa
 	return head, nil
 }
 
+// midTurnSteerHeader is the MID-TURN STEERING row: the UI-hidden
+// roleCheckin row that PRECEDES a queued user row delivered mid-turn. It
+// tells the model the following user message is steering input that
+// landed while work was in flight — respond to it and CONTINUE the work,
+// stopping only when the user explicitly asked (stop or pause). The
+// user's text is never rewritten (the header is its own harness row,
+// exactly the no-progress check-in's shape: a user-role wire message,
+// filtered from the chat display, visible on the forensics page). It is
+// appended ONLY through persistDeliveredHead — the mid-turn delivery
+// seam (the tool-batch tail, the final-answer extension, the stop
+// rescind): the turn-start path (a queued row that IS the turn's input)
+// persists the user row inline and gets no header (there is no in-flight
+// work to continue — the turn is the response to that message).
+const midTurnSteerHeader = "Mid-turn steering message received from the user: a new user message follows. Respond to it and continue your work — stop your work only if the user explicitly asked you to stop or pause."
+
 // persistDeliveredHead turns an already-SELECTED queue row into the P3
-// user row: the marker-carrying transcript text, the image attachments
-// (the same persistTurnAttachments path as a direct send — the P20 rows
-// live under this message row), then the delivered mark and the client
-// nudge. The row is durable at this point; a mark failure only risks a
+// user row, PRECEDED by the mid-turn steering header (the
+// midTurnSteerHeader roleCheckin row — see its comment): the
+// marker-carrying transcript text, the image attachments (the same
+// persistTurnAttachments path as a direct send — the P20 rows live under
+// this message row), then the delivered mark and the client nudge. The
+// rows are durable at this point; a mark failure only risks a
 // re-delivery later, so it is logged, not returned.
 func (a *Agent) persistDeliveredHead(ctx context.Context, us *store.UserStore, handle, convID string, conv *store.Conversation, head *store.QueuedUserMessage) error {
+	if _, err := us.AppendMessage(convID, roleCheckin, midTurnSteerHeader, "", "", nil); err != nil {
+		return err
+	}
 	loc := queuedLocationToTurnLocation(head.Location)
 	images := queuedImagesToTurnImages(head.Images)
 	userMsg, err := us.AppendMessage(convID, roleUser, storedUserText(head.Content, len(images), loc), "", "", nil)
