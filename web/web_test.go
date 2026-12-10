@@ -1215,3 +1215,41 @@ func TestHarnessNoticeRowWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestCaptureAttributionRowWiring pins the storage attribution's render
+// path in the history renderer: a mid-turn capture (a browser
+// screenshot, a device_screen) has its P20 rows under the assistant
+// CARRIER row that generated it, and the assistant branch of
+// renderHistoryMessage renders them as a .msg-attach thumb grid under
+// the round's tool rows (the same grid as the user bubble's uploads —
+// clicking opens the chat's image viewer). The grid row is appended to
+// the log inside the row render, so the row-added pass tags it with the
+// carrier's seq (the sync dedupe + thread masking treat it as this
+// row's).
+func TestCaptureAttributionRowWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		// The assistant branch reads the row's P20 rows (the user
+		// branch's attImgs block above it is a different variable set —
+		// these are the capture grid's).
+		`var capGrid = document.createElement("div");`,
+		`capGrid.className = "msg-attach";`,
+		`log.appendChild(capGrid);`,
+		// The thumbs open the chat's image viewer, like the user's
+		// uploads.
+		`openImageViewer(im.src, im.name || "image")`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the capture-attribution grid wiring: %s", want)
+		}
+	}
+}

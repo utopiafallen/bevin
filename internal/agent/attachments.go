@@ -69,12 +69,15 @@ func imageExt(mime string) string {
 // location row (the payload JSON {lat, lon, accuracy_m} IS the record —
 // there is no disk file for a location, and the store sits in the user's
 // data dir; the marker line in the user row's content is the model-facing
-// form). Files are named <seq>-<ord>.<ext>: the user row's conversation
-// sequence + the image's 1-based position. ordOffset is that position's
-// origin — the TAIL pass (persistMidTurnAttachments) passes the count the
-// turn-start pass already covered, so a mid-turn capture keeps its GLOBAL
-// ordinal in the turn's image set (the turn's third image is <seq>-3, not
-// <seq>-1 of the tail) and its P20 Ord stays unique under the row.
+// form). Files are named <seq>-<ord>.<ext>: the USER row's conversation
+// sequence (always — msg's id may be a carrier's, but the user row's seq
+// is the file-name namespace: unique per turn) + the image's GLOBAL turn
+// ordinal. ordOffset is that ordinal's origin: the turn-start pass passes
+// 0 (the user's uploads are the turn's first images); the TAIL pass
+// (persistMidTurnAttachments) passes the group's first image's ordinal
+// minus 1 — so every image keeps its position in the turn's image set
+// (the turn's third image is <seq>-3, never <seq>-1 of a later group) and
+// its P20 Ord stays unique under its row.
 func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message, images []TurnImage, loc *TurnLocation, ordOffset int) {
 	if len(images) == 0 && loc == nil {
 		return
@@ -147,18 +150,64 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 // captures; the turn-start pass ran before any tool call, so it could
 // never see them) — commit to the persistent store so the conversation
 // replays the whole turn (a capture is part of the turn; its P7 result
-// line is the model-facing record, this is the durable one). The turn-
-// start pass covered the first startCount images (the user's message);
-// the tail covers the rest under the SAME user row, with the global
-// ordinals (see persistTurnAttachments' ordOffset). No-op when nothing
-// joined; best effort, like the turn-start pass. A WAKE turn never runs
-// it — its turn-start snapshot didn't either (there is no user row for
-// a wake turn to ride on), so a wake turn's mid-turn captures stay
-// with their P7 line.
+// line is the model-facing record, this is the durable one).
+//
+// STORAGE ATTRIBUTION: each capture carries the assistant CARRIER row
+// that generated it (TurnImage.CarrierMsgID, stamped by addTurnImage
+// from the round's ctx), and its P20 rows are written under THAT row —
+// the history render then shows the capture under the generating round's
+// tool rows, not under the user's bubble (the user row keeps only the
+// user's own uploads + location). A capture with no carrier (0 — no
+// such thing on the normal path, but a test fixture or a future path
+// may produce one) falls back to the user row: a row that always
+// exists, and an orphaned capture is worse than a mis-attributed one.
+//
+// The turn-start pass covered the first startCount images (the user's
+// message); the tail covers the rest, with the GLOBAL turn ordinals (the
+// P20 Ord is the image's position in the TURN's image set — the file
+// name and the row order both use it, so a carrier's rows may start
+// above 1). Captures of one carrier are consecutive in the set (the
+// carrier ctx is set once per round and captures happen only inside the
+// round's calls), so a group's ordinals are consecutive and its file
+// names (ordOffset = first-1) can never collide with another group's.
+// No-op when nothing joined; best effort, like the turn-start pass. A
+// WAKE turn never runs it — its turn-start snapshot didn't either (there
+// is no user row for a wake turn to ride on), so a wake turn's mid-turn
+// captures stay with their P7 line.
 func (a *Agent) persistMidTurnAttachments(ctx context.Context, handle, convID string, msg *store.Message, startCount int) {
 	imgs := turnImagesFromContext(ctx)
 	if len(imgs) <= startCount {
 		return
 	}
-	a.persistTurnAttachments(handle, convID, msg, imgs[startCount:], nil, startCount)
+	type midGroup struct {
+		carrier int64 // 0 = the user-row fallback
+		first   int   // the group's first image's GLOBAL turn ordinal (1-based)
+		imgs    []TurnImage
+	}
+	var groups []midGroup
+	for gi, im := range imgs[startCount:] {
+		ord := startCount + gi + 1 // the image's global turn ordinal
+		cid := im.CarrierMsgID
+		found := false
+		for k := range groups {
+			if groups[k].carrier == cid {
+				groups[k].imgs = append(groups[k].imgs, im)
+				found = true
+				break
+			}
+		}
+		if !found {
+			// A new carrier (or the user-row fallback): open a group.
+			groups = append(groups, midGroup{carrier: cid, first: ord, imgs: []TurnImage{im}})
+		}
+	}
+	for _, g := range groups {
+		target := msg
+		if g.carrier != 0 {
+			carrier := *msg
+			carrier.ID = g.carrier // the row that generated the group
+			target = &carrier
+		}
+		a.persistTurnAttachments(handle, convID, target, g.imgs, nil, g.first-1)
+	}
 }

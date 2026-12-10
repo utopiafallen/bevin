@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -233,6 +234,133 @@ func TestPersistTurnAttachmentsDeviceCapture(t *testing.T) {
 	}
 	if string(data) != "SCREEN" {
 		t.Fatalf("capture bytes = %q, want SCREEN", data)
+	}
+}
+
+// TestPersistMidTurnAttachmentsCarrierAttribution pins the STORAGE
+// ATTRIBUTION: a mid-turn capture's P20 rows ride the assistant CARRIER
+// row that generated it (stamped by addTurnImage from the round's ctx),
+// not the turn's user row — the user row keeps only the user's own
+// uploads, and the history render shows each capture under the
+// generating round's tool rows. Global turn ordinals are kept (the file
+// names + the P20 Ord), across several carriers; a capture with no
+// carrier in the ctx falls back to the user row (TestPersistTurn
+// AttachmentsDeviceCapture pins that path).
+func TestPersistMidTurnAttachmentsCarrierAttribution(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+
+	const handle = "u1"
+	us, err := a.userStore(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("t", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := us.AppendMessage(conv.ID, roleUser, "take screenshots", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two rounds: one assistant carrier row each (the rows a capture's
+	// P20 rows must land under).
+	carrier1, err := us.AppendMessage(conv.ID, roleAssistant, "checking the first page", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carrier2, err := us.AppendMessage(conv.ID, roleAssistant, "now the second", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The turn's set the way runTurn builds it: the upload at turn start
+	// (no carrier — the user's own), then one capture per round, each
+	// while ITS round's carrier rides the ctx.
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet([]TurnImage{
+		{Name: "a.png", MimeType: "image/png", Data: []byte("AAA")},
+	}))
+	a.persistTurnAttachments(handle, conv.ID, msg, turnImagesFromContext(ctx), nil, 0)
+
+	ctx = context.WithValue(ctx, ctxCarrierMsgIDKey, carrier1.ID)
+	if n, ok := addTurnImage(ctx, TurnImage{Name: "shot-1.png", MimeType: "image/png", Data: []byte("CAP1"), Source: "browser"}); !ok || n != 2 {
+		t.Fatalf("capture 1: n=%d ok=%v, want 2/true", n, ok)
+	}
+	ctx = context.WithValue(ctx, ctxCarrierMsgIDKey, carrier2.ID)
+	if n, ok := addTurnImage(ctx, TurnImage{Name: "shot-2.png", MimeType: "image/png", Data: []byte("CAP2"), Source: "browser"}); !ok || n != 3 {
+		t.Fatalf("capture 2: n=%d ok=%v, want 3/true", n, ok)
+	}
+
+	// The stamp: each mid-turn image carries the carrier it was taken
+	// under (the explicit field would have won; these came from the ctx).
+	full := turnImagesFromContext(ctx)
+	if len(full) != 3 {
+		t.Fatalf("full set = %d, want 3 (upload + 2 captures)", len(full))
+	}
+	if full[0].CarrierMsgID != 0 || full[1].CarrierMsgID != carrier1.ID || full[2].CarrierMsgID != carrier2.ID {
+		t.Fatalf("carrier stamps = [%d %d %d], want [0 %d %d]", full[0].CarrierMsgID, full[1].CarrierMsgID, full[2].CarrierMsgID, carrier1.ID, carrier2.ID)
+	}
+
+	// The TAIL pass (the turn-end defer): attributes each capture to its
+	// carrier row.
+	a.persistMidTurnAttachments(ctx, handle, conv.ID, msg, 1)
+
+	check := func(rowID int64, want string) {
+		rows, err := us.AttachmentsForMessage(rowID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("row %d: %d attachment rows, want 1: %+v", rowID, len(rows), rows)
+		}
+		r := rows[0]
+		if r.Kind != "image" || r.Name != want {
+			t.Fatalf("row %d: image = %+v, want name %s", rowID, r, want)
+		}
+		rel := filepath.Join(conv.ID, filepath.Base(r.RelPath))
+		data, err := os.ReadFile(filepath.Join(dir, "users", handle, "attachments", rel))
+		if err != nil {
+			t.Fatalf("row %d: file missing at %s: %v", rowID, r.RelPath, err)
+		}
+		switch want {
+		case "a.png":
+			if r.Ord != 1 || string(data) != "AAA" || !strings.Contains(r.RelPath, fmt.Sprintf("%d-1.png", msg.Seq)) {
+				t.Fatalf("row %d: upload = ord %d rel %s bytes %q, want ord 1 <seq>-1.png AAA", rowID, r.Ord, r.RelPath, data)
+			}
+		case "shot-1.png":
+			if r.Ord != 2 || string(data) != "CAP1" || !strings.Contains(r.RelPath, fmt.Sprintf("%d-2.png", msg.Seq)) {
+				t.Fatalf("row %d: capture 1 = ord %d rel %s bytes %q, want ord 2 <seq>-2.png CAP1", rowID, r.Ord, r.RelPath, data)
+			}
+		case "shot-2.png":
+			if r.Ord != 3 || string(data) != "CAP2" || !strings.Contains(r.RelPath, fmt.Sprintf("%d-3.png", msg.Seq)) {
+				t.Fatalf("row %d: capture 2 = ord %d rel %s bytes %q, want ord 3 <seq>-3.png CAP2", rowID, r.Ord, r.RelPath, data)
+			}
+		}
+	}
+	check(msg.ID, "a.png") // the user row keeps ONLY the upload
+	check(carrier1.ID, "shot-1.png")
+	check(carrier2.ID, "shot-2.png")
+
+	// The display path: the carrier rows' captures ride their
+	// ConversationMessage (the UI renders the grid under the round's
+	// tool rows), the user row's attachment is its upload.
+	msgs, err := us.ListMessages(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := displayMessages(us, msgs)
+	byID := map[int64]ConversationMessage{}
+	for _, cm := range out {
+		byID[cm.ID] = cm
+	}
+	if got := len(byID[msg.ID].Attachments); got != 1 || byID[msg.ID].Attachments[0].Name != "a.png" {
+		t.Fatalf("display user row attachments = %+v, want the upload only", byID[msg.ID].Attachments)
+	}
+	for cid, want := range map[int64]string{carrier1.ID: "shot-1.png", carrier2.ID: "shot-2.png"} {
+		cm := byID[cid]
+		if len(cm.Attachments) != 1 || cm.Attachments[0].Name != want {
+			t.Fatalf("display carrier %d attachments = %+v, want %s", cid, cm.Attachments, want)
+		}
 	}
 }
 

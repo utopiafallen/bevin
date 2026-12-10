@@ -458,14 +458,15 @@ func TestQueueStopRescind(t *testing.T) {
 	// and fast).
 	cfg.NoProgress = config.NoProgress{RepeatN: 2, Window: 2, StateK: 2}
 	// Calibration: the scenario's estimate (frozen system prompt + tool
-	// schemas + the steering header row) must stay under the budget, so
+	// schemas + the steering header row, ≈1250 after the coreUI file-
+	// link guidance, 2026-12-10) must stay under the budget (2000), so
 	// the loop never compacts mid-scenario (a mid-loop compaction would
 	// consume a reply from the fake's cycle and derail the rescind). If
 	// the base prompt or the tool set grows past the margin, raise
 	// MaxContext.
-	cfg.Models[0].MaxContext = 1500
-	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
-		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	cfg.Models[0].MaxContext = 2500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 2000 {
+		t.Fatalf("test calibration: budget = %d, want 2000 (recalibrate MaxContext)", got)
 	}
 
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")

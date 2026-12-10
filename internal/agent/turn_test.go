@@ -1487,14 +1487,15 @@ func boolStr(b bool) string {
 func TestTurnCompactsMidLoopOnReportedUsage(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
-	// Calibration: budget = 1200, and the conversation's char/4 estimate
-	// (frozen system prompt + tool schemas + the tiny seeds, ≈850) must
-	// stay WELL under it — only the reported usage may trigger the
-	// compaction. If the base prompt or the tool set grows past the
-	// margin, raise MaxContext here.
-	cfg.Models[0].MaxContext = 1500
-	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
-		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	// Calibration: budget = 2000, and the conversation's char/4 estimate
+	// (frozen system prompt + tool schemas + the tiny seeds, ≈1250 after
+	// the coreUI file-link guidance, 2026-12-10) must stay WELL under it
+	// — only the reported usage may trigger the compaction. If the base
+	// prompt or the tool set grows past the margin, raise MaxContext
+	// here.
+	cfg.Models[0].MaxContext = 2500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 2000 {
+		t.Fatalf("test calibration: budget = %d, want 2000 (recalibrate MaxContext)", got)
 	}
 	// Seed > KeepLastMessages turns so the mid-loop compaction has something to
 	// fold (compactIfNeeded is a no-op with only the last KeepLastMessages).
@@ -1519,13 +1520,13 @@ func TestTurnCompactsMidLoopOnReportedUsage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The tool-call call reports 1300 total tokens (over the 1200 budget)
+	// The tool-call call reports 2100 total tokens (over the 2000 budget)
 	// while the messages are a few chars (the estimate is far under
 	// budget) — so the compaction fires ONLY because of the reported
 	// usage. summarizeReply keeps the summarization meta-call from
 	// consuming the chat reply cycle.
 	fp := &fakeProvider{
-		usage:          &provider.Usage{PromptTokens: 900, CompletionTokens: 400, TotalTokens: 1300},
+		usage:          &provider.Usage{PromptTokens: 1600, CompletionTokens: 500, TotalTokens: 2100},
 		toolCalls:      []provider.ToolCall{{Name: "t", Arguments: `{}`}},
 		summarizeReply: "mid-loop summary",
 		replies:        []string{"narration", "final"},
@@ -1587,13 +1588,14 @@ func TestTurnRecoverFromContextOverflow(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	// Calibration: the pre-turn estimate (frozen system prompt + tool
-	// schemas + the tiny seeds, ≈850) must stay under the budget (1200),
-	// so the pre-turn compaction stays QUIET and the seeded turns are
-	// still there for the overflow backstop to force-fold. If the base
-	// prompt or the tool set grows past the margin, raise MaxContext.
-	cfg.Models[0].MaxContext = 1500
-	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
-		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	// schemas + the tiny seeds, ≈1250 after the coreUI file-link
+	// guidance, 2026-12-10) must stay under the budget (2000), so the
+	// pre-turn compaction stays QUIET and the seeded turns are still
+	// there for the overflow backstop to force-fold. If the base prompt
+	// or the tool set grows past the margin, raise MaxContext.
+	cfg.Models[0].MaxContext = 2500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 2000 {
+		t.Fatalf("test calibration: budget = %d, want 2000 (recalibrate MaxContext)", got)
 	}
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {

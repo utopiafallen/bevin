@@ -200,13 +200,14 @@ func TestCompactContextToolMidTurn(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	// Calibration: the seed's estimate (frozen system prompt + tool
-	// schemas + the tiny seeds, ≈850) must stay under the budget (1200),
-	// so the pre-turn compaction stays QUIET — only the tool's forced
-	// compaction fires in this turn. If the base prompt or the tool set
-	// grows past the margin, raise MaxContext.
-	cfg.Models[0].MaxContext = 1500
-	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
-		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	// schemas + the tiny seeds, ≈1250 — measured 2026-12-10 after the
+	// coreUI file-link guidance landed) must stay under the budget
+	// (2000), so the pre-turn compaction stays QUIET — only the tool's
+	// forced compaction fires in this turn. If the base prompt or the
+	// tool set grows past the margin, raise MaxContext.
+	cfg.Models[0].MaxContext = 2500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 2000 {
+		t.Fatalf("test calibration: budget = %d, want 2000 (recalibrate MaxContext)", got)
 	}
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {
@@ -381,13 +382,14 @@ func TestCompactContextEmitsCompactionIndicator(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	// Calibration: the seed's estimate (frozen system prompt + tool
-	// schemas + the tiny seeds, ≈850) must stay under the budget (1200),
-	// so the pre-turn compaction stays QUIET — only the tool's forced
-	// compaction emits the indicator in this turn. If the base prompt
-	// or the tool set grows past the margin, raise MaxContext.
-	cfg.Models[0].MaxContext = 1500
-	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 1200 {
-		t.Fatalf("test calibration: budget = %d, want 1200 (recalibrate MaxContext)", got)
+	// schemas + the tiny seeds, ≈1250 — measured 2026-12-10 after the
+	// coreUI file-link guidance landed) must stay under the budget
+	// (2000), so the pre-turn compaction stays QUIET — only the tool's
+	// forced compaction emits the indicator in this turn. If the base
+	// prompt or the tool set grows past the margin, raise MaxContext.
+	cfg.Models[0].MaxContext = 2500
+	if got := summarizeBudget(cfg.Models[0].MaxContext, profile.Default()); got != 2000 {
+		t.Fatalf("test calibration: budget = %d, want 2000 (recalibrate MaxContext)", got)
 	}
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {

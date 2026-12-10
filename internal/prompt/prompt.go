@@ -35,7 +35,7 @@ const (
 
 	coreTranscript = `The messages you receive are the conversation so far, in chronological order; your user's messages are prefixed with a bracketed UTC timestamp, your earlier replies are not. The timestamps are transcript markers, not message content — never include one in your reply.`
 
-	coreUI = `Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose.`
+	coreUI = `Your replies render as markdown in a web chat UI — use markdown where it helps, keep short replies plain prose. To show the user a file (an image, a document), put it in a workspace and reference it by path in your reply — the UI turns the reference into a clickable preview link; assistant messages carry no image attachments, the preview link is the way. The default "bevin" workspace is seeded with the harness documentation (how the harness works — the workspace layout, the email brand spec); read those files for the details rather than assuming.`
 
 	coreWork = `Before starting a response, orient against the user's stored surfaces, in order — the two steps are dependent, and the second is issued only after the first has returned:
 1. workspace_list — load the workspace the work belongs to when one clearly matches, keep the current pointer when ambiguous, since loading a different workspace evicts its loaded skills.

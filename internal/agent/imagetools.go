@@ -54,6 +54,15 @@ type TurnImage struct {
 	Data     []byte
 	Source   string // "" = upload | "device"
 	Node     int    // capturing device ordinal (the P20 row's v1 value: 0)
+	// CarrierMsgID: the assistant carrier row that GENERATED this capture
+	// (mid-turn captures only — a user upload is 0, its P20 row rides the
+	// turn's user row). runTurn puts the current round's carrier row id in
+	// the ctx (ctxCarrierMsgIDKey) before the round's calls run, and
+	// addTurnImage stamps it: the turn-end tail pass then writes the
+	// capture's P20 row under that row (the storage attribution — the UI
+	// renders the capture under the generating round's tool rows, not the
+	// user's bubble).
+	CarrierMsgID int64
 }
 
 // turnImageSet is one turn's image set: the user's attachments at turn
@@ -93,6 +102,15 @@ type ctxTurnImagesKeyT struct{}
 
 var ctxTurnImagesKey = ctxTurnImagesKeyT{}
 
+// ctxCarrierMsgIDKey carries the CURRENT round's assistant carrier row id
+// (runTurn sets it after the carrier is persisted, before the round's
+// calls execute). addTurnImage stamps it onto a mid-turn capture
+// (TurnImage.CarrierMsgID) so the turn-end tail pass writes the capture's
+// P20 row under the round that generated it (the storage attribution).
+type ctxCarrierMsgIDKeyT struct{}
+
+var ctxCarrierMsgIDKey = ctxCarrierMsgIDKeyT{}
+
 // turnImageSetFromContext returns the turn's image set (nil = none). It
 // unwraps the legacy raw-slice ctx value too (test fixtures + any
 // pre-set ctx): a slice is read-only (addTurnImage reports false on it).
@@ -107,14 +125,23 @@ func turnImageSetFromContext(ctx context.Context) *turnImageSet {
 	}
 }
 
-// addTurnImage registers a mid-turn image (a device_screen capture) in
-// the turn's image set and returns its 1-based attachment number
-// (image_analyze resolves by that number). ok=false when this ctx has no
-// turn image set (not running inside a turn).
+// addTurnImage registers a mid-turn image (a device_screen capture, a
+// browser screenshot) in the turn's image set and returns its 1-based
+// attachment number (image_analyze resolves by that number). ok=false
+// when this ctx has no turn image set (not running inside a turn). A
+// mid-turn capture stamps the round's carrier row from the ctx
+// (TurnImage.CarrierMsgID — the P20 row's attribution target at turn end;
+// an explicit CarrierMsgID set by the caller wins, a missing ctx value
+// leaves it 0 = the user-row fallback).
 func addTurnImage(ctx context.Context, img TurnImage) (int, bool) {
 	s := turnImageSetFromContext(ctx)
 	if s == nil {
 		return 0, false
+	}
+	if img.CarrierMsgID == 0 {
+		if v, ok := ctx.Value(ctxCarrierMsgIDKey).(int64); ok && v > 0 {
+			img.CarrierMsgID = v
+		}
 	}
 	return s.add(img), true
 }

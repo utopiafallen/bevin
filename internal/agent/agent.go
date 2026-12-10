@@ -2677,9 +2677,12 @@ type ConversationMessage struct {
 	// threads and in thread conversations themselves (threads can't nest).
 	ThreadID      string `json:"thread_id,omitempty"`
 	ThreadReplies int    `json:"thread_replies,omitempty"`
-	// Attachments: the P20 rows on this message (user rows: the stored
-	// images + the shared location — the persistent preview the UI
-	// restores on history reload; see the displayMessages header).
+	// Attachments: the P20 rows on this message — user rows: the stored
+	// images + the shared location; assistant carrier rows: the mid-turn
+	// captures that round generated (the storage attribution). The
+	// persistent preview the UI restores on history reload (the image
+	// grid under the user bubble / the carrier's tool rows); see the
+	// displayMessages header.
 	Attachments []store.Attachment `json:"attachments,omitempty"`
 	CreatedAt   string             `json:"created_at"`
 	// Seq: the row's conversation sequence (0-based, monotonic). The client's
@@ -2717,9 +2720,12 @@ type ConversationMessage struct {
 
 // displayMessages converts raw store messages into displayable
 // ConversationMessages: it attaches the assistant rows' tool calls (P7
-// sidecar rows, one query) and the user rows' attachments (P20 rows — the
-// image grid + location chip the UI restores on history reload, one query),
-// and surfaces summary rows as compaction markers.
+// sidecar rows, one query) and the rows' attachments (P20 rows — the
+// user rows' image grid + location chip, and the assistant CARRIER rows'
+// mid-turn captures: the tail pass writes a capture's P20 row under the
+// carrier that generated it, so the UI renders it under that round's tool
+// rows; one query for both), and surfaces summary rows as compaction
+// markers.
 // Shared by the full-history and paged-history paths. An empty assistant row
 // WITH calls is the tool-call turn (its text lands on the turn's final reply
 // row) — it is INCLUDED so the calls have a place in the flow (the UI renders
@@ -2747,9 +2753,17 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 			}
 		}
 	}
+	// The P20 rows the display rows carry (one query): the user rows'
+	// uploads + locations, and the assistant carrier rows' mid-turn
+	// captures (the storage attribution — a capture rides the carrier row
+	// that generated it, so the UI can render it under that round's tool
+	// rows instead of the user's bubble).
+	attIDs := make([]int64, 0, len(userIDs)+len(assistantIDs))
+	attIDs = append(attIDs, userIDs...)
+	attIDs = append(attIDs, assistantIDs...)
 	attsByMsg := map[int64][]store.Attachment{}
-	if len(userIDs) > 0 {
-		if rows, err := us.AttachmentsForMessages(userIDs); err == nil {
+	if len(attIDs) > 0 {
+		if rows, err := us.AttachmentsForMessages(attIDs); err == nil {
 			attsByMsg = rows
 		}
 	}
@@ -3556,6 +3570,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if err != nil {
 			return conv.ID, "", err
 		}
+		// The carrier's id rides the ctx to the round's tool executors: a
+		// mid-turn capture stamps it (addTurnImage → TurnImage.CarrierMsgID),
+		// and the turn-end tail pass writes the capture's P20 row under THIS
+		// row (the storage attribution — the history render shows the
+		// capture under the generating round's tool rows, not the user's
+		// bubble). The next round overwrites it with its own carrier.
+		ctx = context.WithValue(ctx, ctxCarrierMsgIDKey, assistantMsg.ID)
 		// Row identity: the carrier row IS the UI's live row — the UI tags it
 		// with the seq (the tool rows below carry it on their own).
 		if emit != nil {

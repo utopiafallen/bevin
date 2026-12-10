@@ -4836,6 +4836,38 @@
             if (!adopted) addToolRow(tc.name, true, tc.success);
           });
         }
+        // The mid-turn captures THIS round generated (a browser
+        // screenshot, a device_screen): their P20 rows ride the CARRIER
+        // row (the storage attribution — the tail pass writes them under
+        // the round that took them), so they render here: a thumb grid
+        // under the round's tool rows, the message that generated them
+        // (the same grid as the user bubble's uploads; the row-added pass
+        // below tags it with the carrier's seq, so the sync dedupe and
+        // the thread masking treat it as this row's).
+        if (m.attachments && m.attachments.length) {
+          var capImgs = [];
+          for (var capi = 0; capi < m.attachments.length; capi++) {
+            var cat = m.attachments[capi];
+            if (cat.kind === "image" && cat.url) capImgs.push({ src: cat.url, name: cat.name });
+          }
+          if (capImgs.length) {
+            var capGrid = document.createElement("div");
+            capGrid.className = "msg-attach";
+            capImgs.forEach(function (im) {
+              var b = document.createElement("button");
+              b.type = "button";
+              b.className = "msg-attach-open";
+              b.title = (im.name || "image") + " \u2014 click to view";
+              var i = document.createElement("img");
+              i.src = im.src;
+              i.alt = im.name || "image";
+              b.appendChild(i);
+              b.addEventListener("click", function () { openImageViewer(im.src, im.name || "image"); });
+              capGrid.appendChild(b);
+            });
+            log.appendChild(capGrid);
+          }
+        }
       } else if (m.role === "summary") {
         // A context-compaction event: the persistent "Context compacted
         // from X to Y tokens" marker in the flow (0 = a pre-existing
