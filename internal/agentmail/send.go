@@ -47,6 +47,7 @@ import (
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	"golang.org/x/net/html"
 
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/email"
@@ -698,4 +699,133 @@ func htmlEscape(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// ---- raw HTML → text (the body_html mode's plain part) ----
+
+// textSkip: elements whose content is code or metadata, not message
+// text — dropped wholesale. script and style first: their content is
+// RAW TEXT to the scanner, so a <script> containing "<p>" never reaches
+// the walk as a tag (and the drop cannot be fooled by markup-shaped
+// content).
+var textSkip = map[string]bool{
+	"script": true, "style": true, "head": true, "title": true, "template": true,
+}
+
+// textBlockDouble: a closing tag ends the plain text in a blank line
+// (paragraph-level: the reader's eye needs the gap).
+var textBlockDouble = map[string]bool{
+	"p": true, "h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+	"ul": true, "ol": true, "dl": true, "blockquote": true, "pre": true,
+	"table": true, "section": true, "article": true, "figure": true,
+}
+
+// textBlockSingle: a closing tag ends in one newline (block-level, no
+// paragraph gap — table rows and list items break singly; the row's
+// cells already separate by tab).
+var textBlockSingle = map[string]bool{
+	"div": true, "li": true, "dt": true, "dd": true, "tr": true,
+	"header": true, "footer": true, "main": true, "nav": true,
+	"aside": true, "form": true, "fieldset": true, "figcaption": true,
+}
+
+// TextFromHTML derives the text/plain part for a raw-HTML send (the
+// send path's body_html mode): a readable plain rendering of the
+// model's HTML — enough for a text-only client to read the message,
+// never a lossless conversion. The walk is over x/net/html's token
+// stream (the stdlib-grade scanner, not a hand-rolled parser): the
+// scanner decodes character references as it goes, skip elements are
+// dropped wholesale, block ends become line breaks, and table cells
+// ride on one line per row, tab-separated (the internal tabs are the
+// column boundaries; the row-start tab is dropped as indent). A
+// tokenization error with no output returns the source verbatim — the
+// render-fallback philosophy: the recipient still gets the text.
+func TextFromHTML(source string) string {
+	z := html.NewTokenizer(strings.NewReader(source))
+	var raw strings.Builder
+	skipTag, skipDepth := "", 0
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			break
+		}
+		tok := z.Token()
+		switch tt {
+		case html.StartTagToken:
+			if skipDepth > 0 {
+				if tok.Data == skipTag { // a nested same-named element
+					skipDepth++
+				}
+				continue
+			}
+			switch {
+			case textSkip[tok.Data]:
+				skipTag, skipDepth = tok.Data, 1
+			case tok.Data == "br":
+				raw.WriteString("\n")
+			case tok.Data == "hr":
+				raw.WriteString("\n\n")
+			case tok.Data == "td" || tok.Data == "th":
+				raw.WriteString("\t")
+			case tok.Data == "table":
+				raw.WriteString("\n")
+			}
+		case html.EndTagToken:
+			if skipDepth > 0 {
+				if tok.Data == skipTag {
+					skipDepth--
+					if skipDepth == 0 {
+						skipTag = ""
+					}
+				}
+				continue
+			}
+			switch {
+			case textBlockDouble[tok.Data]:
+				raw.WriteString("\n\n")
+			case textBlockSingle[tok.Data]:
+				raw.WriteString("\n")
+			}
+		case html.TextToken:
+			if skipDepth == 0 {
+				raw.WriteString(tok.Data)
+			}
+		}
+	}
+	out := cleanHTMLText(raw.String())
+	if z.Err() != nil && strings.TrimSpace(out) == "" {
+		return source
+	}
+	return out
+}
+
+// cleanHTMLText normalizes the walk's raw output: &nbsp; (decoded to
+// U+00A0 by the scanner) is a space, row-start indent is dropped (a
+// cell's leading tab marks the row start — the INTERNAL tabs are the
+// column boundaries), in-cell space runs collapse to one, and at most
+// one blank line separates blocks (no leading or trailing blanks).
+func cleanHTMLText(s string) string {
+	s = strings.ReplaceAll(s, "\u00A0", " ")
+	var b strings.Builder
+	prevBlank := true // leading blank lines are dropped
+	for _, ln := range strings.Split(s, "\n") {
+		ln = strings.TrimRight(ln, " \t")
+		if strings.TrimSpace(ln) == "" {
+			if !prevBlank {
+				b.WriteString("\n\n")
+				prevBlank = true
+			}
+			continue
+		}
+		if !prevBlank {
+			b.WriteString("\n")
+		}
+		ln = strings.TrimLeft(ln, " \t")
+		for strings.Contains(ln, "  ") {
+			ln = strings.ReplaceAll(ln, "  ", " ")
+		}
+		b.WriteString(ln)
+		prevBlank = false
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

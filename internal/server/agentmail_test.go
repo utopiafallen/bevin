@@ -461,7 +461,7 @@ func TestAgentMailSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	conv := "0123456789abcdef01234567"
-	from, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "First note", "Hello **there**", nil)
+	from, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "First note", "Hello **there**", "", nil)
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -522,7 +522,7 @@ func TestAgentMailSend(t *testing.T) {
 	}
 
 	// Second send: the stored identity is used — ZERO provider calls.
-	if _, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "Again", "body", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "Again", "body", "", nil); err != nil {
 		t.Fatalf("second send: %v", err)
 	}
 	f.mu.Lock()
@@ -557,7 +557,7 @@ func TestAgentMailSendAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	conv := "0123456789abcdef01234567"
-	_, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "With file", "Body **text**",
+	_, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "With file", "Body **text**", "",
 		[]agent.MailAttachment{{Name: "crop.png", Data: []byte{0x89, 'P', 'N', 'G', 0x00, 0x01}}})
 	if err != nil {
 		t.Fatalf("send: %v", err)
@@ -593,7 +593,7 @@ func TestAgentMailSendAdminRejected(t *testing.T) {
 	smtp := startFakeSendSMTP(t)
 	a, srvStore := testAppWithAgentMail(t, sendTestConfig(t, api.URL, smtp))
 	conv := "0123456789abcdef01234567"
-	_, err := a.sendAgentMail(context.Background(), "admin", conv, "ext@example.com", "s", "b", nil)
+	_, err := a.sendAgentMail(context.Background(), "admin", conv, "ext@example.com", "s", "b", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "admin") {
 		t.Fatalf("the admin send must be rejected naming the admin-account rule, got: %v", err)
 	}
@@ -621,7 +621,7 @@ func TestAgentMailSendNotConfigured(t *testing.T) {
 	am := sendTestConfig(t, api.URL, smtp)
 	am.Enabled = false
 	a, _ := testAppWithAgentMail(t, am)
-	if _, err := a.sendAgentMail(context.Background(), "admin", "conv", "x@example.com", "s", "b", nil); err == nil {
+	if _, err := a.sendAgentMail(context.Background(), "admin", "conv", "x@example.com", "s", "b", "", nil); err == nil {
 		t.Fatal("a send with the section disabled must fail")
 	}
 	f.mu.Lock()
@@ -687,7 +687,7 @@ func TestSendGateOneAtATime(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			_, errs[i] = a.sendAgentMail(context.Background(), "dave", fmt.Sprintf("conv%02d", i), fmt.Sprintf("r%d@example.com", i), "s", "b", nil)
+			_, errs[i] = a.sendAgentMail(context.Background(), "dave", fmt.Sprintf("conv%02d", i), fmt.Sprintf("r%d@example.com", i), "s", "b", "", nil)
 		}(i)
 	}
 	close(start)
@@ -725,10 +725,10 @@ func TestSendGateSpacing(t *testing.T) {
 	}
 	seedSendIdentity(t, srvStore)
 	t0 := time.Now()
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "r1@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "r1@example.com", "s", "b", "", nil); err != nil {
 		t.Fatalf("first send: %v", err)
 	}
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "r2@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "r2@example.com", "s", "b", "", nil); err != nil {
 		t.Fatalf("second send: %v", err)
 	}
 	if d := time.Since(t0); d < 2*time.Second {
@@ -758,18 +758,18 @@ func TestSendGateRecipientCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedSendIdentity(t, srvStore)
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "s", "b", "", nil); err != nil {
 		t.Fatalf("first send to bob: %v", err)
 	}
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "bob@example.com", "again", "b", nil); err == nil || !strings.Contains(err.Error(), "already received") {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "bob@example.com", "again", "b", "", nil); err == nil || !strings.Contains(err.Error(), "already received") {
 		t.Errorf("the repeat send to bob must be throttled with the cooldown message, got: %v", err)
 	}
 	// The recipient key is case-insensitive (the address part always is).
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convC", "Bob@Example.com", "once more", "b", nil); err == nil || !strings.Contains(err.Error(), "already received") {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convC", "Bob@Example.com", "once more", "b", "", nil); err == nil || !strings.Contains(err.Error(), "already received") {
 		t.Errorf("the mixed-case repeat must hit the same cooldown, got: %v", err)
 	}
 	// A different recipient is unaffected.
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convD", "carol@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convD", "carol@example.com", "s", "b", "", nil); err != nil {
 		t.Errorf("the send to carol must not be affected by bob's cooldown: %v", err)
 	}
 	smtp.mu.Lock()
@@ -794,14 +794,14 @@ func TestSendGateConversationBudget(t *testing.T) {
 	}
 	seedSendIdentity(t, srvStore)
 	for i, conv := range []string{"convA", "convA"} {
-		if _, err := a.sendAgentMail(context.Background(), "dave", conv, fmt.Sprintf("r%d@example.com", i), "s", "b", nil); err != nil {
+		if _, err := a.sendAgentMail(context.Background(), "dave", conv, fmt.Sprintf("r%d@example.com", i), "s", "b", "", nil); err != nil {
 			t.Fatalf("send %d to convA: %v", i, err)
 		}
 	}
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "r9@example.com", "over budget", "b", nil); err == nil || !strings.Contains(err.Error(), "send budget") {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "r9@example.com", "over budget", "b", "", nil); err == nil || !strings.Contains(err.Error(), "send budget") {
 		t.Errorf("the third send from convA must hit the budget, got: %v", err)
 	}
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "r10@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convB", "r10@example.com", "s", "b", "", nil); err != nil {
 		t.Errorf("a different conversation must have its own budget: %v", err)
 	}
 	smtp.mu.Lock()
@@ -829,7 +829,7 @@ func TestSendGateFailuresConsumeNothing(t *testing.T) {
 	smtp.mu.Lock()
 	smtp.refuseRcpt = true
 	smtp.mu.Unlock()
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "s", "b", nil); err == nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "s", "b", "", nil); err == nil {
 		t.Fatal("the refused send must fail")
 	}
 	smtp.mu.Lock()
@@ -837,11 +837,11 @@ func TestSendGateFailuresConsumeNothing(t *testing.T) {
 	smtp.mu.Unlock()
 	// The retry succeeds: the failure consumed neither the budget nor the
 	// cooldown.
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "retry", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "bob@example.com", "retry", "b", "", nil); err != nil {
 		t.Fatalf("the retry after a relay failure must succeed (failures consume nothing): %v", err)
 	}
 	// And the one success now IS the budget.
-	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "carol@example.com", "over", "b", nil); err == nil || !strings.Contains(err.Error(), "send budget") {
+	if _, err := a.sendAgentMail(context.Background(), "dave", "convA", "carol@example.com", "over", "b", "", nil); err == nil || !strings.Contains(err.Error(), "send budget") {
 		t.Errorf("the third send must hit the (cap-1) budget, got: %v", err)
 	}
 	smtp.mu.Lock()
@@ -910,7 +910,7 @@ func TestAgentMailSameNameDistinctMailboxes(t *testing.T) {
 	// The sender's display name stays plain (no disambiguation) — the
 	// two John Smiths are told apart by the address, which is what the
 	// recipient's client and bevin's tracking key on.
-	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r1@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "john1", "convA", "r1@example.com", "s", "b", "", nil); err != nil {
 		t.Fatalf("john1 send: %v", err)
 	}
 	smtp.mu.Lock()
@@ -919,7 +919,7 @@ func TestAgentMailSameNameDistinctMailboxes(t *testing.T) {
 	if !strings.Contains(data, `From: "John Smith's bevin" <john1@agentmail.test>`) {
 		t.Errorf("john1's From must be the plain display name:\n%s", data)
 	}
-	if _, err := a.sendAgentMail(context.Background(), "john2", "convB", "r2@example.com", "s", "b", nil); err != nil {
+	if _, err := a.sendAgentMail(context.Background(), "john2", "convB", "r2@example.com", "s", "b", "", nil); err != nil {
 		t.Fatalf("john2 send: %v", err)
 	}
 	smtp.mu.Lock()
@@ -1719,5 +1719,59 @@ func TestAgentMailReceiveChaseWindow(t *testing.T) {
 	f.mu.Unlock()
 	if len(fetches) != 6 {
 		t.Fatalf("the steady-state pass must fetch nothing new (fetches=%v, want 6 total: the window is closed)", fetches)
+	}
+}
+
+// TestAgentMailSendRawHTML — the body_html mode end to end: the raw
+// HTML goes out VERBATIM as the HTML part (no markdown render between
+// the model and the wire — the model's layout markup is what the
+// recipient gets, styled attributes and all), the plain part is DERIVED
+// from it (a text-only client reads the message and never sees HTML
+// source), and the conversation stamp lands on the raw part (stage 3's
+// routing fallback does not care which mode sent the mail).
+func TestAgentMailSendRawHTML(t *testing.T) {
+	f := newFakeProviderMailcow()
+	api := f.serve(t)
+	defer api.Close()
+	smtp := startFakeSendSMTP(t)
+	a, srvStore := testAppWithAgentMail(t, sendTestConfig(t, api.URL, smtp))
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	conv := "0123456789abcdef01234567"
+	raw := `<html><body><table border="1"><tr><th>Backpack</th><th>Price</th></tr><tr><td>GAGAKU Strawberry</td><td>$17.99</td></tr></table></body></html>`
+	if _, err := a.sendAgentMail(context.Background(), "dave", conv, "ext@example.com", "Backpacks", "", raw, nil); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	smtp.mu.Lock()
+	data := smtp.data
+	smtp.mu.Unlock()
+	// The HTML part carries the raw markup VERBATIM (a styled attribute
+	// survives — that is the whole point of the mode; a markdown render
+	// would have stripped it).
+	if !strings.Contains(data, `<table border="1">`) || !strings.Contains(data, "GAGAKU Strawberry") {
+		t.Errorf("the HTML part must carry the raw body verbatim in:\n%s", data)
+	}
+	// The PLAIN PART (the first alternative part) is EXACTLY the
+	// derived text — the cell rows tab-separated, no tags, no HTML
+	// source (a text-only client reads the message).
+	i := strings.Index(data, "Content-Type: text/plain; charset=UTF-8")
+	if i < 0 {
+		t.Fatalf("text/plain part missing in:\n%s", data)
+	}
+	plain := data[i:]
+	if j := strings.Index(plain, "\r\n\r\n"); j >= 0 {
+		plain = plain[j+len("\r\n\r\n"):]
+	}
+	if k := strings.Index(plain, "\r\n--"); k >= 0 {
+		plain = plain[:k]
+	}
+	plain = strings.TrimSuffix(strings.ReplaceAll(plain, "\r\n", "\n"), "\n")
+	if plain != "Backpack\tPrice\nGAGAKU Strawberry\t$17.99" {
+		t.Errorf("the plain part must be exactly the derived text, got:\n%q", plain)
+	}
+	// The stamp lands on the raw part.
+	if !strings.Contains(data, agentmail.ConvCommentPrefix+conv) {
+		t.Error("the raw HTML part must carry the conversation comment fallback")
 	}
 }

@@ -385,12 +385,19 @@ func (a *App) gatedSend(ctx context.Context, cfg config.AgentMail, handle, convI
 // tool (wired in NewNormal as a.ag.SendAgentMail): the live-config read,
 // the identity lookup, the 1-element Reconcile for a missing mailbox, and
 // the SMTP send (internal/agentmail's data plane — provider-agnostic).
-// attachments are the executor's read files (basename + bytes) — mapped
-// to the data plane's OutboundAttachment; presentation is that layer's.
-// Returns the from address (the tool's result text) and an error the tool
-// reports to the model. Runs on the turn's goroutine under the turn's
-// context — a dead SMTP relay must not hang the turn.
-func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bodyMarkdown string, attachments []agent.MailAttachment) (string, error) {
+// bodyMarkdown is the markdown source (the default: the plain part, and
+// the HTML is rendered from it); bodyHTML, when non-empty, selects the
+// raw-HTML mode — the model's layout markup goes out VERBATIM as the HTML
+// part (no render, no escape), and the plain part is derived from it
+// (agentmail.TextFromHTML) unless bodyMarkdown is given alongside as the
+// better plain version. The security posture is documented at the tool
+// (the threat model is model-output → the user's chosen recipient — no
+// public surface). attachments are the executor's read files (basename +
+// bytes) — mapped to the data plane's OutboundAttachment; presentation is
+// that layer's. Returns the from address (the tool's result text) and an
+// error the tool reports to the model. Runs on the turn's goroutine under
+// the turn's context — a dead SMTP relay must not hang the turn.
+func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bodyMarkdown, bodyHTML string, attachments []agent.MailAttachment) (string, error) {
 	cfg := a.liveCfg().AgentMail
 	if !cfg.Configured() {
 		return "", fmt.Errorf("agent mail is not configured on this server")
@@ -452,7 +459,20 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 	}
 	fromName := displayNameOrHandle(u.DisplayName, u.Handle) + "'s bevin"
 	mid := agentmail.UnstampedMessageID(cfg.Domain)
-	html := agentmail.RenderHTML(bodyMarkdown)
+	// The body, by mode: markdown (default) renders to the HTML part;
+	// raw HTML (body_html non-empty) goes out verbatim and its plain part
+	// is derived (the text-only client reads the message, and a text
+	// client must never see HTML source).
+	var html string
+	plain := bodyMarkdown
+	if strings.TrimSpace(bodyHTML) != "" {
+		html = bodyHTML
+		if strings.TrimSpace(bodyMarkdown) == "" {
+			plain = agentmail.TextFromHTML(bodyHTML)
+		}
+	} else {
+		html = agentmail.RenderHTML(bodyMarkdown)
+	}
 	if convID != "" {
 		mid = agentmail.StampedMessageID(convID, cfg.Domain)
 		html = agentmail.WithConversationStamp(html, convID)
@@ -465,7 +485,7 @@ func (a *App) sendAgentMail(ctx context.Context, handle, convID, to, subject, bo
 		return agentmail.SendAs(ctx, identity, agentmail.Message{
 			To:          to,
 			Subject:     subject,
-			Plain:       bodyMarkdown,
+			Plain:       plain,
 			HTML:        html,
 			MessageID:   mid,
 			FromName:    fromName,

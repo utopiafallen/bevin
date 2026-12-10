@@ -246,9 +246,13 @@ type Agent struct {
 	// mailbox, and the SMTP send). Wired by the server (the notify-hook
 	// same pattern); nil in a server that has not installed it (the
 	// send_agent_mail tool then reports the wiring gap as a result).
-	// attachments are files the executor already read (basename + bytes
-	// — presentation is the send path's). (fromAddr, error).
-	SendAgentMail func(ctx context.Context, handle, convID, to, subject, bodyMarkdown string, attachments []MailAttachment) (string, error)
+	// bodyMarkdown is the markdown source (the plain part; the server
+	// renders the HTML from it); bodyHTML, when non-empty, is a raw-HTML
+	// body sent VERBATIM as the HTML part (the plain part is derived
+	// from it unless bodyMarkdown is given alongside). attachments are
+	// files the executor already read (basename + bytes — presentation
+	// is the send path's). (fromAddr, error).
+	SendAgentMail func(ctx context.Context, handle, convID, to, subject, bodyMarkdown, bodyHTML string, attachments []MailAttachment) (string, error)
 
 	// Node, if set, is the device-tools bridge (the BEVIN NODE design):
 	// the user's paired machines — the remote halves that drive the

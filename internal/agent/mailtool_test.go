@@ -66,7 +66,7 @@ func TestAgentMailEnabled(t *testing.T) {
 	// data plane — the executor must pass through verbatim).
 	var gotHandle, gotConv, gotTo, gotSubject, gotBody string
 	var gotAtts []MailAttachment
-	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body string, atts []MailAttachment) (string, error) {
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
 		gotHandle, gotConv, gotTo, gotSubject, gotBody = handle, convID, to, subject, body
 		gotAtts = atts
 		return "alice@example.com", nil
@@ -92,7 +92,7 @@ func TestAgentMailEnabled(t *testing.T) {
 
 	// A send failure is a RESULT (the model's self-healing signal), never
 	// a turn error.
-	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body string, atts []MailAttachment) (string, error) {
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
 		return "", context.DeadlineExceeded
 	}
 	res, err = tl.Execute(context.Background(), "alice", json.RawMessage(`{"to":"x@example.com","subject":"s","body":"b"}`))
@@ -179,7 +179,7 @@ func TestAgentMailAttachments(t *testing.T) {
 	os.WriteFile(p2, []byte("hi there"), 0o644)
 
 	var gotAtts []MailAttachment
-	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body string, atts []MailAttachment) (string, error) {
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
 		gotAtts = atts
 		return "alice@example.com", nil
 	}
@@ -207,7 +207,7 @@ func TestAgentMailAttachments(t *testing.T) {
 	// No attachments arg = the classic call (the seam gets nil, the
 	// result keeps its classic shape).
 	gotAtts = nil
-	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body string, atts []MailAttachment) (string, error) {
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
 		gotAtts = atts
 		return "alice@example.com", nil
 	}
@@ -237,7 +237,7 @@ func TestAgentMailAttachmentErrors(t *testing.T) {
 
 	dir := t.TempDir()
 	sent := false
-	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body string, atts []MailAttachment) (string, error) {
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
 		sent = true
 		return "alice@example.com", nil
 	}
@@ -277,5 +277,67 @@ func TestAgentMailAttachmentErrors(t *testing.T) {
 	}
 	if sent {
 		t.Fatal("a rejected attachment must not send (the send path ran)")
+	}
+}
+
+// TestAgentMailBodyHTML — the raw-HTML mode: body_html rides the seam
+// VERBATIM (the server sends it as-is — no markdown render on this
+// path), the classic markdown call passes an empty body_html
+// (unperturbed), and a call with NEITHER body nor body_html is a
+// structured result (not a send).
+func TestAgentMailBodyHTML(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	cfg.AgentMail = configuredAgentMail()
+	a.cfgMu.Lock()
+	a.cfg.AgentMail = configuredAgentMail()
+	a.cfgMu.Unlock()
+	tl, _ := a.tools.Get("send_agent_mail")
+
+	sent := 0
+	var gotBody, gotHTML string
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
+		sent++
+		gotBody, gotHTML = body, bodyHTML
+		return "alice@example.com", nil
+	}
+	// Raw mode: the seam gets the raw HTML, and the better plain body
+	// that was passed alongside.
+	raw := `<table><tr><td>a</td></tr></table>`
+	res, err := tl.Execute(context.Background(), "alice",
+		json.RawMessage(`{"to":"x@example.com","subject":"s","body":"plain version","body_html":"<table><tr><td>a</td></tr></table>"}`))
+	if err != nil {
+		t.Fatalf("the send must be a result, not an error: %v", err)
+	}
+	if gotBody != "plain version" || gotHTML != raw {
+		t.Errorf("the seam got body=%q html=%q", gotBody, gotHTML)
+	}
+	if !strings.Contains(res, "x@example.com") {
+		t.Errorf("the success result should name the recipient: %.200s", res)
+	}
+	// Markdown mode: the seam gets an empty body_html (the classic call
+	// is unperturbed).
+	gotBody, gotHTML = "sentinel", "sentinel"
+	res, err = tl.Execute(context.Background(), "alice",
+		json.RawMessage(`{"to":"x@example.com","subject":"s","body":"Hi **there**"}`))
+	if err != nil {
+		t.Fatalf("the markdown send must be a result, not an error: %v", err)
+	}
+	if gotBody != "Hi **there**" || gotHTML != "" {
+		t.Errorf("the markdown call must pass an empty body_html (body=%q html=%q)", gotBody, gotHTML)
+	}
+	// Neither body nor body_html: a structured result naming the body
+	// options — and nothing is sent.
+	before := sent
+	res, err = tl.Execute(context.Background(), "alice",
+		json.RawMessage(`{"to":"x@example.com","subject":"s"}`))
+	if err != nil {
+		t.Fatalf("must be a result, not an error: %v", err)
+	}
+	if !strings.Contains(res, "body_html") {
+		t.Errorf("the refusal should name the body options: %.200s", res)
+	}
+	if sent != before {
+		t.Error("a bodyless call must not reach the send path")
 	}
 }

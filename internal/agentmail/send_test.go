@@ -926,3 +926,37 @@ func TestBase64Wrapped(t *testing.T) {
 		}
 	}
 }
+
+// TestTextFromHTML — the body_html mode's plain part: a readable plain
+// rendering of the raw HTML (derived for text-only clients — a text
+// client must never see the HTML source). Contract: entities
+// unescape, script/style content never surfaces (markup-shaped content
+// inside a script is raw text to the scanner — the drop cannot be
+// fooled by it), tables render as tab-separated cells on one line per
+// row, and malformed input still yields the text (no panic).
+func TestTextFromHTML(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"empty", "", ""},
+		{"plain text", "Hello world", "Hello world"},
+		{"paragraphs get a blank line", "<p>Hello</p><p>World</p>", "Hello\n\nWorld"},
+		{"br breaks the line", "line1<br>line2", "line1\nline2"},
+		{"entities unescape", "Fish &amp; Chips &lt;the place&gt; &quot;quoted&quot; &#39;single&#39;",
+			"Fish & Chips <the place> \"quoted\" 'single'"},
+		{"nbsp is a space", "a&nbsp;b", "a b"},
+		{"script content never surfaces", "<p>hi</p><script>var x = \"<p>nope</p>\";</script><p>bye</p>", "hi\n\nbye"},
+		{"style content never surfaces", "<style>.x{color:red}</style><p>text</p>", "text"},
+		{"skip inside a block", "<div><p>a</p><script>bad</script></div><p>b</p>", "a\n\nb"},
+		{"table rows are tab-separated lines",
+			"<table><tr><td>name</td><td>price</td></tr><tr><td>gagaku</td><td>$17.99</td></tr></table>",
+			"name\tprice\ngagaku\t$17.99"},
+		{"th cells too", "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>", "a\tb\n1\t2"},
+		{"malformed recovers", "<p>unclosed <b>bold</p><p>fine", "unclosed bold\n\nfine"},
+		{"untokenizable returns the source", string([]byte{0xFF}), string([]byte{0xFF})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TextFromHTML(tc.in); got != tc.want {
+				t.Errorf("TextFromHTML(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

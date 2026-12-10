@@ -40,13 +40,18 @@ import (
 // agentMailDescription is the model-facing wire description (the brevity
 // contract: stands alone, no padding — arg details live in the parameter
 // descriptions).
-const agentMailDescription = `Send an email as the user's bevin agent: the recipient sees "<user>'s bevin" as the sender, and the user is NOT in the loop (no cc — the user asked you to send it, and replies land in this conversation). Use it when the user asks you to email someone, or when an action you took should notify an outside party by email. The body is markdown; the recipient gets plain text and HTML. Attach files by listing absolute paths in "attachments" (each goes out as a mail attachment — e.g. a screenshot you captured). Image attachments (png/jpg/jpeg/gif/webp) can ALSO be embedded in the body: reference one in the markdown with image syntax using a cid: URI — ![label](cid:NAME@bevin.local), where NAME is the attachment's filename without its extension, lower-cased, non-alphanumerics as hyphens (C:\shots\GAGAKU.png → ![GAGAKU](cid:gagaku@bevin.local)). Referenced images render in the HTML (a table with a photo per row works); every image also arrives as a named file.`
+const agentMailDescription = `Send an email as the user's bevin agent: the recipient sees "<user>'s bevin" as the sender, and the user is NOT in the loop (no cc — the user asked you to send it, and replies land in this conversation). Use it when the user asks you to email someone, or when an action you took should notify an outside party by email. The body is markdown in "body"; for a layout markdown cannot express (styled tables, controlled image widths) pass raw HTML in "body_html" instead — it goes out verbatim as the HTML part and its text/plain part is derived automatically (pass "body" too to supply a better plain version). Attach files by listing absolute paths in "attachments" (each goes out as a mail attachment — e.g. a screenshot you captured). Image attachments (png/jpg/jpeg/gif/webp) can ALSO be embedded in the body: reference one with a cid: URI — markdown ![label](cid:NAME@bevin.local), raw HTML <img src="cid:NAME@bevin.local"> — where NAME is the attachment's filename without its extension, lower-cased, non-alphanumerics as hyphens (C:\shots\GAGAKU.png → cid:gagaku@bevin.local). Referenced images render in the HTML (a table with a photo per row works); every image also arrives as a named file.`
 
 // agentMailArgs is one send_agent_mail call's arguments (the model's JSON).
+// Body is the markdown source (the default mode); BodyHTML, when
+// non-empty, selects the raw-HTML mode (the HTML part goes out verbatim;
+// the plain part is derived from it unless Body is given alongside as
+// the better plain version).
 type agentMailArgs struct {
 	To          string   `json:"to"`
 	Subject     string   `json:"subject"`
 	Body        string   `json:"body"`
+	BodyHTML    string   `json:"body_html"`
 	Attachments []string `json:"attachments"`
 }
 
@@ -89,7 +94,11 @@ func registerAgentMailTool(r *ToolRegistry, a *Agent) error {
 				},
 				"body": map[string]any{
 					"type":        "string",
-					"description": "the email body, in markdown",
+					"description": "the email body, in markdown (omit when using body_html)",
+				},
+				"body_html": map[string]any{
+					"type":        "string",
+					"description": "optional — the email body as raw HTML, sent verbatim as the HTML part (its text/plain part is derived automatically; pass \"body\" too to supply a better plain version). Use it for layouts markdown cannot express — styled tables, controlled image widths. Inline images: <img src=\"cid:NAME@bevin.local\">.",
 				},
 				"attachments": map[string]any{
 					"type":        "array",
@@ -97,7 +106,7 @@ func registerAgentMailTool(r *ToolRegistry, a *Agent) error {
 					"description": "optional — absolute paths of files to send as mail attachments (e.g. a screenshot you captured; at most 5 files, each at most 10 MB; images can be embedded in the body — see the tool description)",
 				},
 			},
-			"required": []string{"to", "subject", "body"},
+			"required": []string{"to", "subject"},
 		},
 		Execute: executeAgentMail(a),
 	})
@@ -113,11 +122,11 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 	return func(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 		var p agentMailArgs
 		if err := json.Unmarshal(args, &p); err != nil {
-			return fmt.Sprintf("invalid arguments: %v — send_agent_mail needs \"to\" (the recipient address), \"subject\", and \"body\" (markdown).", err), nil
+			return fmt.Sprintf("invalid arguments: %v — send_agent_mail needs \"to\" (the recipient address), \"subject\", and a body — markdown in \"body\" or raw HTML in \"body_html\".", err), nil
 		}
 		p.To = strings.TrimSpace(p.To)
-		if p.To == "" || strings.TrimSpace(p.Subject) == "" || strings.TrimSpace(p.Body) == "" {
-			return "send_agent_mail needs all three fields: \"to\" (the recipient address), \"subject\", and \"body\" (markdown).", nil
+		if p.To == "" || strings.TrimSpace(p.Subject) == "" || (strings.TrimSpace(p.Body) == "" && strings.TrimSpace(p.BodyHTML) == "") {
+			return "send_agent_mail needs \"to\" (the recipient address), \"subject\", and a body — markdown in \"body\" or raw HTML in \"body_html\".", nil
 		}
 		// Live config (the npCfg pattern): an admin save applies from the
 		// next call, no restart.
@@ -173,7 +182,7 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 			meta += " — files: " + strings.Join(names, ", ")
 		}
 		a.recordEgress(ctx, handle, "mail", store.KindObserved, mailHostFor(p.To), meta)
-		fromAddr, err := a.sendAgentMail(ctx, handle, convID, p.To, p.Subject, p.Body, atts)
+		fromAddr, err := a.sendAgentMail(ctx, handle, convID, p.To, p.Subject, p.Body, p.BodyHTML, atts)
 		if err != nil {
 			// The error text is model-facing and self-contained (the send
 			// gate's rejections — cooldown, budget — carry their own
@@ -198,12 +207,12 @@ func (a *Agent) agentMailState() config.AgentMail {
 
 // sendAgentMail runs the server-installed send path (nil-safe — a server
 // that never installed it reports the wiring gap instead of crashing).
-func (a *Agent) sendAgentMail(ctx context.Context, handle, convID, to, subject, body string, atts []MailAttachment) (string, error) {
+func (a *Agent) sendAgentMail(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
 	a.cfgMu.Lock()
 	f := a.SendAgentMail
 	a.cfgMu.Unlock()
 	if f == nil {
 		return "", fmt.Errorf("agent mail sending is not wired on this server")
 	}
-	return f(ctx, handle, convID, to, subject, body, atts)
+	return f(ctx, handle, convID, to, subject, body, bodyHTML, atts)
 }
