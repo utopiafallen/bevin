@@ -1639,6 +1639,13 @@ body.page-chat .column { max-width: none; }
 .msg-queued-held .bubble {
   border: 1px solid var(--border);
 }
+/* The inline editor (this view's only — see startQueueEdit): the bubble
+   is the composer, so it spans the row's full width — the user
+   message's width. A content-hugging bubble would resolve the
+   textarea's 100% width against its own ~20ch intrinsic size and
+   render a tiny box; the row is already the message's full width, the
+   bubble just has to take it. */
+.msg-queued-editing .bubble { width: 100%; }
 .msg-queued-state {
   font-size: 0.68rem;
   color: var(--text-muted);

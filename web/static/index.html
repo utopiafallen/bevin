@@ -3982,12 +3982,16 @@
     // The inline edit: the row's bubble becomes a textarea (the hold is
     // set on open — a held HEAD blocks delivery, the turn keeps running —
     // and released when the edit commits or is abandoned). Enter
-    // commits, Escape cancels.
+    // commits, Escape cancels. msg-queued-editing marks THIS view's
+    // editor (distinct from the held STATE, which another client's
+    // editor also sets): its CSS stretches the bubble to the row's full
+    // width, so the composer reads as a composer, not a ~20ch box.
     function startQueueEdit(row, el, bubble) {
       if (queueEditRow != null) return; // one editor per view
       queueEditRow = row.id;
       queueHold(row.id, true);
       el.classList.add("msg-queued-held");
+      el.classList.add("msg-queued-editing");
       var ta = document.createElement("textarea");
       ta.className = "msg-queued-edit";
       ta.rows = Math.max(2, (row.content || "").split("\n").length);

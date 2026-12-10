@@ -58,6 +58,10 @@ html = html.replace(
   "    function pullNewUserRows() {",
   "    window.__pullNewUserRows = pullNewUserRows;\n    function pullNewUserRows() {"
 );
+html = html.replace(
+  "    function startQueueEdit(row, el, bubble) {",
+  "    window.__startQueueEdit = startQueueEdit;\n    function startQueueEdit(row, el, bubble) {"
+);
 
 const jsdomErrors = [];
 const vc = new VirtualConsole();
@@ -69,7 +73,7 @@ vc.on("error", (...a) => jsdomErrors.push(a.join(" ")));
 // queue state, JSON, not a stream).
 // state.queue: the conversation's queue (GET .../queue + the busy reply).
 // state.messages: the per-conversation history pages.
-const state = { busy: false, queue: [], messages: {} };
+const state = { busy: false, queue: [], messages: {}, lastHold: null };
 
 const jsonResp = (obj, ctype) => ({
   ok: true,
@@ -93,6 +97,7 @@ const fetchImpl = async (url, opts) => {
   }
   const queueMatch = u.match(/^\/api\/conversations\/c\/queue(\/\d+)?(\/hold)?$/);
   if (queueMatch) {
+    if (method === "POST") state.lastHold = JSON.parse((opts && opts.body) || "{}").held;
     return jsonResp({ queue: state.queue });
   }
   const metaMatch = u.match(/^\/api\/conversations\/([^/?]+)$/);
@@ -140,7 +145,7 @@ const { window } = dom;
 const { document } = window;
 window.fetch = fetchImpl;
 
-for (const seam of ["__sendChat", "__renderQueuedRows", "__pullNewUserRows"]) {
+for (const seam of ["__sendChat", "__renderQueuedRows", "__pullNewUserRows", "__startQueueEdit"]) {
   if (typeof window[seam] !== "function") {
     console.error("FATAL: the test seam did not land: " + seam);
     jsdomErrors.slice(0, 20).forEach((e) => console.error("  jsdomError: " + e));
@@ -239,6 +244,52 @@ const q2 = queuedRows();
 check("the newly enqueued row rendered", q2.length, 1);
 check("it carries the new text", q2.length ? q2[0].textContent.includes("next up") : null, true);
 check("it is at the tail (after the delivered row)", q2.length ? lastChildIs(q2[0]) : null, true);
+
+console.log("scenario 5: the inline edit — the row becomes the composer");
+// The full-width contract (user: "the composer should stretch the full
+// width of the user message"): the editor's ROW carries
+// msg-queued-editing, whose CSS (.msg-queued-editing .bubble) stretches
+// the bubble to the row's width — a content-hugging bubble would resolve
+// the textarea's 100% against its ~20ch intrinsic size and render a tiny
+// box (the pre-fix state). The DOM pin is the class; the width is the
+// browser's.
+const row12 = state.queue[0];
+const el5 = queuedRows()[0];
+const bubble5 = el5.querySelector(".bubble");
+window.__startQueueEdit(row12, el5, bubble5);
+await sleep(30);
+check("the held state marked the row", el5.classList.contains("msg-queued-held"), true);
+check("the editor marker is on the row (the full-width composer contract)", el5.classList.contains("msg-queued-editing"), true);
+check("the hold was set on open (a held HEAD blocks delivery)", state.lastHold, true);
+check("the bubble's markdown was replaced by the textarea", !!bubble5.querySelector("textarea.msg-queued-edit"), true);
+check("the textarea is prefilled with the queued content", bubble5.querySelector("textarea.msg-queued-edit").value, "next up");
+check("the Save/Cancel action row is in the bubble", !!bubble5.querySelector(".msg-queued-acts"), true);
+
+console.log("scenario 6: the held STATE (another client's editor) does not carry the editor marker");
+// A re-render ends the in-progress edit first (the abandoned hold is
+// released), then renders the queue — including a row HELD by someone
+// else: the solid-bordered held state, but WITHOUT the editor marker
+// (the stretch is the local composer's alone, not a render-side effect).
+state.queue = [{ id: 13, content: "held elsewhere", images: [], location: null, held: true }];
+await window.__renderQueuedRows();
+const q6 = queuedRows();
+check("the abandoned editor's hold was released", state.lastHold, false);
+check("the server-held row renders with the held state", q6.length ? q6[0].classList.contains("msg-queued-held") : null, true);
+check("...but WITHOUT the editor marker", q6.length ? q6[0].classList.contains("msg-queued-editing") : null, false);
+
+console.log("scenario 7: Escape abandons the edit — the marker drops, the hold releases");
+const row13 = state.queue[0];
+const el7 = queuedRows()[0];
+window.__startQueueEdit(row13, el7, el7.querySelector(".bubble"));
+await sleep(20);
+check("the editor is open again (marker + hold)", el7.classList.contains("msg-queued-editing") && state.lastHold === true, true);
+el7.querySelector("textarea.msg-queued-edit").dispatchEvent(
+  new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+);
+await sleep(50);
+check("the old editor element left the log (the re-render rebuilt the rows)", el7.isConnected, false);
+check("the re-rendered row has no editor marker", queuedRows()[0].classList.contains("msg-queued-editing"), false);
+check("the hold was released on abandon", state.lastHold, false);
 
 console.log("");
 if (failures) {
