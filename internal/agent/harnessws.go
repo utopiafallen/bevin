@@ -25,15 +25,21 @@ import (
 // The seed restores only what is absent: a file the user has edited stays
 // as edited; a file they delete comes back at the next boot (the doc is
 // part of the build, like a harness skill).
-const (
-	// HarnessWorkspaceTitle — the reserved workspace's title (stable; it
-	// is how workspace_list and the search results name the doc's home).
-	HarnessWorkspaceTitle = "bevin"
-	// harnessDocRelPath — the doc's path in the workspace root (indexed by
-	// the ingest walk; the doc's title doubles as the search key the tool
-	// descriptions point at).
-	harnessDocRelPath = "workspaces.md"
-)
+// HarnessWorkspaceTitle — the reserved workspace's title (stable; it is
+// how workspace_list and the search results name the doc's home).
+const HarnessWorkspaceTitle = "bevin"
+
+// harnessDocs — the docs seeded at the workspace root, one embed per
+// doc: the file name (indexed by the ingest walk; it doubles as the
+// search key the tool descriptions and harness skills point at) and its
+// build-shipped content.
+var harnessDocs = []struct {
+	relPath string
+	content string
+}{
+	{relPath: "workspaces.md", content: docs.WorkspacesDoc()},
+	{relPath: "brand.md", content: docs.BrandDoc()},
+}
 
 // ensureHarnessWorkspace seeds (or repairs) the user's reserved harness
 // workspace: the folder skeleton, the row, the doc file, and the
@@ -63,37 +69,41 @@ func (a *Agent) ensureHarnessWorkspace(handle string, us *store.UserStore) {
 			return
 		}
 	}
-	// The doc file (restore only — an edited file stays as edited).
-	docPath := filepath.Join(folder, harnessDocRelPath)
-	if _, err := os.Stat(docPath); err != nil {
-		if err := os.WriteFile(docPath, []byte(docs.WorkspacesDoc()), 0o600); err != nil {
-			return
-		}
-	}
-	st, err := os.Stat(docPath)
-	if err != nil {
-		return
-	}
-	// The file row, source='harness' (provenance must predate the first
-	// reconcile pass, or adoption would stamp it source='agent').
 	rows, err := us.ListWorkspaceFiles(id)
 	if err != nil {
 		return
 	}
+	rowSet := make(map[string]bool, len(rows))
 	for _, f := range rows {
-		if f.RelativePath == harnessDocRelPath {
-			_ = us.SetUserState(store.UserStateKeyHarnessWorkspace, id)
+		rowSet[f.RelativePath] = true
+	}
+	for _, d := range harnessDocs {
+		docPath := filepath.Join(folder, d.relPath)
+		// The doc file (restore only — an edited file stays as edited).
+		if _, err := os.Stat(docPath); err != nil {
+			if err := os.WriteFile(docPath, []byte(d.content), 0o600); err != nil {
+				return
+			}
+		}
+		// The file row, source='harness' (provenance must predate the
+		// first reconcile pass, or adoption would stamp it
+		// source='agent').
+		if rowSet[d.relPath] {
+			continue
+		}
+		st, err := os.Stat(docPath)
+		if err != nil {
 			return
 		}
-	}
-	content, err := os.ReadFile(docPath)
-	if err != nil {
-		return
-	}
-	sum := sha256.Sum256(content)
-	mtime := st.ModTime().UTC().Format(time.RFC3339)
-	if _, err := us.AddWorkspaceFile(id, harnessDocRelPath, harnessDocRelPath, "text/markdown", st.Size(), hex.EncodeToString(sum[:]), "harness", "doc", mtime); err != nil {
-		return
+		content, err := os.ReadFile(docPath)
+		if err != nil {
+			return
+		}
+		sum := sha256.Sum256(content)
+		mtime := st.ModTime().UTC().Format(time.RFC3339)
+		if _, err := us.AddWorkspaceFile(id, d.relPath, d.relPath, "text/markdown", st.Size(), hex.EncodeToString(sum[:]), "harness", "doc", mtime); err != nil {
+			return
+		}
 	}
 	_ = us.SetUserState(store.UserStateKeyHarnessWorkspace, id)
 }

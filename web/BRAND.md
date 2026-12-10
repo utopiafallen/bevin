@@ -74,3 +74,60 @@ web/static/index.html         # brand preview page (the reference)
 ```
 All served from the embedded FS at the site root (e.g. `/brand.css`,
 `/fonts/nunito-variable.woff2`, `/logo-mark.svg`).
+
+## Email (rich HTML)
+
+Bevin sends mail as rich HTML (the `send_agent_mail` `body_html` mode; a
+plain part is hand-written or derived alongside). A mail client is not a
+browser: this is the email-safe subset of the brand, with the same warmth.
+The app's `brand.css` cannot be loaded — every token is inlined as a raw
+value. The **light-theme** values are the email palette (mail has no dark
+mode).
+
+### Constraints (email-safe)
+- **Inline `style=""` only** — no `<style>` blocks, no classes, no media
+  queries, no JS. Clients strip or ignore them.
+- **Table-based layout.** One outer wrapper table, `max-width: 640px`,
+  centered (`margin: 0 auto`); layout tables carry
+  `role="presentation"` and the legacy `border="0" cellpadding="0"
+  cellspacing="0"`.
+- **No external resources** — no web fonts, no remote CSS/JS/images.
+  Images are `cid:` inline attachments with explicit `width`/`height`
+  and `alt`. Display photos in a uniform cell and **crop to the aspect
+  before attaching** — a client stretches to the attributes, it does
+  not crop.
+- **UTF-8, 8-bit clean.** Write the literal character — `★ – → ✓ …` —
+  and use named entities only from the classic whitelist: `&amp; &lt;
+  &gt; &quot; &#39; &nbsp; &hellip;`. An unknown named entity (`&starf;`
+  is not an HTML entity) does not error — it prints literally, and
+  that is the tell.
+
+### Hierarchy (the standard — the content varies, the skeleton does not)
+
+| Element | Spec |
+|---|---|
+| Page | body `background: #FDF8EE`; one white surface card `#FFFFFF`, `max-width: 640px`, centered, `border: 1px solid #EBDFC7`, radius 12px, padding 28–32px |
+| Title | 21px, weight 800, `#33291C`, `letter-spacing: -0.01em` — one short line |
+| Intro | 14px, muted `#8A7B64` — one or two sentences that frame the mail |
+| Callout band | the mail's must-know (requirements, a fit bar, what to hold while scanning): `background: #FBE7A8`, `border-left: 4px solid #D97B4E`, radius 8px, padding 14px 16px; heading 14px/800, body 14px/500. **Above the options** — at most one per mail |
+| Section heading | 15px/800, `#33291C`; a `#EBDFC7` hairline under it when the section is a list or table |
+| Body | **14px**, 400/500, `line-height: 1.6`, `#33291C`. Body text is never smaller than table text |
+| Table | 13px — dense detail sits below body size by design; header row `#FBF3E2`, weight 700; cell padding 8px 10px; `1px solid #EBDFC7` borders |
+| Option row | photo 96px wide in a uniform cell (cropped to the aspect), name 13px/700, details 12px muted, price 13px/700 |
+| Bottom line | the verdict at **full body size (14px)** — the last thing read is as prominent as the first; the lead word may carry `#6E9E52` (the pick) or `#D97B4E` (the caveat) |
+| Footer | 12px muted under a `#EBDFC7` hairline: `Sent by Bevin on <name>'s behalf — <date>` |
+| Status marks | verified `#6E9E52` · not stated / unverified `#D9971F` with the words "not stated" (never a guess) · fails `#C4552E` |
+
+Font stack (no web fonts in mail — set once on the outer table and let
+it inherit): `'Nunito', 'Segoe UI', -apple-system, 'Helvetica Neue',
+Arial, sans-serif`.
+
+The three invariants behind the sizes: **one callout, above the
+options**; **body ≥ table ≥ detail**; **the verdict never shrinks under
+the table it concludes**. A layout that breaks these is a redesign, not
+a tweak.
+
+### Voice
+The app's voice in the mail: warm, calm, personal. State the pick, the
+reason, the caveat — in that order. No sales copy, no exclamation
+stack, no "Dear customer".

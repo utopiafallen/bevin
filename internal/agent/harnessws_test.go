@@ -5,14 +5,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/utopiafallen/bevin/internal/docs"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
 // TestEnsureHarnessWorkspace pins the boot seed: the reserved workspace
-// (row + folder skeleton), the doc file at the root, the source='harness'
-// file row, idempotence (a second call changes nothing), and the edit
-// rule (a user edit is never overwritten; a deleted doc comes back).
+// (row + folder skeleton), every doc file at the root with its content,
+// the source='harness' file rows, idempotence (a second call changes
+// nothing), and the edit rule (a user edit is never overwritten; a
+// deleted doc comes back).
 func TestEnsureHarnessWorkspace(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -42,32 +42,33 @@ func TestEnsureHarnessWorkspace(t *testing.T) {
 			t.Errorf("missing skeleton dir %s: %v", sub, err)
 		}
 	}
-	docPath := filepath.Join(folder, harnessDocRelPath)
-	content, err := os.ReadFile(docPath)
-	if err != nil {
-		t.Fatalf("read seeded doc: %v", err)
-	}
-	if string(content) != docs.WorkspacesDoc() {
-		t.Error("seeded doc does not match the harness doc")
+	for _, d := range harnessDocs {
+		docPath := filepath.Join(folder, d.relPath)
+		content, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatalf("read seeded doc %s: %v", d.relPath, err)
+		}
+		if string(content) != d.content {
+			t.Errorf("seeded doc %s does not match the harness doc", d.relPath)
+		}
 	}
 	rows, err := us.ListWorkspaceFiles(id)
 	if err != nil {
 		t.Fatalf("ListWorkspaceFiles: %v", err)
 	}
-	var seeded *store.WorkspaceFile
+	seeded := make(map[string]*store.WorkspaceFile, len(rows))
 	for i := range rows {
-		if rows[i].RelativePath == harnessDocRelPath {
-			seeded = &rows[i]
+		seeded[rows[i].RelativePath] = &rows[i]
+	}
+	for _, d := range harnessDocs {
+		if seeded[d.relPath] == nil {
+			t.Errorf("no file row for the seeded doc %s", d.relPath)
+		} else if seeded[d.relPath].Source != "harness" {
+			t.Errorf("file row %s source = %q, want harness", d.relPath, seeded[d.relPath].Source)
 		}
 	}
-	if seeded == nil {
-		t.Fatal("no file row for the seeded doc")
-	}
-	if seeded.Source != "harness" {
-		t.Errorf("file row source = %q, want harness", seeded.Source)
-	}
 
-	// Idempotence: a second call keeps the id and leaves one file row.
+	// Idempotence: a second call keeps the id and leaves one row per doc.
 	a.ensureHarnessWorkspace(handle, us)
 	id2, _ := harnessWorkspaceID(us)
 	if id2 != id {
@@ -77,29 +78,32 @@ func TestEnsureHarnessWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListWorkspaceFiles (2): %v", err)
 	}
-	if len(rows2) != 1 {
-		t.Errorf("second seed left %d file rows, want 1", len(rows2))
+	if len(rows2) != len(harnessDocs) {
+		t.Errorf("second seed left %d file rows, want %d", len(rows2), len(harnessDocs))
 	}
 
-	// A user edit is never overwritten...
-	edited := "# edited by the user\n"
-	if err := os.WriteFile(docPath, []byte(edited), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	a.ensureHarnessWorkspace(handle, us)
-	after, err := os.ReadFile(docPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(after) != edited {
-		t.Error("the seed overwrote the user's edit")
-	}
-	//...and a deleted doc comes back (the doc is part of the build).
-	if err := os.Remove(docPath); err != nil {
-		t.Fatal(err)
-	}
-	a.ensureHarnessWorkspace(handle, us)
-	if _, err := os.Stat(docPath); err != nil {
-		t.Errorf("the seed did not restore the deleted doc: %v", err)
+	// Per doc: a user edit is never overwritten...
+	for _, d := range harnessDocs {
+		docPath := filepath.Join(folder, d.relPath)
+		edited := "# edited by the user\n"
+		if err := os.WriteFile(docPath, []byte(edited), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.ensureHarnessWorkspace(handle, us)
+		after, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != edited {
+			t.Errorf("the seed overwrote the user's edit of %s", d.relPath)
+		}
+		//...and a deleted doc comes back (the doc is part of the build).
+		if err := os.Remove(docPath); err != nil {
+			t.Fatal(err)
+		}
+		a.ensureHarnessWorkspace(handle, us)
+		if _, err := os.Stat(docPath); err != nil {
+			t.Errorf("the seed did not restore the deleted doc %s: %v", d.relPath, err)
+		}
 	}
 }

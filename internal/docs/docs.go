@@ -13,3 +13,15 @@ var workspacesMD string
 // WorkspacesDoc is the harness workspaces doc (the seed content of the
 // reserved harness workspace's workspaces.md).
 func WorkspacesDoc() string { return workspacesMD }
+
+// brand.md is a byte-exact copy of web/BRAND.md (the canonical brand
+// doc, edited on the web side): TestBrandDocMatchesWebBrand pins the
+// two, so the seed below cannot drift from the source.
+//
+//go:embed builtin/brand.md
+var brandMD string
+
+// BrandDoc is the harness brand doc (the seed content of the reserved
+// harness workspace's brand.md — the design language the email-branding
+// harness skill points at).
+func BrandDoc() string { return brandMD }
