@@ -135,11 +135,14 @@ func (a *Agent) summarize(ctx context.Context, p provider.Provider, modelID, pre
 // (e.g. before the first call, or a backend that omits usage).
 //
 // force skips the budget gate: the prompt is already over the model's
-// context (the model call returned a context-overflow error) and the older
-// turns must be folded no matter what the estimate or usage say. The
-// "nothing older to fold" check still applies. AND the overflow backstop:
-// [live request + directive] overflows worse than the live request that
-// just overflowed, so the checkpoint request cuts the verbatim tail
+// context (the model call returned a context-overflow error) or this is
+// the thread's first user message (the copied prefix's forced fold — the
+// fork ran no model call, so the thread's first turn carries it) — and
+// the older turns must be folded no matter what the estimate or usage
+// say. The "nothing older to fold" check still applies. AND the overflow
+// backstop (whenever [live request + directive] would overflow the
+// model's context — the overflow case, or a huge thread prefix): the
+// checkpoint request cuts the verbatim tail
 // (still a strict prefix of the live request — the cache hit survives,
 // the size drops by the tail); if even the cut overflows (one giant tail
 // message), the legacy meta-call (summarize's reduced input) is the last

@@ -1970,10 +1970,10 @@ func (a *App) threadParentNudge(handle, convID string) {
 // The response is an SSE stream — "created" (the new thread's id + origin
 // seq: the client opens the pane at that point and loads the thread's
 // history), then "done". The fork runs no model call: the copied prefix
-// compacts, when it exceeds the budget, at the thread's FIRST USER MESSAGE
-// — the turn's pre-compact gate folds it into a context checkpoint before
-// the first reply call (the compaction rows stream on that turn's stream),
-// so the thread starts from lean context. Refusals are plain JSON BEFORE
+// compacts at the thread's FIRST USER MESSAGE — the turn's pre-compact
+// gate forces the context checkpoint before the first reply call (over or
+// under budget — the compaction rows stream on that turn's stream), so
+// the thread starts from lean context. Refusals are plain JSON BEFORE
 // the stream starts: 404 (no parent, or no such row in it), 400 (a
 // non-threadable row, a thread parent, a task conversation). After the
 // stream starts, a failure is an "error" event (a fork failure — e.g. a

@@ -1377,11 +1377,13 @@ func threadTitle(originContent string) string {
 // is a job run's transcript).
 //
 // The fork runs NO model call: the copied prefix compacts at the thread's
-// FIRST USER MESSAGE — the turn's pre-compact gate (the same budget gate
-// as any over-budget turn) folds it into a context checkpoint before the
-// first reply call, so the thread's first reply runs from lean
-// (summary + verbatim tail) context. An under-budget prefix compacts
-// nothing — it is already lean.
+// FIRST USER MESSAGE — the turn's pre-compact gate FORCES the fold for
+// that one turn (over or under budget: the thread starts from lean
+// context by design), running the context checkpoint before the first
+// reply call so the first reply runs from lean (summary + verbatim
+// tail) context. The fold's "nothing older to fold" guard still applies:
+// a prefix at or below the profile's verbatim tail (KeepLastMessages) is
+// already lean and compacts nothing.
 func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64, modelRef, effort string) (*store.Conversation, int, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -3255,13 +3257,41 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if lastUsage > trigger {
 			trigger = lastUsage
 		}
-		if trigger > summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) {
-			// Pre-compact: the prompt is over budget before the call. Fold the
-			// older turns (incl. this message) into a summary so the call fits.
+		// THREAD FIRST-USER-MESSAGE FORCE: the copied prefix's forced
+		// fold (the fork runs no model call, so this first turn's
+		// compaction is the prefix's only fold — the thread starts from
+		// lean context by design, over OR under budget). The condition
+		// is position-independent (mid-turn rows — tool results, queued
+		// deliveries — can't hide it): the first row after the fork
+		// exists (a user row at seq origin+1) and no reply or fold has
+		// anchored after the origin yet (an assistant or summary row
+		// with a greater seq). It holds across the first turn's
+		// iterations until the first reply row lands, and is false from
+		// the second message on (a compaction failure ends the turn, and
+		// the next message re-triggers the fold — the budget gate + the
+		// overflow backstop stand as backstops).
+		firstThreadMessage := conv.ParentConversationID != nil && conv.OriginSeq >= 0
+		if firstThreadMessage {
+			sawFirst, anchored := false, false
+			for _, m := range hist {
+				if m.Seq == conv.OriginSeq+1 && m.Role == roleUser {
+					sawFirst = true
+				}
+				if m.Seq > conv.OriginSeq && (m.Role == roleAssistant || m.Role == roleSummary) {
+					anchored = true
+				}
+			}
+			firstThreadMessage = sawFirst && !anchored
+		}
+		if trigger > summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) || firstThreadMessage {
+			// Pre-compact: the prompt is over budget before the call — or
+			// this is the thread's first user message (the forced fold
+			// above; force=true below). Fold the older turns (incl. this
+			// message) into a summary so the call starts lean.
 			// tools = this iteration's wire list (nil on the no-progress
 			// stop): the checkpoint request must carry the SAME array —
 			// a different one invalidates the cached prefix.
-			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, false, tools, emit); cerr != nil {
+			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, firstThreadMessage, tools, emit); cerr != nil {
 				a.persistTurnFailure(us, conv, cerr)
 				return conv.ID, "", cerr
 			}

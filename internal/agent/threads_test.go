@@ -185,8 +185,13 @@ func TestThreadFirstMessageCompacts(t *testing.T) {
 	if len(calls) < 2 {
 		t.Fatalf("first turn made %d model call(s), want >= 2 (checkpoint, then the lean reply)", len(calls))
 	}
-	if !isCheckpointRequest(calls[0]) {
-		t.Fatalf("first model call is not the context checkpoint — the first message's compaction must run before the reply")
+	// The compaction call first: the checkpoint (the main path) or the
+	// legacy meta-call — with the test's 1k context the checkpoint
+	// request itself overflows the model's context, so the force path's
+	// overflow backstop falls to the last resort (same summary,
+	// different carrier).
+	if !isCheckpointRequest(calls[0]) && !isSummarizeRequest(calls[0]) {
+		t.Fatalf("first model call is not a compaction call — the first message's compaction must run before the reply")
 	}
 	// The reply call runs from lean context: the summary's framing is a
 	// second system part, and the messages are the verbatim tail — not
