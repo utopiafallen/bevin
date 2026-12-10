@@ -287,11 +287,15 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			// SAME-turn send_agent_mail references the FILE (the turn-start
 			// persist cannot cover a mid-turn capture). A write failure is
 			// reported honestly — no invented path.
-			path, err := saveBrowserShot(ag.dataDir, convID, sc.Data)
+			path, err := saveBrowserShot(ag.dataDir, handle, convID, sc.Data)
 			if err != nil {
 				return fmt.Sprintf("Screenshot of %s captured: %s, but saving the scratch file FAILED (%v) — no path, so no mail attachment; the capture is attached as image %d.", pageURL, screenshotDims(sc), err, n), nil
 			}
-			return screenshotResultLine(pageURL, sc, path, n), nil
+			var box *browser.Clip
+			if a.Selector != "" {
+				box = opts.Clip
+			}
+			return screenshotResultLine(pageURL, sc, path, n, a.Selector, box), nil
 		case "click", "type", "select":
 			return doElementAction(ctx, inst, convID, a)
 		case "waitFor":
@@ -497,12 +501,18 @@ func shotName(pageURL string) string {
 	return u.Host
 }
 
-// saveBrowserShot writes a capture to <dataDir>/browser-shots/<conv-id>/
-// <unix-ts>-<n>.png and returns the path. <n> bumps while the name is
-// taken — two same-second captures across a restart — no counter state
-// needed (a stat is cheaper than a map to keep in sync).
-func saveBrowserShot(dataDir, convID string, data []byte) (string, error) {
-	dir := filepath.Join(dataDir, "browser-shots", convID)
+// saveBrowserShot writes a capture to <dataDir>/users/<handle>/
+// .browser-shots/<conv-id>/<unix-ts>-<n>.png and returns the path.
+// PER-USER, not the shared dataDir root: the container's C:\data IS the
+// user dir, so this is the only location the PowerShell crop pipeline
+// (screenshot -> image_regions -> crop -> attach) can reach — the legacy
+// dataDir/browser-shots was server-side only and invisible from the
+// container (the 2026-12-10 field run hit exactly that). The dot prefix
+// keeps the scratch dir out of the file-search ingestion. <n> bumps
+// while the name is taken — two same-second captures across a restart —
+// no counter state needed (a stat is cheaper than a map to keep in sync).
+func saveBrowserShot(dataDir, handle, convID string, data []byte) (string, error) {
+	dir := filepath.Join(dataDir, "users", handle, ".browser-shots", convID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -524,12 +534,32 @@ func saveBrowserShot(dataDir, convID string, data []byte) (string, error) {
 }
 
 // sweepBrowserShotsOnBoot deletes browser-shots captures older than 7 days
-// (the files, then the conv dirs left empty). A boot pass, not a loop —
-// the scratch PNGs are 0.1-1 MB hygiene, not pressure. Best effort: a
-// failure is logged and skipped, never a boot failure (the dir is
-// hygiene, not state).
+// (the files, then the conv dirs left empty, then the roots left empty).
+// A boot pass, not a loop — the scratch PNGs are 0.1-1 MB hygiene, not
+// pressure. Both locations are swept: the LEGACY shared root
+// (<dataDir>/browser-shots — pre-2026-12-10 captures) and each user's
+// PER-USER dir (<dataDir>/users/<handle>/.browser-shots — the current
+// saveBrowserShot location). Best effort: a failure is logged and
+// skipped, never a boot failure (the dirs are hygiene, not state).
 func sweepBrowserShotsOnBoot(dataDir string) {
-	root := filepath.Join(dataDir, "browser-shots")
+	sweepShotRoot(filepath.Join(dataDir, "browser-shots")) // the legacy location
+	entries, err := os.ReadDir(filepath.Join(dataDir, "users"))
+	if err != nil {
+		return // no users dir yet (or an unreadable host) — nothing more to sweep
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		sweepShotRoot(filepath.Join(dataDir, "users", e.Name(), ".browser-shots"))
+	}
+}
+
+// sweepShotRoot is one scratch root's age cutoff: the old files go, then
+// the conv dirs left empty, then the root left empty (Remove on a
+// non-empty dir is a silent no-op — the guard; a still-populated dir is
+// a normal state, not an error to log).
+func sweepShotRoot(root string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return // no dir yet (or an unreadable host) — nothing to sweep
@@ -585,11 +615,30 @@ func screenshotDims(sc *browser.ScreenshotCapture) string {
 //
 // The path is the load-bearing half — a same-turn send_agent_mail
 // references it. The large-file note rides only for ≥1 MB captures (the
-// full_page-on-a-long-page risk).
-func screenshotResultLine(pageURL string, sc *browser.ScreenshotCapture, path string, n int) string {
+// full_page-on-a-long-page risk). Element scope adds a clause — the
+// selector + its box in CSS px, the model's verification signal: capture
+// dims ≈ box × DPR, so a 40x40 capture of "the product image" means the
+// selector hit an icon (the 2026-12-10 field run found that shape only
+// by reading the dims). A capture <64 px on either side gets the
+// small-capture note (the same icon shape, seen from the other side —
+// with or without a selector).
+func screenshotResultLine(pageURL string, sc *browser.ScreenshotCapture, path string, n int, selector string, box *browser.Clip) string {
 	dims := screenshotDims(sc)
 	if mb := float64(len(sc.Data)) / (1024 * 1024); mb >= 1 {
 		dims += fmt.Sprintf(", a %.1f MB file", mb)
 	}
-	return fmt.Sprintf("Screenshot of %s captured: %s, saved to %s, attached as image %d.", pageURL, dims, path, n)
+	line := fmt.Sprintf("Screenshot of %s captured: %s, saved to %s, attached as image %d", pageURL, dims, path, n)
+	if selector != "" {
+		if box != nil {
+			line += fmt.Sprintf("; element %s (box %s, %s, %s x %s css px)", selector,
+				strconv.FormatFloat(box.X, 'f', -1, 64), strconv.FormatFloat(box.Y, 'f', -1, 64),
+				strconv.FormatFloat(box.Width, 'f', -1, 64), strconv.FormatFloat(box.Height, 'f', -1, 64))
+		} else {
+			line += "; element " + selector
+		}
+	}
+	if sc.Width < 64 || sc.Height < 64 {
+		line += " (a very small capture — if an element was targeted, the selector likely matched an icon rather than the intended region)"
+	}
+	return line + "."
 }
