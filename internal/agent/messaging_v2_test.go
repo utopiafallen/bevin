@@ -654,14 +654,21 @@ func TestAgentMsgToRunningTaskDeliversAfterRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tk, err := us.GetTask(task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tk.ConversationID == nil || *tk.ConversationID == "" {
-		t.Fatal("task has no owned conversation")
-	}
-	taskConv := *tk.ConversationID
+	// The run claims the task (todo→in-progress) BEFORE it creates the
+	// owned conversation (the dispatch-time model resolution sits in
+	// between), so the conversation is polled, not read once after the
+	// state flip: a single read can land in the setup window (visible
+	// under -race). A run that never gets a conversation (model
+	// resolution failed) times out here, which is a test failure anyway.
+	var taskConv string
+	waitFor(t, func() bool {
+		tk, err := us.GetTask(task.ID)
+		if err != nil || tk.ConversationID == nil || *tk.ConversationID == "" {
+			return false
+		}
+		taskConv = *tk.ConversationID
+		return true
+	}, "the run to claim its owned conversation")
 	// A turn start DELIVERS whatever is already pending (announceTurnStart
 	// runs before the turn's model call), so "mid-run" is only well-defined
 	// once the running turn's history is fixed — the model call in flight.
@@ -690,11 +697,11 @@ func TestAgentMsgToRunningTaskDeliversAfterRun(t *testing.T) {
 		row := findAgentMsgRow(t, us, taskConv, "staging key rotated")
 		return row != nil
 	}, "the post-run delivery of the queued note")
-	// The wake turn ran (the model request count is 2: run + wake), and
-	// the delivery row carries the note kind.
-	if n := rg.requestCount(); n < 2 {
-		t.Fatalf("model requests = %d, want >= 2 (the run + the post-run wake)", n)
-	}
+	// The wake turn ran (the model request count is 2: run + wake). The
+	// count is polled, not read once: the delivery row lands at the wake
+	// turn's start, BEFORE its model call, so a single read can land in
+	// the gap (visible under -race, where the prompt build is slow).
+	waitFor(t, func() bool { return rg.requestCount() >= 2 }, "the post-run wake's model call")
 	q, err := us.PendingAgentMessages(taskConv)
 	if err != nil || len(q) != 0 {
 		t.Fatalf("pending after delivery = %d, %v — want 0", len(q), err)
