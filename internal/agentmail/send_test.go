@@ -582,6 +582,47 @@ func TestHostResolution(t *testing.T) {
 	}
 }
 
+// ---- DATA-stream dot stuffing (RFC 5321) ----
+
+// TestSendAsDotStuffedWire — RFC 5321 at the wire: the net/smtp client
+// dot-stuffs the DATA stream it writes (measured: a 3-dot leading line
+// arrives at the server as 4 dots, a 1-dot line as 2), so
+// buildMultipart stays UNSTUFFED — stuffing there would double-stuff
+// (a 3-dot line would arrive as 5). The pin: a dot-leading body line
+// arrives doubled, a mid-line dot stays, and no line of the message is
+// ever exactly one dot (the shape that would end the DATA stream early
+// and truncate the message on the server).
+func TestSendAsDotStuffedWire(t *testing.T) {
+	f := startFakeAgentSMTP(t, true)
+	plain := "...continued\nplain line\n. leading dot"
+	err := SendAs(context.Background(), testIdentity(f), Message{
+		To:        "r@example.com",
+		Subject:   "dots",
+		Plain:     plain,
+		HTML:      "<p>. mid-line dot stays</p>",
+		MessageID: UnstampedMessageID("agentmail.test"),
+		FromName:  "n",
+	})
+	if err != nil {
+		t.Fatalf("SendAs: %v", err)
+	}
+	f.mu.Lock()
+	d := f.data
+	f.mu.Unlock()
+	// Both dot-leading lines arrive doubled — exactly one stuffing pass.
+	if !strings.Contains(d, "\r\n"+strings.Repeat(".", 4)+"continued\r\nplain line\r\n"+strings.Repeat(".", 2)+" leading dot\r\n") {
+		t.Errorf("the dot-leading body lines must arrive dot-stuffed on the wire in:\n%s", d)
+	}
+	// A mid-line dot is content, not framing.
+	if !strings.Contains(d, "<p>. mid-line dot stays</p>") {
+		t.Errorf("a mid-line dot must not be stuffed in:\n%s", d)
+	}
+	// No bare one-dot line anywhere (the early-terminator shape).
+	if strings.Contains(d, "\r\n.\r\n") {
+		t.Errorf("a bare dot line was found on the wire (DATA would end early):\n%s", d)
+	}
+}
+
 // ---- attachments (the send-side counterpart of the inbound Attachment) ----
 
 // TestSendAsWithAttachments — a message with attachments rides the wire as

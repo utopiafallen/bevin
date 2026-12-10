@@ -246,6 +246,10 @@ func SendAs(ctx context.Context, id Identity, m Message) error {
 // throughout — SMTP requires CRLF on the wire, so the body parts are
 // normalized too). The subject is RFC 2047-encoded when it is not plain
 // ASCII; the From display name is quoted with embedded quotes flattened.
+// The message is NOT dot-stuffed here: the net/smtp client stuffs the
+// DATA stream it writes (RFC 5321), so stuffing here would double-stuff
+// (TestSendAsDotStuffedWire pins the wire-level guarantee — a dot-leading
+// body line arrives at the server doubled, never bare).
 // With no attachments the output is the classic multipart/alternative
 // message (byte-identical to the pre-attachment shape — attachmentless
 // sends are unperturbed); with attachments the envelope becomes
