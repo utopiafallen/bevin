@@ -1832,7 +1832,9 @@ func (a *Agent) SearchConversations(ctx context.Context, handle, query string, l
 	if err != nil {
 		return nil, err
 	}
-	return a.discardOrphanHits(ctx, handle, hits), nil
+	hits = a.discardOrphanHits(ctx, handle, hits)
+	a.rankConversationLeg(handle, query, hits)
+	return hits, nil
 }
 
 // SearchConversationsInConversation is SearchConversations restricted to one
@@ -1848,7 +1850,26 @@ func (a *Agent) SearchConversationsInConversation(ctx context.Context, handle, c
 	if err != nil {
 		return nil, err
 	}
-	return a.discardOrphanHits(ctx, handle, hits), nil
+	hits = a.discardOrphanHits(ctx, handle, hits)
+	a.rankConversationLeg(handle, query, hits)
+	return hits, nil
+}
+
+// rankConversationLeg runs the conversation leg's hits through the
+// unified ranker under the conversation row (the explicit search's
+// floor is 0 — the top-N is the recall contract) and carries the fused
+// score back onto the hits (the render's displayed score). Day-one the
+// fused score IS the raw cosine — behavior-neutral; the calibration
+// pass changes the row, not the wiring.
+func (a *Agent) rankConversationLeg(handle, query string, hits []SearchHit) {
+	cands := make([]RankCandidate, len(hits))
+	for i, h := range hits {
+		cands[i] = RankCandidate{Cosine: h.Score}
+	}
+	ranked := a.rankSearchLeg(handle, RankLegConversation, query, cands)
+	for i := range hits {
+		hits[i].Score = ranked[i].Fused
+	}
 }
 
 // discardOrphanHits is the search leg's self-heal: a hit whose
@@ -2033,6 +2054,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// intact).
 	if vi := a.vectorIndex(); vi != nil {
 		if hits, err := vi.SearchFiles(ctx, handle, query, workspaceID, limit); err == nil && len(hits) > 0 {
+			a.rankFileLeg(handle, query, hits)
 			out["file_content"] = hits
 		}
 	}
