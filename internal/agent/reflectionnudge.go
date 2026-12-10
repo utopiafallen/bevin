@@ -15,8 +15,9 @@ import (
 
 // REFLECTION NUDGE — after a work session, nudge the agent to capture
 // what is reusable (a skill, a workspace doc, a memory — the
-// knowledge-store policy) with a bounded budget, silent when nothing is
-// reusable.
+// knowledge-store policy) and to align the loaded skill surface with
+// the next request (load what it needs, unload what it no longer calls
+// for), with a bounded budget, silent when there is nothing to do.
 //
 // Shape: a SIGNAL plus two delivery paths — the action never runs in
 // the completing turn (turn completion is never derailed):
@@ -118,9 +119,12 @@ func reflectionReplySnippet(text string) string {
 
 // renderReflectionNudge — the nudge line that rides the conversation's
 // checkin row. Bounded and self-limiting (the design's derailment
-// guard): 1-2 tool calls, silent when nothing is reusable, never a
-// detour. delayed = the stamp is past its deadline (the context may
-// have compacted — the reply snippet is the re-reading anchor).
+// guard): at most 4 tool calls on two checks — capture reusable
+// substance (the knowledge-store policy) and align the skill surface
+// to the incoming request (load what it needs, unload what it no
+// longer calls for) — silent when both come up empty, never a detour.
+// delayed = the stamp is past its deadline (the context may have
+// compacted — the reply snippet is the re-reading anchor).
 func renderReflectionNudge(p reflectionNudgePayload, delayed bool) string {
 	b := strings.Builder{}
 	fmt.Fprintf(&b, "REFLECTION NUDGE: the turn before this one issued %d tool calls — a work session that may carry reusable substance.", p.Calls)
@@ -130,7 +134,7 @@ func renderReflectionNudge(p reflectionNudgePayload, delayed bool) string {
 	if delayed {
 		b.WriteString(" If that work is no longer in your context, re-read it from the conversation's history before deciding.")
 	}
-	b.WriteString(" Before addressing the user's request, spend at most 1-2 tool calls applying the knowledge-store policy to it: a skill (a repeatable procedure), a workspace doc (how the project works), or a memory (a durable fact). If nothing is reusable, proceed silently — do not mention the check.")
+	b.WriteString(" Before addressing the user's request, spend at most 4 tool calls on two checks — capture: apply the knowledge-store policy to the work just done: a skill (a repeatable procedure), a workspace doc (how the project works), or a memory (a durable fact); align: load a skill the request needs that is not loaded, unload any it no longer calls for (the loaded set should fit the work ahead, not what just finished). If nothing is reusable and the surface already fits, proceed silently — do not mention the checks.")
 	return b.String()
 }
 
