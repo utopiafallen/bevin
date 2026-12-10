@@ -1253,3 +1253,36 @@ func TestCaptureAttributionRowWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestSkillViewerServerRender pins the skill viewer's render path: the
+// server's goldmark render (content_html — raw HTML omitted, unsafe URLs
+// sanitized) is inserted into the modal, the tables get the chat's
+// scroll wrapper, and the modal body carries the md-bubble class (the
+// chat's markdown styles). The BevinMD chat renderer stays the fallback
+// for a server that predates the field.
+func TestSkillViewerServerRender(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		// The modal body gets the chat's markdown styles.
+		`id="skillModalBody" class="md-bubble"`,
+		// The server-rendered fragment is inserted; tables get the
+		// chat's scroll wrapper (wide ones scroll in place).
+		`body.innerHTML = s.content_html;`,
+		`wrap.className = "md-table";`,
+		// The older-server fallback keeps the chat renderer.
+		`BevinMD.render(s.content, body)`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the skill-viewer render wiring: %s", want)
+		}
+	}
+}

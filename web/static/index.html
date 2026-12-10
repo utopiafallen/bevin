@@ -790,7 +790,7 @@
                 <span id="skillModalScope" class="muted" style="font-size:.8rem;"></span>
                 <button id="skillModalClose" class="btn btn-ghost" type="button" style="margin-left:auto; padding:.1rem .6rem;" title="Close">&times;</button>
               </div>
-              <div id="skillModalBody" style="padding:.2rem 1.2rem 1.2rem; overflow-y:auto; font-size:.92rem;"></div>
+              <div id="skillModalBody" class="md-bubble" style="padding:.2rem 1.2rem 1.2rem; overflow-y:auto; font-size:.92rem;"></div>
             </div>
           </div>
 
@@ -9334,7 +9334,22 @@ if (threadPaneEl) {
         d.textContent = s.description;
         body.appendChild(d);
       }
-      BevinMD.render(s.content, body);
+      if (s.content_html) {
+        // The server renders the skill body with goldmark (the approved
+        // static renderer: raw HTML omitted, unsafe URLs sanitized) —
+        // BevinMD is the chat streaming subset, not for static documents.
+        // Tables get the chat's scroll wrapper so wide ones scroll in place.
+        body.innerHTML = s.content_html;
+        var tables = body.querySelectorAll("table");
+        for (var ti = 0; ti < tables.length; ti++) {
+          var wrap = document.createElement("div");
+          wrap.className = "md-table";
+          tables[ti].parentNode.insertBefore(wrap, tables[ti]);
+          wrap.appendChild(tables[ti]);
+        }
+      } else {
+        BevinMD.render(s.content, body);
+      }
       $("skillModal").hidden = false;
       skillModalOpen = true;
     }

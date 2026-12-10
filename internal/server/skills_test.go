@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -67,11 +68,15 @@ func TestSkillsEndpoints(t *testing.T) {
 			Name        string `json:"name"`
 			Description string `json:"description"`
 			Content     string `json:"content"`
+			ContentHTML string `json:"content_html"`
 		} `json:"skills"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &gl2)
 	if len(gl2.Skills) != 1 || gl2.Skills[0].Name != "deploy-cli" || gl2.Skills[0].Content != "run the deploy script" {
 		t.Fatalf("global list = %+v, want the full skill (the review surface carries the body)", gl2.Skills)
+	}
+	if gl2.Skills[0].ContentHTML != "<p>run the deploy script</p>\n" {
+		t.Fatalf("global content_html = %q, want the goldmark render (the view modal inserts it)", gl2.Skills[0].ContentHTML)
 	}
 
 	// A workspace-local skill file on disk (the agent's writer layout:
@@ -97,12 +102,16 @@ func TestSkillsEndpoints(t *testing.T) {
 			WorkspaceTitle string `json:"workspace_title"`
 			Name           string `json:"name"`
 			Content        string `json:"content"`
+			ContentHTML    string `json:"content_html"`
 		} `json:"skills"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &wl)
 	if len(wl.Skills) != 1 || wl.Skills[0].Name != "build-notes" || wl.Skills[0].Content != "make && test" ||
 		wl.Skills[0].WorkspaceID != wsID || wl.Skills[0].WorkspaceTitle != "Notes" {
 		t.Fatalf("ws skills = %+v, want the on-disk skill attributed to its workspace", wl.Skills)
+	}
+	if wl.Skills[0].ContentHTML != "<p>make &amp;&amp; test</p>\n" {
+		t.Fatalf("ws content_html = %q, want the goldmark render with entities escaped", wl.Skills[0].ContentHTML)
 	}
 
 	// Validation: an unknown global skill is a 404, a missing name a 400.
@@ -237,6 +246,35 @@ func TestHarnessSkillsEndpoint(t *testing.T) {
 	}
 	if research.Hidden || research.Content == "" || research.Description == "" {
 		t.Fatalf("research = %+v (want the unhidden full body)", *research)
+	}
+
+	// The view modal's renderer: the harness bodies carry their goldmark
+	// render (content_html) — the email-branding skill's headings and
+	// lists must survive it (they are the modal's real content).
+	{
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/skills", bob, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("list2 code = %d body=%s", w.Code, w.Body.String())
+		}
+		var d2 struct {
+			Harness []struct {
+				Name        string `json:"name"`
+				ContentHTML string `json:"content_html"`
+			} `json:"harness"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &d2); err != nil {
+			t.Fatal(err)
+		}
+		var eb string
+		for _, s := range d2.Harness {
+			if s.Name == "email-branding" {
+				eb = s.ContentHTML
+			}
+		}
+		if eb == "" || !strings.Contains(eb, "<h2>") {
+			t.Fatalf("email-branding content_html = %q (want the goldmark render with headings)", eb)
+		}
 	}
 
 	// Hide it: the flag flips (per-user).

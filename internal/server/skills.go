@@ -16,16 +16,22 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/utopiafallen/bevin/internal/agentmail"
 	"github.com/utopiafallen/bevin/internal/skills"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
 // skillWire is the user-facing form of a skill — the full body, this is a
-// review surface (the workspace page renders it for reading).
+// review surface (the workspace page renders it for reading). ContentHTML is
+// the body rendered by the approved static renderer (agentmail.RenderHTML —
+// goldmark, raw HTML omitted, unsafe URLs sanitized): the skill view modal
+// inserts it. BevinMD — the chat streaming subset — is for chat, not for
+// static documents.
 type skillWire struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Content     string `json:"content"`
+	ContentHTML string `json:"content_html"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
 }
@@ -44,14 +50,14 @@ func (a *App) listSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]skillWire, 0, len(sks))
 	for _, s := range sks {
-		out = append(out, skillWire{Name: s.Name, Description: s.Description, Content: s.Content, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt})
+		out = append(out, skillWire{Name: s.Name, Description: s.Description, Content: s.Content, ContentHTML: agentmail.RenderHTML(s.Content), CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt})
 	}
 	// The harness skills this build ships: read-only, listed with each user's hidden flag — the hide
 	// state the Skills page toggles (POST /api/skills/harness).
 	harness := make([]harnessWire, 0, len(skills.All()))
 	hidden := a.hiddenHarnessNames(us)
 	for _, s := range skills.All() {
-		harness = append(harness, harnessWire{Name: s.Name, Description: s.Description, Content: s.Content, Hidden: hidden[s.Name]})
+		harness = append(harness, harnessWire{Name: s.Name, Description: s.Description, Content: s.Content, ContentHTML: agentmail.RenderHTML(s.Content), Hidden: hidden[s.Name]})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"skills": out, "harness": harness})
 }
@@ -64,6 +70,7 @@ type harnessWire struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Content     string `json:"content"`
+	ContentHTML string `json:"content_html"`
 	Hidden      bool   `json:"hidden"`
 }
 
@@ -200,6 +207,7 @@ type wsSkillEntry struct {
 	Name           string `json:"name"`
 	Description    string `json:"description"`
 	Content        string `json:"content"`
+	ContentHTML    string `json:"content_html"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
 }
@@ -221,7 +229,7 @@ func (a *App) allWorkspaceSkills(w http.ResponseWriter, r *http.Request) {
 	var out []wsSkillEntry
 	for _, ws := range wss {
 		for _, f := range listWsSkillFiles(ws.FolderPath) {
-			out = append(out, wsSkillEntry{WorkspaceID: ws.ID, WorkspaceTitle: ws.Title, Name: f.Name, Description: f.Description, Content: f.Content, CreatedAt: f.CreatedAt, UpdatedAt: f.UpdatedAt})
+			out = append(out, wsSkillEntry{WorkspaceID: ws.ID, WorkspaceTitle: ws.Title, Name: f.Name, Description: f.Description, Content: f.Content, ContentHTML: agentmail.RenderHTML(f.Content), CreatedAt: f.CreatedAt, UpdatedAt: f.UpdatedAt})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

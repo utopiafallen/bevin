@@ -121,7 +121,7 @@ constraints below stay the floor.
 | Table | 13px — dense detail sits below body size by design; header row `#FBF3E2`, weight 700; cell padding 8px 10px; `1px solid #EBDFC7` borders |
 | Option row | photo 96px wide in a uniform cell (cropped to the aspect), name 13px/700, details 12px muted, price 13px/700 |
 | Bottom line | the verdict at **full body size (14px)** — the last thing read is as prominent as the first; the lead word may carry `#6E9E52` (the pick) or `#D97B4E` (the caveat) |
-| Footer | 12px muted under a `#EBDFC7` hairline: `Sent by Bevin on <name>'s behalf — <date>` |
+| Footer | 12px muted under a `#EBDFC7` hairline — the mail always ends with it: `Sent by [Bevin](https://bevinai.com), an AI personal assistant, on <name>'s behalf.` — Bevin underlined, the muted color; <name> is the user's own |
 | Status marks | verified `#6E9E52` · not stated / unverified `#D9971F` with the words "not stated" (never a guess) · fails `#C4552E` |
 
 Font stack (no web fonts in mail — set once on the outer table and let
