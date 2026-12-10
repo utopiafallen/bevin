@@ -15,7 +15,10 @@ package agent
 //
 // The perception call gains a REGIONS-MODE prompt (the base
 // perceptionSystemPrompt is untouched — additive only): a dimension line
-// + an explicit box contract + the containment framing, all prompt-level.
+// + an explicit box contract + the containment framing, plus a harness-
+// side parse of the output (parseRegionLines — canonical lines, PARSE
+// FAILED reports, bounds notes: the v2 the 2026-12-10 field run
+// motivated).
 
 import (
 	"bytes"
@@ -38,7 +41,7 @@ import (
 func registerImageRegionsTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "image_regions",
-		Description: `Box named regions of an image attached to the user's current message: a vision model returns one line per region, "REGION LABEL: {"x": <int>, "y": <int>, "width": <int>, "height": <int>}" — integer pixels of the FILE itself, (0,0) top-left (no coordinate translation needed for a same-capture crop) — plus a brief description. image = the attachment number (1 = the first), regions = what to box.`,
+		Description: `Box named regions of an image attached to the user's current message: a vision model returns one line per region — the region's name in ALL CAPS + a single JSON box object {"x": <int>, "y": <int>, "width": <int>, "height": <int>} — integer pixels of the FILE itself, (0,0) top-left (no coordinate translation needed for a same-capture crop) — plus a brief description. The harness canonicalizes the lines: an out-of-image box is flagged (never clamped) and a malformed one is reported as PARSE FAILED (re-request with a sharper prompt). image = the attachment number (1 = the first), regions = what to box.`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -104,7 +107,12 @@ func (a *Agent) imageRegions(ctx context.Context, handle string, args json.RawMe
 	if label == "" {
 		label = "the attached image"
 	}
-	return fmt.Sprintf("Regions of %s:\n\n%s", label, desc), nil
+	// The v2 harness-side parse (the field-run fix): canonical lines,
+	// PARSE FAILED reports for malformed boxes, bounds notes (flagged,
+	// never clamped). w/h from the header (0, 0 = unknown — no bounds
+	// check, the model guessed the scale anyway).
+	w, h, _ := imageSize(img.Data)
+	return fmt.Sprintf("Regions of %s:\n\n%s", label, parseRegionLines(desc, w, h)), nil
 }
 
 // regionsPerceptionPrompt is the regions-mode perception job. The three
@@ -128,7 +136,7 @@ func regionsPerceptionPrompt(img TurnImage, regions string) string {
 	if w, h, ok := imageSize(img.Data); ok {
 		fmt.Fprintf(&b, " This image is exactly %d x %d pixels.", w, h)
 	}
-	b.WriteString(" For each requested region, output ONE line in this exact form:\n\nREGION LABEL: {\"x\": <int>, \"y\": <int>, \"width\": <int>, \"height\": <int>}\n\n- the region label is the region's name, in ALL CAPS\n- the box is a SINGLE JSON object with integer fields x, y, width, height — the region's bounding box in image pixels, (0,0) at the TOP-LEFT corner\n- the box must FULLY CONTAIN the region with margin: over-estimating is acceptable, under-estimating is not\n\nAfter the region lines, add a brief description of the image (what the regions show, and what else is visible).\n\nThe requested regions: " + regions)
+	b.WriteString(" For each requested region, output ONE line: the region's name in ALL CAPS, a colon, a space, then a SINGLE JSON box object — for example:\n\nMAIN PRODUCT IMAGE: {\"x\": 40, \"y\": 120, \"width\": 900, \"height\": 700}\n\n- the label is the region's ACTUAL name in ALL CAPS (never the literal text \"REGION LABEL\")\n- the box has integer fields x, y, width, height — the region's bounding box in image pixels, (0,0) at the TOP-LEFT corner\n- the box must FULLY CONTAIN the region with margin: over-estimating is acceptable, under-estimating is not\n\nAfter the region lines, add a brief description of the image (what the regions show, and what else is visible).\n\nThe requested regions: " + regions)
 	return b.String()
 }
 
@@ -148,10 +156,10 @@ func imageSize(data []byte) (int, int, bool) {
 }
 
 // perceiveRegions sends one image to the vision aux model in REGIONS
-// MODE: the regions-mode system prompt + the image, one pass. v1: no
-// harness-side JSON validation — the assistant model reads the lines and
-// retries with a sharper prompt when one is malformed (the v2 candidate
-// is a harness parse + box-parse-failed report).
+// MODE: the regions-mode system prompt + the image, one pass. The raw
+// output is parsed by the harness (parseRegionLines — canonical lines,
+// PARSE FAILED reports, bounds notes) before it reaches the assistant
+// model.
 func (a *Agent) perceiveRegions(ctx context.Context, aux config.AuxModel, img TurnImage, regions string) (string, error) {
 	p, err := provider.New(aux.Provider, aux.BaseURL, aux.APIKey)
 	if err != nil {
@@ -169,4 +177,151 @@ func (a *Agent) perceiveRegions(ctx context.Context, aux config.AuxModel, img Tu
 		return "", err
 	}
 	return res.Text, nil
+}
+
+// parseRegionLines is the v2 harness-side parse of the regions-mode
+// perception output. v1 trusted the model: the assistant read the raw
+// lines and re-prompted on its own judgment when one was malformed —
+// the 2026-12-10 field run (the Amazon product captures) saw both a
+// stray "}}" inside a box and the literal text "REGION LABEL" used as a
+// label. Now the harness owns the line shapes:
+//
+//   - a line carrying a balanced JSON object with the four integer
+//     fields is a REGION LINE — canonicalized to
+//     "LABEL: {"x": X, "y": Y, "width": W, "height": H}" (whitespace
+//     normalized; trailing junk after the balanced object — the stray
+//     "}}" — falls outside it and is dropped, since the crop reads only
+//     the four numbers). A box extending past the image edges, or
+//     starting at a negative coordinate, gets an explicit NOTE:
+//     flagged, never clamped (the crop clamps; the model judges);
+//   - a line with a balanced object carrying at least one region field
+//     but not a complete integer box is a MALFORMED region line —
+//     reported explicitly (PARSE FAILED + the original line) so the
+//     assistant can see what broke and re-request with a sharper prompt;
+//   - everything else is prose — passed through unchanged (the brief
+//     description the prompt asks for after the region lines; a
+//     balanced object lacking all four region fields is prose, not a
+//     failed box).
+func parseRegionLines(desc string, w, h int) string {
+	var out []string
+	for _, line := range strings.Split(desc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			out = append(out, line)
+			continue
+		}
+		obj, start, ok := firstBalancedObject(trimmed)
+		if !ok {
+			out = append(out, line) // no balanced object — prose
+			continue
+		}
+		var fields map[string]json.Number
+		if err := json.Unmarshal([]byte(obj), &fields); err != nil {
+			out = append(out, line) // a balanced object that is not JSON — prose with braces
+			continue
+		}
+		if !hasRegionField(fields) {
+			out = append(out, line) // prose (no region fields at all)
+			continue
+		}
+		box, ok := regionBoxFromFields(fields)
+		if !ok {
+			out = append(out, "PARSE FAILED (no complete integer x, y, width, height box): "+trimmed)
+			continue
+		}
+		label := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(trimmed[:start]), ":"))
+		if label == "" {
+			label = "REGION" // the line started at the object (no label)
+		}
+		note := ""
+		if w > 0 || h > 0 {
+			switch {
+			case box.x < 0 || box.y < 0:
+				note = " NOTE: the box starts at a negative coordinate — outside the image; re-check before cropping"
+			case (w > 0 && box.x+box.width > w) || (h > 0 && box.y+box.height > h):
+				note = fmt.Sprintf(" NOTE: the box extends past the image edge (the image is %dx%d) — the crop will clamp it", w, h)
+			}
+		}
+		out = append(out, fmt.Sprintf("%s: {\"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d}%s", label, box.x, box.y, box.width, box.height, note))
+	}
+	return strings.Join(out, "\n")
+}
+
+// firstBalancedObject finds the first balanced {...} object in s — from
+// the first "{" to its matching "}" (string-aware: braces inside a JSON
+// string literal do not count). It returns the object, its start index
+// in s (the label is s[:start]), and ok. The remainder of the line after
+// the object (a stray "}}" — the 2026-12-10 field-run shape) is what the
+// balance scan exists for: it falls outside the object, so the caller
+// drops it.
+func firstBalancedObject(s string) (obj string, start int, ok bool) {
+	open := strings.IndexByte(s, '{')
+	if open < 0 {
+		return "", 0, false
+	}
+	depth := 0
+	inString := false
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inString:
+			if c == '\\' {
+				i++ // skip the escaped character (a \" inside a string)
+			} else if c == '"' {
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '{':
+			depth++
+		case c == '}':
+			depth--
+			if depth == 0 {
+				return s[open : i+1], open, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// regionBox is one parsed region box (image pixels, (0,0) top-left).
+type regionBox struct {
+	x, y, width, height int
+}
+
+func hasRegionField(fields map[string]json.Number) bool {
+	for _, k := range []string{"x", "y", "width", "height"} {
+		if _, present := fields[k]; present {
+			return true
+		}
+	}
+	return false
+}
+
+// regionBoxFromFields extracts the four integer box fields. ok=false when
+// any is missing or non-integer, or when the extent is non-positive (a
+// zero-width box is not a box).
+func regionBoxFromFields(fields map[string]json.Number) (regionBox, bool) {
+	var b regionBox
+	vals := []struct {
+		key  string
+		dest *int
+	}{
+		{"x", &b.x}, {"y", &b.y}, {"width", &b.width}, {"height", &b.height},
+	}
+	for _, v := range vals {
+		n, present := fields[v.key]
+		if !present {
+			return b, false
+		}
+		i, err := n.Int64()
+		if err != nil {
+			return b, false
+		}
+		*v.dest = int(i)
+	}
+	if b.width <= 0 || b.height <= 0 {
+		return b, false
+	}
+	return b, true
 }

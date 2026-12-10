@@ -90,10 +90,14 @@ func TestImageRegionsPromptConstruction(t *testing.T) {
 		t.Errorf("unsupported format must omit the dimension line: %q", wp)
 	}
 
-	// The box contract, the containment framing, the echoed regions.
+	// The box contract, the containment framing, the echoed regions —
+	// and the concrete example that replaced the literal
+	// "REGION LABEL: {...}" template (the model echoed the template
+	// text as the label — the 2026-12-10 field run).
 	for _, want := range []string{
-		`REGION LABEL: {"x": <int>, "y": <int>, "width": <int>, "height": <int>}`,
-		"SINGLE JSON object",
+		`MAIN PRODUCT IMAGE: {"x": 40, "y": 120, "width": 900, "height": 700}`,
+		`never the literal text "REGION LABEL"`,
+		"SINGLE JSON box object",
 		"TOP-LEFT",
 		"FULLY CONTAIN",
 		"over-estimating is acceptable, under-estimating is not",
@@ -295,5 +299,65 @@ A product page: the main image shows a gray laptop bag; price and title sit to t
 	// The second call's wire carried the box lines back to the model.
 	if !strings.Contains(fp.allCalls()[1].Messages[2].Text, "MAIN PRODUCT IMAGE") {
 		t.Fatalf("second main-model call lacks the perception result: %+v", fp.allCalls()[1].Messages)
+	}
+}
+
+// TestParseRegionLines pins the v2 harness-side parse — the test vectors
+// ARE the 2026-12-10 field-run shapes: the stray "}}" (dropped, it falls
+// outside the balanced object), the incomplete box (PARSE FAILED + the
+// original line, so the assistant can re-prompt), prose passthrough
+// (including a balanced object without region fields), the labelless
+// line (a generic label), and the bounds notes (flagged, never clamped).
+func TestParseRegionLines(t *testing.T) {
+	cases := []struct {
+		line, want string
+	}{
+		{"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30, \"height\": 40}",
+			"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30, \"height\": 40}"},
+		// The field-run shape: a stray "}}" after the object — dropped.
+		{"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30, \"height\": 40}}}",
+			"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30, \"height\": 40}"},
+		// Loose whitespace inside the JSON — canonicalized.
+		{"PRICE TAG: {  \"x\" : 10 ,\"y\":20,\"width\":30, \"height\":40 }",
+			"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30, \"height\": 40}"},
+		// Incomplete box (width missing) — PARSE FAILED + the original line.
+		{"PRICE TAG: {\"x\": 10, \"y\": 20, \"height\": 40}",
+			"PARSE FAILED (no complete integer x, y, width, height box): PRICE TAG: {\"x\": 10, \"y\": 20, \"height\": 40}"},
+		// Non-integer extent — PARSE FAILED.
+		{"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30.5, \"height\": 40}",
+			"PARSE FAILED (no complete integer x, y, width, height box): PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 30.5, \"height\": 40}"},
+		// A zero-width box is not a box — PARSE FAILED.
+		{"PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 0, \"height\": 40}",
+			"PARSE FAILED (no complete integer x, y, width, height box): PRICE TAG: {\"x\": 10, \"y\": 20, \"width\": 0, \"height\": 40}"},
+		// Prose passes through unchanged.
+		{"The image shows a product page with a price at the bottom.",
+			"The image shows a product page with a price at the bottom."},
+		// A balanced object WITHOUT region fields is prose, not a failed box.
+		{"The page has {\"a\": 1} column.",
+			"The page has {\"a\": 1} column."},
+		// A box starting the line (no label) gets a generic label.
+		{"{\"x\": 1, \"y\": 2, \"width\": 3, \"height\": 4}",
+			"REGION: {\"x\": 1, \"y\": 2, \"width\": 3, \"height\": 4}"},
+	}
+	for _, tc := range cases {
+		if got := parseRegionLines(tc.line, 0, 0); got != tc.want {
+			t.Errorf("parseRegionLines(%q) =\n%q\nwant\n%q", tc.line, got, tc.want)
+		}
+	}
+	// Multi-line: the region lines canonicalize, the prose survives.
+	multi := parseRegionLines("PRICE TAG: {\"x\": 1, \"y\": 2, \"width\": 3, \"height\": 4}\nA product photo with a red label.", 0, 0)
+	if want := "PRICE TAG: {\"x\": 1, \"y\": 2, \"width\": 3, \"height\": 4}\nA product photo with a red label."; multi != want {
+		t.Errorf("multi-line parse =\n%q\nwant\n%q", multi, want)
+	}
+	// Bounds notes against a 100 x 50 image (flagged, never clamped):
+	// an overflow box keeps its numbers + the note; a negative-start box
+	// gets its own note.
+	overflow := parseRegionLines("PRICE TAG: {\"x\": 80, \"y\": 40, \"width\": 40, \"height\": 20}", 100, 50)
+	if !strings.Contains(overflow, "\"width\": 40") || !strings.Contains(overflow, "extends past the image edge") {
+		t.Errorf("an overflow box must keep its numbers + carry the bounds note: %q", overflow)
+	}
+	negative := parseRegionLines("PRICE TAG: {\"x\": -5, \"y\": 2, \"width\": 30, \"height\": 40}", 100, 50)
+	if !strings.Contains(negative, "negative coordinate") {
+		t.Errorf("a negative-start box must carry the note: %q", negative)
 	}
 }
