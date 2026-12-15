@@ -31,6 +31,11 @@ import (
 )
 
 func main() {
+	// Subcommand dispatch before flag.Parse: the recover CLI parses its own
+	// flags (and must not trip the server's -port requirement).
+	if len(os.Args) > 1 && os.Args[1] == "sandbox-recover-scratch" {
+		os.Exit(runRecoverScratch(os.Args[2:]))
+	}
 	var (
 		port        = flag.Int("port", 0, "required: HTTP listen port (no default)")
 		bind        = flag.String("bind", "0.0.0.0", "bind host (default 0.0.0.0)")

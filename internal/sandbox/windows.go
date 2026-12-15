@@ -636,7 +636,7 @@ func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRo
 		// never reaches because it attaches a fresh scratch volume
 		// every time — this flow deliberately keeps the user's). An
 		// unhealable condition FAILS LOUDLY instead: the ensure errors
-		// out and the host's HCS layer state needs manual inspection —
+		// out; the error text carries the CLI pointer (bevin sandbox-recover-scratch) —
 		// the scratch VHDX itself is never touched.
 		// Best-effort release of the orphaned registration (the filter
 		// was already detached above): if it fails, the re-activation
@@ -646,16 +646,16 @@ func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRo
 			log.Printf("stale-scratch heal %s: releasing the stale layer: %v", handle, derr)
 		}
 		if err := hcsshim.ActivateLayer(di, rfs.scratchID); err != nil {
-			return nil, fmt.Errorf("the container's root filesystem did not come up and re-activating its scratch volume failed (%v; UnionFS attach: %v) — the scratch VHDX is untouched; the stale-scratch condition needs manual inspection of the host's HCS layer state", err, attachErr)
+			return nil, fmt.Errorf("the container's root filesystem did not come up and re-activating its scratch volume failed (%v; UnionFS attach: %v) — the scratch VHDX is untouched: %s", err, attachErr, recoverScratchGuidance(handle))
 		}
 		vol, err := hcsshim.GetLayerMountPath(di, rfs.scratchID)
 		if err != nil {
-			return nil, fmt.Errorf("the container's root filesystem did not come up and the re-activated scratch volume has no mount path (%v; UnionFS attach: %v) — the scratch VHDX is untouched; the stale-scratch condition needs manual inspection of the host's HCS layer state", err, attachErr)
+			return nil, fmt.Errorf("the container's root filesystem did not come up and the re-activated scratch volume has no mount path (%v; UnionFS attach: %v) — the scratch VHDX is untouched: %s", err, attachErr, recoverScratchGuidance(handle))
 		}
 		rfs.scratchVol = vol
 		attachErr = b.attachUnion(ctx, rfs)
 		if !rootfsUp(rfs) {
-			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after releasing + re-activating the same scratch volume) — the scratch VHDX is untouched; the stale-scratch condition needs manual inspection of the host's HCS layer state", attachErr)
+			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after releasing + re-activating the same scratch volume) — the scratch VHDX is untouched: %s", attachErr, recoverScratchGuidance(handle))
 		}
 	}
 	return rfs, nil
