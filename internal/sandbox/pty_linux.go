@@ -104,11 +104,7 @@ func (b *linuxBackend) reapOrphanPtyThrottled(ctx context.Context, handle string
 
 // PtyStart starts an interactive session.
 func (b *linuxBackend) PtyStart(ctx context.Context, handle, command, cwd string, cols, rows int) (string, error) {
-	// The environment-use lock (one use of the environment at a time per
-	// user — the WS2 rule: sessions and execs of the same user serialize).
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
+
 	if ok, err := b.running(ctx, handle); err != nil {
 		return "", err
 	} else if !ok {
@@ -170,9 +166,6 @@ func (b *linuxBackend) PtyStart(ctx context.Context, handle, command, cwd string
 // PtyWait blocks up to timeout for new output / a state change / the
 // command exiting (a timeout is NOT an error — the model waits again).
 func (b *linuxBackend) PtyWait(ctx context.Context, handle, sessionID string, timeout time.Duration) (PtyWaitResult, error) {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	s, ok := b.pty.get(handle, sessionID)
 	if !ok {
 		return PtyWaitResult{}, fmt.Errorf("unknown pty session %q", sessionID)
@@ -211,9 +204,6 @@ func (b *linuxBackend) PtyWait(ctx context.Context, handle, sessionID string, ti
 // PtyInput writes text to the session's stdin (the host appends to the
 // input file; the helper polls it).
 func (b *linuxBackend) PtyInput(ctx context.Context, handle, sessionID, text string) error {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	s, ok := b.pty.get(handle, sessionID)
 	if !ok {
 		return fmt.Errorf("unknown pty session %q", sessionID)
@@ -241,9 +231,6 @@ func (b *linuxBackend) PtyInput(ctx context.Context, handle, sessionID, text str
 // PtyClose ends the session (unit stop → the helper's SIGTERM handler kills
 // the command's process group) and returns its exit code (best effort).
 func (b *linuxBackend) PtyClose(ctx context.Context, handle, sessionID string) (int, error) {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	s, ok := b.pty.get(handle, sessionID)
 	if !ok {
 		return -1, fmt.Errorf("unknown pty session %q", sessionID)
@@ -282,9 +269,6 @@ func (b *linuxBackend) ptyCloseLocked(ctx context.Context, s *ptySession) (int, 
 // PtyCloseAll ends every live session of the handle (the Stop/Remove/shutdown
 // cleanup: a stopped environment takes its sessions with it).
 func (b *linuxBackend) PtyCloseAll(ctx context.Context, handle string) error {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	var firstErr error
 	for _, id := range b.pty.list(handle) {
 		s, ok := b.pty.get(handle, id)

@@ -288,7 +288,6 @@ func newTestBackend(t *testing.T) (*linuxBackend, *fakeRun, string) {
 		unitBaseDir: filepath.Join(dataDir, "system"),
 		pty:         newPtyRegistry(),
 		ptyReapAt:   map[string]time.Time{},
-		envMu:       newEnvLocks(),
 		fs:          newFsState(testFSDialer(fake.fsRoot)),
 	}
 	return b, fake, dataDir

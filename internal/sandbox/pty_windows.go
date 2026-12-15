@@ -105,10 +105,7 @@ func (s *winPtySession) deliverLocked() (string, int64) {
 
 // PtyStart starts an interactive session (an HCS console process).
 func (b *windowsBackend) PtyStart(ctx context.Context, handle, command, cwd string, cols, rows int) (string, error) {
-	// The environment-use lock (the WS2 concurrency rule).
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
+
 	if cols <= 0 {
 		cols = ptyDefaultCols
 	}
@@ -200,9 +197,6 @@ func (b *windowsBackend) getWin(handle, id string) (*winPtySession, bool) {
 // PtyWait blocks up to timeout for new output / a state change / the
 // command exiting (a timeout is NOT an error — the model waits again).
 func (b *windowsBackend) PtyWait(ctx context.Context, handle, sessionID string, timeout time.Duration) (PtyWaitResult, error) {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	s, ok := b.getWin(handle, sessionID)
 	if !ok {
 		return PtyWaitResult{}, fmt.Errorf("unknown pty session %q", sessionID)
@@ -245,9 +239,6 @@ func (b *windowsBackend) PtyWait(ctx context.Context, handle, sessionID string, 
 // PtyInput writes text to the session's stdin (the model's answer to a
 // prompt, over the console's stdin pipe).
 func (b *windowsBackend) PtyInput(ctx context.Context, handle, sessionID, text string) error {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	s, ok := b.getWin(handle, sessionID)
 	if !ok {
 		return fmt.Errorf("unknown pty session %q", sessionID)
@@ -298,9 +289,6 @@ func (b *windowsBackend) closeWin(s *winPtySession) int {
 // PtyClose ends the session (kill the console process) and returns its exit
 // code (best effort).
 func (b *windowsBackend) PtyClose(ctx context.Context, handle, sessionID string) (int, error) {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	s, ok := b.getWin(handle, sessionID)
 	if !ok {
 		return -1, fmt.Errorf("unknown pty session %q", sessionID)
@@ -311,9 +299,6 @@ func (b *windowsBackend) PtyClose(ctx context.Context, handle, sessionID string)
 // PtyCloseAll ends every live session of the handle (the Stop/Remove/shutdown
 // cleanup: a stopped environment takes its sessions with it).
 func (b *windowsBackend) PtyCloseAll(ctx context.Context, handle string) error {
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
 	var firstErr error
 	b.ptyMu.Lock()
 	var sessions []*winPtySession

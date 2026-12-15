@@ -236,7 +236,7 @@ type Authed struct {
 }
 
 // Cmd is a server→node capability invocation. ONE in-flight command per
-// node (the hub serializes — the container envMu pattern).
+// node (the hub serializes: one command in flight at a time).
 type Cmd struct {
 	T         string          `json:"t"`
 	ID        string          `json:"id"`

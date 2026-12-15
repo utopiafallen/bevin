@@ -1,8 +1,8 @@
 // Package nodes is the server side of the BEVIN NODE design:
 // the node registry's control plane — pairing (single-use 10-minute codes,
 // the OAuth state pattern), the server's Ed25519 identity, the connection
-// hub (one live session per node, per-node command serialization — the
-// container envMu pattern), presence, and job→conversation wake routing.
+// hub (one live session per node, per-node command serialization),
+// presence, and job→conversation wake routing.
 //
 // The wire protocol itself is internal/nodeproto (shared with the node
 // binary). The S3 rows live in internal/store (migration v5).

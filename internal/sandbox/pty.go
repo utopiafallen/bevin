@@ -217,31 +217,6 @@ func (r *ptyRegistry) list(handle string) []string {
 	return ids
 }
 
-// envLocks serializes environment-USE operations per user (the environment is the queue, not the model slot — two conversations driving the same container at once would race on the guest's locks (dpkg), its single session, and its state).
-// Exec/ExecIn take it too: an exec `apt install` must not start mid-pty-apt.
-type envLocks struct {
-	mu sync.Mutex
-	m  map[string]*sync.Mutex
-}
-
-// lock returns the handle's environment-use mutex (created on first use).
-func (l *envLocks) lock(handle string) *sync.Mutex {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	m, ok := l.m[handle]
-	if !ok {
-		m = &sync.Mutex{}
-		l.m[handle] = m
-	}
-	return m
-}
-
-// newEnvLocks makes a ready envLocks (the backends hold one per process;
-// the internal map must exist before the first lock).
-func newEnvLocks() *envLocks {
-	return &envLocks{m: map[string]*sync.Mutex{}}
-}
-
 // helperBinaryPath locates a shipped helper binary (bevin-pty,
 // bevin-node … — bevin-fs is different: it is EMBEDDED in the server,
 // internal/fsbin): next to the bevin binary first, then the PATH.

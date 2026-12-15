@@ -70,11 +70,12 @@ type linuxBackend struct {
 	// (overridden in tests — they are absolute system paths by default).
 	machinesDir string
 	unitBaseDir string
-	// pty is the live interactive-session registry (the WS2 layer);
-	// envMu serializes environment-use operations per user (the WS2
-	// concurrency rule: the environment is the queue, not the model slot).
-	pty   *ptyRegistry
-	envMu *envLocks
+	// pty is the live interactive-session registry. Each session is an
+	// isolated guest process — there is no environment-use lock:
+	// concurrent execs and pty sessions of the same user run in parallel,
+	// and shared guest state degrades to the OS's own lock failure in the
+	// command output (the model handles the result).
+	pty *ptyRegistry
 	// fs is the in-container file helper client (linux_fs.go): ReadFile/WriteFileAtomic
 	// go
 	// through it instead of the per-op systemd-run + machinectl dance.
@@ -86,7 +87,7 @@ type linuxBackend struct {
 }
 
 func newLinux(dataDir string, cfg Config) *linuxBackend {
-	b := &linuxBackend{dataDir: dataDir, cfg: cfg, run: osRun, machinesDir: defaultMachinesDir, unitBaseDir: defaultUnitBaseDir, pty: newPtyRegistry(), ptyReapAt: map[string]time.Time{}, envMu: newEnvLocks()}
+	b := &linuxBackend{dataDir: dataDir, cfg: cfg, run: osRun, machinesDir: defaultMachinesDir, unitBaseDir: defaultUnitBaseDir, pty: newPtyRegistry(), ptyReapAt: map[string]time.Time{}}
 	b.fs = newFsState(b.dialFS)
 	return b
 }
@@ -587,11 +588,11 @@ func (b *linuxBackend) ExecIn(ctx context.Context, handle, command, cwd string, 
 	if cwd != "" && !filepath.IsAbs(cwd) {
 		return Result{}, errors.New("working directory must be an absolute container path")
 	}
-	// The environment-use lock (one use of the environment at a time per
-	// user — the WS2 rule; an exec must not start mid-pty-session).
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
+	// No environment-use lock (the dropped WS2 rule): each exec is an
+	// isolated guest process — concurrent execs and pty sessions of the
+	// same user run in parallel; contention on shared guest state
+	// surfaces as the OS's own lock failure in the command output, which
+	// the model handles.
 	if ok, err := b.running(ctx, handle); err != nil {
 		return Result{}, err
 	} else if !ok {

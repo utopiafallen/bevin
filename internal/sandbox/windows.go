@@ -104,15 +104,18 @@ type windowsBackend struct {
 	cfg     Config
 	// ptyMu/ptySessions: the live console-session registry (in-memory —
 	// a bevin restart loses it, like the linux registry; the container's
-	// teardown orphans any surviving console process); envMu serializes
-	// environment-use operations per user (the WS2 concurrency rule).
+	// teardown orphans any surviving console process). Each session is an
+	// isolated guest process — there is no environment-use lock:
+	// concurrent execs and pty sessions of the same user run in parallel,
+	// and shared guest state (the package manager, a git worktree, a
+	// bound port) degrades to the OS's own lock failure in the command
+	// output (the model handles the result).
 	// keepalives: the live keepalive process handles, per container
 	// handle (in-memory — see startKeepalive for the lifetime rule).
 	kaMu        sync.Mutex
 	ptyMu       sync.Mutex
 	ptySessions map[string]*winPtySession
 	keepalives  map[string]hcsshim.Process
-	envMu       *envLocks
 	// fs is the in-container file helper client (windows_fs.go): ReadFile/WriteFileAtomic
 	// go
 	// through it instead of spawning a PowerShell per op.
@@ -120,7 +123,7 @@ type windowsBackend struct {
 }
 
 func newWindows(dataDir string, cfg Config) *windowsBackend {
-	b := &windowsBackend{dataDir: dataDir, cfg: cfg, ptySessions: map[string]*winPtySession{}, keepalives: map[string]hcsshim.Process{}, envMu: newEnvLocks()}
+	b := &windowsBackend{dataDir: dataDir, cfg: cfg, ptySessions: map[string]*winPtySession{}, keepalives: map[string]hcsshim.Process{}}
 	b.fs = newFsState(b.dialFS)
 	return b
 }
@@ -1041,11 +1044,12 @@ func (b *windowsBackend) ExecIn(ctx context.Context, handle, command, cwd string
 	if timeout > 5*time.Minute {
 		timeout = 5 * time.Minute
 	}
-	// The environment-use lock (the WS2 rule: an exec must not start
-	// mid-console-session).
-	lk := b.envMu.lock(handle)
-	lk.Lock()
-	defer lk.Unlock()
+	// No environment-use lock (the dropped WS2 rule): each exec is an
+	// isolated guest process — concurrent execs and pty sessions of the
+	// same user run in parallel; contention on shared guest state
+	// (the package manager, a git worktree, a bound port) surfaces as
+	// the OS's own lock failure in the command output, which the model
+	// handles.
 	c, err := hcsshim.OpenContainer(b.containerID(handle))
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrNotRunning, err)
