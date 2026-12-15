@@ -173,35 +173,59 @@ func TestSearchAllRankWiring(t *testing.T) {
 		t.Fatalf("hits = %+v, want the index order + the raw scores kept", hits)
 	}
 
-	// The file leg: a media unit's kind tag rides its log line.
+	// The file leg: the hits come back in FUSED DESC order (the render's
+	// contract — the shared scale, the best match first), and a media
+	// unit's kind tag rides its log line. The recall order below is
+	// deliberately NOT fused order (the image's raw 0.79 leads the recall;
+	// its fused 0.7473 sits third), so the sort is doing work.
 	f.canned = []qdrant.Hit{
-		{ID: 3, Score: 0.7, Payload: map[string]any{"kind": "file", "workspace_id": "ws1", "path": "notes/lecture.mp3", "name": "lecture.mp3", "unit": "audio-window", "t0": float64(0), "t1": float64(300)}},
+		{ID: 3, Score: 0.79, Payload: map[string]any{"kind": "file", "workspace_id": "ws1", "path": "notes/card.png", "name": "card.png", "unit": "image"}},
+		{ID: 4, Score: 0.62, Payload: map[string]any{"kind": "file", "workspace_id": "ws1", "path": "notes/low.mp3", "name": "low.mp3", "unit": "audio-window", "t0": float64(0), "t1": float64(300)}},
+		{ID: 5, Score: 0.7, Payload: map[string]any{"kind": "file", "workspace_id": "ws1", "path": "notes/mid.mp3", "name": "mid.mp3", "unit": "audio-window", "t0": float64(0), "t1": float64(300)}},
+		{ID: 6, Score: 0.6989, Payload: map[string]any{"kind": "file", "workspace_id": "ws1", "path": "notes/anchor.mp3", "name": "anchor.mp3", "unit": "audio-window", "t0": float64(0), "t1": float64(300)}},
 	}
 	out, err := a.SearchAll(ctx, "u1", "lecture topic", "", "", 10)
 	if err != nil {
 		t.Fatalf("SearchAll: %v", err)
 	}
 	fc := anySlice[FileHit](out["file_content"])
-	wantCal := calibrateKind(UnitAudioWindow, 0.7)
-	if len(fc) != 1 || fc[0].Score != wantCal || fc[0].Unit != UnitAudioWindow {
-		t.Fatalf("file_content = %+v, want the single hit with its calibrated score %v + unit kind", fc, wantCal)
+	// fused: mid 0.7516 (0.7 audio) > anchor 0.75 (0.6989 audio, the T_op
+	// anchor) > card 0.7473 (0.79 image) > low 0.6322 (0.62 audio) — the
+	// audio/image slopes differ, so recall order (raw) and fused order
+	// disagree: an ascending sort (the shipped bug, caught live 2026-12-16
+	// on the lecture battery) fails this pin.
+	wantPaths := []string{"notes/mid.mp3", "notes/anchor.mp3", "notes/card.png", "notes/low.mp3"}
+	if len(fc) != 4 {
+		t.Fatalf("file_content = %+v, want 4 hits", fc)
+	}
+	for i, p := range wantPaths {
+		if fc[i].Path != p {
+			t.Fatalf("file_content[%d].Path = %q (fused %v), want %q — the hits must be in fused DESC order", i, fc[i].Path, fc[i].Score, p)
+		}
+	}
+	if fc[0].Score != calibrateKind(UnitAudioWindow, 0.7) || fc[1].Score != calibrateKind(UnitAudioWindow, 0.6989) || fc[2].Score != calibrateKind(UnitImage, 0.79) || fc[3].Score != calibrateKind(UnitAudioWindow, 0.62) {
+		t.Fatalf("file_content fused = %v/%v/%v/%v, want %v/%v/%v/%v", fc[0].Score, fc[1].Score, fc[2].Score, fc[3].Score, calibrateKind(UnitAudioWindow, 0.7), calibrateKind(UnitAudioWindow, 0.6989), calibrateKind(UnitImage, 0.79), calibrateKind(UnitAudioWindow, 0.62))
 	}
 
 	lines := readRankLog(t, a.dataDir)
-	convLines, fileLines := 0, 0
+	convLines, fileAudio, fileImage := 0, 0, 0
 	for _, l := range lines {
 		switch l.Leg {
 		case RankLegConversation:
 			convLines++
 		case RankLegFile:
-			fileLines++
-			if l.Kind != UnitAudioWindow {
+			switch l.Kind {
+			case UnitAudioWindow:
+				fileAudio++
+			case UnitImage:
+				fileImage++
+			default:
 				t.Fatalf("file line kind = %q, want the unit kind tagged", l.Kind)
 			}
 		}
 	}
-	if convLines != 2 || fileLines != 1 {
-		t.Fatalf("logged legs: conversation=%d file=%d, want 2/1", convLines, fileLines)
+	if convLines != 2 || fileAudio != 3 || fileImage != 1 {
+		t.Fatalf("logged legs: conversation=%d file-audio=%d file-image=%d, want 2/3/1", convLines, fileAudio, fileImage)
 	}
 }
 

@@ -179,7 +179,7 @@ func (a *Agent) rankFileLeg(handle, query string, hits []FileHit) {
 		order[i] = i
 	}
 	sort.SliceStable(order, func(i, j int) bool {
-		return ranked[order[j]].Fused > ranked[order[i]].Fused
+		return ranked[order[i]].Fused > ranked[order[j]].Fused
 	})
 	sorted := make([]FileHit, len(hits))
 	for i, o := range order {
