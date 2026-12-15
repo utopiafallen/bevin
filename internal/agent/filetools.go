@@ -207,42 +207,66 @@ func (a *Agent) execEditFile(ctx context.Context, handle string, args json.RawMe
 			return fmt.Sprintf("could not read %s: %v", p, err), nil
 		}
 	}
-	s := string(data)
-	count := strings.Count(s, ea.OldString)
+	updated, count, why := exactEdit(p, string(data), ea.OldString, ea.NewString, ea.ReplaceAll)
+	if why != "" {
+		return why, nil
+	}
+	if err := bk.WriteFileAtomic(ctx, handle, p, []byte(updated)); err != nil {
+		return fmt.Sprintf("could not write %s: %v", p, err), nil
+	}
+	a.refreshWorkspaceFileMeta(handle, p, bk.ContainerDataDir(), []byte(updated))
+	if ea.ReplaceAll {
+		return fmt.Sprintf("replaced all %d occurrences in %s.", count, p), nil
+	}
+	return fmt.Sprintf("replaced the match in %s (%d bytes written).", p, len(updated)), nil
+}
+
+// exactEdit is the shared exact-match edit core of edit_file (container
+// files) and skill_edit (skill content): given the CURRENT text, an anchor
+// (old) and a replacement (repl), it returns the updated text, the number
+// of occurrences replaced, and a model-facing error message ("" on success
+// — updated is the input text then). subject names the thing being edited
+// in the messages (a file path for edit_file, the skill for skill_edit).
+//
+// The anchor is verified against the CURRENT text at call time, so an edit
+// can never be applied to text that isn't there: a miss returns the
+// closest-region self-healing signal (editNearMiss), a multi-match without
+// replace_all asks for more context — never a blind fuzzy apply. Line
+// endings are matched leniently (CRLF ~= LF); the replacement is re-lined
+// to the matched region's own style.
+func exactEdit(subject, text, old, repl string, replaceAll bool) (updated string, count int, why string) {
+	if strings.TrimSpace(old) == "" {
+		return text, 0, `needs a non-empty "old_string" (the exact text to replace).`
+	}
+	if old == repl {
+		return text, 0, "old_string and new_string are identical — nothing to change."
+	}
+	count = strings.Count(text, old)
 	tolerant := false
 	if count == 0 {
-		// The byte-exact anchor missed: the model's old_string uses the
-		// other line ending (it writes LF, the file is CRLF, or vice
-		// versa). Retry with the two line endings treated as equivalent.
-		if c := tolerantCount(s, ea.OldString); c > 0 {
+		// The byte-exact anchor missed: old uses the other line ending
+		// (LF where the text is CRLF, or vice versa). Retry with the two
+		// line endings treated as equivalent.
+		if c := tolerantCount(text, old); c > 0 {
 			count = c
 			tolerant = true
 		}
 	}
 	switch {
 	case count == 0:
-		return "no exact match in " + p + " — " + editNearMiss(s, ea.OldString), nil
-	case count > 1 && !ea.ReplaceAll:
-		return fmt.Sprintf("%d occurrences in %s — include more surrounding context to make the match unique, or set replace_all to replace them all.", count, p), nil
+		return text, 0, "no exact match in " + subject + " — " + editNearMiss(text, old)
+	case count > 1 && !replaceAll:
+		return text, count, fmt.Sprintf("%d occurrences in %s — include more surrounding context to make the match unique, or set replace_all to replace them all.", count, subject)
 	}
-	var updated []byte
 	if tolerant {
-		updated = []byte(tolerantReplace(s, ea.OldString, ea.NewString, ea.ReplaceAll))
-	} else if ea.ReplaceAll {
-		updated = []byte(replaceExactAll(s, ea.OldString, ea.NewString))
-	} else {
-		i := strings.Index(s, ea.OldString)
-		region := s[i : i+len(ea.OldString)]
-		updated = []byte(s[:i] + reline(ea.NewString, region, s) + s[i+len(ea.OldString):])
+		return tolerantReplace(text, old, repl, replaceAll), count, ""
 	}
-	if err := bk.WriteFileAtomic(ctx, handle, p, updated); err != nil {
-		return fmt.Sprintf("could not write %s: %v", p, err), nil
+	if replaceAll {
+		return replaceExactAll(text, old, repl), count, ""
 	}
-	a.refreshWorkspaceFileMeta(handle, p, bk.ContainerDataDir(), updated)
-	if ea.ReplaceAll {
-		return fmt.Sprintf("replaced all %d occurrences in %s.", count, p), nil
-	}
-	return fmt.Sprintf("replaced the match in %s (%d bytes written).", p, len(updated)), nil
+	i := strings.Index(text, old)
+	region := text[i : i+len(old)]
+	return text[:i] + reline(repl, region, text) + text[i+len(old):], count, ""
 }
 
 // --- Line-ending-tolerant matching (the CRLF ~= LF retry) ---

@@ -112,7 +112,7 @@ func TestSkillWriteGates(t *testing.T) {
 
 	// EDIT cap: refused, the content is preserved.
 	skToolRun(t, a, ctx, a.execSkillCreate, "u1", `{"name":"small","description":"d","content":"keep me"}`)
-	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"small","content":"`+over+`"}`)
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"small","old_string":"keep me","new_string":"keep me`+over+`"}`)
 	if !strings.Contains(out, "content is too long") {
 		t.Fatalf("edit cap = %s", out)
 	}

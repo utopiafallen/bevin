@@ -681,13 +681,15 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "skill_edit",
-		Description: "Edit a skill's description and/or content (at least one).",
+		Description: "Surgically edit a skill's content, like edit_file: replace an exact string in it (the match is verified against the CURRENT content — a miss returns the closest current region instead of a silent overwrite; CRLF and LF line endings are interchangeable; replace_all for every occurrence). The skill is located by name (tier/workspace disambiguate; harness skills are read-only). A description, when given, sets the one-line description outright (a direct set, not a match).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"name":        map[string]any{"type": "string", "description": "the skill name"},
-				"description": map[string]any{"type": "string", "description": "new one-line description"},
-				"content":     map[string]any{"type": "string", "description": "new full body"},
+				"old_string":  map[string]any{"type": "string", "description": "the exact text to find in the skill's content (including whitespace; CRLF and LF line endings are interchangeable)"},
+				"new_string":  map[string]any{"type": "string", "description": "the replacement text (empty deletes the match)"},
+				"replace_all": map[string]any{"type": "boolean", "description": "replace every occurrence (default: the match must be unique)"},
+				"description": map[string]any{"type": "string", "description": "new one-line description (set outright, not matched)"},
 				"tier":        map[string]any{"type": "string", "enum": []string{"global", "workspace"}, "description": "omit to auto-resolve"},
 				"workspace":   map[string]any{"type": "string", "description": "the workspace id, for tier=workspace with none loaded (else the loaded workspace)"},
 			},
@@ -1109,6 +1111,13 @@ func jaccard(a, b map[string]bool) float64 {
 	return float64(inter) / float64(len(a)+len(b)-inter)
 }
 
+// skillCapError is the model-facing refusal for a skill body over the
+// write cap — create and edit enforce the same cap (the edit checks the
+// POST-EDIT body, since a replacement can grow it).
+func skillCapError(n int) string {
+	return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory (user facts) or a workspace doc (domain knowledge)", n, skillContentMaxBytes)
+}
+
 func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ca struct {
 		Name        string `json:"name"`
@@ -1210,8 +1219,10 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ca struct {
 		Name        string `json:"name"`
+		OldString   string `json:"old_string"`
+		NewString   string `json:"new_string"`
+		ReplaceAll  bool   `json:"replace_all"`
 		Description string `json:"description"`
-		Content     string `json:"content"`
 		Tier        string `json:"tier"`
 		Workspace   string `json:"workspace"`
 	}
@@ -1222,15 +1233,11 @@ func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawM
 	if name == "" {
 		return "name is required", nil
 	}
-	if ca.Description == "" && ca.Content == "" {
-		return "give a new description and/or content (at least one)", nil
+	if ca.OldString == "" && ca.Description == "" {
+		return "give an old_string/new_string edit of the content and/or a new description (at least one)", nil
 	}
 	if ca.Description != "" && len(ca.Description) > 500 {
 		return "description is too long (<=500 chars)", nil
-	}
-	// The SIZE CAP.
-	if ca.Content != "" && len(ca.Content) > skillContentMaxBytes {
-		return fmt.Sprintf("content is too long (%d bytes; the cap is %d — trim it to the procedure, and move durable facts to memory (user facts) or a workspace doc (domain knowledge)", len(ca.Content), skillContentMaxBytes), nil
 	}
 	if a.diskIsFrozen(handle) {
 		return "the user is over their disk cap — editing skills is paused. Ask them to free up disk space first.", nil
@@ -1252,39 +1259,62 @@ func (a *Agent) execSkillEdit(ctx context.Context, handle string, args json.RawM
 			return fmt.Sprintf("workspace %s does not exist — name one of the user's workspaces", ca.Workspace), nil
 		}
 	}
+	// Locate the skill's storage and its CURRENT content: the global store
+	// row, or the .SKILLS file. The edit runs on the DECODED content —
+	// the file itself is JSON, so the match must never see raw bytes.
+	var (
+		current string
+		global  *store.Skill
+		f       wsSkillFile
+		dir     string
+	)
 	if ref.tier == "global" {
 		sk, err := us.GetSkillByName(name)
 		if err != nil {
 			return fmt.Sprintf("no global skill named %q — skill_create it first", name), nil
 		}
+		global, current = sk, sk.Content
+	} else {
+		dir = a.wsSkillsDir(handle, ref.wsID)
+		found := false
+		for _, g := range listWsSkills(dir) {
+			if g.Name == name {
+				f, found = g, true
+				break
+			}
+		}
+		if !found {
+			return fmt.Sprintf("no skill named %q in workspace %s — skill_create it first", name, ref.wsID), nil
+		}
+		current = f.Content
+	}
+	// The shared edit_file core (exactEdit): an exact match against the
+	// CURRENT content, CRLF-tolerant, the closest-region signal on a
+	// miss — never a blind overwrite. The SIZE CAP is re-checked after
+	// the edit (a replacement can only grow the body).
+	if ca.OldString != "" {
+		updated, _, editErr := exactEdit(fmt.Sprintf("skill %q", name), current, ca.OldString, ca.NewString, ca.ReplaceAll)
+		if editErr != "" {
+			return editErr, nil
+		}
+		if len(updated) > skillContentMaxBytes {
+			return skillCapError(len(updated)), nil
+		}
+		current = updated
+	}
+	if global != nil {
+		desc := global.Description
 		if ca.Description != "" {
-			sk.Description = ca.Description
+			desc = ca.Description
 		}
-		if ca.Content != "" {
-			sk.Content = ca.Content
-		}
-		if err := us.UpdateSkill(name, sk.Description, sk.Content); err != nil {
+		if err := us.UpdateSkill(name, desc, current); err != nil {
 			return "could not save the skill: " + err.Error(), nil
 		}
 		return fmt.Sprintf("updated global skill %q", name), nil
 	}
-	dir := a.wsSkillsDir(handle, ref.wsID)
-	var f wsSkillFile
-	found := false
-	for _, g := range listWsSkills(dir) {
-		if g.Name == name {
-			f, found = g, true
-			break
-		}
-	}
-	if !found {
-		return fmt.Sprintf("no skill named %q in workspace %s — skill_create it first", name, ref.wsID), nil
-	}
+	f.Content = current
 	if ca.Description != "" {
 		f.Description = ca.Description
-	}
-	if ca.Content != "" {
-		f.Content = ca.Content
 	}
 	f.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := writeWsSkill(dir, f); err != nil {

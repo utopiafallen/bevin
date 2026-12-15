@@ -46,7 +46,7 @@ func TestSkillBlockSnapshotFrozenBetweenCompactions(t *testing.T) {
 	}
 
 	// Edit the source: nothing invalidates (the design's core rule).
-	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","content":"run the deploy script (v2)"}`)
+	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","old_string":"the deploy script","new_string":"the deploy script (v2)"}`)
 	if block := a.activeSkillBlock(us, "u1", convID); block != "" {
 		t.Fatalf("block after a source edit = %q (want still empty — no invalidation)", block)
 	}
@@ -62,7 +62,7 @@ func TestSkillBlockSnapshotFrozenBetweenCompactions(t *testing.T) {
 
 	// A further edit inside the compaction interval: the served bytes are
 	// FROZEN (this is what keeps the KV prefix cache alive).
-	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","content":"run the deploy script (v3)"}`)
+	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","old_string":"the deploy script (v2)","new_string":"the deploy script (v3)"}`)
 	if again := a.activeSkillBlock(us, "u1", convID); again != block {
 		t.Fatalf("block changed inside the compaction interval:\nold:\n%s\nnew:\n%s", block, again)
 	}
@@ -209,7 +209,7 @@ func TestCompactContextRerendersSkillBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"deploy-cli"}`)
-	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","content":"run the deploy script (v2)"}`)
+	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","old_string":"the deploy script","new_string":"the deploy script (v2)"}`)
 
 	fp := &fakeProvider{
 		toolCalls:      []provider.ToolCall{{Name: "compact_context", Arguments: `{}`}},

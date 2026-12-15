@@ -340,7 +340,7 @@ func TestSkillCreateEditDelete(t *testing.T) {
 	if !strings.Contains(out, "over their disk cap") {
 		t.Fatalf("frozen create = %s", out)
 	}
-	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","content":"nope"}`)
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","old_string":"body","new_string":"bodies"}`)
 	if !strings.Contains(out, "over their disk cap") {
 		t.Fatalf("frozen edit = %s", out)
 	}
@@ -358,16 +358,50 @@ func TestSkillCreateEditDelete(t *testing.T) {
 	if sk.Description != "a global one (edited)" || sk.Content != "g body" {
 		t.Fatalf("after edit = %+v (content must be preserved)", sk)
 	}
+	// edit: the surgical path (the edit_file semantics) — an exact match
+	// against the CURRENT content, the closest-region signal on a miss,
+	// replace_all for repeats.
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","old_string":"g body","new_string":"g body v2"}`)
+	if !strings.Contains(out, "updated global skill") {
+		t.Fatalf("surgical edit = %s", out)
+	}
+	sk, err = us.GetSkillByName("g-skill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sk.Content != "g body v2" {
+		t.Fatalf("after surgical edit = %+v", sk)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","old_string":"g bodx","new_string":"x"}`)
+	if !strings.Contains(out, "no exact match") {
+		t.Fatalf("miss = %s (want the closest-region signal)", out)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","old_string":"v2","new_string":"xy xy"}`)
+	if !strings.Contains(out, "updated global skill") {
+		t.Fatalf("repeat seed = %s", out)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","old_string":"xy","new_string":"x"}`)
+	if !strings.Contains(out, "occurrences") {
+		t.Fatalf("multi without replace_all = %s (want the uniqueness ask)", out)
+	}
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"g-skill","old_string":"xy","new_string":"x","replace_all":true}`)
+	if !strings.Contains(out, "updated global skill") {
+		t.Fatalf("replace_all = %s", out)
+	}
+	sk, err = us.GetSkillByName("g-skill")
+	if err != nil || sk.Content != "g body x x" {
+		t.Fatalf("after replace_all = %+v (%v)", sk, err)
+	}
 	// The pointer was cleared above — the ws skill is reached by NAMING its
 	// workspace (the edit's workspace arg).
-	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"Ws Skill","content":"ws body v2","tier":"workspace","workspace":"`+w1+`"}`)
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"Ws Skill","old_string":"ws body","new_string":"ws body v2","tier":"workspace","workspace":"`+w1+`"}`)
 	if !strings.Contains(out, "updated skill") {
 		t.Fatalf("edit ws = %s", out)
 	}
 	if f, ok := a.skillContent(us, "u1", skillRef{name: "Ws Skill", tier: "workspace", wsID: w1}); !ok || f.Content != "ws body v2" {
 		t.Fatalf("ws skill after edit = %+v", f)
 	}
-	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"ghost","content":"x"}`)
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"ghost","old_string":"a","new_string":"b"}`)
 	if !strings.Contains(out, "no global skill named") {
 		t.Fatalf("edit unknown = %s", out)
 	}
@@ -521,7 +555,7 @@ func TestSkillSetSurvivesRestart(t *testing.T) {
 		t.Fatalf("keys before restart = %v", keys)
 	}
 	// Edited while loaded: the content is re-read, never cached.
-	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","content":"run the deploy script (v2)"}`)
+	skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"deploy-cli","old_string":"the deploy script","new_string":"the deploy script (v2)"}`)
 
 	// The RESTART: a fresh Agent over the same data dir.
 	a2, err := New(cfg, dir)
@@ -675,7 +709,7 @@ func TestHarnessSkills(t *testing.T) {
 	}
 	// edit + delete refuse the read-only tier (auto resolution finds the
 	// harness copy).
-	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"research","content":"nope"}`)
+	out = skToolRun(t, a, ctx, a.execSkillEdit, "u1", `{"name":"research","old_string":"a","new_string":"b"}`)
 	if !strings.Contains(out, "read-only") {
 		t.Fatalf("edit = %s (want the read-only refusal)", out)
 	}
