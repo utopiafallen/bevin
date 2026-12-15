@@ -160,9 +160,12 @@ func TestTaskSpawnRunsAndCompletes(t *testing.T) {
 	if conv.ActiveModelID != "m2" {
 		t.Fatalf("task conversation model = %q, want the explicit target m2", conv.ActiveModelID)
 	}
-	// The work ran in the task conversation: the framed work message first,
-	// the reply as the assistant message (a no-progress checkin row may
-	// trail it — the roleCheckin turn machinery, unrelated to the task).
+	// The work ran in the task conversation: the framed work message first
+	// (a roleTask row — the task opening's own role: user-role on the
+	// wire, kept out of the vector index and out of the turn-start
+	// nudge), the reply as the assistant message (a no-progress checkin
+	// row may trail it — the roleCheckin turn machinery, unrelated to
+	// the task).
 	msgs, err := us.ListMessages(*done.ConversationID)
 	if err != nil {
 		t.Fatal(err)
@@ -170,8 +173,8 @@ func TestTaskSpawnRunsAndCompletes(t *testing.T) {
 	if len(msgs) < 2 {
 		t.Fatalf("task conversation has %d messages, want >= 2 (work + reply)", len(msgs))
 	}
-	if msgs[0].Role != roleUser || !contains(msgs[0].Content, "nightly review") || !contains(msgs[0].Content, "Review the day's conversations.") {
-		t.Fatalf("first task-conversation message = %+v, want the framed work (title + description)", msgs[0])
+	if msgs[0].Role != roleTask || !contains(msgs[0].Content, "nightly review") || !contains(msgs[0].Content, "Review the day's conversations.") {
+		t.Fatalf("first task-conversation message = %+v, want the framed work (role task, title + description)", msgs[0])
 	}
 	var reply *store.Message
 	for i := range msgs {

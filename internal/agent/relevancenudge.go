@@ -54,9 +54,19 @@ const (
 	// pay buys nothing, and a hint fired on "thanks" is noise). Named
 	// tunable.
 	nudgeWordGate = 7
-	// nudgeMaxHits: the top hits the nudge carries (across all legs,
-	// score-ordered). Named tunable.
+	// nudgeMaxHits: the top history hits the nudge carries (across the
+	// conversation, file, memory and vault legs, score-ordered — the
+	// SKILLS leg has its own section and its own cap, nudgeSkillMaxHits:
+	// a skill the harness scores as applicable is a load instruction,
+	// not a search pointer, so it must not compete for the shared top-N
+	// — three strong doc chunks used to crowd the skill out of the
+	// hint entirely). Named tunable.
 	nudgeMaxHits = 3
+	// nudgeSkillMaxHits: the skills the RELEVANT SKILLS section carries
+	// (score-ordered, separate from the history pool's cap — the
+	// section surfaces skills that would otherwise be capped away by
+	// strong non-skill hits). Named tunable.
+	nudgeSkillMaxHits = 2
 	// nudgeSnippetMax: a hit's snippet cap (~200 chars — recognition +
 	// context, not a copy). Named tunable.
 	nudgeSnippetMax = 200
@@ -83,25 +93,32 @@ type nudgeHit struct {
 
 // relevanceNudge runs the global pre-search over a message text (the
 // user message at turn start, or an assistant message mid model loop)
-// and returns the qualifying hits (score-ordered, capped). It
-// returns nil (not an error — the nudge is best-effort by construction:
-// a blip is a missed hint, never a broken turn) when: the vector index is
-// unconfigured, the message is empty or nudgeWordGate words or fewer,
-// the data-presence gate fails, or no leg cleared the caller's
-// threshold.
-func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle, convID, query string, threshold float64) []nudgeHit {
+// and returns the qualifying hits in TWO pools (each score-ordered, each
+// capped by its own named cap): the history hits (the conversation,
+// file, memory and vault legs — capped at nudgeMaxHits) and the skill
+// hits (capped at nudgeSkillMaxHits). The split is a design rule, not a
+// rendering nicety: a skill the harness scores as applicable is a LOAD
+// INSTRUCTION for this turn, and sharing the history pool's top-N let
+// three strong doc chunks crowd it out of the hint entirely — the
+// rendered row gets a RELEVANT SKILLS section of its own (renderNudge).
+// It returns (nil, nil) (not an error — the nudge is best-effort by
+// construction: a blip is a missed hint, never a broken turn) when: the
+// vector index is unconfigured, the message is empty or nudgeWordGate
+// words or fewer, the data-presence gate fails, or no leg cleared the
+// caller's threshold.
+func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle, convID, query string, threshold float64) (history, skillHits []nudgeHit) {
 	vi := a.vectorIndex()
 	if vi == nil {
-		return nil
+		return nil, nil
 	}
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil
+		return nil, nil
 	}
 	// The message-length gate (before the search's costs): a message of
 	// nudgeWordGate words or fewer is not a query.
 	if len(strings.Fields(query)) <= nudgeWordGate {
-		return nil
+		return nil, nil
 	}
 	// The SKILLS the nudge may point at — the ones THIS conversation can
 	// actually load: the user's GLOBAL skills + the skills of the
@@ -160,10 +177,13 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	ingestedDocs, _ := us.IngestedDocCount()
 	if !hasMem && !hasSkills && !hasVault && ingestedDocs == 0 {
 		if n, err := us.IndexedMessageCount(); err == nil && n < nudgeMsgGate {
-			return nil
+			return nil, nil
 		}
 	}
-	var out []nudgeHit
+	// The history pool (the conversation, file, memory and vault legs
+	// — the nudge's search pointers). The SKILLS leg fills the
+	// `skillHits` pool (the named return) on its own: it renders as
+	// its own section, capped by its own cap (see the function's doc).
 	// THE CONVERSATION leg: this conversation's own points are excluded
 	// (its recent turns are already in context — a self-nudge would
 	// point at what the model just said).
@@ -204,7 +224,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				}
 				continue
 			}
-			out = append(out, nudgeHit{
+			history = append(history, nudgeHit{
 				key:      fmt.Sprintf("msg:%s:%d", h.ConversationID, h.Seq),
 				identity: fmt.Sprintf("conversation %q (%s)", c.Title, h.Role),
 				text:     h.Content,
@@ -237,7 +257,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				if h.Chunk > 0 {
 					identity += fmt.Sprintf(" (chunk %d)", h.Chunk+1)
 				}
-				out = append(out, nudgeHit{
+				history = append(history, nudgeHit{
 					key:      fmt.Sprintf("file:%s:%s:%d", h.WorkspaceID, h.Path, h.Chunk),
 					identity: identity,
 					text:     h.Content,
@@ -274,7 +294,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				if s.cosine < threshold {
 					continue
 				}
-				out = append(out, nudgeHit{
+				history = append(history, nudgeHit{
 					key:      fmt.Sprintf("mem:%d", s.mem.ID),
 					identity: fmt.Sprintf("memory #%d (%s)", s.mem.ID, s.mem.Facet),
 					text:     s.mem.Statement,
@@ -340,7 +360,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				} else if s.wsID != "" {
 					key = "skill:ws:" + s.wsID + ":" + s.name
 				}
-				out = append(out, nudgeHit{
+				// The SKILLS pool (the named return) — its own section,
+				// its own cap (nudgeSkillMaxHits): a scored skill is a
+				// load instruction, never a competitor for the history
+				// pool's top-N.
+				skillHits = append(skillHits, nudgeHit{
 					key:      key,
 					identity: identity,
 					text:     s.desc + "\n" + s.body,
@@ -370,7 +394,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			if text == "" {
 				text = h.Entry.Name
 			}
-			out = append(out, nudgeHit{
+			history = append(history, nudgeHit{
 				key:      "vault:" + h.Entry.Name,
 				identity: fmt.Sprintf("vault entry %q", h.Entry.Name),
 				text:     text,
@@ -379,41 +403,76 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			})
 		}
 	}
-	if len(out) == 0 {
-		return nil
+	// Per-pool sort + cap: each pool is capped by its OWN named cap
+	// (history at nudgeMaxHits, skills at nudgeSkillMaxHits) — the two
+	// sections surface independently (a skill is never crowded out by
+	// strong doc chunks, and vice versa).
+	sortNudgeHits(history)
+	if len(history) > nudgeMaxHits {
+		history = history[:nudgeMaxHits]
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].score != out[j].score {
-			return out[i].score > out[j].score
-		}
-		return out[i].key < out[j].key
-	})
-	if len(out) > nudgeMaxHits {
-		out = out[:nudgeMaxHits]
+	sortNudgeHits(skillHits)
+	if len(skillHits) > nudgeSkillMaxHits {
+		skillHits = skillHits[:nudgeSkillMaxHits]
 	}
-	return out
+	return history, skillHits
 }
 
-// renderNudge renders the awareness-row section: a REFERENCE to the
-// query's source (never the query text itself: the source already sits
-// in the transcript above this row, and re-quoting it in a user-role
-// checkin reads as the user resending the message) + the fresh hits,
-// identity + snippet + score. threshold is the caller's floor; the
-// header prints it so the model can weigh how selective the pre-search
-// was (the user-message and the assistant-message nudges run at
-// different floors).
-func renderNudge(querySource string, hits []nudgeHit, threshold float64) string {
+// sortNudgeHits orders one nudge pool by score (descending), the key as
+// tie-break (the delta tracker's identity — a deterministic line order
+// across turns).
+func sortNudgeHits(hits []nudgeHit) {
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].key < hits[j].key
+	})
+}
+
+// renderNudge renders the awareness-row sections: the history pool
+// first — a REFERENCE to the query's source (never the query text
+// itself: the source already sits in the transcript above this row, and
+// re-quoting it in a user-role checkin reads as the user resending the
+// message) + the fresh hits, identity + snippet + score — and, when the
+// skills pool is non-empty, a RELEVANT SKILLS section of its own: the
+// scored skills are a LOAD INSTRUCTION for this turn, kept visually
+// separate from the search pointers so the model reads "load these"
+// instead of "search there" (and so the history pool's top-N can never
+// crowd them out — the cap split's reason). threshold is the caller's
+// floor; each printed section carries it, so the model can weigh how
+// selective the pre-search was (the user-message and the assistant-
+// message nudges run at different floors).
+func renderNudge(querySource string, history, skills []nudgeHit, threshold float64) string {
+	floor := fmt.Sprintf("%.0f%%", threshold*100)
 	var b strings.Builder
-	b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data using ")
-	b.WriteString(querySource + " and found these matches above each leg's relevance floor (" + fmt.Sprintf("%.0f%%", threshold*100) + "). If this turn touches them, run a targeted user_data_search (a query over that source, or a better one) first — these are hints, not answers.\n")
-	for _, h := range hits {
-		if h.action != "" {
-			fmt.Fprintf(&b, "- [%s] %s (%.0f%%) — %s\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100, h.action)
-		} else {
-			fmt.Fprintf(&b, "- [%s] %s (%.0f%%)\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100)
+	if len(history) > 0 {
+		b.WriteString("RELEVANCE HINT: before answering, note the harness pre-searched your data using ")
+		b.WriteString(querySource + " and found these matches above each leg's relevance floor (" + floor + "). If this turn touches them, run a targeted user_data_search (a query over that source, or a better one) first — these are hints, not answers.\n")
+		for _, h := range history {
+			b.WriteString(nudgeHitLine(h))
+		}
+	}
+	if len(skills) > 0 {
+		if len(history) > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("RELEVANT SKILLS: the harness scored these skills at or above the relevance floor (" + floor + ") as applicable to this turn — load the ones that fit:\n")
+		for _, h := range skills {
+			b.WriteString(nudgeHitLine(h))
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// nudgeHitLine renders one hit: identity + truncated snippet + score,
+// and the per-hit next step when the leg carries one (a skill hit:
+// skill_load it; a vault hit: the @vault:NAME usage path).
+func nudgeHitLine(h nudgeHit) string {
+	if h.action != "" {
+		return fmt.Sprintf("- [%s] %s (%.0f%%) — %s\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100, h.action)
+	}
+	return fmt.Sprintf("- [%s] %s (%.0f%%)\n", h.identity, snippet(h.text, nudgeSnippetMax), h.score*100)
 }
 
 // nudgeCheckinLine runs the relevance pre-search over query at the
@@ -432,10 +491,15 @@ func renderNudge(querySource string, hits []nudgeHit, threshold float64) string 
 // Best-effort throughout: a search or tracker blip is a missed hint,
 // never a failed turn.
 func (a *Agent) nudgeCheckinLine(ctx context.Context, us *store.UserStore, handle, convID, query, querySource string, threshold float64) (string, []string) {
-	hits := a.relevanceNudge(ctx, us, handle, convID, query, threshold)
-	if len(hits) == 0 {
+	history, skillHits := a.relevanceNudge(ctx, us, handle, convID, query, threshold)
+	if len(history) == 0 && len(skillHits) == 0 {
 		return "", nil
 	}
+	// The delta filter runs on EACH pool (the keys are leg-unique — a
+	// skill key can't collide with a search key): a history hit seen in
+	// an earlier turn suppresses only its own line, a skill hit only its
+	// section — one pool's tracker state never swallows the other's
+	// fresh row.
 	var seenSet map[string]bool
 	if seen, serr := us.GetConversationNudgeSeen(convID); serr == nil {
 		seenSet = make(map[string]bool, len(seen))
@@ -443,18 +507,27 @@ func (a *Agent) nudgeCheckinLine(ctx context.Context, us *store.UserStore, handl
 			seenSet[k] = true
 		}
 	}
-	fresh := make([]nudgeHit, 0, len(hits))
-	for _, h := range hits {
+	freshHist := make([]nudgeHit, 0, len(history))
+	for _, h := range history {
 		if !seenSet[h.key] {
-			fresh = append(fresh, h)
+			freshHist = append(freshHist, h)
 		}
 	}
-	if len(fresh) == 0 {
+	freshSkills := make([]nudgeHit, 0, len(skillHits))
+	for _, h := range skillHits {
+		if !seenSet[h.key] {
+			freshSkills = append(freshSkills, h)
+		}
+	}
+	if len(freshHist) == 0 && len(freshSkills) == 0 {
 		return "", nil
 	}
-	keys := make([]string, len(fresh))
-	for i, h := range fresh {
-		keys[i] = h.key
+	keys := make([]string, 0, len(freshHist)+len(freshSkills))
+	for _, h := range freshHist {
+		keys = append(keys, h.key)
 	}
-	return renderNudge(querySource, fresh, threshold), keys
+	for _, h := range freshSkills {
+		keys = append(keys, h.key)
+	}
+	return renderNudge(querySource, freshHist, freshSkills, threshold), keys
 }

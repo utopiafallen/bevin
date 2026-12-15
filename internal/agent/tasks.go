@@ -370,7 +370,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 			log.Printf("bevin: security review: freezing the review prompt for %s: %v", convID, err)
 		}
 	}
-	_, reply, terr := a.Turn(ctx, handle, convID, taskWorkMessage(task), nil, nil, 0)
+	_, reply, terr := a.Turn(withTaskWork(ctx), handle, convID, taskWorkMessage(task), nil, nil, 0)
 	// The model's own outcome report (advance_task) — consumed once here
 	// (even on the error/cancel paths, so a failed run's report never
 	// leaks into a later re-run).
@@ -519,6 +519,26 @@ func (ts *taskSystem) run(handle, taskID string) {
 	if jobID != "" {
 		a.jobChanged(handle, jobID)
 	}
+}
+
+// taskWorkCtxKey marks a turn as a TASK WORK turn (the wake trigger's
+// pattern, wake.go): the turn's content is the task's work message, so
+// runTurn persists it as a roleTask row (user-role on the wire — a
+// harness instruction, never a user row) and the turn-start relevance
+// nudge skips it (the boilerplate opening must not pre-search its own
+// text — the self-match that used to nudge every task from every other
+// task's indexed opening).
+type taskWorkCtxKey struct{}
+
+// withTaskWork marks the turn as a task work turn.
+func withTaskWork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, taskWorkCtxKey{}, true)
+}
+
+// taskWorkFromContext reports whether the turn is a task work turn.
+func taskWorkFromContext(ctx context.Context) bool {
+	_, ok := ctx.Value(taskWorkCtxKey{}).(bool)
+	return ok
 }
 
 // taskWorkMessage frames the task's first turn: the task is a unit worked

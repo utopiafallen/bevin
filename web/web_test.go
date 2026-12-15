@@ -1216,6 +1216,35 @@ func TestHarnessNoticeRowWiring(t *testing.T) {
 	}
 }
 
+// TestTaskRowWiring pins the task-opening row's render path in the
+// history renderer (the task work turn's instruction, role "task"): the
+// role branch is in renderHistoryMessage and renders a system-class row
+// (the harness is speaking — never a user bubble), so a task
+// conversation is self-explanatory from its first row.
+func TestTaskRowWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		// The role branch in the history renderer.
+		`m.role === "task"`,
+		// The system-class render (the harness_notice row's pattern).
+		`tk.className = "msg msg-system"`,
+		`tkChip.textContent = "task"`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the task row wiring: %s", want)
+		}
+	}
+}
+
 // TestCaptureAttributionRowWiring pins the storage attribution's render
 // path in the history renderer: a mid-turn capture (a browser
 // screenshot, a device_screen) has its P20 rows under the assistant

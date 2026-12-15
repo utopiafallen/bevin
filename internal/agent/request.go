@@ -74,26 +74,44 @@ const (
 	// becomes the next summary row; an assistant row would leave dangling
 	// text + unpaired tool_calls).
 	roleCheckpoint = "checkpoint"
+	// roleTask is the TASK WORK turn's opening row (tasks.go's
+	// taskWorkMessage — "You are working a background task to
+	// completion…"): the task's instruction, persisted under its OWN
+	// role (not roleUser — it is a harness instruction, and a user
+	// bubble would lie about who spoke, the wake trigger's rule). Its
+	// own role is what the task-opening filters key on: (a) the vector
+	// index never takes it (IndexMessage indexes user + assistant rows
+	// only — the boilerplate opening used to index as a user row and
+	// self-match 0.95+ into every later task's relevance nudge), and
+	// (b) the turn-start relevance nudge skips it (announcing a task
+	// opening must not pre-search the opening's own boilerplate).
+	// Model-facing EXACTLY like the check-in: a USER message on the
+	// wire (universally supported mid-transcript, tail-appended,
+	// prefix-safe), no user timestamp (it is not the user speaking).
+	// Displayable (the store's display role lists admit it) — the task
+	// conversation's view renders it as a system-class "task" row (the
+	// task description IS that conversation's audit content).
+	roleTask = "task"
 )
 
 // modelFacingRole reports whether a stored row belongs in a model request:
-// the provider's own roles plus the check-in and the checkpoint directive
-// (assistantFacing maps both to USER messages on the wire). Everything else
-// is EXCLUDED — an INCLUSION list, deliberately: the display-only card rows
-// (browser_flow, vault_flow — UI state, never model text) and the rows the
-// request sends separately (system = the frozen prompt, summary = the
-// compaction framing) must never reach a model. A template-strict model
-// server rejects an unknown role outright (llama.cpp's Jinja template
-// raises "Unexpected message role") and bricks the conversation from that
-// row on — an exclusion list (everything except system/summary) let the
-// card rows through exactly that way. A new display-only role is safe by
-// default here. This stays ROLE-based: the checkpoint row's lifecycle
-// (pending/consumed/failed) is a state filter the callers apply (modelFacing
-// for the summary-chain readers; the request builder renders the pending
-// directive separately, always last).
+// the provider's own roles plus the check-in, the checkpoint directive and
+// the task opening (assistantFacing maps all three to USER messages on the
+// wire). Everything else is EXCLUDED — an INCLUSION list, deliberately: the
+// display-only card rows (browser_flow, vault_flow — UI state, never model
+// text) and the rows the request sends separately (system = the frozen
+// prompt, summary = the compaction framing) must never reach a model. A
+// template-strict model server rejects an unknown role outright (llama.cpp's
+// Jinja template raises "Unexpected message role") and bricks the
+// conversation from that row on — an exclusion list (everything except
+// system/summary) let the card rows through exactly that way. A new
+// display-only role is safe by default here. This stays ROLE-based: the
+// checkpoint row's lifecycle (pending/consumed/failed) is a state filter the
+// callers apply (modelFacing for the summary-chain readers; the request
+// builder renders the pending directive separately, always last).
 func modelFacingRole(role string) bool {
 	switch role {
-	case roleUser, roleAssistant, roleTool, roleCheckin, roleAgentMsg, roleCheckpoint:
+	case roleUser, roleAssistant, roleTool, roleCheckin, roleAgentMsg, roleCheckpoint, roleTask:
 		return true
 	}
 	return false
@@ -232,6 +250,13 @@ func assistantFacing(m store.Message, includeReasoning bool) provider.Message {
 		// supported mid-transcript, tail-appended, prefix-safe). It
 		// carries no user timestamp (it is not the user speaking —
 		// withTimestamp stamps roleUser only).
+		role = provider.RoleUser
+	case roleTask:
+		// The task work turn's opening (tasks.go): a harness instruction
+		// — a USER message on the wire exactly like the check-in
+		// (universally supported mid-transcript, tail-appended,
+		// prefix-safe). It carries no user timestamp (it is not the user
+		// speaking — withTimestamp stamps roleUser only).
 		role = provider.RoleUser
 	case roleAgentMsg:
 		// The inter-agent delivery row (agent messaging v2): a USER-role

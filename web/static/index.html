@@ -4943,6 +4943,40 @@
         hnBubble.textContent = m.content || "";
         hn.appendChild(hnBubble);
         log.appendChild(hn);
+      } else if (m.role === "task") {
+        // A TASK OPENING row (the task work turn's instruction — the
+        // task's title + description, the harness speaking, not the
+        // user): system-class row (the harness_notice pattern). It is
+        // the task conversation's audit content — displayed, so the
+        // conversation is self-explanatory from its first row.
+        var tk = document.createElement("div");
+        tk.className = "msg msg-system";
+        var tkHead = document.createElement("div");
+        tkHead.className = "msg-head";
+        var tkMark = document.createElement("img");
+        tkMark.className = "sys-mark";
+        tkMark.src = "/logo-mark.svg";
+        tkMark.alt = "";
+        tkHead.appendChild(tkMark);
+        var tkWho = document.createElement("span");
+        tkWho.className = "who";
+        tkWho.textContent = "bevin";
+        tkHead.appendChild(tkWho);
+        var tkChip = document.createElement("span");
+        tkChip.className = "sys-chip";
+        tkChip.textContent = "task";
+        tkHead.appendChild(tkChip);
+        var tkWhen = document.createElement("span");
+        tkWhen.className = "when";
+        var tkDts = parseUtc(m.created_at);
+        if (tkDts) { tkWhen.textContent = fmtWhen(tkDts); tkWhen.title = tkDts.toUTCString(); }
+        tkHead.appendChild(tkWhen);
+        tk.appendChild(tkHead);
+        var tkBubble = document.createElement("div");
+        tkBubble.className = "bubble";
+        tkBubble.textContent = m.content || "";
+        tk.appendChild(tkBubble);
+        log.appendChild(tk);
       }
       // Tag every element this row added (a message may add several — the
       // bubble + tool rows) with the persisted seq.

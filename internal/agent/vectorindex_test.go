@@ -167,7 +167,10 @@ func TestVectorIndexSkipsNonConversationRows(t *testing.T) {
 	defer srv.Close()
 	vi := newVectorIndex(emb, "emb-model", newQdrantForTest(srv.URL))
 
-	for _, role := range []string{roleTool, roleSummary} {
+	// roleTask (the task opening's boilerplate) is skipped too — the
+	// self-match source: every task opening embeds to ~the same point,
+	// and a nudge pre-search would 0.95+ match it into every task.
+	for _, role := range []string{roleTool, roleSummary, roleTask} {
 		msg := &store.Message{ID: 1, Role: role, Content: "not searchable"}
 		if err := vi.IndexMessage(context.Background(), "alice", *msg, "T"); err != nil {
 			t.Fatal(err)
@@ -178,7 +181,7 @@ func TestVectorIndexSkipsNonConversationRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(emb.inputs) != 0 || len(qd.upserts) != 0 {
-		t.Fatalf("tool/summary/empty rows must not be embedded: inputs=%v upserts=%d", emb.inputs, len(qd.upserts))
+		t.Fatalf("tool/summary/task/empty rows must not be embedded: inputs=%v upserts=%d", emb.inputs, len(qd.upserts))
 	}
 }
 

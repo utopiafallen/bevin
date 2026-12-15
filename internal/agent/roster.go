@@ -337,13 +337,22 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	// conversation's PERSISTED tracker (nudge_seen on the row — survives
 	// a restart; the context compaction resets it): already-nudged hits
 	// are not re-nudged. Best-effort: a search or tracker failure is a
-	// missed hint, never a failed turn.
-	relevanceLine, freshKeys := a.nudgeCheckinLine(ctx, us, handle, convID, userText, "the user's last message", nudgeThresholdUser)
-	if relevanceLine != "" {
-		if nudgeLine == "" {
-			nudgeLine = relevanceLine
-		} else {
-			nudgeLine += "\n\n" + relevanceLine
+	// missed hint, never a failed turn. SKIPPED on a task work turn
+	// (the roleTask opening, tasks.go's ctx marker): the opening is
+	// boilerplate — pre-searching it would only self-match the other
+	// tasks' indexed history; the task's own turns run their nudges as
+	// usual (the model-loop nudge searches the model's text, not the
+	// opening).
+	var freshKeys []string
+	var relevanceLine string
+	if !taskWorkFromContext(ctx) {
+		relevanceLine, freshKeys = a.nudgeCheckinLine(ctx, us, handle, convID, userText, "the user's last message", nudgeThresholdUser)
+		if relevanceLine != "" {
+			if nudgeLine == "" {
+				nudgeLine = relevanceLine
+			} else {
+				nudgeLine += "\n\n" + relevanceLine
+			}
 		}
 	}
 

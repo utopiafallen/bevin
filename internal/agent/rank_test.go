@@ -196,8 +196,9 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 		{ID: 4, Score: 0.5, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "notes.md", "name": "notes.md", "chunk": float64(0), "content": "unrelated notes"}},
 	}
 
-	// THE USER floor (0.75): the above-floor hits, unchanged.
-	hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
+	// THE USER floor (0.75): the above-floor hits, unchanged (the skill
+	// pool is empty here — no user skills in the fixture).
+	hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	if len(hits) != 2 {
 		t.Fatalf("nudge hits = %+v, want the two above-floor hits (behavior unchanged)", hits)
 	}
@@ -206,7 +207,7 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 	}
 
 	// THE ASSISTANT floor (0.85): nothing clears it — nil, as pre-wiring.
-	if hits := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); hits != nil {
+	if hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); hits != nil {
 		t.Fatalf("assistant-floor nudge hits = %+v, want nil (nothing clears 0.85)", hits)
 	}
 

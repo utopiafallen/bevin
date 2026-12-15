@@ -126,9 +126,13 @@ func (v *vectorIndex) collection(handle string) string {
 }
 
 // IndexMessage embeds the message content and upserts it into the user's
-// collection (point id = the message id, so re-indexing overwrites). Tool and
-// summary rows are skipped — the searchable "conversation" is the user +
-// assistant turns. Empty content is skipped.
+// collection (point id = the message id, so re-indexing overwrites). Tool,
+// summary and task rows are skipped — the searchable "conversation" is the
+// user + assistant turns. The task opening (roleTask, the task work turn's
+// boilerplate instruction) is deliberately OUT of the index: every task
+// starts from the same boilerplate text, so indexing it self-matches 0.95+
+// into every later task's relevance nudge (the task's real transcript — the
+// model's replies — stays indexed). Empty content is skipped.
 func (v *vectorIndex) IndexMessage(ctx context.Context, handle string, msg store.Message, title string) error {
 	if msg.Role != roleUser && msg.Role != roleAssistant {
 		return nil

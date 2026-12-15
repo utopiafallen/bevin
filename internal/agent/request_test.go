@@ -82,6 +82,37 @@ func TestBuildRequestExcludesDisplayCardRows(t *testing.T) {
 	}
 }
 
+// TestBuildRequestTaskOpeningRow pins the task opening's (roleTask) wire
+// mapping: the row IS model-facing (it is the task's instruction — the
+// model must receive it), it maps to a USER message on the wire (the
+// check-in pattern), and it carries NO user timestamp (it is not the user
+// speaking — a stamp would present a harness instruction as user speech).
+func TestBuildRequestTaskOpeningRow(t *testing.T) {
+	conv := &store.Conversation{ID: "c1", FrozenSystemPrompt: "You are Bevin."}
+	content := "You are working a background task to completion.\n\nTask: t"
+	msgs := []store.Message{
+		{Role: roleTask, Content: content, Seq: 0, CreatedAt: "2026-12-15T10:00:00Z"},
+		{Role: roleAssistant, Content: "the task's reply", Seq: 1},
+	}
+	req, _ := buildRequest(conv, msgs, profile.Default(), nil, "")
+	var sawTask bool
+	for _, m := range req.Messages {
+		switch m.Role {
+		case provider.RoleUser, provider.RoleAssistant, provider.RoleTool:
+		default:
+			t.Fatalf("message carries role %q — only provider roles may reach a model", m.Role)
+		}
+		// The stored content verbatim, as a user-role message: the
+		// timestamp marker stamps roleUser rows only.
+		if m.Role == provider.RoleUser && m.Text == content {
+			sawTask = true
+		}
+	}
+	if !sawTask {
+		t.Fatal("the task opening row is missing from the request, or not a plain user-role message with its stored content verbatim (no timestamp marker)")
+	}
+}
+
 // TestLatestSummaryAndMessagesExcludesCardRows pins the same filter on the
 // compaction side: the summarizer's input is built from the same
 // model-facing rows (a card row in it would hit the model server's

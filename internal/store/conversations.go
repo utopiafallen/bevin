@@ -389,7 +389,7 @@ func (s *UserStore) ThreadsByOrigin(convID string) (map[int64][]ThreadInfo, erro
 			(SELECT COUNT(*) FROM messages m
 			 WHERE m.conversation_id = t.id
 			   AND m.seq > t.origin_seq
-			   AND m.role IN ('user','assistant','summary','browser_flow','vault_flow'))
+			   AND m.role IN ('user','assistant','summary','browser_flow','vault_flow','task'))
 		FROM conversations t
 		WHERE t.parent_conversation_id = ?
 		ORDER BY t.last_activity_at`, convID)
@@ -490,7 +490,7 @@ func (s *UserStore) ConversationStats() (map[string]ConversationStats, error) {
 	rows, err := s.db.Query(`
 		SELECT conversation_id, COUNT(*), COALESCE(MAX(seq), -1)
 		FROM messages
-		WHERE role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg')
+		WHERE role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg','task')
 		GROUP BY conversation_id`)
 	if err != nil {
 		return nil, err
@@ -515,7 +515,7 @@ func (s *UserStore) ConversationStatsFor(convID string) (ConversationStats, erro
 	err := s.db.QueryRow(`
 		SELECT COUNT(*), COALESCE(MAX(seq), -1)
 		FROM messages
-		WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg')`, convID).Scan(&st.MessageCount, &st.MaxDisplaySeq)
+		WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg','task')`, convID).Scan(&st.MessageCount, &st.MaxDisplaySeq)
 	return st, err
 }
 
@@ -1338,7 +1338,7 @@ func (s *UserStore) ListMessagesPaged(convID string, limit, beforeSeq int) ([]Me
 	if limit <= 0 {
 		return s.ListMessages(convID)
 	}
-	query := `SELECT ` + msgCols + ` FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg')`
+	query := `SELECT ` + msgCols + ` FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg','task')`
 	args := []any{convID}
 	if beforeSeq > 0 {
 		query += ` AND seq < ?`
@@ -1379,7 +1379,7 @@ func (s *UserStore) ListMessagesPaged(convID string, limit, beforeSeq int) ([]Me
 // would tag out of alignment (a duplicate user bubble on the first send).
 func (s *UserStore) MaxDisplaySeq(convID string) (int, error) {
 	var seq int
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), -1) FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg')`, convID).Scan(&seq)
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq), -1) FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg','task')`, convID).Scan(&seq)
 	return seq, err
 }
 
@@ -1389,7 +1389,7 @@ func (s *UserStore) MaxDisplaySeq(convID string) (int, error) {
 // optimistically (which have no seq until persisted) so a sync pull
 // recognizes them instead of rendering them twice.
 func (s *UserStore) DisplaySeqsAfter(convID string, afterSeq int) ([]int, error) {
-	rows, err := s.db.Query(`SELECT seq FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg') AND seq > ? ORDER BY seq ASC`, convID, afterSeq)
+	rows, err := s.db.Query(`SELECT seq FROM messages WHERE conversation_id = ? AND role IN ('user','assistant','summary','browser_flow','vault_flow','agentmsg','task') AND seq > ? ORDER BY seq ASC`, convID, afterSeq)
 	if err != nil {
 		return nil, err
 	}

@@ -3165,6 +3165,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// SHARING section); its precise record additionally lands as a P20
 	// location row (no disk file — the store is the record, in the data dir).
 	wakeTrigger, isWake := wakeTriggerFromContext(ctx)
+	isTaskTurn := taskWorkFromContext(ctx)
 	if isWake {
 		// The WAKE turn (agent messaging v2, spec §5): the turn's content
 		// is the trigger — a harness injection, appended as a
@@ -3177,7 +3178,21 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			return conv.ID, "", err
 		}
 	} else {
-		userMsg, err := us.AppendMessage(convID, roleUser, storedUserText(userText, len(images), loc), "", "", nil)
+		// The TASK WORK turn (tasks.go, marked via the ctx): the
+		// opening is the task's work message — a harness instruction,
+		// persisted as a roleTask row (user-role on the wire, the task
+		// conversation's audit row — never a user row: a fake user
+		// bubble would lie about who spoke, the wake trigger's rule).
+		// The own role is also the filter key: it keeps the boilerplate
+		// opening OUT of the vector index (IndexMessage indexes user +
+		// assistant rows only — the task's real transcript, the model's
+		// own replies, stays indexed) and out of the turn-start nudge
+		// (announceTurnStart skips it).
+		turnRole := roleUser
+		if isTaskTurn {
+			turnRole = roleTask
+		}
+		userMsg, err := us.AppendMessage(convID, turnRole, storedUserText(userText, len(images), loc), "", "", nil)
 		if err != nil {
 			return conv.ID, "", err
 		}
@@ -3189,7 +3204,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				return conv.ID, "", err
 			}
 		}
-		a.indexMessage(ctx, handle, userMsg, conv.Title)
+		if !isTaskTurn {
+			// The task opening is never indexed (see above) — its
+			// boilerplate would self-match 0.95+ into every later
+			// task's relevance nudge (the observed self-match
+			// pathology). IndexMessage's role gate would skip it too;
+			// the explicit skip keeps the cost out as well.
+			a.indexMessage(ctx, handle, userMsg, conv.Title)
+		}
 		// IMAGE PERSISTENCE: the turn's attachments commit to the conversation's
 		// persistent store (the disk file + P20 row per image, the P20
 		// location row for a shared location — best-effort, see
