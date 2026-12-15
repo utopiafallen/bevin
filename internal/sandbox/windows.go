@@ -42,7 +42,10 @@ import (
 // presents the whole rootfs stack on its own
 // - the per-container RW scratch (<data>/sandboxes/<handle>/scratch):
 // a copy of the provisioned blank.vhdx diff VHD — apps the user
-// installs land in it and survive container + bevin restarts
+// installs land in it and survive container + bevin restarts, and a
+// host reboot (the stale-scratch condition heals by re-activating the
+// SAME VHDX — never a template swap; an unhealable condition errors
+// out instead of resetting the user's state)
 // - a mapped directory: the user's data dir → C:\data in the container
 //
 // NOTE: process isolation means no virtual-machine kernel boundary
@@ -621,80 +624,41 @@ func (b *windowsBackend) setupRootFS(ctx context.Context, handle string) (*cimRo
 	}
 	if !rootfsUp(rfs) {
 		// Second-level heal: the stale state is tied to the SCRATCH
-		// VOLUME ITSELF — re-attaching to it keeps answering
-		// already-exists under any CIM identity and any rotated
-		// volume GUID, while a FRESH scratch volume from the same
-		// template attaches cleanly (the live host: the
-		// volume's content/registration survived HCS's GC of a
-		// destroyed compute system — a state the reference flow
-		// (containerd) never reaches, because it attaches a fresh
-		// scratch volume every time). Replace the scratch VHDX with a
-		// fresh template copy; the old one is preserved in place as a
-		// timestamped backup (the user's persistent environment —
-		// their real data is the separate C:\data bind mount,
-		// untouched).
-		if rerr := b.resetScratch(ctx, handle, rfs); rerr != nil {
-			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v; scratch reset: %v)", attachErr, rerr)
+		// VOLUME's HCS REGISTRATION (the host-reboot signature — HCS's
+		// GC of a destroyed compute system leaves the layer registered
+		// over a view that composes nothing; re-attach keeps answering
+		// already-exists under any CIM identity). Release the
+		// registration and re-activate the SAME VHDX file: the content
+		// — the user's installed packages, HOME state — survives; only
+		// the volume identity is renewed. There is NO template
+		// fallback: a scratch swap would silently reset the user's
+		// system-drive state (a state the reference flow, containerd,
+		// never reaches because it attaches a fresh scratch volume
+		// every time — this flow deliberately keeps the user's). An
+		// unhealable condition FAILS LOUDLY instead: the ensure errors
+		// out and the host's HCS layer state needs manual inspection —
+		// the scratch VHDX itself is never touched.
+		// Best-effort release of the orphaned registration (the filter
+		// was already detached above): if it fails, the re-activation
+		// either fails too or reuses the stale registration — rootfsUp
+		// is the arbiter either way.
+		if derr := hcsshim.DeactivateLayer(di, rfs.scratchID); derr != nil {
+			log.Printf("stale-scratch heal %s: releasing the stale layer: %v", handle, derr)
 		}
+		if err := hcsshim.ActivateLayer(di, rfs.scratchID); err != nil {
+			return nil, fmt.Errorf("the container's root filesystem did not come up and re-activating its scratch volume failed (%v; UnionFS attach: %v) — the scratch VHDX is untouched; the stale-scratch condition needs manual inspection of the host's HCS layer state", err, attachErr)
+		}
+		vol, err := hcsshim.GetLayerMountPath(di, rfs.scratchID)
+		if err != nil {
+			return nil, fmt.Errorf("the container's root filesystem did not come up and the re-activated scratch volume has no mount path (%v; UnionFS attach: %v) — the scratch VHDX is untouched; the stale-scratch condition needs manual inspection of the host's HCS layer state", err, attachErr)
+		}
+		rfs.scratchVol = vol
 		attachErr = b.attachUnion(ctx, rfs)
 		if !rootfsUp(rfs) {
-			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after a fresh scratch install)", attachErr)
+			return nil, fmt.Errorf("the container's root filesystem did not come up (the UnionFS attach: %v, unchanged after releasing + re-activating the same scratch volume) — the scratch VHDX is untouched; the stale-scratch condition needs manual inspection of the host's HCS layer state", attachErr)
 		}
 	}
 	return rfs, nil
-}
-
-// resetScratch replaces the container's scratch VHDX with a fresh copy
-// of the provisioned template (releasing the stale layer first). The
-// stale VHDX is preserved in place as sandbox.vhdx.stale-<unix> (the
-// user's persistent environment — installed packages, HOME — survives
-// in the backup; an admin can restore it by renaming it back). A guard
-// marker (scratch-home/.scratch-reset) stops a reset storm: if a fresh
-// scratch was installed within the last day and the attach STILL
-// fails, the failure is not the stale-scratch condition — fail loudly
-// instead of looping.
-func (b *windowsBackend) resetScratch(ctx context.Context, handle string, rfs *cimRootfs) error {
-	home := b.scratchHomeDir(handle)
-	layerDir := b.scratchLayerDir(handle)
-	sandboxVHD := filepath.Join(layerDir, scratchVHDName)
-	marker := filepath.Join(home, ".scratch-reset")
-	if fi, err := os.Stat(marker); err == nil && time.Since(fi.ModTime()) < 24*time.Hour {
-		return errors.New("a fresh scratch was already installed in the last day and still fails — this is not the stale-scratch condition; needs manual inspection")
-	}
-	// Release the stale layer: detach any filter the failed attach
-	// left behind, then deactivate so the VHD file can be replaced.
-	if rfs.scratchVol != "" {
-		_ = computestorage.DetachOverlayFilter(ctx, rfs.scratchVol, "UnionFS")
-	}
-	di := hcsshim.DriverInfo{HomeDir: home}
-	if err := hcsshim.DeactivateLayer(di, rfs.scratchID); err != nil {
-		return fmt.Errorf("releasing the stale scratch: %w", err)
-	}
-	// Preserve the stale VHDX in place (a rename — no copy of a
-	// potentially multi-GB file).
-	if _, err := os.Stat(sandboxVHD); err == nil {
-		backup := fmt.Sprintf("%s.stale-%d", sandboxVHD, time.Now().Unix())
-		if rerr := os.Rename(sandboxVHD, backup); rerr != nil {
-			return fmt.Errorf("backing up the stale scratch: %w", rerr)
-		}
-		_ = os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0o644)
-	}
-	if err := copyFile(sandboxVHD, b.scratchTemplateVHD()); err != nil {
-		return fmt.Errorf("installing a fresh scratch from the template: %w", err)
-	}
-	if err := os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)), 0o644); err != nil {
-		return err
-	}
-	// Reactivate: the fresh layer comes up as a NEW volume identity.
-	if err := hcsshim.ActivateLayer(di, rfs.scratchID); err != nil {
-		return fmt.Errorf("mounting the fresh scratch: %w", err)
-	}
-	vol, err := hcsshim.GetLayerMountPath(di, rfs.scratchID)
-	if err != nil {
-		return fmt.Errorf("mounting the fresh scratch: %w", err)
-	}
-	rfs.scratchVol = vol
-	return nil
 }
 
 // ensureCIMMounted mounts the top CIM under the container's deterministic
