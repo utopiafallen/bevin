@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,8 +25,10 @@ func TestRankFusesChannels(t *testing.T) {
 }
 
 // TestRankTableDayOneNeutral pins the day-one contract: under the
-// initial table every leg's fused score IS its raw cosine — wiring a
-// leg changes nothing about the corpus's scores.
+// initial table every leg's fused score IS its raw cosine for a
+// kind-less candidate — the anchor the per-kind calibration is made
+// against (a missing kind is the identity, so the other legs are
+// untouched by the file leg's fit).
 func TestRankTableDayOneNeutral(t *testing.T) {
 	for leg, w := range rankTable {
 		for _, c := range []float64{0, 0.37, 0.75, 1} {
@@ -33,6 +36,45 @@ func TestRankTableDayOneNeutral(t *testing.T) {
 				t.Fatalf("leg %s: Rank = %v, want the raw cosine %v (day-one neutrality)", leg, got, c)
 			}
 		}
+	}
+}
+
+// TestKindCalibrationAnchors pins the FIT's contract: each unit kind's
+// raw cosine maps onto the shared (text) scale by its fitted anchors —
+// the negative band stays at the text negative level (0.58), the GT
+// band lands on the text operating point (0.75, the floor). text-chunk
+// and a missing kind are the identity anchor. The transform is monotone
+// (every slope > 0) and clamped to the cosine scale [0,1].
+func TestKindCalibrationAnchors(t *testing.T) {
+	cases := []struct {
+		kind string
+		raw  float64
+		want float64
+	}{
+		{UnitAudioWindow, 0.585, 0.58},
+		{UnitAudioWindow, 0.6989, 0.75},
+		{UnitVideoFrames, 0.585, 0.58},
+		{UnitVideoFrames, 0.7018, 0.75},
+		{UnitImage, 0.601, 0.58},
+		{UnitImage, 0.793, 0.75},
+		{UnitTextChunk, 0.71, 0.71}, // the anchor: identity
+		{"", 0.71, 0.71},            // a pre-unit legacy point: identity
+	}
+	for _, c := range cases {
+		if got := calibrateKind(c.kind, c.raw); math.Abs(got-c.want) > 1e-9 {
+			t.Fatalf("calibrateKind(%q, %v) = %v, want %v", c.kind, c.raw, got, c.want)
+		}
+	}
+	for kind, k := range kindCal {
+		if k.a <= 0 {
+			t.Fatalf("kind %s: slope %v must be > 0 (the transform is monotone)", kind, k.a)
+		}
+	}
+	if got := calibrateKind(UnitAudioWindow, 0); got != 0 {
+		t.Fatalf("calibrateKind(audio, 0) = %v, want the 0 clamp", got)
+	}
+	if got := calibrateKind(UnitAudioWindow, 2); got != 1 {
+		t.Fatalf("calibrateKind(audio, 2) = %v, want the 1 clamp", got)
 	}
 }
 
@@ -73,8 +115,10 @@ func readRankLog(t *testing.T, dir string) []ranklogParsed {
 }
 
 // TestRankSearchLegLogs pins the instrument: one JSONL line per
-// candidate in the user's data dir, the kind tagged, the fused score
-// (day-one: the raw cosine), the explicit search's zero floor, the rank.
+// candidate in the user's data dir, the kind tagged, the RAW cosine
+// (the calibration's re-fit input) alongside the FUSED score (the
+// per-kind calibrated scale — day-one: the raw cosine), the explicit
+// search's zero floor, the rank.
 func TestRankSearchLegLogs(t *testing.T) {
 	a, _, dir := newTestAgent(t)
 	defer a.Close()
@@ -83,17 +127,18 @@ func TestRankSearchLegLogs(t *testing.T) {
 		{Kind: UnitTextChunk, Cosine: 0.65},
 		{Cosine: 0.6},
 	}
+	wantAudio := calibrateKind(UnitAudioWindow, 0.8)
 	a.rankSearchLeg("u1", RankLegFile, "dot product of two vectors", 0, cands)
-	if cands[0].Fused != 0.8 || cands[2].Fused != 0.6 {
-		t.Fatalf("Fused = %v/%v, want the raw cosines", cands[0].Fused, cands[2].Fused)
+	if cands[0].Fused != wantAudio || cands[2].Fused != 0.6 {
+		t.Fatalf("Fused = %v/%v, want the calibrated audio %v and the raw (no-kind) cosine", cands[0].Fused, cands[2].Fused, wantAudio)
 	}
 	lines := readRankLog(t, dir)
 	if len(lines) != 3 {
 		t.Fatalf("ranklog lines = %d, want one per candidate", len(lines))
 	}
 	if lines[0].Leg != RankLegFile || lines[0].Kind != UnitAudioWindow || lines[0].Cosine != 0.8 ||
-		lines[0].Fused != 0.8 || lines[0].Floor != 0 || !lines[0].FloorPass || lines[0].Rank != 1 {
-		t.Fatalf("line0 = %+v, want leg=file kind=audio-window cosine=fused=0.8 floor=0 pass rank=1", lines[0])
+		lines[0].Fused != wantAudio || lines[0].Floor != 0 || !lines[0].FloorPass || lines[0].Rank != 1 {
+		t.Fatalf("line0 = %+v, want leg=file kind=audio-window cosine=0.8 (raw) fused=%v (calibrated) floor=0 pass rank=1", lines[0], wantAudio)
 	}
 	if lines[1].Kind != UnitTextChunk || lines[1].Rank != 2 {
 		t.Fatalf("line1 = %+v, want kind=text-chunk rank=2", lines[1])
@@ -107,9 +152,10 @@ func TestRankSearchLegLogs(t *testing.T) {
 }
 
 // TestSearchAllRankWiring pins the wiring end-to-end: the conversation
-// and file legs run through the ranker under the initial table — the
-// hits keep the index's order + raw scores (behavior-neutral), and the
-// calibration stream carries both legs (the file leg's unit kind tagged).
+// and file legs run through the ranker — the conversation hits keep the
+// index's order + raw scores (the identity anchor), the file hit carries
+// its CALIBRATED score (the per-kind shared scale), and the calibration
+// stream carries both legs (the file leg's unit kind tagged).
 func TestSearchAllRankWiring(t *testing.T) {
 	a, _, f, _, convID := nudgeSetup(t)
 	ctx := context.Background()
@@ -136,8 +182,9 @@ func TestSearchAllRankWiring(t *testing.T) {
 		t.Fatalf("SearchAll: %v", err)
 	}
 	fc := anySlice[FileHit](out["file_content"])
-	if len(fc) != 1 || fc[0].Score != 0.7 || fc[0].Unit != UnitAudioWindow {
-		t.Fatalf("file_content = %+v, want the single hit with its raw score + unit kind", fc)
+	wantCal := calibrateKind(UnitAudioWindow, 0.7)
+	if len(fc) != 1 || fc[0].Score != wantCal || fc[0].Unit != UnitAudioWindow {
+		t.Fatalf("file_content = %+v, want the single hit with its calibrated score %v + unit kind", fc, wantCal)
 	}
 
 	lines := readRankLog(t, a.dataDir)
@@ -160,12 +207,13 @@ func TestSearchAllRankWiring(t *testing.T) {
 
 // TestRelevanceNudgeRankWiring pins the nudge surface's wiring: the
 // conversation + file legs run through the ranker at the nudge's floor
-// — the nudge's behavior is UNCHANGED (the above-floor hits, in score
-// order, nil when nothing clears the floor), and the calibration
-// stream carries both legs at BOTH floors (the sub-floor candidates
-// logged as floor failures — the 0.75/0.85 operating point's data, the
-// FIT's input). The Go-side legs (memory/skill/vault) stay outside the
-// ranker for now — the follow-up wires them across both surfaces.
+// — the above-floor hits in score order (the file leg gated on the
+// CALIBRATED fused score — the media leg is nudge-able), and the
+// calibration stream carries both legs at BOTH floors (the sub-floor
+// candidates logged as floor failures — the 0.75/0.85 operating
+// point's data, the FIT's input). The Go-side legs (memory/skill/
+// vault) stay outside the ranker for now — the follow-up wires them
+// across both surfaces.
 func TestRelevanceNudgeRankWiring(t *testing.T) {
 	a, us, f, emb, convID := nudgeSetup(t)
 	other, err := us.CreateConversation("the earlier thread", "m1")
@@ -196,19 +244,24 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 		{ID: 4, Score: 0.5, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "notes.md", "name": "notes.md", "chunk": float64(0), "content": "unrelated notes"}},
 	}
 
-	// THE USER floor (0.75): the above-floor hits, unchanged (the skill
-	// pool is empty here — no user skills in the fixture).
+	// THE USER floor (0.75): the two above-floor hits — the audio window
+	// on its CALIBRATED score (it outranks the 0.8 conversation hit), the
+	// conversation hit raw (the identity anchor). The skill pool is empty
+	// here — no user skills in the fixture.
+	wantAudio := calibrateKind(UnitAudioWindow, 0.78)
 	hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	if len(hits) != 2 {
-		t.Fatalf("nudge hits = %+v, want the two above-floor hits (behavior unchanged)", hits)
+		t.Fatalf("nudge hits = %+v, want the two above-floor hits", hits)
 	}
-	if hits[0].score != 0.8 || hits[1].score != 0.78 {
-		t.Fatalf("order/scores = %v/%v, want 0.8 then 0.78 (the score order kept)", hits[0].score, hits[1].score)
+	if hits[0].score != wantAudio || hits[1].score != 0.8 {
+		t.Fatalf("order/scores = %v/%v, want the calibrated audio %v then the 0.8 conversation hit", hits[0].score, hits[1].score, wantAudio)
 	}
 
-	// THE ASSISTANT floor (0.85): nothing clears it — nil, as pre-wiring.
-	if hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); hits != nil {
-		t.Fatalf("assistant-floor nudge hits = %+v, want nil (nothing clears 0.85)", hits)
+	// THE ASSISTANT floor (0.85): only the calibrated audio clears it —
+	// the media leg is nudge-able at the strong-hit end (the
+	// calibration's intended effect; the conversation hit stays out).
+	if hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdAssistant); len(hits) != 1 || hits[0].score != wantAudio {
+		t.Fatalf("assistant-floor nudge hits = %+v, want the one calibrated audio hit", hits)
 	}
 
 	// THE STREAM: both legs at both floors (the canned set is re-read
@@ -225,10 +278,10 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 			conv++
 		case RankLegFile:
 			file++
-			if l.Fused == 0.78 && l.Kind != UnitAudioWindow {
+			if l.Cosine == 0.78 && l.Kind != UnitAudioWindow {
 				t.Fatalf("file line %+v: the 0.78 audio window must carry its unit kind", l)
 			}
-			if l.Fused == 0.5 && l.Kind != "" {
+			if l.Cosine == 0.5 && l.Kind != "" {
 				t.Fatalf("file line %+v: the text chunk carries no kind (the axis is absent)", l)
 			}
 		default:

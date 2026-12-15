@@ -261,12 +261,23 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			// floor's data, the nudge's 0.75/0.85 operating point's
 			// calibration input; the unit kind tagged — the per-kind
 			// split's axis).
-			cands := make([]RankCandidate, 0, len(hits))
-			for _, h := range hits {
-				cands = append(cands, RankCandidate{Cosine: h.Score, Kind: h.Unit})
-				if h.Score < threshold {
+			cands := make([]RankCandidate, len(hits))
+			for i, h := range hits {
+				cands[i] = RankCandidate{Cosine: h.Score, Kind: h.Unit}
+			}
+			ranked := a.rankSearchLeg(handle, RankLegFile, query, threshold, cands)
+			for i := range hits {
+				// THE GATE: the floor gates the FUSED score (the
+				// shared, per-kind calibrated scale) — not the raw
+				// cosine: a media hit the calibration lifts onto the
+				// text scale clears the floor as a text hit of the
+				// same strength would (a text-chunk hit's fused IS its
+				// raw — the anchor is identity). The lookup stays
+				// passer-only (the pre-existing cost order).
+				if ranked[i].Fused < threshold {
 					continue
 				}
+				h := hits[i]
 				identity := "doc " + h.Path
 				if h.WorkspaceID != "" {
 					if ws, err := us.GetWorkspace(h.WorkspaceID); err == nil {
@@ -280,10 +291,9 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 					key:      fmt.Sprintf("file:%s:%s:%d", h.WorkspaceID, h.Path, h.Chunk),
 					identity: identity,
 					text:     h.Content,
-					score:    h.Score,
+					score:    ranked[i].Fused,
 				})
 			}
-			a.rankSearchLeg(handle, RankLegFile, query, threshold, cands)
 		}
 	}
 	// THE QUERY VECTOR, shared by the Go-side legs (memory + skills +

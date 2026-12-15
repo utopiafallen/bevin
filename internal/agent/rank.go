@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
@@ -18,11 +19,12 @@ import (
 // vault keyword-first, …). The fused score is what a floor gates and
 // the render orders by.
 //
-// DAY ONE: the initial table reproduces today's scoring exactly — a
-// raw-cosine leg under {Cosine:1} IS the raw cosine — so wiring a leg
-// is behavior-neutral. The per-kind calibration (the next commit, fit
-// from the stream below) changes the ROWS and adds the transforms; the
-// mechanism is stable.
+// The table is still day-one ({Cosine:1} everywhere — the lexical
+// channel lands when a leg computes it), but the per-kind calibration
+// is IN: the file leg's unit kinds carry a fitted monotone affine
+// (kindCal, below) that maps each kind's raw cosine onto the shared
+// text-calibrated scale. The mechanism is stable; the table rows and
+// the fit are what the stream below keeps re-fitting.
 //
 // The ranker carries the calibration INSTRUMENT with it: every leg run
 // logs one JSONL line per candidate (ranklog.jsonl in the user's data
@@ -50,12 +52,12 @@ type RankWeights struct {
 	Lexical float64
 }
 
-// rankTable — the initial rows. {Cosine:1} on a cosine leg is today's
-// raw-cosine passthrough; the other channels are 0 until a leg computes
-// them (the lexical channel lands with the file leg's name/path
-// coverage; the memory leg's blend lands with its wiring). The file
-// row splits by unit kind at calibration time (the kind tag is logged
-// from day one — the data the split is fit on).
+// rankTable — the rows. {Cosine:1} on a cosine leg is the raw-cosine
+// passthrough; the other channels are 0 until a leg computes them (the
+// lexical channel lands with the file leg's name/path coverage; the
+// memory leg's blend lands with its wiring). The file leg's per-kind
+// split is the kindCal table below (a transform of the cosine channel,
+// not a row weight — an affine has an offset a weight can't carry).
 var rankTable = map[string]RankWeights{
 	RankLegWorkspace:    {Cosine: 1},
 	RankLegFile:         {Cosine: 1},
@@ -63,6 +65,54 @@ var rankTable = map[string]RankWeights{
 	RankLegMemory:       {Cosine: 1},
 	RankLegVault:        {Cosine: 1},
 	RankLegSkill:        {Cosine: 1},
+}
+
+// kindCal — the per-unit-kind cosine calibration (the calibration
+// pass's FIT — the search-scoring doc's LIVE-lecture-probe fit): the
+// monotone affine a·c+b that maps each unit kind's raw cosine onto the
+// shared (text-chunk-calibrated) scale. text-chunk and "" (a pre-unit
+// legacy point) are the ANCHOR: identity, deliberately absent.
+//
+// Fit anchors (2026-12-15; the instrument keeps logging the raw
+// cosine, so the fit is re-runnable as the stream grows):
+//
+//	audio-window  raw 0.585  (a negative-query median)      -> 0.58
+//	             raw 0.6989 (the GT-window medians' median) -> 0.75
+//	video-frames  raw 0.585  (the audio proxy — the negative
+//	             query's recall carried no frame units)     -> 0.58
+//	             raw 0.7018 (the GT-window medians' median) -> 0.75
+//	image         raw 0.601  (a negative-query max)         -> 0.58
+//	             raw 0.793  (the GT hit)                    -> 0.75
+//
+// 0.58 = the text-chunk negative level, 0.75 = the text operating
+// point (the nudge's user floor passes ~1 hit per typical query). The
+// fitted slopes are all > 0 — the transform is monotone: it reorders
+// nothing WITHIN a kind, it only aligns the kinds' scales.
+type kindCalRow struct{ a, b float64 }
+
+var kindCal = map[string]kindCalRow{
+	UnitAudioWindow: {a: 1.4925373134328361, b: -0.2931343283582091},
+	UnitVideoFrames: {a: 1.4554794520547947, b: -0.27145547945205484},
+	UnitImage:       {a: 0.8854166666666666, b: 0.04786458333333332},
+}
+
+// calibrateKind maps one unit kind's raw cosine onto the shared scale
+// (the fitted monotone affine, clamped to the cosine scale [0,1]);
+// identity for text-chunk and a missing kind (the anchor the fit is
+// made against).
+func calibrateKind(kind string, c float64) float64 {
+	k, ok := kindCal[kind]
+	if !ok {
+		return c
+	}
+	v := k.a*c + k.b
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 // RankCandidate is one candidate of a leg run: its raw channels (the
@@ -78,21 +128,26 @@ type RankCandidate struct {
 	Fused   float64 // Rank()'s output — filled by rankSearchLeg
 }
 
-// Rank fuses one candidate under a leg's row: the weighted channels +
-// the candidate's extras.
+// Rank fuses one candidate under a leg's row: the weighted channels
+// (the cosine channel on its CALIBRATED scale — the per-unit-kind
+// affine, identity for a kind without a row) + the candidate's extras.
+// The candidate's Cosine field stays RAW: the instrument logs it as
+// the calibration's re-fit input.
 func Rank(w RankWeights, c RankCandidate) float64 {
-	return w.Cosine*c.Cosine + w.Lexical*c.Lexical + c.Extras
+	return w.Cosine*calibrateKind(c.Kind, c.Cosine) + w.Lexical*c.Lexical + c.Extras
 }
 
 // rankSearchLeg fuses one leg's candidates under the leg's table row,
 // in the order they were given (the index's cosine order — the fused
-// order under every single-channel row; a leg re-sorts on the fused
-// score once its second channel lands) and logs the run for the
+// order only for a kind-less leg; the file leg re-sorts on the fused
+// score in rankFileLeg, where the order is consumed) and logs the run
+// for the
 // calibration pass at the SURFACE's floor: 0 on the explicit search
 // surface (the per-leg top-N is the recall contract), the nudge's
-// 0.75/0.85 on the nudge surface. Day-one the fused score IS the raw
-// cosine, so the logged floor verdict reproduces the surface's own
-// gate exactly.
+// 0.75/0.85 on the nudge surface. The logged floor verdict is the
+// surface's own gate — the nudge gates on the fused score (identity
+// for a kind-less candidate, so the conversation leg's gate is
+// unchanged by the calibration).
 func (a *Agent) rankSearchLeg(handle, leg, query string, floor float64, cands []RankCandidate) []RankCandidate {
 	w := rankTable[leg]
 	for i := range cands {
@@ -106,7 +161,11 @@ func (a *Agent) rankSearchLeg(handle, leg, query string, floor float64, cands []
 // under the file row — the leg whose candidates carry the unit-kind
 // axis (the payload's unit: text-chunk / image / audio-window /
 // video-frames; "" on a pre-unit point) — and carries the fused score
-// back onto the hits.
+// back onto the hits, in FUSED order: the fused score is the shared
+// scale (the per-kind calibrated cosine), and the render orders by it
+// (a media hit the calibration lifted onto the text scale ranks where
+// a text hit of the same fused strength would — stable, so the index's
+// cosine order breaks ties).
 func (a *Agent) rankFileLeg(handle, query string, hits []FileHit) {
 	cands := make([]RankCandidate, len(hits))
 	for i, h := range hits {
@@ -115,9 +174,19 @@ func (a *Agent) rankFileLeg(handle, query string, hits []FileHit) {
 	// 0 — the explicit search surface's floor (the top-N recall
 	// contract; the nudge surface passes its own threshold).
 	ranked := a.rankSearchLeg(handle, RankLegFile, query, 0, cands)
-	for i := range hits {
-		hits[i].Score = ranked[i].Fused
+	order := make([]int, len(ranked))
+	for i := range order {
+		order[i] = i
 	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return ranked[order[j]].Fused > ranked[order[i]].Fused
+	})
+	sorted := make([]FileHit, len(hits))
+	for i, o := range order {
+		sorted[i] = hits[o]
+		sorted[i].Score = ranked[o].Fused
+	}
+	copy(hits, sorted)
 }
 
 // rankLogLine — one candidate's row in the calibration stream (the raw
