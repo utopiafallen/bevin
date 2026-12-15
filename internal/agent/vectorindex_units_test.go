@@ -131,6 +131,178 @@ func TestIndexUnitsTextOnly(t *testing.T) {
 	}
 }
 
+// batchProbeEmbedder records the per-call BATCHES of both embed paths
+// (the payload-cap batching — the sidecar-413 fix): each call is one
+// batch, the concatenation must be the full unit list in order.
+type batchProbeEmbedder struct {
+	embedFake    // Name/Chat/Stream/Models (unused here); Embed is shadowed
+	textBatches  [][]string
+	mediaBatches [][]provider.EmbedUnit
+}
+
+func (e *batchProbeEmbedder) Embed(_ context.Context, _ string, inputs []string) ([][]float32, error) {
+	e.textBatches = append(e.textBatches, inputs)
+	out := make([][]float32, len(inputs))
+	for i := range inputs {
+		out[i] = e.vec
+	}
+	return out, nil
+}
+
+func (e *batchProbeEmbedder) EmbedUnits(_ context.Context, _ string, units []provider.EmbedUnit) ([][]float32, error) {
+	e.mediaBatches = append(e.mediaBatches, units)
+	out := make([][]float32, len(units))
+	for i := range units {
+		out[i] = e.vec
+	}
+	return out, nil
+}
+
+// TestIndexUnitsBatchesByPayload pins the 413 fix: the units' embed
+// calls are batched under the payload cap — the concatenation of the
+// batches is the full unit list in order, no batch exceeds the cap
+// (a unit over the cap rides alone), and the points land intact.
+func TestIndexUnitsBatchesByPayload(t *testing.T) {
+	oldCap := embedBatchMaxBytes
+	embedBatchMaxBytes = 500 // tiny cap: forces many small batches
+	defer func() { embedBatchMaxBytes = oldCap }()
+
+	emb := &batchProbeEmbedder{embedFake: embedFake{vec: []float32{1}}}
+	qd := &qdrantFake{t: t}
+	srv := httptest.NewServer(qd.handler())
+	defer srv.Close()
+	vi := newVectorIndex(emb, "emb-model", newQdrantForTest(srv.URL))
+
+	wf := store.WorkspaceFile{ID: 11, WorkspaceID: "ws1", Name: "big.mp4", RelativePath: "big.mp4"}
+	// 6 text units + 2 media units (150 B each -> ~200 B base64).
+	var units []IndexedUnit
+	for i := 0; i < 6; i++ {
+		units = append(units, IndexedUnit{Text: "some lecture text chunk", Kind: UnitTextChunk})
+	}
+	units = append(units, IndexedUnit{Media: [][]byte{make([]byte, 150)}, Kind: UnitAudioWindow, MediaMIME: "audio/wav"})
+	units = append(units, IndexedUnit{Media: [][]byte{make([]byte, 150)}, Kind: UnitVideoFrames, MediaMIME: "image/jpeg"})
+	if err := vi.IndexUnits(context.Background(), "alice", wf, units, "Research"); err != nil {
+		t.Fatal(err)
+	}
+	// The batches concatenate to the full unit list, in order.
+	var got int
+	var sawMediaBatch bool
+	for _, b := range emb.mediaBatches {
+		got += len(b)
+		if len(b) > 0 && len(b[0].Content) > 0 {
+			sawMediaBatch = true
+		}
+	}
+	if got != len(units) {
+		t.Fatalf("batched units = %d across %d calls, want %d", got, len(emb.mediaBatches), len(units))
+	}
+	if !sawMediaBatch {
+		t.Fatalf("no batch carried the media units")
+	}
+	// No batch exceeds the cap unless it is a lone over-cap unit.
+	for _, b := range emb.mediaBatches {
+		n := 0
+		for _, u := range b {
+			n += unitWireBytes(u.Text, u.Content)
+		}
+		if n > embedBatchMaxBytes && len(b) > 1 {
+			t.Fatalf("batch of %d units at %d bytes exceeds the cap %d", len(b), n, embedBatchMaxBytes)
+		}
+	}
+	if len(emb.mediaBatches) < 2 {
+		t.Fatalf("batches = %d, want the cap to split the units across calls", len(emb.mediaBatches))
+	}
+	// The points land intact, one per unit.
+	if len(qd.upserts) != len(units) {
+		t.Fatalf("upserts = %d, want one point per unit", len(qd.upserts))
+	}
+}
+
+// TestIndexUnitsOversizedUnitRidesAlone: a unit larger than the cap is
+// a batch of one (a unit is one embedding — unsplittable); its neighbors
+// do not ride with it.
+func TestIndexUnitsOversizedUnitRidesAlone(t *testing.T) {
+	oldCap := embedBatchMaxBytes
+	embedBatchMaxBytes = 400
+	defer func() { embedBatchMaxBytes = oldCap }()
+
+	emb := &batchProbeEmbedder{embedFake: embedFake{vec: []float32{1}}}
+	qd := &qdrantFake{t: t}
+	srv := httptest.NewServer(qd.handler())
+	defer srv.Close()
+	vi := newVectorIndex(emb, "emb-model", newQdrantForTest(srv.URL))
+
+	wf := store.WorkspaceFile{ID: 12, WorkspaceID: "ws1", Name: "long.mp4", RelativePath: "long.mp4"}
+	units := []IndexedUnit{
+		{Text: "small", Kind: UnitTextChunk},
+		{Media: [][]byte{make([]byte, 900)}, Kind: UnitAudioWindow, MediaMIME: "audio/wav"}, // ~1.2 KB base64 > 400
+		{Text: "smaller", Kind: UnitTextChunk},
+	}
+	if err := vi.IndexUnits(context.Background(), "alice", wf, units, "Research"); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, b := range emb.mediaBatches {
+		if len(b) == 1 && len(b[0].Content) > 0 {
+			found = true
+		}
+		if len(b[0].Content) > 0 && len(b) > 1 {
+			t.Fatalf("the over-cap media unit rode with %d others", len(b)-1)
+		}
+	}
+	if !found {
+		t.Fatalf("the over-cap unit never got its own batch: %d batches", len(emb.mediaBatches))
+	}
+	if len(qd.upserts) != 3 {
+		t.Fatalf("upserts = %d, want 3", len(qd.upserts))
+	}
+}
+
+// TestIndexFileBatchesText pins the text-document half of the 413 fix:
+// a many-chunk file embeds in cap-sized batches, points intact.
+func TestIndexFileBatchesText(t *testing.T) {
+	oldCap := embedBatchMaxBytes
+	embedBatchMaxBytes = 200
+	defer func() { embedBatchMaxBytes = oldCap }()
+
+	emb := &batchProbeEmbedder{embedFake: embedFake{vec: []float32{1}}}
+	qd := &qdrantFake{t: t}
+	srv := httptest.NewServer(qd.handler())
+	defer srv.Close()
+	vi := newVectorIndex(emb, "emb-model", newQdrantForTest(srv.URL))
+
+	var b strings.Builder
+	for i := 0; i < 30; i++ {
+		b.WriteString(strings.Repeat("a line of document text to chunk across the batches. ", 16))
+	}
+	wf := store.WorkspaceFile{ID: 13, WorkspaceID: "ws1", Name: "doc.txt", RelativePath: "doc.txt"}
+	if err := vi.IndexFile(context.Background(), "alice", wf, b.String(), "Research"); err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	for _, batch := range emb.textBatches {
+		got += len(batch)
+		if len(batch) > 1 {
+			n := 0
+			for _, s := range batch {
+				n += len(s)
+			}
+			if n > embedBatchMaxBytes {
+				t.Fatalf("batch of %d inputs at %d bytes exceeds the cap %d", len(batch), n, embedBatchMaxBytes)
+			}
+		}
+	}
+	if got == 0 {
+		t.Fatalf("no text batches recorded")
+	}
+	if len(emb.textBatches) < 2 {
+		t.Fatalf("batches = %d, want the cap to split the chunks", len(emb.textBatches))
+	}
+	if len(qd.upserts) != got {
+		t.Fatalf("upserts = %d, want one per chunk (%d)", len(qd.upserts), got)
+	}
+}
+
 // TestIndexUnitsMediaWithoutSeam pins the hard error: a media unit
 // against a text-only embedder must fail (a silent degrade to text-only
 // would index the file as if its media never existed).

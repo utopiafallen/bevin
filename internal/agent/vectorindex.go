@@ -260,20 +260,32 @@ func filePointID(rowID int64, chunk int) int64 {
 
 // IndexFile chunks the file content, embeds every chunk, and upserts the
 // points (payload: kind=file + the file's identity + the chunk text).
-// One embedding call carries all chunks (the local embedder batches).
-// The caller has already written the metadata row (this is the content
-// half of the ingestion). The workspace title rides each chunk's input
-// (the same document-prefix pattern as the conversation leg).
+// The embed calls are batched under the payload cap (embedBatchMaxBytes
+// — the sidecar 413). The caller has already written the metadata row
+// (this is the content half of the ingestion). The workspace title rides
+// each chunk's input (the same document-prefix pattern as the
+// conversation leg).
 func (v *vectorIndex) IndexFile(ctx context.Context, handle string, wf store.WorkspaceFile, content, workspaceTitle string) error {
 	chunks := chunkFileDoc(content)
 	if len(chunks) == 0 {
 		return nil
 	}
 	inputs := make([]string, len(chunks))
+	sizes := make([]int, len(chunks))
 	for i, c := range chunks {
 		inputs[i] = "title: " + workspaceTitle + " | path: " + wf.RelativePath + " | text: " + c
+		sizes[i] = len(inputs[i])
 	}
-	vecs, err := v.emb.Embed(ctx, v.embModel, inputs)
+	var vecs [][]float32
+	var err error
+	for _, r := range batchUnitRanges(sizes) {
+		batch, berr := v.emb.Embed(ctx, v.embModel, inputs[r[0]:r[1]])
+		if berr != nil {
+			err = berr
+			break
+		}
+		vecs = append(vecs, batch...)
+	}
 	if err != nil {
 		return fmt.Errorf("embed file: %w", err)
 	}
@@ -328,18 +340,61 @@ type IndexedUnit struct {
 	Page      int
 }
 
+// embedBatchMaxBytes: the per-POST embed payload cap. The local
+// embedder sidecar's HTTP layer rejects oversized bodies with a 413,
+// and a whole file's units in ONE call is hundreds of MB for a long
+// video (each 300 s audio window alone is ~13 MB of base64) — the
+// observed "llama: 413 Payload Too Large" that left a 51-minute
+// lecture permanently un-ingested. A batch stays at or under this; a
+// unit LARGER than the cap rides alone (a unit is one embedding —
+// unsplittable), which the sidecar must accept whole. A var so the
+// tests can shrink it.
+var embedBatchMaxBytes = 8 << 20
+
+// unitWireBytes estimates one unit's share of an embed request (the
+// media base64 + the text) for the batch cap.
+func unitWireBytes(text string, media [][]byte) int {
+	n := len(text)
+	for _, c := range media {
+		n += 4 * ((len(c) + 2) / 3) // base64 expansion
+	}
+	return n
+}
+
+// batchUnitRanges partitions unit indices into batches whose estimated
+// payload stays at or under the cap; a unit over the cap is a batch of
+// one. Order is preserved (each batch covers a contiguous unit range).
+func batchUnitRanges(sizes []int) [][2]int {
+	var ranges [][2]int
+	start := 0
+	total := 0
+	for i, s := range sizes {
+		if total > 0 && total+s > embedBatchMaxBytes {
+			ranges = append(ranges, [2]int{start, i})
+			start = i
+			total = s
+		} else {
+			total += s
+		}
+	}
+	if start < len(sizes) {
+		ranges = append(ranges, [2]int{start, len(sizes)})
+	}
+	return ranges
+}
+
 // IndexUnits indexes one file's units (the multimodal ingest path):
 // one point per unit, the payload carrying the unit's kind +
 // coordinates (the IndexFile payload, plus unit/t0/t1/page). The
 // document prefix rides each unit's text (the same family as
 // IndexFile's input); a media-only unit carries the prefix as its whole
 // text (the figure gets its document's identity in the unified
-// embedding). Embedding: one call carries all units (the local embedder
-// batches) — via the MediaEmbedder seam when any unit carries media
-// (a backend without the seam is a hard error: a media unit would
-// silently degrade to text), the plain text Embed otherwise. Point ids
-// are row id + unit ordinal, so re-ingesting the same file overwrites
-// the same points.
+// embedding). Embedding: the units are batched under the payload cap
+// (embedBatchMaxBytes — the sidecar 413), via the MediaEmbedder seam
+// when any unit carries media (a backend without the seam is a hard
+// error: a media unit would silently degrade to text), the plain text
+// Embed otherwise. Point ids are row id + unit ordinal, so
+// re-ingesting the same file overwrites the same points.
 func (v *vectorIndex) IndexUnits(ctx context.Context, handle string, wf store.WorkspaceFile, units []IndexedUnit, workspaceTitle string) error {
 	if len(units) == 0 {
 		return nil
@@ -361,6 +416,7 @@ func (v *vectorIndex) IndexUnits(ctx context.Context, handle string, wf store.Wo
 			return fmt.Errorf("index units: units carry media but the embedder has no multimodal path")
 		}
 		pu := make([]provider.EmbedUnit, len(units))
+		sizes := make([]int, len(units))
 		for i, u := range units {
 			text := u.Text
 			if text == "" {
@@ -369,18 +425,35 @@ func (v *vectorIndex) IndexUnits(ctx context.Context, handle string, wf store.Wo
 				text = prefix + text
 			}
 			pu[i] = provider.EmbedUnit{Text: text, Content: u.Media, MIME: u.MediaMIME}
+			sizes[i] = unitWireBytes(text, u.Media)
 		}
-		vecs, err = me.EmbedUnits(ctx, v.embModel, pu)
+		for _, r := range batchUnitRanges(sizes) {
+			batch, berr := me.EmbedUnits(ctx, v.embModel, pu[r[0]:r[1]])
+			if berr != nil {
+				err = berr
+				break
+			}
+			vecs = append(vecs, batch...)
+		}
 	} else {
 		texts := make([]string, len(units))
+		sizes := make([]int, len(units))
 		for i, u := range units {
 			if u.Text == "" {
 				texts[i] = barePrefix
 			} else {
 				texts[i] = prefix + u.Text
 			}
+			sizes[i] = len(texts[i])
 		}
-		vecs, err = v.emb.Embed(ctx, v.embModel, texts)
+		for _, r := range batchUnitRanges(sizes) {
+			batch, berr := v.emb.Embed(ctx, v.embModel, texts[r[0]:r[1]])
+			if berr != nil {
+				err = berr
+				break
+			}
+			vecs = append(vecs, batch...)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("embed units: %w", err)
