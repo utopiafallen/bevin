@@ -344,6 +344,116 @@ func TestNudgeWorkspaceSkillsLeg(t *testing.T) {
 	}
 }
 
+// A skill this conversation has ALREADY loaded is excluded from the
+// RELEVANT SKILLS section — a loaded skill is not a load instruction.
+// The exclusion is BEFORE the cap: the loaded skill sits at the top of
+// the scores and three loadable skills clear the floor, so a render-time
+// filter (cap first, drop after) would surface only the first loadable
+// — the test pins the two loadable that actually fit the section.
+func TestNudgeSkillsLegExcludesLoaded(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	emb.vecs["deploy my sycl build to the b70 box"] = unitVec(0) // the query vector
+	mk := func(name, desc, body string) {
+		if _, err := us.CreateSkill(name, desc, body, nil); err != nil {
+			t.Fatalf("CreateSkill: %v", err)
+		}
+	}
+	mk("deploy-sycl", "how to deploy the sycl build to the b70 box", "rsync the tree, rebuild, restart the server.")
+	mk("baking", "how to bake bread", "mix, proof, bake at 230c.")
+	mk("cleaning", "how to clean the rig", "wipe the fans, re-apply the paste.")
+	mk("tuning", "how to tune the build", "profile, lower the parallelism, retest.")
+	// name+description scoring text.
+	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box")] = unitVec(0.3) // cos ≈ 0.955 (the loaded one, on top)
+	emb.vecs[strings.TrimSpace("baking\nhow to bake bread")] = unitVec(0.65)                               // cos ≈ 0.796
+	emb.vecs[strings.TrimSpace("cleaning\nhow to clean the rig")] = unitVec(0.70)                          // cos ≈ 0.765
+	emb.vecs[strings.TrimSpace("tuning\nhow to tune the build")] = unitVec(0.75)                           // cos ≈ 0.732 (below the floor)
+	if err := us.SetConversationSkillSet(convID, []string{"global:deploy-sycl"}); err != nil {
+		t.Fatalf("SetConversationSkillSet: %v", err)
+	}
+	_, hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box", nudgeThresholdUser)
+	if len(hits) != 2 {
+		t.Fatalf("skill hits = %v, want the two loadable skills above the floor", hits)
+	}
+	if hits[0].key != "skill:baking" || hits[1].key != "skill:cleaning" {
+		t.Fatalf("keys = %q, %q, want skill:baking, skill:cleaning (the loaded deploy-sycl holds no section slot)", hits[0].key, hits[1].key)
+	}
+}
+
+// The exclusion reaches the workspace and harness tiers too (their
+// active-set keys: ws:<id>:<name>, harness:<name>): a loaded workspace
+// skill and a loaded harness skill both drop out — and the loaded
+// harness skill is absent although it OUTSCORES the top loadable user
+// skill (0.878 > 0.786), so its absence is the load-exclusion, not the
+// harness-scoping floor that would also drop a sub-floor harness hit.
+func TestNudgeSkillsLegExcludesLoadedWorkspaceAndHarness(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	emb.vecs["deploy my sycl build to the b70 box"] = unitVec(0) // the query vector
+	ws, err := us.CreateWorkspace("B70 Rig", "the gpu box", "")
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if err := us.SetConversationWorkspace(convID, ws.ID); err != nil {
+		t.Fatalf("SetConversationWorkspace: %v", err)
+	}
+	if err := writeWsSkill(a.wsSkillsDir("u1", ws.ID), wsSkillFile{Name: "gpu-deploy", Description: "how to deploy builds to the b70 rig", Content: "ssh in, rebuild, restart the server."}); err != nil {
+		t.Fatalf("writeWsSkill: %v", err)
+	}
+	if _, err := us.CreateSkill("baking", "how to bake bread", "mix, proof, bake at 230c.", nil); err != nil {
+		t.Fatalf("CreateSkill: %v", err)
+	}
+	hs := skills.ByName("research")
+	if hs == nil {
+		t.Fatalf("the build ships no harness skill named research")
+	}
+	// name+description scoring text.
+	emb.vecs[strings.TrimSpace("gpu-deploy\nhow to deploy builds to the b70 rig")] = unitVec(0.45) // cos ≈ 0.900 (the loaded ws skill)
+	emb.vecs[strings.TrimSpace("baking\nhow to bake bread")] = unitVec(0.67)                       // cos ≈ 0.786 (loadable)
+	emb.vecs[strings.TrimSpace(hs.Name+"\n"+hs.Description)] = unitVec(0.5)                        // cos ≈ 0.878 (the loaded harness skill — above baking's floor)
+	if err := us.SetConversationSkillSet(convID, []string{"ws:" + ws.ID + ":gpu-deploy", "harness:research"}); err != nil {
+		t.Fatalf("SetConversationSkillSet: %v", err)
+	}
+	_, hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box", nudgeThresholdUser)
+	if len(hits) != 1 {
+		t.Fatalf("skill hits = %v, want exactly the loadable baking skill", hits)
+	}
+	if hits[0].key != "skill:baking" {
+		t.Fatalf("key = %q, want skill:baking (the loaded ws and harness skills are out)", hits[0].key)
+	}
+}
+
+// The exclusion is from the CANDIDATES, not just the render: a loaded
+// user skill must not raise the harness-scoping floor against a harness
+// skill that outscores every LOADABLE user skill (the scoping protects a
+// user skill the model can still load — one the context already carries
+// is already in it).
+func TestNudgeSkillsLegLoadedDoesNotRaiseHarnessFloor(t *testing.T) {
+	a, us, _, emb, convID := nudgeSetup(t)
+	emb.vecs["deploy my sycl build to the b70 box"] = unitVec(0) // the query vector
+	if _, err := us.CreateSkill("deploy-sycl", "how to deploy the sycl build to the b70 box", "rsync the tree, rebuild, restart the server.", nil); err != nil {
+		t.Fatalf("CreateSkill: %v", err)
+	}
+	hs := skills.ByName("research")
+	if hs == nil {
+		t.Fatalf("the build ships no harness skill named research")
+	}
+	// name+description scoring text.
+	emb.vecs[strings.TrimSpace("deploy-sycl\nhow to deploy the sycl build to the b70 box")] = unitVec(0.3) // cos ≈ 0.955 (loaded — no other user skill clears the floor)
+	emb.vecs[strings.TrimSpace(hs.Name+"\n"+hs.Description)] = unitVec(0.45)                               // cos ≈ 0.900
+	if err := us.SetConversationSkillSet(convID, []string{"global:deploy-sycl"}); err != nil {
+		t.Fatalf("SetConversationSkillSet: %v", err)
+	}
+	_, hits := a.relevanceNudge(context.Background(), us, "u1", convID, "deploy my sycl build to the b70 box", nudgeThresholdUser)
+	if len(hits) != 1 {
+		t.Fatalf("skill hits = %v, want exactly the harness skill (the loaded user skill is out of the candidates, so it must not raise the floor against it)", hits)
+	}
+	if hits[0].key != "skill:harness:research" {
+		t.Fatalf("key = %q, want skill:harness:research", hits[0].key)
+	}
+	if hits[0].identity != `skill "research" (harness)` {
+		t.Fatalf("identity = %q, want the harness identity", hits[0].identity)
+	}
+}
+
 // renderNudge: a skill hit renders in its OWN section (RELEVANT SKILLS,
 // the cap split's render) with its per-hit action (a skill's next step
 // is skill_load, not the header's re-search).

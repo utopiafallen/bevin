@@ -121,11 +121,12 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		return nil, nil
 	}
 	// The SKILLS the nudge may point at — the ones THIS conversation can
-	// actually load: the user's GLOBAL skills + the skills of the
-	// workspace loaded into this conversation (skill_load resolves a
-	// ws:<id>:<name> key only when the conversation points at that
-	// workspace — a nudge pointing at a skill the conversation cannot
-	// load would be a lie) + the build's HARNESS set (skills.All(),
+	// actually load and has NOT already loaded: the user's GLOBAL skills
+	// + the skills of the workspace loaded into this conversation
+	// (skill_load resolves a ws:<id>:<name> key only when the
+	// conversation points at that workspace — a nudge pointing at a
+	// skill the conversation cannot load would be a lie) + the build's
+	// HARNESS set (skills.All(),
 	// minus the ones this user hid on the Skills page — hidden = not
 	// offered, the same rule skill_search applies). The harness set is
 	// deliberately OUT of the data-presence gate below (it is present
@@ -138,13 +139,31 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	if l, err := us.ListSkills(); err == nil {
 		globalSkills = l
 	}
+	// The skills THIS conversation has ALREADY loaded (the stored active
+	// skill set — the same rows skill_load/skill_unload maintain via
+	// addLoadedSkill/removeLoadedSkill, pruned when their sources go):
+	// a loaded skill is not a load instruction, so the leg drops it from
+	// its candidates (below). The exclusion is BEFORE the cap — a loaded
+	// skill holds no section slot a loadable skill could take — and, as
+	// a user skill, out of the harness-scoping floor (the scoping
+	// protects a user skill the model can still load, not one the
+	// context already carries).
+	var loadedSkills map[string]bool
 	var wsSkills []wsSkillFile
 	var wsID, wsTitle string
-	if conv, err := us.GetConversation(convID); err == nil && conv.WorkspaceID != "" {
-		wsID = conv.WorkspaceID
-		wsSkills = listWsSkills(a.wsSkillsDir(handle, conv.WorkspaceID))
-		if ws, err := us.GetWorkspace(conv.WorkspaceID); err == nil {
-			wsTitle = ws.Title
+	if conv, err := us.GetConversation(convID); err == nil {
+		if keys := store.ParseSkillSet(conv.SkillSet); len(keys) > 0 {
+			loadedSkills = make(map[string]bool, len(keys))
+			for _, k := range keys {
+				loadedSkills[k] = true
+			}
+		}
+		if conv.WorkspaceID != "" {
+			wsID = conv.WorkspaceID
+			wsSkills = listWsSkills(a.wsSkillsDir(handle, conv.WorkspaceID))
+			if ws, err := us.GetWorkspace(conv.WorkspaceID); err == nil {
+				wsTitle = ws.Title
+			}
 		}
 	}
 	hidden := a.hiddenHarnessNames(handle)
@@ -321,12 +340,21 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	if (hasSkills || len(harnessSkills) > 0) && qvec != nil {
 		cands := make([]skillCandidate, 0, len(globalSkills)+len(wsSkills)+len(harnessSkills))
 		for _, s := range globalSkills {
+			if loadedSkills["global:"+s.Name] {
+				continue
+			}
 			cands = append(cands, skillCandidate{name: s.Name, desc: s.Description, body: s.Content})
 		}
 		for _, f := range wsSkills {
+			if loadedSkills["ws:"+wsID+":"+f.Name] {
+				continue
+			}
 			cands = append(cands, skillCandidate{name: f.Name, desc: f.Description, body: f.Content, wsID: wsID})
 		}
 		for _, hs := range harnessSkills {
+			if loadedSkills["harness:"+hs.Name] {
+				continue
+			}
 			cands = append(cands, skillCandidate{name: hs.Name, desc: hs.Description, body: hs.Content, harness: true})
 		}
 		// The nudge's qvec (already embedded for the memory leg) — the
