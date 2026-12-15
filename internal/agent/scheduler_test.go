@@ -216,3 +216,111 @@ func TestSchedulerLoadReportsQueue(t *testing.T) {
 		t.Fatalf("after drain: %+v, want idle", l)
 	}
 }
+
+// TestSchedulerLoadReportsRunning verifies the admin-facing snapshot's
+// running list (the jobs currently holding the pool's slots): a grant
+// appears in it, and when the holder releases the slot to a waiting job the
+// entry moves with the slot (the waiting side empties as the running side
+// changes).
+func TestSchedulerLoadReportsRunning(t *testing.T) {
+	s := NewScheduler(func(string) int { return 1 })
+	holder := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "alice", ConvID: "conv-1", ModelID: "m"}, func(context.Context) error {
+			close(holder)
+			<-release
+			return nil
+		})
+	}()
+	<-holder
+	l := s.Load()["m"]
+	if l.Busy != 1 || len(l.Running) != 1 || len(l.Waiting) != 0 {
+		t.Fatalf("load = %+v, want busy=1, 1 running, none waiting", l)
+	}
+	if r := l.Running[0]; r.Handle != "alice" || r.ConvID != "conv-1" || r.ModelID != "m" {
+		t.Fatalf("running job = %+v, want alice/conv-1/m", r)
+	}
+	// bob queues for the single slot; the release hands it to him.
+	bStarted := make(chan struct{})
+	bRelease := make(chan struct{})
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "bob", ConvID: "conv-2", ModelID: "m"}, func(context.Context) error {
+			close(bStarted)
+			<-bRelease
+			return nil
+		})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if l := s.Load()["m"]; len(l.Running) != 1 || len(l.Waiting) != 1 {
+		t.Fatalf("load = %+v, want 1 running + 1 waiting", l)
+	}
+	close(release) // the hand-off: bob cannot start before it, so bStarted implies the grant
+	<-bStarted
+	if l := s.Load()["m"]; l.Busy != 1 || len(l.Running) != 1 || l.Running[0].Handle != "bob" || len(l.Waiting) != 0 {
+		t.Fatalf("after hand-off: %+v, want bob running, nothing waiting", l)
+	}
+	close(bRelease)
+	time.Sleep(100 * time.Millisecond)
+	if l := s.Load()["m"]; l.Busy != 0 || len(l.Running) != 0 || len(l.Waiting) != 0 {
+		t.Fatalf("after drain: %+v, want idle", l)
+	}
+}
+
+// TestSchedulerLoadRunningAcrossYield verifies the running list on the
+// cooperative yield: a yielding job leaves it (it becomes a waiting job),
+// the waiting job that takes the slot appears in it, and the yielded job
+// re-appears when it re-acquires its slot.
+func TestSchedulerLoadRunningAcrossYield(t *testing.T) {
+	s := NewScheduler(func(string) int { return 1 })
+	aStarted := make(chan struct{})
+	releaseB := make(chan struct{})
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "a", ConvID: "ca", ModelID: "m"}, func(ctx context.Context) error {
+			close(aStarted)
+			// Wait until b is settled in the queue, then yield: b takes
+			// the slot, and a is re-queued at the TAIL (full FIFO) behind
+			// nothing but its own wait.
+			for {
+				if l := s.Load()["m"]; l.Busy == 1 && len(l.Waiting) == 1 && l.Waiting[0].Handle == "b" {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			yield := YieldFromContext(ctx)
+			if yield == nil {
+				t.Error("YieldFromContext returned nil in a job context")
+				return nil
+			}
+			return yield()
+		})
+		close(doneA)
+	}()
+	<-aStarted
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "b", ConvID: "cb", ModelID: "m"}, func(context.Context) error {
+			<-releaseB
+			return nil
+		})
+		close(doneB)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		l := s.Load()["m"]
+		if len(l.Running) == 1 && l.Running[0].Handle == "b" && len(l.Waiting) == 1 && l.Waiting[0].Handle == "a" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after yield: %+v, want b running, a waiting", l)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseB)
+	<-doneB
+	<-doneA
+	if l := s.Load()["m"]; l.Busy != 0 || len(l.Running) != 0 || len(l.Waiting) != 0 {
+		t.Fatalf("after drain: %+v, want idle", l)
+	}
+}

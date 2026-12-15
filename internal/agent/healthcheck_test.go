@@ -523,3 +523,61 @@ func TestPoolsCarryHealth(t *testing.T) {
 		}
 	}
 }
+
+// TestPoolsCarryRunningConvs verifies the pool row's new visibility fields:
+// the provider base URL, and the conversation holding a busy slot (handle +
+// title + rolling purpose + the raw id) — with graceful degradation when
+// the conversation is deleted out from under the running job (the labels
+// fall away, the raw id stays).
+func TestPoolsCarryRunningConvs(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	convID, us := newTestConversation(t, a, "u1")
+	if err := us.SetConversationSummary(convID, "research reflux remedies", ""); err != nil {
+		t.Fatalf("SetConversationSummary: %v", err)
+	}
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		_ = a.sched.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: convID, ModelID: "m1"}, func(context.Context) error {
+			close(started)
+			<-gate
+			return nil
+		})
+	}()
+	<-started
+	m1 := func() *PoolStatus {
+		pools := a.Pools()
+		for i := range pools {
+			if pools[i].ID == "m1" {
+				return &pools[i]
+			}
+		}
+		t.Fatalf("no m1 pool row")
+		return nil
+	}
+	p := m1()
+	if p.BaseURL != "http://u" {
+		t.Errorf("m1 base_url = %q, want http://u", p.BaseURL)
+	}
+	if p.Busy != 1 || len(p.Running) != 1 {
+		t.Fatalf("m1 = busy %d, running %v, want busy 1 + one running", p.Busy, p.Running)
+	}
+	r := p.Running[0]
+	if r.Handle != "u1" || r.ConvID != convID || r.Title != "Test chat" || r.Purpose != "research reflux remedies" {
+		t.Fatalf("running conv = %+v, want u1/%s/Test chat/research reflux remedies", r, convID)
+	}
+	// The conversation is deleted while the job still holds the slot:
+	// the row keeps the raw id, the labels fall away.
+	if err := us.DeleteConversation(convID); err != nil {
+		t.Fatalf("DeleteConversation: %v", err)
+	}
+	p = m1()
+	if len(p.Running) != 1 || p.Running[0].Handle != "u1" || p.Running[0].ConvID != convID {
+		t.Fatalf("after delete: running = %v, want the raw u1/%s entry to survive", p.Running, convID)
+	}
+	if p.Running[0].Title != "" || p.Running[0].Purpose != "" {
+		t.Fatalf("after delete: labels = %q/%q, want both blank", p.Running[0].Title, p.Running[0].Purpose)
+	}
+	close(gate)
+}

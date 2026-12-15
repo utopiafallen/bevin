@@ -4088,22 +4088,76 @@ func (a *Agent) redactForModel(handle, text string) string {
 	return out
 }
 
+// RunningConv is one conversation currently holding an execution slot in a
+// pool (the admin dashboard overview): the raw conversation id + the
+// conversation's title and rolling purpose (the roster's labels), resolved
+// best-effort — a deleted conversation (or a user store this process has
+// not opened yet) leaves both blank and the row falls back to the raw id.
+type RunningConv struct {
+	Handle  string `json:"handle"`
+	ConvID  string `json:"conversation_id"`
+	Title   string `json:"title,omitempty"`
+	Purpose string `json:"purpose,omitempty"`
+}
+
+// convLabelsFor resolves a conversation's title + rolling purpose for the
+// pool row (best-effort: the dashboard poll must never OPEN — and thereby
+// CREATE — a user's data dir, so it reads the CACHED user store only; a
+// miss yields empty labels).
+func (a *Agent) convLabelsFor(handle, convID string) (title, purpose string) {
+	if convID == "" {
+		return "", ""
+	}
+	a.mu.Lock()
+	us, ok := a.users[handle]
+	a.mu.Unlock()
+	if !ok {
+		return "", ""
+	}
+	c, err := us.GetConversation(convID)
+	if err != nil {
+		return "", ""
+	}
+	return c.Title, c.Purpose
+}
+
+// runningConvsFor lifts the scheduler's running jobs to the dashboard's
+// shape (the title + purpose resolved per conversation), deduped — a pool
+// never shows the same conversation twice.
+func (a *Agent) runningConvsFor(jobs []RunningJob) []RunningConv {
+	out := []RunningConv{}
+	seen := map[string]bool{}
+	for _, r := range jobs {
+		key := r.Handle + "\x00" + r.ConvID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		title, purpose := a.convLabelsFor(r.Handle, r.ConvID)
+		out = append(out, RunningConv{Handle: r.Handle, ConvID: r.ConvID, Title: title, Purpose: purpose})
+	}
+	return out
+}
+
 // PoolStatus is one pool as seen by the admin dashboard: the slot count +
-// how many are busy + the turns waiting for a slot. Every pool gets a row:
-// each main model's pool, and each aux model's OWN pool (Aux=true) — a
-// shared aux adds no row (it runs in the main model's pool); that main row
-// then names the aux models that share it (Auxes).
+// how many are busy + the conversations running in the busy slots + the
+// turns waiting for a slot. Every pool gets a row: each main model's pool,
+// and each aux model's OWN pool (Aux=true) — a shared aux adds no row (it
+// runs in the main model's pool); that main row then names the aux models
+// that share it (Auxes).
 type PoolStatus struct {
-	ID           string      `json:"id"`
-	DisplayName  string      `json:"display_name"`
-	Provider     string      `json:"provider"`
-	Slots        int         `json:"slots"`
-	Busy         int         `json:"busy"`
-	Enabled      bool        `json:"enabled"`
-	AutoDisabled bool        `json:"auto_disabled"`
-	Aux          bool        `json:"aux"`
-	Auxes        []string    `json:"auxes,omitempty"` // main pool: the aux models sharing it (exact match)
-	Waiting      []QueuedJob `json:"waiting"`
+	ID           string        `json:"id"`
+	DisplayName  string        `json:"display_name"`
+	Provider     string        `json:"provider"`
+	BaseURL      string        `json:"base_url"` // the provider base URL the pool's model calls (the endpoint the health probe hits)
+	Slots        int           `json:"slots"`
+	Busy         int           `json:"busy"`
+	Enabled      bool          `json:"enabled"`
+	AutoDisabled bool          `json:"auto_disabled"`
+	Aux          bool          `json:"aux"`
+	Auxes        []string      `json:"auxes,omitempty"` // main pool: the aux models sharing it (exact match)
+	Running      []RunningConv `json:"running"`         // the conversations holding the pool's busy slots
+	Waiting      []QueuedJob   `json:"waiting"`
 	// Provider health (PROVIDER HEALTH — the periodic probe pass + the
 	// passive live-call marks): "unknown" (never probed) | "healthy" |
 	// "unavailable". The main models carry it; aux rows stay "unknown"
@@ -4152,15 +4206,17 @@ func (a *Agent) Pools() []PoolStatus {
 		}
 		wait := []QueuedJob{}
 		busy := 0
+		running := []RunningConv{}
 		if l, ok := load[m.ID]; ok {
 			wait = l.Waiting
 			if wait == nil {
 				wait = []QueuedJob{}
 			}
 			busy = l.Busy
+			running = a.runningConvsFor(l.Running)
 		}
 		hs := a.healthSummaryFor(m.ID)
-		out = append(out, PoolStatus{ID: m.ID, DisplayName: m.DisplayName, Provider: m.Provider, Slots: slots, Busy: busy, Enabled: m.Enabled, AutoDisabled: m.AutoDisabled, Auxes: sharedBy[m.ID], Waiting: wait, Health: hs.Health, Note: hs.Note, LastCheck: hs.LastCheck})
+		out = append(out, PoolStatus{ID: m.ID, DisplayName: m.DisplayName, Provider: m.Provider, BaseURL: m.BaseURL, Slots: slots, Busy: busy, Enabled: m.Enabled, AutoDisabled: m.AutoDisabled, Auxes: sharedBy[m.ID], Running: running, Waiting: wait, Health: hs.Health, Note: hs.Note, LastCheck: hs.LastCheck})
 	}
 	for _, x := range own {
 		slots := x.Slots
@@ -4169,14 +4225,16 @@ func (a *Agent) Pools() []PoolStatus {
 		}
 		wait := []QueuedJob{}
 		busy := 0
+		running := []RunningConv{}
 		if l, ok := load[x.PoolID]; ok {
 			wait = l.Waiting
 			if wait == nil {
 				wait = []QueuedJob{}
 			}
 			busy = l.Busy
+			running = a.runningConvsFor(l.Running)
 		}
-		out = append(out, PoolStatus{ID: x.PoolID, DisplayName: x.ModelID, Provider: x.Provider, Slots: slots, Busy: busy, Enabled: true, Aux: true, Waiting: wait})
+		out = append(out, PoolStatus{ID: x.PoolID, DisplayName: x.ModelID, Provider: x.Provider, BaseURL: x.BaseURL, Slots: slots, Busy: busy, Enabled: true, Aux: true, Running: running, Waiting: wait})
 	}
 	return out
 }

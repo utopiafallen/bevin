@@ -65,10 +65,19 @@ type QueuedJob struct {
 	WaitSecs int    `json:"wait_secs"`
 }
 
+// RunningJob is one job currently holding a slot in a pool (admin
+// dashboard).
+type RunningJob struct {
+	Handle  string `json:"handle"`
+	ConvID  string `json:"conversation_id"`
+	ModelID string `json:"model_id"`
+}
+
 // PoolLoad is the live load of one model's pool (admin dashboard).
 type PoolLoad struct {
-	Busy    int         `json:"busy"`
-	Waiting []QueuedJob `json:"waiting"`
+	Busy    int          `json:"busy"`
+	Running []RunningJob `json:"running"`
+	Waiting []QueuedJob  `json:"waiting"`
 }
 
 // Scheduler queues units of work into per-model slot pools and runs each one
@@ -103,8 +112,9 @@ type Scheduler struct {
 const QueueMigrateAfter = 10 * time.Second
 
 type pool struct {
-	busy  int
-	queue []*job
+	busy    int
+	queue   []*job
+	running []*job // the jobs currently holding a slot (the admin dashboard's per-pool running list)
 }
 
 type job struct {
@@ -152,6 +162,7 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 		// A slot is free AND the user is not frozen: take it now.
 		q.busy++
 		j.held = true
+		q.running = append(q.running, j)
 		s.mu.Unlock()
 		return s.runJob(j, runCtx)
 	}
@@ -179,6 +190,7 @@ func (s *Scheduler) runJob(j *job, runCtx context.Context) error {
 	s.mu.Lock()
 	if j.held {
 		j.held = false
+		removeRunningLocked(s.pools[j.pool], j)
 		s.pools[j.pool].busy--
 		s.dispatchLocked(j.pool)
 	}
@@ -195,6 +207,7 @@ func (s *Scheduler) dropJob(j *job) error {
 	s.mu.Lock()
 	if j.held {
 		j.held = false
+		removeRunningLocked(s.pools[j.pool], j)
 		s.pools[j.pool].busy--
 		s.dispatchLocked(j.pool)
 	} else {
@@ -245,6 +258,7 @@ func (s *Scheduler) startNextLocked(modelID string) {
 		j.started = true
 		j.held = true
 		q.busy++
+		q.running = append(q.running, j)
 		close(j.waitCh)
 	}
 }
@@ -382,6 +396,18 @@ func (s *Scheduler) queuedLocked(j *job) bool {
 	return false
 }
 
+// removeRunningLocked removes j from q's running list (the slot-release side
+// of the registry — a no-op when j is not in it; the scan is bounded by the
+// pool's slot count). Callers hold s.mu.
+func removeRunningLocked(q *pool, j *job) {
+	for i, w := range q.running {
+		if w == j {
+			q.running = append(q.running[:i], q.running[i+1:]...)
+			return
+		}
+	}
+}
+
 // grantLocked moves waiting job j out of its queue into a slot of pool to
 // (which must have free capacity): j now holds a slot there — its pool
 // changes to to for the rest of its life — and its submitter is woken via
@@ -403,6 +429,7 @@ func (s *Scheduler) grantLocked(j *job, to string) {
 	j.started = true
 	j.held = true
 	t.busy++
+	t.running = append(t.running, j)
 	close(j.waitCh)
 }
 
@@ -534,6 +561,7 @@ func (y *jobYielder) Yield() error {
 	j.queuedAt = time.Now() // this wait starts now (dashboard wait time)
 	j.waitCh = make(chan struct{})
 	j.started = false // fresh queue epoch: startNextLocked skips started jobs
+	removeRunningLocked(q, j)
 	q.busy--
 	y.s.queueLocked(q, j)
 	y.s.startNextLocked(j.pool)
@@ -547,6 +575,7 @@ func (y *jobYielder) Yield() error {
 			// Granted at the cancel moment: return the slot without
 			// resuming and let the next queued job take it.
 			j.held = false
+			removeRunningLocked(y.s.pools[j.pool], j)
 			y.s.pools[j.pool].busy--
 			y.s.dispatchLocked(j.pool)
 		} else {
@@ -580,14 +609,19 @@ func YieldFromContext(ctx context.Context) func() error {
 }
 
 // Load returns the live load of every pool that has seen work (busy slots +
-// waiting jobs). It never blocks. A yielded (parked) job shows up as a
-// waiting job — its wait time restarted at the yield.
+// the jobs running in them + the waiting jobs). It never blocks. A yielded
+// (parked) job shows up as a waiting job — its wait time restarted at the
+// yield.
 func (s *Scheduler) Load() map[string]PoolLoad {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make(map[string]PoolLoad, len(s.pools))
 	now := time.Now()
 	for id, q := range s.pools {
+		run := []RunningJob{}
+		for _, j := range q.running {
+			run = append(run, RunningJob{j.info.Handle, j.info.ConvID, j.info.ModelID})
+		}
 		wait := []QueuedJob{}
 		for _, j := range q.queue {
 			if j.started {
@@ -595,7 +629,7 @@ func (s *Scheduler) Load() map[string]PoolLoad {
 			}
 			wait = append(wait, QueuedJob{j.info.Handle, j.info.ConvID, j.info.ModelID, int(now.Sub(j.queuedAt).Seconds())})
 		}
-		out[id] = PoolLoad{Busy: q.busy, Waiting: wait}
+		out[id] = PoolLoad{Busy: q.busy, Running: run, Waiting: wait}
 	}
 	return out
 }
