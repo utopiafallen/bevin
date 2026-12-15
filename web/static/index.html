@@ -2019,7 +2019,9 @@
       if (thinking) thinking.remove(); // first real content landed
       var log = chatScroll;
       var atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-      var full = a.buf;
+      // CRLF deltas (a Windows paste echoed by the model) would defeat the
+      // end-anchored block regexes; a.cut tracks this normalized space.
+      var full = a.buf.replace(/\r\n?/g, "\n");
       var cut = BevinMD.stableCut(full, a.cut);
       if (cut > a.cut) {
         BevinMD.render(full.slice(a.cut, cut), a.bubble, a.tail, true);

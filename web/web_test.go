@@ -1286,3 +1286,43 @@ func TestSkillViewerServerRender(t *testing.T) {
 		}
 	}
 }
+
+// TestBevinMDLineEndingNormalization pins the CRLF fix: BevinMD's
+// end-anchored block regexes ((.*)$) cannot match a line with a trailing
+// CR, so CRLF content (a Windows paste, a CRLF model echo) collapsed into
+// one flat paragraph. The app normalizes line endings at the two entry
+// points — render() in markdown.js (every black-box caller) and the
+// stream-buffer read in paint() (a.cut stays in the normalized coordinate
+// space).
+func TestBevinMDLineEndingNormalization(t *testing.T) {
+	pins := []struct {
+		file  string
+		wants []string
+	}{
+		{
+			"static/markdown.js",
+			[]string{`text = text.replace(/\r\n?/g, "\n");`},
+		},
+		{
+			"static/index.html",
+			[]string{`a.buf.replace(/\r\n?/g, "\n")`},
+		},
+	}
+	for _, p := range pins {
+		f, err := FS.Open(p.file)
+		if err != nil {
+			t.Fatalf("open %s: %v", p.file, err)
+		}
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", p.file, err)
+		}
+		f.Close()
+		page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+		for _, want := range p.wants {
+			if !bytes.Contains(page, []byte(want)) {
+				t.Errorf("%s missing the CRLF normalization: %s", p.file, want)
+			}
+		}
+	}
+}

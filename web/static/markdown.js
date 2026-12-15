@@ -14,6 +14,11 @@
  * is re-rendered per frame. Unclosed inline markers (a `**bol` mid-
  * stream) render LITERALLY until they close — no half-bold jitter.
  *
+ * Line endings: input is \n-terminated. render() normalizes CRLF/CR at the
+ * entry (the end-anchored block regexes cannot see a trailing CR); the
+ * parse/stableCut exports are called on \n text (the chat normalizes its
+ * stream buffer the same way).
+ *
  * Subset (deliberate, chat-first): fenced code (``` / ~~~, optional lang),
  * ATX headings (#..######), hr (three or more -, * or _ chars), blockquote
  * (>), tables (header + delimiter row, 2+ columns; :--- / ---: / :---:
@@ -614,6 +619,11 @@
   // line creates no block, so it is harmless.
   function render(text, container, beforeNode, sentinel) {
     if (!text) return;
+    // Line endings: the block regexes are end-anchored ((.*)$) and cannot
+    // match a line with a trailing CR — a CRLF heading would collapse into
+    // a flat paragraph. Normalize CRLF/CR at the entry; the chat normalizes
+    // the stream buffer the same way (a.cut stays in this coordinate space).
+    text = text.replace(/\r\n?/g, "\n");
     if (sentinel) text = text + "\n";
     var doc = container.ownerDocument;
     var frag = doc.createDocumentFragment();
