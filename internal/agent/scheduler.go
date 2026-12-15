@@ -28,10 +28,24 @@
 // already in flight — a turn that crosses the disk cap mid-run finishes
 // (it re-acquires its slot at the next yield) exactly as it did before the
 // yield existed.
+//
+// Cross-pool migration (the 10-second rule): a job that has waited in its
+// pool's queue for more than QueueMigrateAfter becomes ELIGIBLE for a free
+// slot in any OTHER pool whose model satisfies its own — the same upstream
+// model (same provider + base URL + model ID) behind a different catalog
+// entry, the same identity rule as the aux exact match. The pool's OWN queue
+// always has first call on its freed slots (FIFO); only a slot left free
+// after that is offered to a migrator. Conversely, a long-waiting job takes
+// a free slot in a satisfying pool even when that pool has nothing of its
+// own waiting. A frozen user's NEW work never migrates (the deferral holds);
+// a yielded (in-flight) job may — freezing gates new work, never work in
+// flight. The policy is installed by the host (SetMigration); without it a
+// job only ever runs in the pool it was submitted to.
 package agent
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 )
@@ -70,7 +84,23 @@ type Scheduler struct {
 	// is deferred until they're back under it). Nil-safe (a nil callback
 	// defers no one) — installed by the host's disk monitor.
 	frozen func(handle string) bool
+	// satisfying returns the pool IDs whose model satisfies a model's (a
+	// pool's) model — the same upstream model (the agent resolves it from
+	// the live config: same provider + base URL + model ID), so a job's
+	// work can run in any of their slots. Includes the pool itself. Nil =
+	// no cross-pool migration (the default: a job only ever runs in the
+	// pool it was submitted to).
+	satisfying func(modelID string) []string
+	// migrateAfter is the queue wait after which a job becomes eligible
+	// for the cross-pool migration (used only when satisfying != nil).
+	migrateAfter time.Duration
 }
+
+// QueueMigrateAfter is the queue wait after which a job becomes eligible
+// for the cross-pool migration (a free slot in any other pool whose model
+// satisfies its own — the 10-second rule, package doc). The host installs
+// it with SetMigration.
+const QueueMigrateAfter = 10 * time.Second
 
 type pool struct {
 	busy  int
@@ -86,7 +116,9 @@ type job struct {
 	waitCh   chan struct{} // closed when a slot is granted; fresh per queue epoch (a yielded job gets a new one)
 	held     bool          // currently holding a slot (granted and not yet released)
 	yielded  bool          // has yielded at least once (exempt from the frozen deferral — in-flight work, see the package doc)
+	pool     string        // the pool this job is CURRENTLY queued in or holding a slot in (a migrated job's pool changes mid-life — yield, release, and cancel all follow j.pool)
 	queuedAt time.Time
+	timer    *time.Timer // the queue-epoch migration timer (SetMigration), if armed
 }
 
 // NewScheduler builds a scheduler. slotsFor must be non-nil.
@@ -112,8 +144,8 @@ func (s *Scheduler) poolFor(modelID string) *pool {
 func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.Context) error) error {
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	j := &job{info: info, run: run, ctx: jobCtx, cancel: cancel, waitCh: make(chan struct{}), queuedAt: time.Now()}
-	runCtx := context.WithValue(jobCtx, yieldKey{}, &jobYielder{s: s, modelID: info.ModelID, j: j})
+	j := &job{info: info, run: run, ctx: jobCtx, cancel: cancel, waitCh: make(chan struct{}), queuedAt: time.Now(), pool: info.ModelID}
+	runCtx := context.WithValue(jobCtx, yieldKey{}, &jobYielder{s: s, j: j})
 	s.mu.Lock()
 	q := s.poolFor(info.ModelID)
 	if q.busy < s.slotsFor(info.ModelID) && !s.isFrozen(info.Handle) {
@@ -121,50 +153,57 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 		q.busy++
 		j.held = true
 		s.mu.Unlock()
-		return s.runJob(info.ModelID, j, runCtx)
+		return s.runJob(j, runCtx)
 	}
 	// The pool is full OR the user is frozen (over their disk cap — their
 	// work stays queued until they're back under it): wait in the FIFO queue.
-	q.queue = append(q.queue, j)
+	s.queueLocked(q, j)
 	s.mu.Unlock()
 	select {
 	case <-j.waitCh:
 		// A slot was granted; run holding it.
-		return s.runJob(info.ModelID, j, runCtx)
+		return s.runJob(j, runCtx)
 	case <-jobCtx.Done():
-		return s.dropJob(info.ModelID, j)
+		return s.dropJob(j)
 	}
 }
 
 // runJob runs the job's function holding its slot, then releases the slot —
 // unless the job yielded it and never got it back (canceled while parked:
 // the yield already accounted for the slot; releasing again would
-// double-decrement the pool's busy count).
-func (s *Scheduler) runJob(modelID string, j *job, runCtx context.Context) error {
+// double-decrement the pool's busy count). The pool released is the one the
+// job actually holds (a migrated job's pool, not necessarily the one it was
+// submitted to).
+func (s *Scheduler) runJob(j *job, runCtx context.Context) error {
 	err := j.run(runCtx)
 	s.mu.Lock()
 	if j.held {
 		j.held = false
-		s.pools[modelID].busy--
-		s.startNextLocked(modelID)
+		s.pools[j.pool].busy--
+		s.dispatchLocked(j.pool)
 	}
 	s.mu.Unlock()
 	return err
 }
 
-// dropJob is the canceled path: the job never ran (it was queued, or it was
-// parked in the queue after a yield). If a slot was granted at the same
-// moment as the cancel, the slot is returned without running so the next
-// queued job can take it. Returns the job's context error.
-func (s *Scheduler) dropJob(modelID string, j *job) error {
+// dropJob is the canceled path: the job was queued (or parked in the queue
+// after a yield) and never ran, or it was canceled while holding a slot. If
+// a slot was granted at the same moment as the cancel, the slot is returned
+// without running so the next queued job can take it. Returns the job's
+// context error.
+func (s *Scheduler) dropJob(j *job) error {
 	s.mu.Lock()
-	q := s.pools[modelID]
 	if j.held {
 		j.held = false
-		q.busy--
-		s.startNextLocked(modelID)
+		s.pools[j.pool].busy--
+		s.dispatchLocked(j.pool)
 	} else {
 		j.started = true
+		if j.timer != nil {
+			j.timer.Stop()
+			j.timer = nil
+		}
+		q := s.pools[j.pool]
 		for i, w := range q.queue {
 			if w == j {
 				q.queue = append(q.queue[:i], q.queue[i+1:]...)
@@ -210,26 +249,201 @@ func (s *Scheduler) startNextLocked(modelID string) {
 	}
 }
 
-// Poke re-dispatches a model's queue after a config change (the admin raised
-// the slot count, so capacity may have freed up). It is a no-op when the model
-// has no pool yet or nothing is queued.
+// dispatchLocked starts pool P's queued jobs while its slots are free
+// (startNextLocked, the pool's own FIFO), then — if a slot is still free —
+// hands it to the longest-waited eligible job from a satisfying pool (the
+// cross-pool migration, package doc). Every slot-freeing event in P (a
+// completion, a cancel, a yield, a config poke) funnels through here. P may
+// name a pool that has never seen work (no entry: empty by definition, all
+// its capacity free — a valid migration target). Callers hold s.mu.
+func (s *Scheduler) dispatchLocked(P string) {
+	if _, ok := s.pools[P]; ok {
+		s.startNextLocked(P)
+	}
+	if s.satisfying != nil {
+		s.migrateIntoLocked(P)
+	}
+}
+
+// queueLocked appends j to the tail of q's queue and, when the migration is
+// installed, arms the job's migration timer for this queue epoch (the job
+// becomes eligible after s.migrateAfter of waiting). A fresh epoch (a yield)
+// re-arms it. Callers hold s.mu.
+func (s *Scheduler) queueLocked(q *pool, j *job) {
+	if j.timer != nil {
+		j.timer.Stop()
+		j.timer = nil
+	}
+	if s.satisfying != nil {
+		j.timer = time.AfterFunc(s.migrateAfter, func() { s.migrationTick(j) })
+	}
+	q.queue = append(q.queue, j)
+}
+
+// migrationTick is a queued job's migration timer (armed per queue epoch):
+// the job has waited long enough, so its pool's first eligible waiting job
+// is offered a free slot in a satisfying pool, if one is free. A no-op when
+// the job is no longer waiting (granted, migrated, or canceled) — the timer
+// is one-shot either way.
+func (s *Scheduler) migrationTick(j *job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j.started || !s.queuedLocked(j) {
+		return
+	}
+	s.migrateFromLocked(j.pool)
+}
+
+// migrateFromLocked takes pool P's first eligible waiting job and grants it
+// a slot in the first satisfying pool (other than P) with free capacity —
+// the migration from the WAITING side (this pool has waited long enough,
+// that one has room). A no-op when no job is eligible or no satisfying pool
+// has capacity. Callers hold s.mu.
+func (s *Scheduler) migrateFromLocked(P string) {
+	var e *job
+	for _, w := range s.pools[P].queue {
+		if s.eligibleLocked(w) {
+			e = w
+			break
+		}
+	}
+	if e == nil {
+		return
+	}
+	for _, pid := range s.satisfying(e.info.ModelID) {
+		if pid == P {
+			continue
+		}
+		if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
+			s.grantLocked(e, pid)
+			return
+		}
+	}
+}
+
+// migrateIntoLocked grants pool P's free slot to the longest-waited eligible
+// waiting job from another satisfying pool — the migration from the FREEING
+// side (a slot that just freed in P is exactly what a long-waited job on a
+// satisfying pool has been waiting for). A no-op when P has no free slot or
+// no job is eligible. P may name a pool that has never seen work (no entry:
+// empty by definition — its whole capacity is free). Callers hold s.mu.
+func (s *Scheduler) migrateIntoLocked(P string) {
+	if p, ok := s.pools[P]; ok && p.busy >= s.slotsFor(P) {
+		return
+	}
+	var best *job
+	for _, pid := range s.satisfying(P) {
+		if pid == P {
+			continue
+		}
+		q, ok := s.pools[pid]
+		if !ok {
+			continue // no work ever submitted to it: nothing waiting
+		}
+		for _, w := range q.queue {
+			if s.eligibleLocked(w) {
+				// The first eligible in a queue is that pool's oldest
+				// eligible wait (waits grow from the head).
+				if best == nil || w.queuedAt.Before(best.queuedAt) {
+					best = w
+				}
+				break
+			}
+		}
+	}
+	if best != nil {
+		s.grantLocked(best, P)
+	}
+}
+
+// eligibleLocked reports whether a queued job is eligible for the
+// cross-pool migration: it has waited more than s.migrateAfter in its
+// current queue epoch, and it is not a frozen user's new work (a yielded,
+// in-flight job is exempt — the same rule as startNextLocked's deferral).
+// Callers hold s.mu.
+func (s *Scheduler) eligibleLocked(j *job) bool {
+	if j.started {
+		return false
+	}
+	if s.isFrozen(j.info.Handle) && !j.yielded {
+		return false
+	}
+	return time.Since(j.queuedAt) > s.migrateAfter
+}
+
+// queuedLocked reports whether j is still waiting in its pool's queue (as
+// opposed to holding a slot or already dropped). Callers hold s.mu.
+func (s *Scheduler) queuedLocked(j *job) bool {
+	for _, w := range s.pools[j.pool].queue {
+		if w == j {
+			return true
+		}
+	}
+	return false
+}
+
+// grantLocked moves waiting job j out of its queue into a slot of pool to
+// (which must have free capacity): j now holds a slot there — its pool
+// changes to to for the rest of its life — and its submitter is woken via
+// waitCh. Callers hold s.mu.
+func (s *Scheduler) grantLocked(j *job, to string) {
+	from := s.pools[j.pool]
+	for i, w := range from.queue {
+		if w == j {
+			from.queue = append(from.queue[:i], from.queue[i+1:]...)
+			break
+		}
+	}
+	if j.timer != nil {
+		j.timer.Stop()
+		j.timer = nil
+	}
+	t := s.poolFor(to)
+	j.pool = to
+	j.started = true
+	j.held = true
+	t.busy++
+	close(j.waitCh)
+}
+
+// Poke re-dispatches a model's pool after a config change (the admin raised
+// the slot count, so capacity may have freed up; a newly added duplicate
+// model's pool is empty — a valid migration target for another pool's
+// long-waited jobs): the pool's own queue runs first, and a still-free slot
+// goes to a satisfying pool's long-waited job (the cross-pool migration). A
+// no-op for an idle pool with nothing satisfying waiting.
 func (s *Scheduler) Poke(modelID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.pools[modelID]; !ok {
-		return
-	}
-	s.startNextLocked(modelID)
+	s.dispatchLocked(modelID)
 }
 
-// PokeAll re-dispatches every pool (e.g. when a user unfreezes: their deferred
-// queued work can now run in any pool it's queued in). A no-op for pools with
-// nothing queued.
+// PokeAll re-dispatches every pool (e.g. when a user unfreezes: their
+// deferred queued work can now run in its own pool or a satisfying pool's
+// free slot). A no-op for pools with nothing queued. It visits every pool
+// with state PLUS the satisfying pools of every pool with a queue (a
+// satisfying pool may not exist yet — an empty, valid migration target), in
+// sorted order so a freed slot that could serve several satisfying pools'
+// queues always goes to the same one.
 func (s *Scheduler) PokeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id := range s.pools {
-		s.startNextLocked(id)
+	ids := map[string]bool{}
+	for id, q := range s.pools {
+		ids[id] = true
+		if len(q.queue) > 0 && s.satisfying != nil {
+			for _, pid := range s.satisfying(id) {
+				ids[pid] = true
+			}
+		}
+	}
+	list := make([]string, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	sort.Strings(list)
+	for _, id := range list {
+		s.dispatchLocked(id)
 	}
 }
 
@@ -237,6 +451,19 @@ func (s *Scheduler) PokeAll() {
 // deferred until they're back under it). Callers hold s.mu. Nil-safe.
 func (s *Scheduler) isFrozen(handle string) bool {
 	return s.frozen != nil && s.frozen(handle)
+}
+
+// SetMigration installs the cross-pool migration policy (the 10-second rule,
+// package doc): a job that has waited more than after in its pool's queue
+// becomes eligible for a free slot in any OTHER pool whose model satisfies
+// its own — satisfyingPools returns those pool IDs for a model (including
+// the model's own pool; a nil callback disables the migration). Installed by
+// the host; safe to call any time (read under s.mu on each use).
+func (s *Scheduler) SetMigration(satisfyingPools func(modelID string) []string, after time.Duration) {
+	s.mu.Lock()
+	s.satisfying = satisfyingPools
+	s.migrateAfter = after
+	s.mu.Unlock()
 }
 
 // SetFrozen installs the disk-cap callback (a user over their cap has their
@@ -276,60 +503,68 @@ type yieldKey struct{}
 
 // jobYielder is a running job's cooperative slot yield (tier 2). The
 // Scheduler attaches one to every job's context; runs that never yield never
-// see it (YieldFromContext returns nil outside a job context).
+// see it (YieldFromContext returns nil outside a job context). The yield
+// operates on the job's CURRENT pool (j.pool — a migrated job's pool).
 type jobYielder struct {
-	s       *Scheduler
-	modelID string
-	j       *job
+	s *Scheduler
+	j *job
 }
 
 // Yield releases the job's slot, re-queues the job at the TAIL of its pool's
-// queue (full FIFO — behind everything currently waiting), and blocks until
-// a slot is granted again. It returns the job's context error if the job is
-// canceled while parked (the job is dropped from the queue, and any slot
-// granted at the cancel moment is returned without the job resuming). The
-// job's goroutine — and with it the turn's loop state — survives the park.
+// queue (full FIFO — behind everything currently waiting; the pool is the
+// one the job currently holds — a migrated job yields back into ITS pool),
+// and blocks until a slot is granted again. It returns the job's context
+// error if the job is canceled while parked (the job is dropped from the
+// queue, and any slot granted at the cancel moment is returned without the
+// job resuming). The job's goroutine — and with it the turn's loop state —
+// survives the park.
 func (y *jobYielder) Yield() error {
+	j := y.j
 	y.s.mu.Lock()
-	q := y.s.pools[y.modelID]
-	if !y.j.held {
+	q := y.s.pools[j.pool]
+	if !j.held {
 		// Not holding a slot (a yield point reached after a cancel already
 		// dropped the job): nothing to yield.
 		y.s.mu.Unlock()
-		return y.j.ctx.Err()
+		return j.ctx.Err()
 	}
 	// Release the slot and re-queue this job at the tail.
-	y.j.held = false
-	y.j.yielded = true
-	y.j.queuedAt = time.Now() // this wait starts now (dashboard wait time)
-	y.j.waitCh = make(chan struct{})
-	y.j.started = false // fresh queue epoch: startNextLocked skips started jobs
+	j.held = false
+	j.yielded = true
+	j.queuedAt = time.Now() // this wait starts now (dashboard wait time)
+	j.waitCh = make(chan struct{})
+	j.started = false // fresh queue epoch: startNextLocked skips started jobs
 	q.busy--
-	q.queue = append(q.queue, y.j)
-	y.s.startNextLocked(y.modelID)
+	y.s.queueLocked(q, j)
+	y.s.startNextLocked(j.pool)
 	y.s.mu.Unlock()
 	select {
-	case <-y.j.waitCh:
+	case <-j.waitCh:
 		return nil
-	case <-y.j.ctx.Done():
+	case <-j.ctx.Done():
 		y.s.mu.Lock()
-		if y.j.held {
+		if j.held {
 			// Granted at the cancel moment: return the slot without
 			// resuming and let the next queued job take it.
-			y.j.held = false
-			q.busy--
-			y.s.startNextLocked(y.modelID)
+			j.held = false
+			y.s.pools[j.pool].busy--
+			y.s.dispatchLocked(j.pool)
 		} else {
-			y.j.started = true
+			j.started = true
+			if j.timer != nil {
+				j.timer.Stop()
+				j.timer = nil
+			}
+			q := y.s.pools[j.pool]
 			for i, w := range q.queue {
-				if w == y.j {
+				if w == j {
 					q.queue = append(q.queue[:i], q.queue[i+1:]...)
 					break
 				}
 			}
 		}
 		y.s.mu.Unlock()
-		return y.j.ctx.Err()
+		return j.ctx.Err()
 	}
 }
 

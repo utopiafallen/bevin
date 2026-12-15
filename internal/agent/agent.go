@@ -287,6 +287,11 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 		o(a)
 	}
 	a.sched = NewScheduler(a.modelSlots)
+	// The cross-pool migration (the 10-second rule, scheduler package doc):
+	// a queued job that out-waits its pool becomes eligible for a free slot
+	// in any other pool whose model satisfies its own (the same upstream
+	// model under a different catalog entry).
+	a.sched.SetMigration(a.modelSatisfyingPools, QueueMigrateAfter)
 	for _, m := range cfg.Models {
 		if !m.Enabled {
 			continue
@@ -3806,6 +3811,38 @@ func (a *Agent) modelSlots(modelID string) int {
 		}
 	}
 	return 1
+}
+
+// modelSatisfyingPools returns the pool IDs whose model satisfies the given
+// model's (pool's) model — the SAME upstream model: same provider, base
+// URL, and model ID (the API key is an auth detail, not identity — the same
+// rule as AssignAuxPoolIDs' exact match), so a job's work can run in any of
+// their slots. Includes the ID's own pool, in catalog order. A pool ID no
+// longer in the config (a removed model) satisfies only itself; an aux-OWNED
+// pool (aux-…) never matches a main model (an exact match would have reused
+// the main's pool), so it satisfies only itself too. The scheduler consults
+// it from its migration paths, under its own lock (the same lock order as
+// modelSlots: the scheduler lock, then the cfg lock).
+func (a *Agent) modelSatisfyingPools(modelID string) []string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	var ref *config.Model
+	for i := range a.cfg.Models {
+		if a.cfg.Models[i].ID == modelID {
+			ref = &a.cfg.Models[i]
+			break
+		}
+	}
+	if ref == nil {
+		return []string{modelID}
+	}
+	out := make([]string, 0, 1)
+	for _, m := range a.cfg.Models {
+		if m.Provider == ref.Provider && m.BaseURL == ref.BaseURL && m.ModelID == ref.ModelID {
+			out = append(out, m.ID)
+		}
+	}
+	return out
 }
 
 // executeToolCall dispatches one of the model's tool calls into the
