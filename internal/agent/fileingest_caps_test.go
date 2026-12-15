@@ -50,7 +50,12 @@ func testSweepAgent(t *testing.T) (*Agent, *store.UserStore, *qdrantFake) {
 	qd := &qdrantFake{t: t}
 	srv := httptest.NewServer(qd.handler())
 	t.Cleanup(srv.Close)
+	// Under the lock: New() already spawned the boot sweep goroutine,
+	// whose vectorIndex() reads a.vec (the other test sites' idiom —
+	// an unlocked write here raced it under -race).
+	a.mu.Lock()
 	a.vec = newVectorIndex(&embedFake{vec: vec}, "emb-model", newQdrantForTest(srv.URL))
+	a.mu.Unlock()
 	_, us := newTestConversation(t, a, "alice")
 	oldDoc, oldMedia := docIngestMaxBytes, mediaIngestMaxBytes
 	t.Cleanup(func() { docIngestMaxBytes, mediaIngestMaxBytes = oldDoc, oldMedia })
