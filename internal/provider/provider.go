@@ -190,6 +190,19 @@ type Chunk struct {
 	AssistantSeq *int
 	ReplyStart   bool
 
+	// QueueRowID: the delivered queue row's identity (the interactive
+	// turn's head — the row the turn's user message was delivered FROM,
+	// nil for task/direct turns that carry no queue row). It rides the
+	// "user" event's payload (queue_row) so the client can dedupe its
+	// queued rows against the delivered head: the enqueue's /queue
+	// snapshot, taken while the row was still queued, can land AFTER
+	// the mark delivered it, and without the id the client cannot tell
+	// the delivered head from a genuinely queued row (the
+	// duplicate-queued-row on first send — the stale apply rendering
+	// the head beside its solid twin). *int64 = PRESENCE, the store's
+	// row id (sqlite integer PK, never 0).
+	QueueRowID *int64
+
 	// Harness-level context-compaction indicator (the backends never set
 	// these; the agent's compaction emits them so the UI can show a live
 	// "Compacting context…" row while the summarizer runs, stream the

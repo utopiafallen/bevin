@@ -1796,6 +1796,17 @@
     var queueRows = []; // the last rendered queue (the raw rows — the
                         // in-place swap's content match; the DOM alone
                         // carries rendered, not verbatim, text)
+    // Queue rows this view's streams' "user" events tagged as DELIVERED
+    // (qid -> true). The server rides the delivered head's queue id on
+    // the event (queue_row): the enqueue's /queue snapshot, taken while
+    // the row was still queued, can land AFTER the event tagged the
+    // optimistic row, and the skip-head guard (keyed on the CURRENT tag
+    // state) would then render the head beside its solid twin (the
+    // duplicate queued row on first send). A delivered row never
+    // re-queues and the ids are globally unique, so every remembered id
+    // is permanently filterable out of a snapshot — the set only grows
+    // (one entry per interactive turn, no reset needed).
+    var deliveredQueueIds = {};
     var _qAppendChild = chatLog.appendChild.bind(chatLog);
     var _qInsertBefore = chatLog.insertBefore.bind(chatLog);
     chatLog.appendChild = function (node) {
@@ -3425,6 +3436,22 @@
         // row from history (tagged) — the event is a no-op for it.
         var uRow = lastUserRow();
         if (uRow && !uRow.getAttribute("data-seq")) uRow.setAttribute("data-seq", String(p.seq));
+        // The delivered head's queue identity (the queued-row dedupe):
+        // retire a queued twin already on screen for that id (a
+        // pre-headers nudge rendered it beside the untagged optimistic
+        // row — the guard's streamingConvs condition was not yet true),
+        // and remember the id so a snapshot taken before the delivered
+        // mark (in flight when the turn started) filters the head out
+        // of its apply instead of rendering it again (renderQueuedRows).
+        if (typeof p.queue_row === "number") {
+          deliveredQueueIds[String(p.queue_row)] = true;
+          var qTwin = chatLog.querySelector('.msg-queued[data-qid="' + p.queue_row + '"]');
+          if (qTwin) {
+            var qti = queuedEls.indexOf(qTwin);
+            if (qti !== -1) queuedEls.splice(qti, 1);
+            qTwin.remove();
+          }
+        }
       } else if (evt === "assistant") {
         // Row identity: an in-progress assistant row was persisted
         // mid-turn (the tool batch's carrier - streamCarrierRow, since
@@ -4003,6 +4030,15 @@
         var optRow = lastUserRow();
         if (optRow && !optRow.getAttribute("data-seq")) shown = rows.slice(1);
       }
+      // The delivered-heads filter (the duplicate queued row on first
+      // send): the snapshot may predate a delivery's mark (it was in
+      // flight while the turn started) — its head is the solid row the
+      // "user" event already tagged, and the guard's tag-state check
+      // above misses that (it reads the CURRENT state, not the
+      // snapshot's time); the remembered ids carry the snapshot's time.
+      // A delivered row never re-queues, so the filter never drops a
+      // live row.
+      shown = shown.filter(function (r) { return !deliveredQueueIds[String(r.id)]; });
       // The editor's row, if it is still shown: repainted below with the
       // captured state, and the hold STAYS set (the editor still owns the
       // row). Row gone (delivered/deleted/skipped head): release the hold

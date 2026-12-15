@@ -1677,7 +1677,13 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// from history (tagged) — the event is a no-op for them. The
 		// reply row's seq is captured (the done payload's reply_seq).
 		if c.UserSeq != nil {
-			emitEvent("user", map[string]any{"seq": *c.UserSeq})
+			userPayload := map[string]any{"seq": *c.UserSeq}
+			if c.QueueRowID != nil {
+				// The delivered queue row's identity (the client's
+				// queued-row dedupe — see provider.Chunk.QueueRowID).
+				userPayload["queue_row"] = *c.QueueRowID
+			}
+			emitEvent("user", userPayload)
 			return nil
 		}
 		// Row identity (the UI's row structure): a mid-turn assistant row

@@ -3292,7 +3292,17 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// tags itself with the persisted seq the moment it is known —
 		// no late/positional mapping, no adoption guesswork.
 		if emit != nil {
-			if err := emit(provider.Chunk{UserSeq: &userMsg.Seq}); err != nil {
+			chunk := provider.Chunk{UserSeq: &userMsg.Seq}
+			if queueID != 0 {
+				// The delivered queue row's identity (the client's
+				// queued-row dedupe — see provider.Chunk.QueueRowID):
+				// the mark pops the row from the queue a moment later,
+				// but a client snapshot taken before the mark still
+				// lists it.
+				qid := queuedHeadID
+				chunk.QueueRowID = &qid
+			}
+			if err := emit(chunk); err != nil {
 				return conv.ID, "", err
 			}
 		}
