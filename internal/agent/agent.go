@@ -513,6 +513,12 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// it as a dangling directive (the old summary stays; the row is the
 	// audit).
 	a.settleStaleCheckpointRowsOnBoot()
+	// The legacy task-opening sweep (the sweep family's sibling — but
+	// background, because the vector sidecar may still be coming up: it
+	// backs off on its own, like indexMessage's retry). Deletes the
+	// vector points of the pre-roleTask boilerplate openings so the
+	// collection converges to the post-role state (see the method).
+	go a.sweepLegacyTaskOpeningPoints()
 	// The cron system: sync the code-defined built-ins
 	// into every user store, run ONE synchronous boot tick (the fire-once
 	// catch-up — a job overdue after a downtime gets exactly one
@@ -1851,6 +1857,92 @@ func (a *Agent) retryIndex(handle string, msg *store.Message, title string) {
 		return // the index landed
 	}
 	logVectorIndexError("index (retry: gave up)", context.DeadlineExceeded)
+}
+
+// sweepLegacyTaskOpeningPoints is the ONE-SHOT convergence sweep for the
+// task-opening role change (roleTask — the request.go role block): before
+// the task opening had its own role, every task's boilerplate opening was
+// persisted as a user row and indexed. Those points are the relevance
+// nudge's self-match source (every task's boilerplate 0.95+-matches
+// every other task's — the observed pathology: every task run nudged
+// from the same few prompt points). The ROWS stay (the task's transcript
+// remains searchable); their vector points do not — new task openings are
+// roleTask rows that are never indexed, so the sweep converges the
+// collection to the post-role state. Idempotent: after the first
+// successful pass the query returns nothing. It runs as a boot goroutine
+// (the resetStaleOnBoot family) with the sidecar boot race handled by the
+// same backoff retry as indexMessage — a process death before the sweep
+// lands simply re-runs it on the next boot.
+func (a *Agent) sweepLegacyTaskOpeningPoints() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	vi := a.vectorIndex()
+	if vi == nil {
+		return
+	}
+	backoff := 2 * time.Second
+	for attempt := 0; ; attempt++ {
+		pending := a.legacyTaskOpeningSweepPass(ctx, vi)
+		if !pending {
+			return
+		}
+		if attempt >= 30 {
+			logVectorIndexError("sweep legacy task openings (gave up)", context.DeadlineExceeded)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			logVectorIndexError("sweep legacy task openings (gave up)", ctx.Err())
+			return
+		case <-time.After(backoff):
+			if backoff < 10*time.Second { // still down — double, capped
+				backoff *= 2
+			}
+		}
+	}
+}
+
+// legacyTaskOpeningSweepPass makes ONE sweep pass over every user and
+// reports whether any user hit a sidecar-down error (the caller backs off
+// and re-passes): a pass that deletes nothing AND hits no connection
+// error means the collection has converged. A per-user query/delete
+// failure that is NOT connection-class is logged and the user skipped
+// (best-effort, as always — a sweep blip is a missed cleanup, never a
+// bricked boot).
+func (a *Agent) legacyTaskOpeningSweepPass(ctx context.Context, vi *vectorIndex) bool {
+	entries, err := os.ReadDir(filepath.Join(a.dataDir, "users"))
+	if err != nil {
+		return false // no users dir (a fresh install) — nothing to sweep
+	}
+	pending := false
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		handle := e.Name()
+		us, err := a.userStore(handle)
+		if err != nil {
+			continue
+		}
+		ids, err := us.LegacyTaskOpeningMessageIDs()
+		if err != nil {
+			logVectorIndexError("sweep legacy task openings (query "+handle+")", err)
+			continue
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		if err := vi.DeleteMessages(ctx, handle, ids); err != nil {
+			if isSidecarDown(err) {
+				pending = true // the sidecar is still coming up — re-pass
+				continue
+			}
+			logVectorIndexError("sweep legacy task openings (delete "+handle+")", err)
+			continue
+		}
+		log.Printf("bevin: swept the legacy task-opening vector points for %s (%d rows; the roleTask convergence)", handle, len(ids))
+	}
+	return pending
 }
 
 // isSidecarDown reports whether err is a connection-class failure (the

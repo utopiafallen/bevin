@@ -10,6 +10,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/utopiafallen/bevin/internal/qdrant"
@@ -213,4 +214,85 @@ func TestSearchSweepsOrphanVectors(t *testing.T) {
 		t.Fatalf("second search hits = %+v, want the current conversation only", hits)
 	}
 	_ = dir
+}
+
+// THE LEGACY TASK-OPENING SWEEP (the roleTask convergence): a legacy
+// boilerplate opening (a user row, indexed before the role existed) loses
+// its vector point; the ordinary user + assistant rows keep theirs; a
+// MODERN task opening (roleTask) was never indexed (IndexMessage's role
+// gate) and is untouched. After the sweep, a search finds no boilerplate.
+func TestSweepLegacyTaskOpenings(t *testing.T) {
+	f := &qdrantFileFake{t: t, coll: "user_alice"}
+	srv := f.Server()
+	t.Cleanup(srv.Close)
+
+	a, _, _ := newTestAgent(t)
+	t.Cleanup(a.Close)
+	a.mu.Lock()
+	a.vec = &vectorIndex{emb: &recordingEmbedder{}, embModel: "emb", qd: qdrant.New(srv.URL), collDim: map[string]int{}}
+	a.mu.Unlock()
+
+	ctx := context.Background()
+	us, err := a.userStore("alice")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	conv, err := us.CreateConversation("task: skill curation", "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	const boilerplate = "You are working a background task to completion.\n\nTask: skill curation\nReview the day's conversations.\n\nWork it with your normal tools."
+	legacy, err := us.AppendMessage(conv.ID, roleUser, boilerplate, "", "", nil)
+	if err != nil {
+		t.Fatalf("AppendMessage(legacy): %v", err)
+	}
+	normal, err := us.AppendMessage(conv.ID, roleUser, "how do I deploy the payment service today", "", "", nil)
+	if err != nil {
+		t.Fatalf("AppendMessage(normal): %v", err)
+	}
+	reply, err := us.AppendMessage(conv.ID, roleAssistant, "the canary pipeline: staging, contract tests, then a 5% canary", "", "", nil)
+	if err != nil {
+		t.Fatalf("AppendMessage(reply): %v", err)
+	}
+	// A modern task opening: never a point (the role gate).
+	if _, err := us.AppendMessage(conv.ID, roleTask, boilerplate, "", "", nil); err != nil {
+		t.Fatalf("AppendMessage(roleTask): %v", err)
+	}
+	for _, m := range []*store.Message{legacy, normal, reply} {
+		a.indexMessage(ctx, "alice", m, "task: skill curation")
+	}
+	f.mu.Lock()
+	n := len(f.points)
+	f.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("live points before the sweep = %d, want 3 (the roleTask row was never indexed)", n)
+	}
+	a.sweepLegacyTaskOpeningPoints()
+	f.mu.Lock()
+	n = len(f.points)
+	f.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("live points after the sweep = %d, want 2 (the legacy boilerplate point went; the normal + reply points stay)", n)
+	}
+	// The search contract: the boilerplate text is gone, the reply stays.
+	vi := a.vectorIndex()
+	hits, err := vi.Search(ctx, "alice", "the payment service deployment procedure", 10)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	var sawBoilerplate, sawReply bool
+	for _, h := range hits {
+		if strings.Contains(h.Content, "background task to completion") {
+			sawBoilerplate = true
+		}
+		if strings.Contains(h.Content, "canary pipeline") {
+			sawReply = true
+		}
+	}
+	if sawBoilerplate {
+		t.Fatalf("the legacy boilerplate point survived the sweep: %+v", hits)
+	}
+	if !sawReply {
+		t.Fatalf("the reply point was swept (only the legacy boilerplate may go): %+v", hits)
+	}
 }

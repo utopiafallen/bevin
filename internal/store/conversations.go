@@ -1408,6 +1408,33 @@ func (s *UserStore) DisplaySeqsAfter(convID string, afterSeq int) ([]int, error)
 	return seqs, nil
 }
 
+// LegacyTaskOpeningMessageIDs returns the ids of the LEGACY task-opening
+// rows: user-role messages whose content starts with the task work
+// message's boilerplate (tasks.go's taskWorkMessage). Before the task
+// opening got its own role (roleTask), the boilerplate opening was
+// persisted as a user row — and, like every user row, indexed into the
+// user's vector collection. That indexing is the relevance nudge's
+// self-match source (every task's boilerplate 0.95+-matches every other
+// task's). The rows themselves STAY (the task's transcript remains
+// searchable); the caller deletes their vector points (the agent's boot
+// sweep) so the collection converges to the post-role state.
+func (s *UserStore) LegacyTaskOpeningMessageIDs() ([]int64, error) {
+	rows, err := s.db.Query(`SELECT id FROM messages WHERE role = 'user' AND content LIKE 'You are working a background task to completion.%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // SearchMessages returns messages matching an FTS5 query, ranked by bm25.
 // query must be valid FTS5 syntax (the caller sanitizes user text first).
 // Checkpoint directive rows are EXCLUDED from the results (not just
