@@ -295,7 +295,11 @@ func TestDocCurationSpawnsSettlesRearms(t *testing.T) {
 func TestDocCurationBlockedRetainsStash(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
+	// Both models broken: the failover (PROVIDER HEALTH) switches the run
+	// to m2 once, m2 fails too — blocked either way; the fake keeps the
+	// test off the real (unreachable) m2 endpoint.
 	a.providers["m1"] = errProvider{err: fmt.Errorf("model exploded")}
+	a.providers["m2"] = errProvider{err: fmt.Errorf("model exploded")}
 	if _, err := a.CreateConversation(context.Background(), "u1", "chat", "", ""); err != nil {
 		t.Fatal(err)
 	}

@@ -171,7 +171,11 @@ func TestCurationSpamGuard(t *testing.T) {
 func TestCurationBlockedSpawnsAgain(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
+	// Both models broken: the failover (PROVIDER HEALTH) switches the run
+	// to m2 once, m2 fails too — the run settles blocked either way, and
+	// the fake keeps the test off the real (unreachable) m2 endpoint.
 	a.providers["m1"] = errProvider{err: fmt.Errorf("model exploded")}
+	a.providers["m2"] = errProvider{err: fmt.Errorf("model exploded")}
 	conv, err := a.CreateConversation(context.Background(), "u1", "chat", "", "")
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)

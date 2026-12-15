@@ -389,7 +389,11 @@ func TestSkillCurationConsumesToolSurfaceDiff(t *testing.T) {
 	t.Run("blocked retains", func(t *testing.T) {
 		a, _, _ := newTestAgent(t)
 		defer a.Close()
+		// Both models broken: the failover (PROVIDER HEALTH) switches the
+		// run to m2 once, m2 fails too — blocked either way; the fake keeps
+		// the test off the real (unreachable) m2 endpoint.
 		a.providers["m1"] = errProvider{err: fmt.Errorf("model exploded")}
+		a.providers["m2"] = errProvider{err: fmt.Errorf("model exploded")}
 		us, err := a.userStore("u1")
 		if err != nil {
 			t.Fatal(err)

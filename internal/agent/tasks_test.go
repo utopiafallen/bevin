@@ -405,7 +405,11 @@ func TestTaskRunningCancel(t *testing.T) {
 func TestTaskFailureBlocked(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
+	// BOTH models are broken: the provider-down failover (PROVIDER HEALTH)
+	// switches the run's turn to m2 once, m2 fails with the same message,
+	// and the card status carries it (the test's assertion is unchanged).
 	a.providers["m1"] = errProvider{err: errors.New("model exploded")}
+	a.providers["m2"] = errProvider{err: errors.New("model exploded")}
 
 	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{
 		Title: "doomed", Description: "the model is down",

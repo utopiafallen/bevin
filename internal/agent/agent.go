@@ -169,6 +169,18 @@ type Agent struct {
 	ingestCtx    context.Context
 	ingestCancel context.CancelFunc
 
+	// health tracks the provider health-check state (PROVIDER HEALTH — the
+	// periodic Models() probe pass + the passive live-call marks, see
+	// healthcheck.go): model ID → last probe outcome. The monitor marks a
+	// model down between probes, the live calls mark it up/down with traffic;
+	// routing and the turn-loop fallback refuse a known-unhealthy model.
+	// healthProbeEnabled opts the monitor in (WithHealthProbe — the server
+	// wiring enables it; test agents build without it, so their fake
+	// endpoints are never probed): the passive marks work either way.
+	healthMu           sync.Mutex
+	health             map[string]*modelHealth
+	healthProbeEnabled bool
+
 	// ptySessions is the task-bound pty session tracker (a pty session's lifetime is bound to its task — task end, whatever the outcome, ends the sessions). conversation id →
 	// the session ids the conversation started (env_pty_start records
 	// here; the task runner's settle path closes them).
@@ -523,7 +535,23 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// Shares the ingest sweep's lifecycle: both are periodic background
 	// passes, and Close's cancel covers both.
 	a.startReflectionSweep(a.ingestCtx)
+	// The provider health monitor (PROVIDER HEALTH — the periodic Models()
+	// probe pass; the live-call marks come from the turn loop). OPT-IN via
+	// WithHealthProbe (the server's wiring enables it; hand-built test
+	// agents keep their fake endpoints out of the probe). Same lifecycle
+	// as the sweeps: Close's cancel stops it.
+	if a.healthProbeEnabled {
+		a.startHealthProbe(a.ingestCtx)
+	}
 	return a, nil
+}
+
+// WithHealthProbe enables the provider health monitor (PROVIDER HEALTH —
+// the periodic Models() probe pass; the passive live-call marks + the
+// routing/fallback health gates work without it). The server's wiring
+// enables it; tests that build an Agent by hand run without the probe.
+func WithHealthProbe() Option {
+	return func(a *Agent) { a.healthProbeEnabled = true }
 }
 
 // webSearchState returns the live web_search settings (read fresh under
@@ -1616,15 +1644,33 @@ func (a *Agent) resolveModelRef(ref string) (string, bool) {
 			return m.ID, true
 		}
 	}
-	// 2. A display name resolves to the least-loaded available provider.
-	for _, m := range models {
-		if m.DisplayName == ref && m.Available() {
-			if resolved, ok := config.ResolveDisplayName(models, ref, a.idleSlotsFor); ok && resolved.ID != "" {
+	// 2. A display name resolves to the least-loaded HEALTHY provider (a
+	// known-down one is skipped — the provider health check; a conversation
+	// that was explicitly pinned to a down concrete ID still resolves, and
+	// the turn-loop fallback covers it on the first call).
+	healthy := a.healthyModels(models)
+	for _, m := range healthy {
+		if m.DisplayName == ref {
+			if resolved, ok := config.ResolveDisplayName(healthy, ref, a.idleSlotsFor); ok && resolved.ID != "" {
 				return resolved.ID, true
 			}
 		}
 	}
 	return "", false
+}
+
+// healthyModels filters a model slice to the routing-available ones:
+// admin-enabled + not auto-disabled + not known-unhealthy (modelHealthyNow,
+// PROVIDER HEALTH). The display-name resolvers use it — a NEW selection must
+// never point at a known-down provider.
+func (a *Agent) healthyModels(models []config.Model) []config.Model {
+	out := make([]config.Model, 0, len(models))
+	for _, m := range models {
+		if a.modelHealthyNow(m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // idleSlotsFor returns a model's idle execution slots (its slot count minus
@@ -1670,15 +1716,17 @@ func (a *Agent) resolveModelRefTracked(ref, trackedBackend string) (string, bool
 	// on that backend).
 	if trackedBackend != "" {
 		for _, m := range models {
-			if m.DisplayName == ref && m.BaseURL == trackedBackend && m.Available() {
+			if m.DisplayName == ref && m.BaseURL == trackedBackend && a.modelHealthyNow(m) {
 				return m.ID, true
 			}
 		}
 	}
-	// 3. Otherwise the least-loaded available provider (the plain rule).
-	for _, m := range models {
-		if m.DisplayName == ref && m.Available() {
-			if resolved, ok := config.ResolveDisplayName(models, ref, a.idleSlotsFor); ok && resolved.ID != "" {
+	// 3. Otherwise the least-loaded healthy provider (the plain rule — a
+	// known-down one is skipped, as in resolveModelRef).
+	healthy := a.healthyModels(models)
+	for _, m := range healthy {
+		if m.DisplayName == ref {
+			if resolved, ok := config.ResolveDisplayName(healthy, ref, a.idleSlotsFor); ok && resolved.ID != "" {
 				return resolved.ID, true
 			}
 		}
@@ -3096,8 +3144,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// release. Registered before any further return path: a turn that dies
 	// before its first model call has nothing new to save (the pinned
 	// slot's KV is unchanged since the last release, and a conversation this
-	// provider never pinned is a no-op).
-	defer a.saveKVOnRelease(p, convID)
+	// provider never pinned is a no-op). The closure reads p at RELEASE
+	// time (not the value now): a provider-down failover (PROVIDER HEALTH)
+	// re-assigns p mid-turn, and the KV to save at the handoff is the one
+	// the turn ENDED on.
+	defer func() { a.saveKVOnRelease(p, convID) }()
 	// Persist the user message first, so history is always durable/consistent.
 	// A turn with attached images persists the attachment marker — as the
 	// whole row when the message is image-only, or as a line under the
@@ -3194,9 +3245,18 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// The conversation's active model's profile drives the request builder
 	// (its model-facing decisions — see buildRequest); it is resolved once
 	// per turn from live config.
-	prof := a.profileFor(conv.ActiveModelID)
-	apiName := a.modelAPIName(conv.ActiveModelID)
-	modelID := conv.ActiveModelID
+	// The model this turn's calls go out on (starts as the conversation's
+	// active model). A provider-down failover (PROVIDER HEALTH) may switch
+	// it to a fallback for the rest of the turn — the switch is per-turn
+	// and sticky across the tool loop; the conversation's active-model row
+	// is UNCHANGED (a recovered provider takes over from the next turn).
+	usedModelID := conv.ActiveModelID
+	prof := a.profileFor(usedModelID)
+	apiName := a.modelAPIName(usedModelID)
+	modelID := usedModelID
+	// failoverRetried: the provider-down failover retried a call AT MOST
+	// ONCE per turn (a second failure surfaces — no failover loops).
+	failoverRetried := false
 	// The tool loop (WS1): while the model's answer carries tool calls, the
 	// harness persists the assistant row + executes each call SEQUENTIALLY
 	// (v1: parallel calls are out of scope) + records each outcome on its
@@ -3330,7 +3390,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 			firstThreadMessage = sawFirst && !anchored
 		}
-		if trigger > summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) || firstThreadMessage {
+		if trigger > summarizeBudget(a.modelMaxContext(usedModelID), prof) || firstThreadMessage {
 			// Pre-compact: the prompt is over budget before the call — or
 			// this is the thread's first user message (the forced fold
 			// above; force=true below). Fold the older turns (incl. this
@@ -3379,7 +3439,39 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// The provider reports the model is unavailable — auto-disable it
 				// (independent of the admin's Enabled flag) so new conversations
 				// stop routing to it. A later successful attempt re-enables it.
-				a.SetModelAutoDisabled(conv.ActiveModelID, true)
+				a.SetModelAutoDisabled(usedModelID, true)
+			}
+			if !failoverRetried && a.isProviderDown(err, usedModelID) {
+				// PROVIDER HEALTH failover: the call died on a provider-level
+				// failure (the endpoint, not the payload) — mark the model
+				// down, persist a harness notice (display-only; the model
+				// never sees it), switch this turn's model to a healthy
+				// fallback (same upstream model on another endpoint, or
+				// another healthy main model — pickFallbackModel) and
+				// re-enter the loop: the request is rebuilt from the
+				// fallback's profile and the call goes out again. One
+				// failover per turn (failoverRetried) — a second failure
+				// falls through to the error paths below. A mid-stream
+				// death leaves its partial row behind (the notice below
+				// explains it; the retry's ReplyStart starts the fresh
+				// row — the UI's existing row-boundary signal).
+				if fb := a.pickFallbackModel(usedModelID, trigger, endpointDownError(err, a.endpointUnhealthy(usedModelID))); fb != "" {
+					if fp, okp := a.providerFor(fb); okp {
+						oldName := a.displayNameFor(usedModelID)
+						newName := a.displayNameFor(fb)
+						if _, nerr := us.AppendMessage(convID, roleHarnessNotice,
+							fmt.Sprintf("Provider %s is unavailable (%s); this reply was generated by %s.",
+								firstNonEmpty(oldName, usedModelID), oneLine(err.Error()), firstNonEmpty(newName, fb)),
+							"", "", nil); nerr != nil {
+							log.Printf("bevin: failover notice %s: %v", convID, nerr)
+						}
+						a.markModelUnhealthy(usedModelID, err)
+						usedModelID, p, prof, apiName, modelID = fb, fp, a.profileFor(fb), a.modelAPIName(fb), fb
+						failoverRetried = true
+						log.Printf("bevin: turn %s failed over %s → %s: %v", convID, oldName, newName, err)
+						continue
+					}
+				}
 			}
 			if isContextOverflow(err) && !compactRetried {
 				// Overflow backstop: the real prompt exceeded the model's
@@ -3439,9 +3531,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 		// A successful call proves the model is available again — re-enable it
 		// if it had been auto-disabled.
-		if a.isAutoDisabled(conv.ActiveModelID) {
-			a.SetModelAutoDisabled(conv.ActiveModelID, false)
+		if a.isAutoDisabled(usedModelID) {
+			a.SetModelAutoDisabled(usedModelID, false)
 		}
+		a.markModelHealthy(usedModelID)
 		// The request is accepted: its newest row is the 5xx suspect
 		// boundary for the turn's remaining calls (a carrier persisted
 		// before this point was in the accepted payload — a later 5xx is
@@ -3473,7 +3566,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// system-owned ones included (the old exclusion is gone; their
 		// cache is released when the owning task settles). Best-effort: a
 		// tracking write failure never affects the turn.
-		if kb := a.kvBackendFor(conv.ActiveModelID); kb != "" {
+		if kb := a.kvBackendFor(usedModelID); kb != "" {
 			if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
 				log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
 			}
@@ -3897,6 +3990,13 @@ type PoolStatus struct {
 	Aux          bool        `json:"aux"`
 	Auxes        []string    `json:"auxes,omitempty"` // main pool: the aux models sharing it (exact match)
 	Waiting      []QueuedJob `json:"waiting"`
+	// Provider health (PROVIDER HEALTH — the periodic probe pass + the
+	// passive live-call marks): "unknown" (never probed) | "healthy" |
+	// "unavailable". The main models carry it; aux rows stay "unknown"
+	// (v1 probes the main models only).
+	Health    string    `json:"health"`
+	Note      string    `json:"health_note,omitempty"`
+	LastCheck time.Time `json:"last_check"`
 }
 
 // Pools returns the live state of every configured pool (for the admin
@@ -3945,7 +4045,8 @@ func (a *Agent) Pools() []PoolStatus {
 			}
 			busy = l.Busy
 		}
-		out = append(out, PoolStatus{ID: m.ID, DisplayName: m.DisplayName, Provider: m.Provider, Slots: slots, Busy: busy, Enabled: m.Enabled, AutoDisabled: m.AutoDisabled, Auxes: sharedBy[m.ID], Waiting: wait})
+		hs := a.healthSummaryFor(m.ID)
+		out = append(out, PoolStatus{ID: m.ID, DisplayName: m.DisplayName, Provider: m.Provider, Slots: slots, Busy: busy, Enabled: m.Enabled, AutoDisabled: m.AutoDisabled, Auxes: sharedBy[m.ID], Waiting: wait, Health: hs.Health, Note: hs.Note, LastCheck: hs.LastCheck})
 	}
 	for _, x := range own {
 		slots := x.Slots

@@ -170,6 +170,11 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	if vaultService != nil {
 		agentOpts = append(agentOpts, agent.WithVault(vaultService))
 	}
+	// The provider health monitor (PROVIDER HEALTH — the periodic Models()
+	// probe pass; the live-call marks + the turn-loop failover work
+	// regardless): a down endpoint is detected between calls, and a turn
+	// whose provider dies mid-request fails over to a healthy one.
+	agentOpts = append(agentOpts, agent.WithHealthProbe())
 	ag, err := agent.New(cfg, dataDir, agentOpts...)
 	if err != nil {
 		return nil, err
