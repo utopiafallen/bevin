@@ -166,6 +166,51 @@ func TestAdminInlineJSValid(t *testing.T) {
 	checkInlineJSValid(t, "admin.html")
 }
 
+// TestAdminPoolVisibility pins the overview's per-pool visibility: the
+// provider base URL line, the health chip (the probe verdict with its
+// note + last-check tooltip), and the running-conversations list (handle +
+// the rolling purpose with title fallback + the raw id).
+func TestAdminPoolVisibility(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		// Line endings are not part of the wiring these tests pin: a
+		// windows checkout (autocrlf) materializes the embedded asset as
+		// CRLF while git stores it LF.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("admin.html")
+	for _, want := range []string{
+		// The provider base URL line (mono + wrapping via .kv):
+		`<div class='pool-url kv'>`,
+		// The health chip: verdict → badge class, tooltip = note + last check.
+		`const cls = p.health === "healthy" ? "ok" : p.health === "unavailable" ? "bad" : "na";`,
+		`p.last_check && p.last_check >= "1970-01-01T00:00:00Z" ? "checked " + locTime(p.last_check) : "";`,
+		`title='" + attr(tip)`,
+		// The running conversations: handle + purpose (title fallback — the
+		// conversation-list convention) + the raw id.
+		`<div class='pool-running'>`,
+		`<span class='run-title'>" + esc(r.purpose || r.title)`,
+		`<span class='kv run-id'>" + esc(r.conversation_id)`,
+		// The attribute escaper (the tooltip sits in a single-quoted attr).
+		`function attr(s) { return esc(s).replace(/'/g, "&#39;"); }`,
+		// The chip's neutral state (never probed).
+		`.badge.na { background:var(--surface-2); color:var(--text-muted); }`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("admin.html missing the pool visibility wiring: %s", want)
+		}
+	}
+}
+
 // TestStreamRetryWiring pins the auto-retry for a DEAD turn stream (the
 // ERR_QUIC_PROTOCOL_ERROR class — the network kills the connection, not
 // the turn; the turn keeps running server-side and is persisted): when a

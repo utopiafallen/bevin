@@ -42,6 +42,12 @@
   .util i { display:block; height:100%; background:var(--brand); border-radius:3px; }
   .util i.warn { background: var(--warn); }
   .util i.danger { background: var(--danger); }
+  .badge.na { background:var(--surface-2); color:var(--text-muted); }
+  .pool-url { color:var(--text-muted); margin-bottom:.45rem; }
+  .pool-running { margin-top:.5rem; display:flex; flex-direction:column; gap:.2rem; }
+  .run-row { font-size:.85rem; color:var(--text-muted); }
+  .run-row .run-title { font-weight:700; color:var(--text); margin:0 .4rem; }
+  .run-row .kv { margin-left:.5rem; }
   .cont-spin { display:inline-block; width:13px; height:13px; border:2px solid var(--surface-2); border-top-color: var(--brand); border-radius:50%; animation: contspin .7s linear infinite; vertical-align:-2px; flex:0 0 auto; }
   @keyframes contspin { to { transform: rotate(360deg); } }
   table.q { width:100%; border-collapse:collapse; font-size:.9rem; }
@@ -113,6 +119,7 @@ async function j(url, opt) {
   return body;
 }
 function esc(s) { const d = document.createElement("div"); d.textContent = s == null ? "" : String(s); return d.innerHTML; }
+function attr(s) { return esc(s).replace(/'/g, "&#39;"); }
 function locTime(iso) { try { return new Date(iso).toLocaleString(); } catch (_) { return iso; } }
 
 function page() { return (location.hash || "#overview").slice(1) || "overview"; }
@@ -372,12 +379,35 @@ function poolRow(p) {
   if (p.auto_disabled) state += " — unavailable (auto-disabled)";
   else if (!p.enabled) state += " — disabled";
   if (p.auxes && p.auxes.length) state += " · perception: " + p.auxes.join(", ");
+  // Provider health chip: the probe's verdict (a separate concern from the
+  // enabled / auto-disabled config state above; aux rows carry no probe
+  // yet, so no chip on them). The tooltip carries the note + last check.
+  let health = "";
+  if (p.health) {
+    const cls = p.health === "healthy" ? "ok" : p.health === "unavailable" ? "bad" : "na";
+    // A zero last_check (never probed) serializes as 0001-01-01 — don't
+    // show it as a check time.
+    const checked = p.last_check && p.last_check >= "1970-01-01T00:00:00Z" ? "checked " + locTime(p.last_check) : "";
+    const tip = [p.health_note, checked].filter(Boolean).join(" · ");
+    health = "<span class='badge " + cls + "' title='" + attr(tip) + "'>" + esc(p.health) + "</span>";
+  }
+  const url = p.base_url ? "<div class='pool-url kv'>" + esc(p.base_url) + "</div>" : "";
+  // Running conversations (the busy slots): handle + the rolling purpose
+  // (title fallback — the conversation-list convention) + the raw id.
+  const running = (p.running || []).map(r =>
+    "<div class='run-row'><span class='run-handle'>" + esc(r.handle) + "</span>" +
+    (r.purpose || r.title ? "<span class='run-title'>" + esc(r.purpose || r.title) + "</span>" : "") +
+    "<span class='kv run-id'>" + esc(r.conversation_id) + "</span></div>"
+  ).join("");
   d.innerHTML =
     "<div class='pool-head'><span class='pool-name'>" + esc(p.display_name || p.id) + "</span>" +
     "<span class='pool-prov'>" + esc(p.provider) + (p.aux ? " · perception" : "") + "</span>" +
+    health +
     "<span class='pool-state'>" + esc(state) + "</span></div>" +
+    url +
     "<div class='slots'>" + blocks.join("") + "</div>" +
-    "<div class='util'><i style='width:" + pct + "%'></i></div>";
+    "<div class='util'><i style='width:" + pct + "%'></i></div>" +
+    (running ? "<div class='pool-running'>" + running + "</div>" : "");
   return d;
 }
 
