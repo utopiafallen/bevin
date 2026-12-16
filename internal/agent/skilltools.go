@@ -618,7 +618,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	// prompt; this is how skills are found).
 	if err := r.Register(Tool{
 		Name:        "skill_search",
-		Description: "Semantic search over the user's skills: cosine similarity of the query against each skill's name + description (the one-line trigger). An empty q (or \"*\") lists the WHOLE catalog (tier + name + description, no limit). The harness skills that ship with bevin are always available, as are global skills; a loaded workspace's skills too. No skill list is injected — this is the way to find skills.",
+		Description: "Semantic search over the user's skills (query against each skill's name + description). An empty q (or \"*\") lists the whole catalog — the harness skills that ship with bevin, global skills, and a loaded workspace's skills. No skill list is injected — this is the way to find skills.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -663,7 +663,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "skill_create",
-		Description: "Create a skill (only you author skills — the user can view and delete, never write). Global = all of the user's conversations; workspace = one workspace's .SKILLS folder (available while that workspace is loaded). Records how to use tool-like capabilities in the environment, workflows, conventions.",
+		Description: "Create a skill (only you author skills — the user can view and delete, never write). Global = all of the user's conversations; workspace = one workspace's .SKILLS folder (available while it is loaded). Records environment capabilities, workflows, conventions.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -681,7 +681,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "skill_edit",
-		Description: "Surgically edit a skill's content, like edit_file: replace an exact string in it (the match is verified against the CURRENT content — a miss returns the closest current region instead of a silent overwrite; CRLF and LF line endings are interchangeable; replace_all for every occurrence). The skill is located by name (tier/workspace disambiguate; harness skills are read-only). A description, when given, sets the one-line description outright (a direct set, not a match).",
+		Description: "Edit a skill's content surgically, like edit_file: replace an exact string (verified against the CURRENT content — a miss returns the closest current region, never a silent overwrite; CRLF/LF interchangeable; replace_all for every occurrence). Located by name (tier/workspace disambiguate; harness skills are read-only). An optional description sets the one-line description outright.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -717,7 +717,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "set_workspace",
-		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it. Switching unloads the previous workspace's loaded skills. File placement and layout rules: the 'workspaces' harness doc — user_data_search \"workspace layout\" before placing files.",
+		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it. Switching unloads the previous workspace's loaded skills. File placement rules: user_data_search \"workspace layout\" before placing files.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

@@ -41,7 +41,7 @@ import (
 func registerImageRegionsTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "image_regions",
-		Description: `Box named regions of an image attached to the user's current message: a vision model returns one line per region — the region's name in ALL CAPS + a single JSON box object {"x": <int>, "y": <int>, "width": <int>, "height": <int>} — integer pixels of the FILE itself, (0,0) top-left (no coordinate translation needed for a same-capture crop) — plus a brief description. The harness canonicalizes the lines: an out-of-image box is flagged (never clamped) and a malformed one is reported as PARSE FAILED (re-request with a sharper prompt). image = the attachment number (1 = the first), regions = what to box.`,
+		Description: `Box named regions of an image attached to the user's current message: a vision model returns one line per region — the name in ALL CAPS + a JSON box {"x": <int>, "y": <int>, "width": <int>, "height": <int>} in integer pixels of the FILE itself, (0,0) top-left (no translation needed for a same-capture crop) — plus a brief description. The harness canonicalizes: an out-of-image box is flagged (never clamped), a malformed one is PARSE FAILED (re-request with a sharper prompt).`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

@@ -43,7 +43,7 @@ type execArgs struct {
 func registerExecTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "exec",
-		Description: "Run a NON-INTERACTIVE command in the user's persistent environment (a full OS — install what you need; it persists across restarts). Pass non-interactive flags where they exist; if the command may prompt, use interactive_exec instead. Returns the exit code, stdout and stderr — a non-zero exit is a result, not an error.",
+		Description: "Run a NON-INTERACTIVE command in the user's persistent environment (a full OS — install what you need; it persists across restarts). Pass non-interactive flags; if the command may prompt, use interactive_exec instead. Returns exit code, stdout, stderr — a non-zero exit is a result, not an error.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

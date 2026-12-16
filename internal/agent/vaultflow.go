@@ -538,7 +538,7 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name: "vault_list",
 		Description: "List this user's vault entries: names, labels, allowlists (the targets each secret may reach — one or more per entry). Values are never shown. " +
-			"To use a secret, write @vault:NAME in the command text — the harness substitutes the secret in place at run time (it becomes an env var only if the command itself assigns one, e.g. FOO=@vault:NAME cmd); the command must satisfy at least one of the entry's allowlist targets (any one suffices), or the run is refused.",
+			"To use a secret, write @vault:NAME in the command text — the harness substitutes it in place at run time (an env var only if the command assigns one); the command must satisfy one of the entry's allowlist targets, or the run is refused.",
 		Parameters: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
@@ -549,19 +549,17 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name: "vault_set",
-		Description: "Blocking card: the USER saves a credential to the vault. The form prefills from your args (name, label, allowlist); the user types the value, which goes form → vault and never enters chat or any tool result. " +
-			"Use it whenever a credential must be saved: a command needs a user-supplied secret, the user pasted one, or you found one while working. For a pasted credential, on completion the harness replaces the pasted plaintext in the conversation with the @vault:NAME reference. " +
-			"Blocks until the card completes (the result names the entry), is cancelled (a graceful failure), or times out at 10 minutes (the user can add it later from the vault section). " +
-			"bindings = the secret's allowlist, one or more entries; the harness enforces them on every use — ANY ONE satisfied lets the secret through: {kind binary, target: the command's program must be the target (e.g. gh)}; {kind domain, target: the command must reach the host (e.g. api.exa.ai)}; {kind service, target + targets: the command reaches the service through one of its surfaces}. " +
-			"Prefill everything you can determine; the user can adjust on the card. Re-saving a name rotates the value.",
+		Description: "Blocking card: the USER saves a credential to the vault — the form prefills from your args (name, label, bindings); the user types the value, which goes form → vault and never enters chat or any tool result. " +
+			"On completion the harness replaces a pasted plaintext credential in the conversation with the @vault:NAME reference. " +
+			"Blocks until the card completes (the result names the entry), is cancelled (a graceful failure), or times out at 10 minutes (the user can add it later from the vault section). Re-saving a name rotates the value.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"name":  map[string]any{"type": "string", "description": "the entry's name — also how the secret is referenced in commands (@vault:NAME): uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT, EXA_API_KEY)"},
+				"name":  map[string]any{"type": "string", "description": "the entry's name — also the command reference (@vault:NAME): uppercase letters, digits, underscore, starting with a letter (e.g. GH_PAT)"},
 				"label": map[string]any{"type": "string", "description": "a short human label for the vault UI (e.g. \"GitHub PAT — fine-grained, repo read\")"},
 				"bindings": map[string]any{
 					"type":        "array",
-					"description": "the secret's allowlist — where it may reach. One or more; use requires ANY ONE to be satisfied (e.g. bind to the gh binary AND the api.github.com host to cover both the CLI and the API)",
+					"description": "the secret's allowlist — where it may reach; a use requires ANY ONE entry to be satisfied",
 					"minItems":    1,
 					"items": map[string]any{
 						"type": "object",
@@ -573,7 +571,7 @@ func registerVaultTools(r *ToolRegistry, a *Agent) error {
 						"required": []string{"kind", "target"},
 					},
 				},
-				"note": map[string]any{"type": "string", "description": "one line shown on the card: what the secret is for and how it will be used (e.g. \"the Exa API key for web search — bound to api.exa.ai\")"},
+				"note": map[string]any{"type": "string", "description": "one line shown on the card: what the secret is for and how it will be used"},
 			},
 			"required": []string{"name", "bindings"},
 		},

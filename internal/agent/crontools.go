@@ -319,22 +319,19 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name: "cron_create",
-			Description: "Create and arm a new job (scheduled work). A job = schedule + optional trigger hook + action.\n" +
-				"schedule_kind: 'interval' (repeats) or 'at' (one-shot, fires once and disables itself).\n" +
-				"schedule_value: for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds.\n" +
-				"action_kind: 'task' (run agent work — its result posts back to the conversation you create it from; needs task_title + task_description), 'notify' (push a notification; needs notify_title + notify_body), 'log' (append one line to a file; needs log_path), or 'command' (run a FIXED command in the user's environment — free and deterministic, no model turn; needs command; the command, cwd, and timeout are locked in at creation and never assembled from hook output — the hook may only gate the fire. output_policy: 'log' (default — append the captured output to log_path), 'notify' (web-push the output — notify_title/notify_body may use {{output}}), or 'task' (spawns a model task ONLY when the check signals something's here — needs task_title; task_signal: 'nonempty' (default: non-empty output), 'always', 'exit:<n>', or 'marker:<text>'; the captured output rides the task's prompt via {{output}} in task_description). Optional: cwd (container-absolute), timeout_seconds (default 120, max 300).\n" +
-				"Pass ONLY the fields the action kind needs.\n" +
-				"depends_on_jobs: ONE-SHOT JOBS ONLY (schedule_kind 'at'): the SET of one-shot jobs this job waits for to COMPLETE before it fires — a job may wait on SEVERAL upstream jobs (the task-graph JOIN node: create the upstream jobs first, point the downstream ones at one or more of them). 'Complete' means the other job's run succeeded: a task action's task settled 'done', or a notify/log/command run settled (a command's, when its process exits). The job fires when EVERY dependency completes; if ANY of them ends WITHOUT a successful action — its hook declined the fire, its run errored, its task settled blocked/canceled, or it was deleted/disabled before firing — this job is TERMINALLY SKIPPED (one audit row naming the failed dependency, then disabled; the edge ends, it never fires). While waiting, this job's due tick is NOT consumed — it re-checks every second and fires on the first tick after the last dependency completes, whether that is before or after its own fire time. Every target must already exist and be one-shot, and the graph must not loop back to this job (cycles and self-dependencies are refused; DIAMONDS — two upstreams sharing a common upstream — are fine). cron_run on a waiting job overrides the wait (an explicit 'run it now').\n" +
+			Description: "Create and arm a new job (scheduled work): schedule + optional trigger hook + action. Pass ONLY the fields the action kind needs.\n" +
+				"action_kind: 'task' — run agent work; its result posts back to the conversation you create it from (needs task_title + task_description). 'notify' — push a notification (needs notify_title + notify_body). 'log' — append one line to a file (needs log_path). 'command' — run a FIXED command in the user's environment, no model turn (needs command; the command, cwd, and timeout are locked in at creation — the hook may only gate the fire). For command, output_policy routes the captured output: 'log' (default; appended to log_path), 'notify' (web-push; notify_title/notify_body may use {{output}}), or 'task' (spawn a model task only when task_signal matches; the output rides the task's prompt via {{output}} in task_description; needs task_title). Optional: cwd (container-absolute), timeout_seconds (default 120, max 300).\n" +
+				"depends_on_jobs (one-shot 'at' jobs only): the ids of EXISTING one-shot jobs that must all complete before this job fires — create the upstream jobs first (a join node: one job may wait on several; diamonds are fine; cycles and self-dependencies are refused). A dep that ends without a successful action (hook declined, run errored, task blocked/canceled, deleted/disabled before firing) TERMINALLY SKIPS this job — one audit row naming it, then disabled. While waiting, this job's due tick is not consumed — it fires on the first tick after the last dep completes. cron_run on a waiting job overrides the wait.\n" +
 				cronHookContract,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"name":             map[string]any{"type": "string", "description": "short job name (shown on the board)"},
-					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
-					"schedule_value":   map[string]any{"type": "string", "description": "Go duration / 'Nd' for interval; RFC3339 or unix seconds for at"},
+					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}, "description": "interval (repeats) or at (one-shot, fires once and disables itself)"},
+					"schedule_value":   map[string]any{"type": "string", "description": "for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds"},
 					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
-					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title; command action (output_policy 'task'): the conditional task's title"},
-					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command action (output_policy 'task'): may use {{output}} (the captured command output) and {{context.path}}"},
+					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title; command (output_policy 'task'): the conditional task's title"},
+					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command (output_policy 'task'): may use {{output}} and {{context.path}}"},
 					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title; command action (output_policy 'notify'): the push title (default: the job name)"},
 					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
 					"log_path":         map[string]any{"type": "string", "description": "a file INSIDE the user's data dir — relative to it, or absolute inside the container under its data dir (C:\\data\\… on windows, /data/… on linux — the container sees the file at that same path). log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
@@ -352,7 +349,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "cron_update",
-			Description: "Update a user-owned job's definition: REPLACE-OR-KEEP per field — pass job_id plus only the fields to change (a field you omit is kept). A schedule change re-arms the clock; a hook change (or any update of a hooked job) re-runs the same dry-run gate as cron_create. The command action's fields (command, cwd, timeout_seconds, output_policy, task_signal) work the same way. depends_on_jobs (one-shot jobs only) REPLACES the job's dependency set when passed: a list of one-shot job ids to wait on, or [] to CLEAR it (the job stops waiting — no delete + recreate). Same one-shot-to-one-shot, no-cycle rules as cron_create; an interval job cannot carry a dependency — clear the set (or update the job back to schedule_kind 'at') before flipping it. Built-in jobs refuse edits — pause them instead.",
+			Description: "Update a user-owned job's definition: pass job_id plus only the fields to change (REPLACE-OR-KEEP — a field you omit is kept). A schedule change re-arms the clock; a hook change re-runs the same dry-run gate as cron_create. depends_on_jobs REPLACES the set when passed (a list of one-shot job ids, or [] to CLEAR it); same one-shot/no-cycle rules as cron_create. Built-in jobs refuse edits — pause them instead.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -380,7 +377,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "cron_pause",
-			Description: "Pause a job (it stops firing; the pause survives restarts; its in-flight run, if any, keeps going until it settles). Built-ins can be paused (their definition is code-owned, their state is not).",
+			Description: "Pause a job (it stops firing; the pause survives restarts; an in-flight run keeps going until it settles). Built-ins can be paused.",
 			Parameters: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
@@ -400,7 +397,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "cron_run",
-			Description: "Run a job NOW: one forced evaluation under the tick lock (the same skip-while-running rule applies — a run already in flight is skipped). A one-shot ('at') job is consumed by the run and disables itself. The report says what happened (fired / skipped with the hook's reason / error).",
+			Description: "Run a job NOW (one forced evaluation; a run already in flight is skipped). A one-shot ('at') job is consumed by the run and disables itself. The report says what happened (fired / skipped with the hook's reason / error).",
 			Parameters: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
@@ -420,7 +417,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "cron_stop_run",
-			Description: "Stop the job's currently in-flight run (cancels the underlying task; it settles as canceled and its transcript stays the audit trail). The schedule is untouched — the job fires again on its next due tick.",
+			Description: "Stop the job's in-flight run (cancels the underlying task; its transcript stays the audit trail). The schedule is untouched.",
 			Parameters: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},

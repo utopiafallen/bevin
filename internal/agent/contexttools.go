@@ -52,10 +52,8 @@ func registerContextTools(r *ToolRegistry, a *Agent) error {
 		// fit in what remains" grounded in context_usage, with the
 		// asymmetric default: when in doubt, don't compact (the automatic
 		// backstop handles it).
-		Description: "Compact this conversation's context to free room for upcoming work: the harness folds the older turns into a machine-written digest (the most recent messages stay verbatim); you then lose verbatim access to them — recall fidelity is the cost. " +
-			"If a written summary is needed, write it yourself from context, before compacting. " +
-			"Trigger it proactively only when upcoming work exceeds the remaining context (a topic shift, ingesting a large file or page) — " +
-			"check context_usage first, and compact only when the work won't fit in what remains. Not for tidiness.",
+		Description: "Compact this conversation's context to free room for upcoming work: the harness folds the older turns into a machine-written digest (the most recent messages stay verbatim); you then lose verbatim access to them. " +
+			"If a written summary is needed, write it first. Trigger proactively only when upcoming work exceeds the remaining context (a topic shift, ingesting a large file) — check context_usage first, and compact only when the work won't fit. Not for tidiness.",
 		Parameters: map[string]any{"type": "object"},
 		Execute:    a.execCompactContext,
 	})

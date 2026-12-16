@@ -107,7 +107,7 @@ func (a *Agent) ptyConvGuard(ctx context.Context, handle string) (string, string
 func registerPtyTools(r *ToolRegistry, a *Agent) error {
 	if err := r.Register(Tool{
 		Name:        "interactive_exec",
-		Description: "Run an INTERACTIVE command in the user's environment: a process that talks back — login/password/OTP prompts, REPLs (python, node, gdb), TUIs, watch loops. One-shot commands use exec instead. This tool spawns a BACKGROUND TASK that runs the command on a real terminal, answers whatever it prompts for, and reports back: the user's turn ends immediately, and the outcome (exit code, what was asked and answered, artifacts) lands in this conversation when the task completes. If the command needs a SECRET the user has not provided, the task reports blocked saying exactly what it needs.",
+		Description: "Run an INTERACTIVE command (a process that talks back — prompts, REPLs, TUIs, watch loops): it runs as a BACKGROUND task on a real terminal, the user's turn ends immediately, and the outcome (exit code, what was asked and answered, artifacts) lands in this conversation when it completes. One-shot commands use exec instead. If the command needs a secret the user has not provided, the task reports blocked saying exactly what it needs.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

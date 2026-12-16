@@ -39,7 +39,7 @@ const (
 func registerSearchTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "user_data_search",
-		Description: `Search the user's own data. Memory results carry the memory id (#N) — the id forget and remember's supersede_id need. Searches file CONTENT (ingested docs — what they say), not just file names; the WORKSPACES section answers "does a workspace already cover this?" (file domain knowledge under the matching workspace before creating a new one); the VAULT section lists matching stored credentials by name + label (values are never shown — use @vault:NAME in a command that satisfies the entry's allowlist). Optional scopes: "conversation" (a conversation id) restricts the conversation and memory results to that conversation; "workspace" (a workspace id) restricts the file results to that workspace.`,
+		Description: `Search the user's own data — file CONTENT (ingested docs), not just file names. Memory results carry the memory id (#N) — the id forget and remember's supersede_id need. The WORKSPACES section answers "does a workspace already cover this?"; the VAULT section lists matching stored credentials by name + label (values never shown — use @vault:NAME). Optional scopes: "conversation" (a conversation id) restricts conversation + memory results; "workspace" (a workspace id) restricts file results.`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

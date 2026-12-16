@@ -40,7 +40,7 @@ import (
 // agentMailDescription is the model-facing wire description (the brevity
 // contract: stands alone, no padding — arg details live in the parameter
 // descriptions).
-const agentMailDescription = `Send an email as the user's bevin agent: the recipient sees "<user>'s bevin" as the sender, and the user is NOT in the loop (no cc — the user asked you to send it, and replies land in this conversation). Use it when the user asks you to email someone, or when an action you took should notify an outside party by email. The body is markdown in "body"; for a layout markdown cannot express (styled tables, controlled image widths) pass raw HTML in "body_html" instead — it goes out verbatim as the HTML part and its text/plain part is derived automatically (pass "body" too to supply a better plain version). Attach files by listing absolute paths in "attachments" (each goes out as a mail attachment — e.g. a screenshot you captured). Image attachments (png/jpg/jpeg/gif/webp) can ALSO be embedded in the body: reference one with a cid: URI — markdown ![label](cid:NAME@bevin.local), raw HTML <img src="cid:NAME@bevin.local"> — where NAME is the attachment's filename without its extension, lower-cased, non-alphanumerics as hyphens (C:\shots\GAGAKU.png → cid:gagaku@bevin.local). Referenced images render in the HTML (a table with a photo per row works); every image also arrives as a named file.`
+const agentMailDescription = `Send an email as the user's bevin agent: the recipient sees "<user>'s bevin" as the sender; the user is NOT in the loop (no cc — the user asked you to send it, and replies land in this conversation). Use it when the user asks you to email someone, or when an action you took should notify an outside party. The body is markdown in "body"; for a layout markdown cannot express (styled tables, controlled image widths) pass raw HTML in "body_html" — it goes out verbatim as the HTML part, its text/plain part derived (pass "body" too for a better plain version). Attach files by absolute path in "attachments" (e.g. a screenshot you captured). Image attachments can ALSO be embedded in the body: reference one with a cid: URI — markdown ![label](cid:NAME@bevin.local) or <img src="cid:NAME@bevin.local"> — NAME = the attachment's filename without extension, lower-cased, non-alphanumerics as hyphens (C:\shots\GAGAKU.png → cid:gagaku@bevin.local). Referenced images render in the HTML; every image also arrives as a named file.`
 
 // agentMailArgs is one send_agent_mail call's arguments (the model's JSON).
 // Body is the markdown source (the default mode); BodyHTML, when
@@ -98,7 +98,7 @@ func registerAgentMailTool(r *ToolRegistry, a *Agent) error {
 				},
 				"body_html": map[string]any{
 					"type":        "string",
-					"description": "optional — the email body as raw HTML, sent verbatim as the HTML part (its text/plain part is derived automatically; pass \"body\" too to supply a better plain version). Use it for layouts markdown cannot express — styled tables, controlled image widths. Inline images: <img src=\"cid:NAME@bevin.local\">.",
+					"description": "optional — the body as raw HTML (sent verbatim; its text/plain part is derived — pass \"body\" for a better plain version). For layouts markdown cannot express.",
 				},
 				"attachments": map[string]any{
 					"type":        "array",

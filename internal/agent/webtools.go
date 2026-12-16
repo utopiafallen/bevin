@@ -31,18 +31,18 @@ const webBrowserDescriptionBase = `Browse the web in a real desktop browser the 
 Commands:
 - openTab (url?) — open a tab (becomes the current one); the result carries the page title (a 404 title is visible without a read)
 - navigate (url) — load url in the current tab (waits for load); the result carries the page title
-- read (selector?) — the page as clean markdown + numbered interactive elements (#N: role "name"). How you see content (the whole page, untruncated); selector scopes the read to a subtree (a comma list unions the parts — a part that does not parse is rejected naming it; a scoped read includes hidden subtrees, each maximal hidden block marked [collapsed section]); the unscoped view carries visible content only — ad widgets are filtered (an explicit scope for one is honored). A settle note under the url says whether the content is final, stable, or a snapshot (for a scoped read it tracks the region, not the page).
+- read (selector?) — the page as clean markdown + numbered interactive elements (#N: role "name"), untruncated; visible content only (ad widgets filtered — an explicit selector scope honors them). selector scopes to a subtree (a comma list unions the parts — a part that does not parse is rejected, named); a scoped read also carries hidden subtrees (marked [collapsed section]). A settle note says whether the content is final, stable, or a snapshot.
 - readItems (selector) — the items matching selector, in VISUAL order (not DOM order), deduped, text + first link, after the page settles (boilerplate — nav/header/footer/dialogs — is excluded).
 - collect (selector) — EVERY item matching selector on the page, lazy-loaded ones included: scrolls + settles + dedupes until the bottom or nothing new; ONE call, and the result says exactly how it stopped.
 - scroll (direction?, viewports?) — move whole viewports (direction down|up|top|bottom, default: down 1) and wait for settle; reports position + bottom reached.
-- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path in the user's environment (C:\data\... on windows, /data/... on linux — the same path a send_agent_mail attachment takes) + the capture attached as image N (for image_analyze, image_regions)
+- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path (in the user's environment — the same path a send_agent_mail attachment takes) + the capture attached as image N (for image_analyze, image_regions)
 - click (element|selector) — click #N, a CSS selector, or the element's visible text (when it is not in the table)
 - type (element|selector, text) — click + type (a trailing newline = Enter)
 - select (element|selector, value) — pick a <select> option (value or visible text)
 - fill (fields, submit?) — type text into SEVERAL fields in one call (fields: a map, each key = #N or selector), then click submit; if a field fails, submit is NOT clicked
 - waitFor (selector, timeout_ms?) — wait until a selector is present+visible (default 10 s)
 - listTabs / closeTab (tab?)
-Workflow: openTab/navigate → read → act with #N → read again after each action (the page changes; #N ids that fail are re-matched by their text, so a re-rendered page usually still works). List pages: collect (the item's selector) gets the whole list in one call; the manual loop (read → find the selector → scroll + readItems) still works when you need per-batch control.`
+Workflow: openTab/navigate → read → act with #N → read again after each action (#N ids that fail re-match by their text, so a re-rendered page usually still works). For lists, collect gets the whole list in one call.`
 
 // webBrowserWireDescription is the web_browser description for ONE turn's
 // wire request: the base + the search note matching this instance's

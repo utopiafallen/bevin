@@ -57,10 +57,8 @@ const (
 func registerAgentMessageTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name: "agent_message",
-		Description: "Send a message to one of the user's other (sibling) conversations, by the conv id from the roster. " +
-			"Delivery: a note/heartbeat to a human conversation arrives at their next user turn; a question (or any kind to an agent conversation) wakes the recipient to act; " +
-			"to an agent conversation, reply to the message's printed id with the reply_to parameter (reply-to addressing). " +
-			"The recipient sees only your message, not your history; bulk data goes in a file (the attach parameter), not the message.",
+		Description: "Send a message to one of the user's other (sibling) conversations, by the conv id from the roster. Delivery: a note/heartbeat to a human conversation arrives at their next user turn; a question (or any kind to an agent conversation) wakes the recipient. " +
+			"To an agent conversation, answer with reply_to = the message's printed id. The recipient sees only your message — bulk data goes in a file (attach), not the message.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

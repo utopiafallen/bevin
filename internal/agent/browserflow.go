@@ -612,13 +612,10 @@ func (f *browserFlow) NextFrame(ctx context.Context, lastSeq int64) (FlowFrame, 
 func registerBrowserFlow(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name: "request_user_browser",
-		Description: "Hand this conversation's browser tab to the USER so they operate it directly — use it when the page is behind a human-only gate: " +
-			"a login form, a 2FA / one-time code, a CAPTCHA, an account-verification challenge. " +
-			"It shows the user a card with a preview of the current tab and blocks until they complete the flow (they were at the keyboard in the browser window), cancel it, or stop responding (10-minute timeout). " +
-			"While it is pending the browser is locked for this user across every conversation — every web_browser call, read included, is refused until it resolves. " +
-			"When it completes, read the page (text) to see the state — if a gate remains (a multi-step flow the user finished only part of), call this tool again to hand the browser back to them. " +
-			"What the user types (passwords, codes) never reaches you, and the result carries no page data. " +
-			"Do not call it for pages you can operate yourself — only when the page explicitly requires a human.",
+		Description: "Hand this conversation's browser tab to the USER so they operate it directly — only when the page is behind a human-only gate (a login, a 2FA / one-time code, a CAPTCHA, account verification); a page you can operate yourself does not need it. " +
+			"It shows the user a card with a tab preview and blocks until they complete the flow, cancel it, or stop responding (10-minute timeout). " +
+			"While pending, the user's browser is locked across every conversation — every web_browser call, read included, is refused. On completion, read the page to see the state; if a gate remains, call this tool again. " +
+			"What the user types never reaches you; the result carries no page data.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
