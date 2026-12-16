@@ -118,14 +118,14 @@ func harnessWorkspaceID(us *store.UserStore) (string, bool) {
 	return v, true
 }
 
-// activeWorkspaceID resolves the workspace a conversation is ACTIVE in:
+// ActiveWorkspaceID resolves the workspace a conversation is ACTIVE in:
 // the explicit pointer, or — when the pointer is empty — the reserved
 // harness workspace (the always-active default: no conversation works in
 // "no workspace"; the bevin workspace's docs are the standing reference
 // and every conversation's default file scope). "" only when the fallback
 // cannot resolve (the seed not yet run, or the row deleted out from under
 // the remembered id).
-func activeWorkspaceID(us *store.UserStore, wsID string) string {
+func ActiveWorkspaceID(us *store.UserStore, wsID string) string {
 	if wsID != "" {
 		return wsID
 	}

@@ -420,6 +420,11 @@ func (a *App) routes() {
 	// turn is running.
 	mux.HandleFunc("GET /api/conversations/{id}/stream", a.chatGate(a.attachTurnStream))
 	mux.HandleFunc("GET /api/conversations/{id}/attachments/{att}", a.chatGate(a.getAttachment))
+	// The chat UI's explicit workspace upload (the image-path standard's
+	// stage 0): the picked image lands in the conversation's active
+	// workspace attachments/ dir BEFORE the message sends; the response's
+	// file.user_path is the name authority the marker is composed from.
+	mux.HandleFunc("POST /api/conversations/{id}/attachments", a.chatGate(a.diskGate(a.uploadChatAttachment)))
 	// The browser-flow surface: the card's
 	// static preview, the streaming popup (frame stream + input relay),
 	// and the card's buttons (complete/cancel). chatGate: the owner's own

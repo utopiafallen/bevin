@@ -17,7 +17,7 @@ func TestActiveWorkspaceID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("userStore: %v", err)
 	}
-	if got := activeWorkspaceID(us, "ws-explicit"); got != "ws-explicit" {
+	if got := ActiveWorkspaceID(us, "ws-explicit"); got != "ws-explicit" {
 		t.Fatalf("explicit pointer = %q, want the passthrough", got)
 	}
 	a.ensureHarnessWorkspace(handle, us)
@@ -25,7 +25,7 @@ func TestActiveWorkspaceID(t *testing.T) {
 	if !ok || id == "" {
 		t.Fatal("the seed did not remember the workspace id")
 	}
-	if got := activeWorkspaceID(us, ""); got != id {
+	if got := ActiveWorkspaceID(us, ""); got != id {
 		t.Fatalf("seeded fallback = %q, want %q", got, id)
 	}
 	// A remembered id whose row is gone (deleted out from under us): ""
@@ -33,7 +33,7 @@ func TestActiveWorkspaceID(t *testing.T) {
 	if err := us.DeleteWorkspace(id); err != nil {
 		t.Fatalf("DeleteWorkspace: %v", err)
 	}
-	if got := activeWorkspaceID(us, ""); got != "" {
+	if got := ActiveWorkspaceID(us, ""); got != "" {
 		t.Fatalf("deleted-row fallback = %q, want %q", got, "")
 	}
 }

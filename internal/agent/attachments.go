@@ -26,6 +26,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -60,6 +61,22 @@ func imageExt(mime string) string {
 	default:
 		return "img"
 	}
+}
+
+// chatImageExts is the image-extension allowlist under the path standard —
+// imageExt's values (png jpg gif webp avif bmp svg ico) plus the jpeg alias
+// of jpg. The chat upload and the path tools share it: what goes in must
+// come back out (a .jpeg upload keeps its name, so the tool must read it).
+var chatImageExts = map[string]bool{
+	"png": true, "jpg": true, "jpeg": true, "gif": true,
+	"webp": true, "avif": true, "bmp": true, "svg": true, "ico": true,
+}
+
+// IsChatImageExt reports whether the file name's extension is an image
+// extension the path standard accepts (case-insensitive).
+func IsChatImageExt(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	return ext != "" && chatImageExts[strings.TrimPrefix(ext, ".")]
 }
 
 // persistTurnAttachments commits the turn's attachments to the

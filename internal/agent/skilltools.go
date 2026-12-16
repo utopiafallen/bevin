@@ -345,7 +345,7 @@ func (a *Agent) renderSkillBlockFromSources(us *store.UserStore, handle string, 
 	sort.Strings(keys)
 	// The conversation's ACTIVE workspace (the explicit pointer, or the
 	// default harness workspace — the always-active default).
-	wsID := activeWorkspaceID(us, conv.WorkspaceID)
+	wsID := ActiveWorkspaceID(us, conv.WorkspaceID)
 	kept := make([]string, 0, len(keys))
 	var b strings.Builder
 	b.WriteString("Loaded skills (this conversation):\n")
@@ -546,7 +546,7 @@ func (a *Agent) loadedWorkspace(handle, convID string) string {
 	if err != nil {
 		return ""
 	}
-	return activeWorkspaceID(us, conv.WorkspaceID)
+	return ActiveWorkspaceID(us, conv.WorkspaceID)
 }
 
 // resolveSkillRef resolves (name, tier) into a concrete reference: the
@@ -1434,7 +1434,7 @@ func (a *Agent) execSetWorkspace(ctx context.Context, handle string, args json.R
 		return id
 	}
 
-	defaultWS := activeWorkspaceID(us, "") // the always-active default
+	defaultWS := ActiveWorkspaceID(us, "") // the always-active default
 
 	if ca.WorkspaceID == nil { // report the current pointer
 		if conv.WorkspaceID != "" {

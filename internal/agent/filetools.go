@@ -181,6 +181,14 @@ func (a *Agent) serverPathForUserPath(handle, p string) string {
 	return filepath.Join(a.userDirPath(handle), rel)
 }
 
+// UserPathForServerPath is userPathForServerPath's exported form: the
+// server package reports files in the spelling the USER'S ENVIRONMENT
+// sees them (the chat upload response's user_path — the name authority
+// the transcript marker is composed from).
+func (a *Agent) UserPathForServerPath(handle, serverPath string) string {
+	return a.userPathForServerPath(handle, serverPath)
+}
+
 // refreshWorkspaceFileMeta updates the P12 metadata row when the edited
 // path is a WORKSPACE file (the default layout: a workspace folder under
 // the mapped data dir) so search/ingest sees the agent's edit. Non-

@@ -2386,9 +2386,11 @@ type ConversationSummary struct {
 	// pre-purpose fallback (the first ~7 turns, before the first purpose
 	// check lands).
 	Purpose string `json:"purpose"`
-	// WorkspaceID: the workspace this conversation is loaded into (the
-	// WORKSPACE LOADING section) — the UI renders it on the list row +
-	// the conversation's workspace picker. "" = no workspace.
+	// WorkspaceID: the workspace this conversation is ACTIVE in (the
+	// WORKSPACE LOADING section) — the explicit pointer, or the
+	// always-active default (the seeded bevin workspace) when the
+	// pointer is empty; the UI renders it on the list row + the
+	// conversation's workspace picker.
 	WorkspaceID string `json:"workspace_id"`
 	// ArchivedAt: when the conversation was closed into the list's
 	// archived section (the CHAT ARCHIVE section) — "" = active.
@@ -2452,7 +2454,7 @@ func (a *Agent) conversationSummary(us *store.UserStore, c store.Conversation) C
 	if c.OriginMessageID != nil {
 		originMsgID = *c.OriginMessageID
 	}
-	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: activeWorkspaceID(us, c.WorkspaceID), ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
+	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: ActiveWorkspaceID(us, c.WorkspaceID), ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
 }
 
 // Conversations lists the user's conversations, most recently active
@@ -2738,7 +2740,7 @@ func (a *Agent) AgentsMDStatus(handle, convID string) string {
 	if err != nil || conv.SkillBlock == nil || conv.SkillBlockAgentsHash == nil || *conv.SkillBlockAgentsHash == "" {
 		return "none"
 	}
-	_, liveHash, _ := a.workspaceAgentsMD(handle, activeWorkspaceID(us, conv.WorkspaceID))
+	_, liveHash, _ := a.workspaceAgentsMD(handle, ActiveWorkspaceID(us, conv.WorkspaceID))
 	if liveHash != "" && liveHash == *conv.SkillBlockAgentsHash {
 		return "ok"
 	}
@@ -2778,7 +2780,7 @@ func (a *Agent) LoadedSkills(handle, convID string) []LoadedSkill {
 		return nil
 	}
 	keys := store.ParseSkillSet(conv.SkillSet)
-	wsID := activeWorkspaceID(us, conv.WorkspaceID) // the ACTIVE workspace (explicit or default)
+	wsID := ActiveWorkspaceID(us, conv.WorkspaceID) // the ACTIVE workspace (explicit or default)
 	out := make([]LoadedSkill, 0, len(keys))
 	for _, key := range keys {
 		sk, scope, ok := a.skillContentByKey(us, handle, wsID, key)
