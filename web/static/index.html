@@ -8924,8 +8924,8 @@ if (threadPaneEl) {
     // (creation and edits run through the agent's cron tools, in chat),
     // and run-now is agent-only ("run the tracker check now" is a chat
     // sentence, not a button). The symmetry rule: every button here maps
-    // to an agent tool (pause/resume → cron_pause/cron_resume, stop →
-    // cron_stop_run, delete → cron_delete).
+    // to an agent tool (pause/resume, stop, and delete are all
+    // cron_action ops; create/update run through cron_define).
     //
     // Two groups: ACTIVE (jobs that can still fire — including paused
     // ones, which show "paused") and FINISHED (fired one-shots, kept for

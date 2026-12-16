@@ -1,21 +1,25 @@
-// The agent-facing cron tools (JOBS — the agent side of the jobs system). Nine granular tools, one verb each, flat simple
-// parameters (the design tenets: remember/forget, the workspace tools,
-// exec). The user's board is a SUBSET of this surface (monitor + kill
-// only) — creation and edits go through these tools, in chat.
+// The agent-facing cron tools (JOBS — the agent side of the jobs system):
+// three tools over the job lifecycle — cron_view (list/show), cron_action
+// (pause/resume/run/stop_run/delete), cron_define (create/update) — flat
+// simple parameters (the design tenets: remember/forget, the workspace
+// tools, exec). The user's board is a SUBSET of this surface (monitor +
+// kill only) — creation and edits go through these tools, in chat.
 //
 // The hook's return contract (the call's signature) stays inline below;
 // the authoring knowledge (state keys, the read-only bevin functions,
 // the context binding, the bounds, the language's Python-gaps) is the
-// "cron-hooks" harness skill — the first shipped harness-builtin skill
-// (internal/skills/builtin/cron-hooks.json), discovered via skill_search,
-// loaded via skill_load. The dry-run gate is the safety net either way:
-// a hook that won't compile is refused, never armed.
+// "cron-hooks" harness skill (internal/skills/builtin/cron-hooks.json),
+// discovered via skill_search, loaded via skill_load. The dry-run gate
+// is the safety net either way: a hook that won't compile is refused,
+// never armed.
+
 package agent
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,10 +28,9 @@ import (
 
 // ── rendering (the tool results the model reads) ──────────────────────
 
-// jobLine renders one slim job row (cron_list): identity, schedule,
-// action, state, the last run's outcome, the next due, and — while a
-// task-action job's run is in flight — the RUNNING pill (the board's
-// live state).
+// jobLine renders one job row for cron_view's list (the board's rows are
+// the same shape).
+
 func jobLine(v *JobView) string {
 	sched := v.ScheduleKind + " " + v.ScheduleValue
 	if v.ScheduleKind == "at" {
@@ -99,9 +102,6 @@ func jobDetailLines(v *JobView) string {
 	return b.String()
 }
 
-// actionConfigLines renders a job's action config (title/description,
-// title/body, or path — and the command action's fixed definition) as
-// flat lines.
 func actionConfigLines(actionConfig string) string {
 	var cfg map[string]string
 	if err := json.Unmarshal([]byte(actionConfig), &cfg); err != nil {
@@ -176,7 +176,6 @@ func actionConfigLines(actionConfig string) string {
 	return b.String()
 }
 
-// relAgo renders "12m ago" from a unix-seconds timestamp.
 func relAgo(unix int64) string {
 	d := time.Since(time.Unix(unix, 0))
 	if d < 0 {
@@ -194,8 +193,6 @@ func relAgo(unix int64) string {
 	}
 }
 
-// relClock renders "in 3m" for a future unix-seconds instant ("now" when
-// due or past).
 func relClock(unix int64) string {
 	d := time.Until(time.Unix(unix, 0))
 	if d < time.Second {
@@ -211,9 +208,15 @@ func relClock(unix int64) string {
 	}
 }
 
-// ── argument shapes (flat, one field per parameter) ───────────────────
+// ── argument shapes ─────────────────────────────────────────
 
-type cronCreateArgs struct {
+// cronDefineArgs is cron_define's flat arguments: the op dispatch +
+// job_id (update) + the job's fields (create and update share them;
+// empty fields on an update mean keep — depends_on_jobs excepted:
+// nil = keep the set, [] = CLEAR it).
+type cronDefineArgs struct {
+	Op              string `json:"op"`
+	JobID           string `json:"job_id"`
 	Name            string `json:"name"`
 	ScheduleKind    string `json:"schedule_kind"`
 	ScheduleValue   string `json:"schedule_value"`
@@ -231,32 +234,7 @@ type cronCreateArgs struct {
 	TaskSignal     string `json:"task_signal"`
 	// depends_on_jobs: the one-shot dependency SET (a job may wait on
 	// several upstream jobs); depends_on_job_id is the deprecated
-	// single-edge alias (kept so a v22-era call never drops an edge).
-	DependsOnJobs  []string `json:"depends_on_jobs"`
-	DependsOnJobID string   `json:"depends_on_job_id"`
-	HookSource     string   `json:"hook_source"`
-}
-
-type cronUpdateArgs struct {
-	JobID           string `json:"job_id"`
-	Name            string `json:"name"`
-	ScheduleKind    string `json:"schedule_kind"`
-	ScheduleValue   string `json:"schedule_value"`
-	ActionKind      string `json:"action_kind"`
-	TaskTitle       string `json:"task_title"`
-	TaskDescription string `json:"task_description"`
-	NotifyTitle     string `json:"notify_title"`
-	NotifyBody      string `json:"notify_body"`
-	LogPath         string `json:"log_path"`
-	// command action only:
-	Command        string `json:"command"`
-	Cwd            string `json:"cwd"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	OutputPolicy   string `json:"output_policy"`
-	TaskSignal     string `json:"task_signal"`
-	// The update's dependency set: nil (omitted) = keep, non-nil =
-	// REPLACE (possibly empty = the CLEAR path); depends_on_job_id is
-	// the deprecated single-edge alias.
+	// single-edge alias (kept so old calls never drop an edge).
 	DependsOnJobs  []string `json:"depends_on_jobs"`
 	DependsOnJobID string   `json:"depends_on_job_id"`
 	HookSource     string   `json:"hook_source"`
@@ -266,20 +244,7 @@ type cronJobIDArgs struct {
 	JobID string `json:"job_id"`
 }
 
-func jobSpecFromCreate(ca cronCreateArgs) JobSpec {
-	return JobSpec{
-		Name: ca.Name, ScheduleKind: ca.ScheduleKind, ScheduleValue: ca.ScheduleValue,
-		ActionKind: ca.ActionKind, TaskTitle: ca.TaskTitle, TaskDescription: ca.TaskDescription,
-		NotifyTitle: ca.NotifyTitle, NotifyBody: ca.NotifyBody, LogPath: ca.LogPath,
-		Command: ca.Command, Cwd: ca.Cwd, TimeoutSeconds: ca.TimeoutSeconds,
-		OutputPolicy: ca.OutputPolicy, TaskSignal: ca.TaskSignal,
-		DependsOnJobs:  ca.DependsOnJobs,
-		DependsOnJobID: ca.DependsOnJobID,
-		HookSource:     ca.HookSource,
-	}
-}
-
-// ── the nine tools ────────────────────────────────────────────────────
+// ── the three tools ─────────────────────────────────────────
 
 const cronHookContract = `
 hook_source is OPTIONAL (empty = always fire): a Starlark trigger script.
@@ -297,35 +262,42 @@ hooks", then skill_load it, before writing the script.`
 func registerCronTools(r *ToolRegistry, a *Agent) error {
 	tools := []Tool{
 		{
-			Name:        "cron_list",
-			Description: "List all jobs (the user's scheduled work) with their live state: schedule, action, paused/active, last run outcome, next due, and a RUNNING pill while a task job's run is in flight.",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
-			},
-			Execute: a.execCronList,
-		},
-		{
-			Name:        "cron_show",
-			Description: "Show one job in full: its definition (schedule, action, hook source) and its recent run history (status, reason, run link).",
+			Name:        "cron_view",
+			Description: "View the user's jobs board. 'list' — every job with its live state: schedule, action, paused/active, the last run's outcome, next due, and a RUNNING pill while a run is in flight. 'show' — one job in full: its definition (schedule, action, hook source) and its recent run history (status, reason, output, run link).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"job_id": map[string]any{"type": "string", "description": "the job's id (from cron_list)"},
+					"op":     map[string]any{"type": "string", "enum": []string{"list", "show"}, "description": "'list' = the whole board; 'show' = one job in full (needs job_id)"},
+					"job_id": map[string]any{"type": "string", "description": "the job's id (from the list)"},
 				},
-				"required": []string{"job_id"},
+				"required": []string{"op"},
 			},
-			Execute: a.execCronShow,
+			Execute: a.execCronView,
 		},
 		{
-			Name: "cron_create",
-			Description: "Create and arm a new job (scheduled work): schedule + optional trigger hook + action. Pass ONLY the fields the action kind needs.\n" +
-				"action_kind: 'task' — run agent work; its result posts back to the conversation you create it from (needs task_title + task_description). 'notify' — push a notification (needs notify_title + notify_body). 'log' — append one line to a file (needs log_path). 'command' — run a FIXED command in the user's environment, no model turn (needs command; the command, cwd, and timeout are locked in at creation — the hook may only gate the fire). For command, output_policy routes the captured output: 'log' (default; appended to log_path), 'notify' (web-push; notify_title/notify_body may use {{output}}), or 'task' (spawn a model task only when task_signal matches; the output rides the task's prompt via {{output}} in task_description; needs task_title). Optional: cwd (container-absolute), timeout_seconds (default 120, max 300).\n" +
-				"depends_on_jobs (one-shot 'at' jobs only): the ids of EXISTING one-shot jobs that must all complete before this job fires — create the upstream jobs first (a join node: one job may wait on several; diamonds are fine; cycles and self-dependencies are refused). A dep that ends without a successful action (hook declined, run errored, task blocked/canceled, deleted/disabled before firing) TERMINALLY SKIPS this job — one audit row naming it, then disabled. While waiting, this job's due tick is not consumed — it fires on the first tick after the last dep completes. cron_run on a waiting job overrides the wait.\n" +
+			Name:        "cron_action",
+			Description: "Manage a job's lifecycle. 'pause' — stops firing (the pause survives restarts; an in-flight run keeps going until it settles). 'resume' — the job fires on the next due tick (a job due while paused fires once — the fire-once catch-up). 'run' — one forced evaluation now (a run already in flight is skipped; a one-shot 'at' job is consumed and disables itself). 'stop_run' — cancel the in-flight run (the task's transcript stays the audit trail); the schedule is untouched. 'delete' — remove a user-owned job and its run history (built-in jobs cannot be deleted — pause them instead). Built-ins can be paused, resumed, run, and stopped.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"op":     map[string]any{"type": "string", "enum": []string{"pause", "resume", "run", "stop_run", "delete"}, "description": "the lifecycle verb"},
+					"job_id": map[string]any{"type": "string", "description": "the job's id (from cron_view's list)"},
+				},
+				"required": []string{"op", "job_id"},
+			},
+			Execute: a.execCronAction,
+		},
+		{
+			Name: "cron_define",
+			Description: "Create a job or update an existing job's definition. 'create' — arm a new job: schedule + optional trigger hook + action; pass ONLY the fields the action kind needs (name, schedule_kind, schedule_value, action_kind are required). 'update' — pass job_id plus only the fields to change (REPLACE-OR-KEEP — a field you omit is kept); a schedule change re-arms the clock; a hook change re-runs the dry-run gate; depends_on_jobs REPLACES the set when passed (a list of one-shot job ids, or [] to CLEAR it); built-in jobs refuse edits — pause them instead.\n" +
+				"action_kind: 'task' — run agent work; its result posts back to the conversation you create it from (needs task_title + task_description). 'notify' — push a notification (needs notify_title + notify_body). 'log' — append one line to a file (needs log_path). 'command' — run a FIXED command in the user's environment, no model turn (needs command; the command, cwd, and timeout are locked in at creation — the hook may only gate the fire). For command, output_policy routes the captured output: 'log' (default; appended to log_path), 'notify' (web-push; notify_title/notify_body may use {{output}}), or 'task' (spawn a model task only when task_signal matches; the output rides the task's prompt via {{output}} in task_description; needs task_title).\n" +
+				"depends_on_jobs (one-shot 'at' jobs only): the ids of EXISTING one-shot jobs that must all complete before this job fires — create the upstream jobs first (a join node: one job may wait on several; diamonds are fine; cycles and self-dependencies are refused). A dep that ends without a successful action (hook declined, run errored, task blocked/canceled, deleted/disabled before firing) TERMINALLY SKIPS this job — one audit row naming it, then disabled. While waiting, this job's due tick is not consumed — it fires on the first tick after the last dep completes. cron_action's 'run' on a waiting job overrides the wait.\n" +
 				cronHookContract,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"op":               map[string]any{"type": "string", "enum": []string{"create", "update"}, "description": "'create' = a new job (needs name, schedule_kind, schedule_value, action_kind); 'update' = an existing job (needs job_id + only the fields to change)"},
+					"job_id":           map[string]any{"type": "string", "description": "update: the job's id (from cron_view's list)"},
 					"name":             map[string]any{"type": "string", "description": "short job name (shown on the board)"},
 					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}, "description": "interval (repeats) or at (one-shot, fires once and disables itself)"},
 					"schedule_value":   map[string]any{"type": "string", "description": "for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds"},
@@ -341,97 +313,116 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
 					"task_signal":      map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},
 					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
-					"depends_on_jobs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ONE-SHOT ('at') JOBS ONLY: the ids of the one-shot jobs this job waits for to complete before firing (the task-graph join node — a job may list several; see the tool description)"},
+					"depends_on_jobs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "one-shot ('at') jobs only: the ids of the one-shot jobs this job waits for to complete before firing (a join node — one job may wait on several; see the tool description). On update: REPLACES the set when passed — [] clears it"},
 				},
-				"required": []string{"name", "schedule_kind", "schedule_value", "action_kind"},
+				"required": []string{"op"},
 			},
-			Execute: a.execCronCreate,
-		},
-		{
-			Name:        "cron_update",
-			Description: "Update a user-owned job's definition: pass job_id plus only the fields to change (REPLACE-OR-KEEP — a field you omit is kept). A schedule change re-arms the clock; a hook change re-runs the same dry-run gate as cron_create. depends_on_jobs REPLACES the set when passed (a list of one-shot job ids, or [] to CLEAR it); same one-shot/no-cycle rules as cron_create. Built-in jobs refuse edits — pause them instead.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"job_id":           map[string]any{"type": "string"},
-					"name":             map[string]any{"type": "string"},
-					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}},
-					"schedule_value":   map[string]any{"type": "string"},
-					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
-					"task_title":       map[string]any{"type": "string"},
-					"task_description": map[string]any{"type": "string"},
-					"notify_title":     map[string]any{"type": "string"},
-					"notify_body":      map[string]any{"type": "string"},
-					"log_path":         map[string]any{"type": "string"},
-					"command":          map[string]any{"type": "string"},
-					"cwd":              map[string]any{"type": "string"},
-					"timeout_seconds":  map[string]any{"type": "integer"},
-					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}},
-					"task_signal":      map[string]any{"type": "string"},
-					"hook_source":      map[string]any{"type": "string"},
-					"depends_on_jobs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "the new dependency set (one-shot jobs only) — REPLACES the current set; [] clears it"},
-				},
-				"required": []string{"job_id"},
-			},
-			Execute: a.execCronUpdate,
-		},
-		{
-			Name:        "cron_pause",
-			Description: "Pause a job (it stops firing; the pause survives restarts; an in-flight run keeps going until it settles). Built-ins can be paused.",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
-				"required":   []string{"job_id"},
-			},
-			Execute: a.execCronPause,
-		},
-		{
-			Name:        "cron_resume",
-			Description: "Resume a paused job. It fires on the next due tick (a job due while paused fires once — the fire-once catch-up).",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
-				"required":   []string{"job_id"},
-			},
-			Execute: a.execCronResume,
-		},
-		{
-			Name:        "cron_run",
-			Description: "Run a job NOW (one forced evaluation; a run already in flight is skipped). A one-shot ('at') job is consumed by the run and disables itself. The report says what happened (fired / skipped with the hook's reason / error).",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
-				"required":   []string{"job_id"},
-			},
-			Execute: a.execCronRun,
-		},
-		{
-			Name:        "cron_delete",
-			Description: "Delete a user-owned job and its run history. Built-in jobs cannot be deleted (boot would recreate them) — pause them instead.",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
-				"required":   []string{"job_id"},
-			},
-			Execute: a.execCronDelete,
-		},
-		{
-			Name:        "cron_stop_run",
-			Description: "Stop the job's in-flight run (cancels the underlying task; its transcript stays the audit trail). The schedule is untouched.",
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"job_id": map[string]any{"type": "string"}},
-				"required":   []string{"job_id"},
-			},
-			Execute: a.execCronStopRun,
+			Execute: a.execCronDefine,
 		},
 	}
+
 	for _, t := range tools {
 		if err := r.Register(t); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// ── dispatchers (the three tools' entry points) ───────────────────────
+
+func (a *Agent) execCronView(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var da struct {
+		Op    string `json:"op"`
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(args, &da); err != nil {
+		return `cron_view needs {"op": "list"|"show"}.`, nil
+	}
+	switch da.Op {
+	case "list":
+		return a.execCronList(ctx, handle, nil)
+	case "show":
+		if da.JobID == "" {
+			return `cron_view's show needs a "job_id" (from the list).`, nil
+		}
+		raw, _ := json.Marshal(cronJobIDArgs{JobID: da.JobID})
+		return a.execCronShow(ctx, handle, raw)
+	}
+	return `cron_view's op is "list" or "show" (got ` + strconv.Quote(da.Op) + `).`, nil
+}
+
+func (a *Agent) execCronAction(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var da struct {
+		Op    string `json:"op"`
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(args, &da); err != nil {
+		return `cron_action needs {"op": "pause"|"resume"|"run"|"stop_run"|"delete", "job_id": "..."}.`, nil
+	}
+	if da.JobID == "" {
+		return `cron_action needs a "job_id" (from cron_view's list).`, nil
+	}
+	raw, _ := json.Marshal(cronJobIDArgs{JobID: da.JobID})
+	switch da.Op {
+	case "pause":
+		return a.execCronPause(ctx, handle, raw)
+	case "resume":
+		return a.execCronResume(ctx, handle, raw)
+	case "run":
+		return a.execCronRun(ctx, handle, raw)
+	case "stop_run":
+		return a.execCronStopRun(ctx, handle, raw)
+	case "delete":
+		return a.execCronDelete(ctx, handle, raw)
+	}
+	return `cron_action's op is one of pause, resume, run, stop_run, delete (got ` + strconv.Quote(da.Op) + `).`, nil
+}
+
+func (a *Agent) execCronDefine(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	var da cronDefineArgs
+	if err := json.Unmarshal(args, &da); err != nil {
+		return `cron_define needs {"op": "create"|"update", ...the job's fields}.`, nil
+	}
+	switch da.Op {
+	case "create":
+		// The origin conversation is the conversation the job is created
+		// FROM: a task action's result posts back here (the user asked
+		// for the job in THIS chat — the summary belongs in THIS chat).
+		spec := jobSpecFromDefine(da)
+		if convID := conversationFromContext(ctx); convID != "" {
+			spec.OriginConv = convID
+		}
+		_, report, err := a.CreateJob(ctx, handle, spec)
+		if err != nil {
+			return fmt.Sprintf("job not created: %v", err), nil
+		}
+		return report, nil
+	case "update":
+		if da.JobID == "" {
+			return `cron_define's update needs a "job_id" (from cron_view's list).`, nil
+		}
+		report, err := a.UpdateJob(ctx, handle, da.JobID, jobSpecFromDefine(da))
+		if err != nil {
+			return fmt.Sprintf("job not updated: %v", err), nil
+		}
+		return report, nil
+	}
+	return `cron_define's op is "create" or "update" (got ` + strconv.Quote(da.Op) + `).`, nil
+}
+
+// jobSpecFromDefine maps cron_define's flat arguments to the JobSpec.
+func jobSpecFromDefine(da cronDefineArgs) JobSpec {
+	return JobSpec{
+		Name: da.Name, ScheduleKind: da.ScheduleKind, ScheduleValue: da.ScheduleValue,
+		ActionKind: da.ActionKind, TaskTitle: da.TaskTitle, TaskDescription: da.TaskDescription,
+		NotifyTitle: da.NotifyTitle, NotifyBody: da.NotifyBody, LogPath: da.LogPath,
+		Command: da.Command, Cwd: da.Cwd, TimeoutSeconds: da.TimeoutSeconds,
+		OutputPolicy: da.OutputPolicy, TaskSignal: da.TaskSignal,
+		DependsOnJobs:  da.DependsOnJobs,
+		DependsOnJobID: da.DependsOnJobID,
+		HookSource:     da.HookSource,
+	}
 }
 
 // ── executors ─────────────────────────────────────────────────────────
@@ -454,7 +445,7 @@ func (a *Agent) execCronList(ctx context.Context, handle string, _ json.RawMessa
 func (a *Agent) execCronShow(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ta cronJobIDArgs
 	if err := json.Unmarshal(args, &ta); err != nil {
-		return `cron_show needs {"job_id": "..."}.`, nil
+		return `cron_view's show needs a "job_id" (from the list).`, nil
 	}
 	view, runs, err := a.JobDetail(ctx, handle, ta.JobID)
 	if err != nil {
@@ -487,7 +478,6 @@ func (a *Agent) execCronShow(ctx context.Context, handle string, args json.RawMe
 	return strings.TrimRight(out, "\n"), nil
 }
 
-// indentLines indents every line (a tool-result's nested block).
 func indentLines(s string) string {
 	lines := strings.Split(s, "\n")
 	for i := range lines {
@@ -496,54 +486,10 @@ func indentLines(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-func (a *Agent) execCronCreate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	var ca cronCreateArgs
-	if err := json.Unmarshal(args, &ca); err != nil {
-		return fmt.Sprintf("invalid arguments: %v", err), nil
-	}
-	spec := jobSpecFromCreate(ca)
-	// The origin conversation is the conversation the job is created
-	// FROM: a task action's result posts back here (the user asked for
-	// the job in THIS chat — the summary belongs in THIS chat).
-	if convID := conversationFromContext(ctx); convID != "" {
-		spec.OriginConv = convID
-	}
-	_, report, err := a.CreateJob(ctx, handle, spec)
-	if err != nil {
-		return fmt.Sprintf("job not created: %v", err), nil
-	}
-	return report, nil
-}
-
-func (a *Agent) execCronUpdate(ctx context.Context, handle string, args json.RawMessage) (string, error) {
-	var ua cronUpdateArgs
-	if err := json.Unmarshal(args, &ua); err != nil {
-		return fmt.Sprintf("invalid arguments: %v", err), nil
-	}
-	if ua.JobID == "" {
-		return `cron_update needs "job_id".`, nil
-	}
-	spec := JobSpec{
-		Name: ua.Name, ScheduleKind: ua.ScheduleKind, ScheduleValue: ua.ScheduleValue,
-		ActionKind: ua.ActionKind, TaskTitle: ua.TaskTitle, TaskDescription: ua.TaskDescription,
-		NotifyTitle: ua.NotifyTitle, NotifyBody: ua.NotifyBody, LogPath: ua.LogPath,
-		Command: ua.Command, Cwd: ua.Cwd, TimeoutSeconds: ua.TimeoutSeconds,
-		OutputPolicy: ua.OutputPolicy, TaskSignal: ua.TaskSignal,
-		DependsOnJobs:  ua.DependsOnJobs,
-		DependsOnJobID: ua.DependsOnJobID,
-		HookSource:     ua.HookSource,
-	}
-	report, err := a.UpdateJob(ctx, handle, ua.JobID, spec)
-	if err != nil {
-		return fmt.Sprintf("job not updated: %v", err), nil
-	}
-	return report, nil
-}
-
 func (a *Agent) execCronPause(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ta cronJobIDArgs
 	if err := json.Unmarshal(args, &ta); err != nil {
-		return `cron_pause needs {"job_id": "..."}.`, nil
+		return `cron_action's pause needs a "job_id".`, nil
 	}
 	if err := a.PauseJob(ctx, handle, ta.JobID); err != nil {
 		return fmt.Sprintf("job not paused: %v", err), nil
@@ -554,7 +500,7 @@ func (a *Agent) execCronPause(ctx context.Context, handle string, args json.RawM
 func (a *Agent) execCronResume(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ta cronJobIDArgs
 	if err := json.Unmarshal(args, &ta); err != nil {
-		return `cron_resume needs {"job_id": "..."}.`, nil
+		return `cron_action's resume needs a "job_id".`, nil
 	}
 	if err := a.ResumeJob(ctx, handle, ta.JobID); err != nil {
 		return fmt.Sprintf("job not resumed: %v", err), nil
@@ -565,7 +511,7 @@ func (a *Agent) execCronResume(ctx context.Context, handle string, args json.Raw
 func (a *Agent) execCronRun(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ta cronJobIDArgs
 	if err := json.Unmarshal(args, &ta); err != nil {
-		return `cron_run needs {"job_id": "..."}.`, nil
+		return `cron_action's run needs a "job_id".`, nil
 	}
 	report, err := a.RunJobNow(ctx, handle, ta.JobID)
 	if err != nil {
@@ -577,7 +523,7 @@ func (a *Agent) execCronRun(ctx context.Context, handle string, args json.RawMes
 func (a *Agent) execCronDelete(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ta cronJobIDArgs
 	if err := json.Unmarshal(args, &ta); err != nil {
-		return `cron_delete needs {"job_id": "..."}.`, nil
+		return `cron_action's delete needs a "job_id".`, nil
 	}
 	if err := a.DeleteJob(ctx, handle, ta.JobID); err != nil {
 		return fmt.Sprintf("job not deleted: %v", err), nil
@@ -588,7 +534,7 @@ func (a *Agent) execCronDelete(ctx context.Context, handle string, args json.Raw
 func (a *Agent) execCronStopRun(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ta cronJobIDArgs
 	if err := json.Unmarshal(args, &ta); err != nil {
-		return `cron_stop_run needs {"job_id": "..."}.`, nil
+		return `cron_action's stop_run needs a "job_id".`, nil
 	}
 	report, err := a.StopJobRun(ctx, handle, ta.JobID)
 	if err != nil {

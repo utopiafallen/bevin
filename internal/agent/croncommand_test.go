@@ -31,7 +31,7 @@ func testContainerCwd() string {
 }
 
 // commandJob creates a user-owned command job. The ActionConfig goes
-// through jobActionConfig — the same creation gate cron_create uses —
+// through jobActionConfig — the same creation gate cron_define's create uses —
 // so the tests round-trip the creation validation against the fire-time
 // parse.
 func commandJob(t *testing.T, a *Agent, handle, id, name string, spec JobSpec) *store.CronJob {

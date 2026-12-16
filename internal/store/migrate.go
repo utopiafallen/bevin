@@ -234,7 +234,7 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 	{
 		// v14: cron_runs.output — the command action's
 		// captured (capped) stdout+stderr. The run history carries "what the check saw": the
-		// board's run detail and the agent's cron_show render it. '' =
+		// board's run detail and the agent's cron_view's show render it. '' =
 		// no captured output (a non-command row, a command that
 		// produced none, or a hard error before any output).
 		version: 14,

@@ -469,7 +469,7 @@ func TestSkillCurationWireTools(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"cron_list", "cron_create", "interactive_exec", "set_profile",
+		"cron_view", "cron_define", "interactive_exec", "set_profile",
 	} {
 		if wireOffers(wire, name) {
 			t.Errorf("%s offered to the skill-curation conversation (a task withholding)", name)

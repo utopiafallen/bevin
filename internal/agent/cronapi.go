@@ -25,7 +25,7 @@ import (
 )
 
 // JobView is a job + its live execution state (the board's row and
-// cron_list's payload): the job row, its newest audit run, and — for a
+// cron_view's list payload): the job row, its newest audit run, and — for a
 // task-action job — the state of the task the newest run spawned (the
 // "running" pill + the transcript link). For a one-shot the run row
 // closes at fire, so the task's own state is the run's state.
@@ -33,7 +33,7 @@ import (
 // job's command is in flight (no task yet — the run's own output is
 // the result, and stop kills the exec). DepStateText is the live
 // settlement of a one-shot dependency (the board's waiting pill /
-// cron_show's line).
+// cron_view's show line).
 type JobView struct {
 	store.CronJob
 	LastRun        *store.CronRun `json:"last_run,omitempty"`
@@ -84,7 +84,7 @@ func (a *Agent) jobView(us *store.UserStore, j *store.CronJob) *JobView {
 }
 
 // JobViews lists the user's jobs with their live execution state (the
-// board's list, cron_list).
+// board's list — cron_view's list op).
 func (a *Agent) JobViews(ctx context.Context, handle string) ([]JobView, error) {
 	if a.crons == nil {
 		return nil, errors.New("the cron engine is not running")
@@ -105,7 +105,7 @@ func (a *Agent) JobViews(ctx context.Context, handle string) ([]JobView, error) 
 }
 
 // JobDetail returns one job + its run history (the board's detail,
-// cron_show): the job with its live state, and the audit, newest first
+// cron_view's show): the job with its live state, and the audit, newest first
 // (capped — the board's full history view). Each task run gets its
 // conversation id (the board's per-run transcript link — a presentation
 // join over the task row).
@@ -224,7 +224,7 @@ func (a *Agent) JobForTask(handle, taskID string) (*store.CronJob, bool) {
 	return j, true
 }
 
-// RunJobNow forces one evaluation of the job right now (cron_run —
+// RunJobNow forces one evaluation of the job right now (cron_action's run —
 // "run it once now"): scheduled under the tick lock like any due tick,
 // so the skip-while-running rule holds; the report names what happened
 // (fired / skipped with the hook's reason / error).
@@ -239,7 +239,7 @@ func (a *Agent) RunJobNow(ctx context.Context, handle, jobID string) (string, er
 	return fmt.Sprintf("job %q evaluated now: %s", jobID, runReport(run)), nil
 }
 
-// StopJobRun stops the job's in-flight run instance (cron_stop_run /
+// StopJobRun stops the job's in-flight run instance (cron_action's stop_run /
 // the board's stop button): a task run is canceled (the standard task
 // cancel — it settles as canceled, and its transcript stays the audit
 // trail); a COMMAND run is killed (the backend terminates the process,
@@ -252,7 +252,7 @@ func (a *Agent) StopJobRun(ctx context.Context, handle, jobID string) (string, e
 	return a.crons.StopJobRun(ctx, handle, jobID)
 }
 
-// runReport renders an audit row's outcome for tool reports (cron_run).
+// runReport renders an audit row's outcome for tool reports (cron_action's run).
 func runReport(run *store.CronRun) string {
 	if run == nil {
 		return "no record"
@@ -329,8 +329,8 @@ func dataRelPath(p string) (string, error) {
 	return clean, nil
 }
 
-// JobSpec is the agent-facing job definition (cron_create /
-// cron_update's flat arguments): schedule + action + optional hook.
+// JobSpec is the agent-facing job definition (cron_define's
+// flat arguments): schedule + action + optional hook.
 // Empty fields on an update mean "keep" (replace-or-keep per field).
 // The per-action fields are kind-agnostic: jobActionConfig interprets
 // them for the kind (task_title/description for the task action and the
@@ -363,9 +363,9 @@ type JobSpec struct {
 	// CLEAR the set (the clear path — no delete + recreate); non-empty
 	// = replace the set.
 	DependsOnJobs []string `json:"depends_on_jobs"`
-	// DependsOnJobID is the deprecated single-edge alias (v22): a
-	// single ID = a one-element set. Kept only so a v22-era tool call
-	// never silently drops an edge; prefer DependsOnJobs.
+	// DependsOnJobID is the deprecated single-edge alias: a single ID
+	// = a one-element set. Kept so old calls never silently drop an
+	// edge; prefer DependsOnJobs.
 	DependsOnJobID string `json:"depends_on_job_id"`
 }
 
@@ -559,7 +559,7 @@ func jobActionConfig(spec JobSpec) (string, error) {
 	return string(b), nil
 }
 
-// CreateJob validates + arms a USER-owned job (cron_create). The next
+// CreateJob validates + arms a USER-owned job (cron_define's create). The next
 // fire: an interval job is due NOW (a created check runs promptly on
 // the next tick); an at job is due at its target (a past/now target
 // fires on the next tick — the fire-once catch-up).
@@ -656,8 +656,8 @@ func hookSkipReason(res *hookResult) string {
 	return "the hook returned fire=false without a reason"
 }
 
-// UpdateJob applies a partial definition change to a USER-owned job
-// (cron_update): each non-empty spec field replaces the current value
+// UpdateJob applies a partial definition change to a USER-owned job (cron_define's
+// update): each non-empty spec field replaces the current value
 // (replace-or-keep per field — the live-config pattern); a schedule
 // change re-arms the clock (interval -> due now; at -> due at the new
 // target); a hook change (or any update of a hooked job) re-runs the

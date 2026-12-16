@@ -67,7 +67,7 @@ type cronSystem struct {
 	mu       sync.Mutex
 	inFlight map[string]string // jobID -> taskID ("" = a command in flight, no task yet; the mark is cleared when the instance settles)
 	// cmdCancel is the "" mark's twin: the in-flight command's cancel
-	// (cron_stop_run / the board's stop button kills the exec — the
+	// (cron_action's stop_run / the board's stop button kills the exec — the
 	// backend terminates the process, the async run settles the error
 	// row).
 	cmdCancel map[string]context.CancelFunc
@@ -353,7 +353,7 @@ func (cs *cronSystem) runInstance(handle string, us *store.UserStore, j *store.C
 
 // RunJobNow forces one evaluation of the job right now, under the tick
 // lock (single-flight with the ticker — the same race the boot catch-up
-// faces): cron_run's path ("run it once now"). The schedule clock is
+// faces): cron_action's run path ("run it once now"). The schedule clock is
 // left alone (a manual extra does not consume the next scheduled fire);
 // a one-shot is consumed by the evaluation (the caller-side disable).
 // Returns the audit row recorded.
@@ -415,7 +415,7 @@ func (cs *cronSystem) EvalCronJob(handle string, j *store.CronJob) (*hookResult,
 		cronState(j, time.Now().Unix(), cs.lastFiredContext(us, j.ID)), timeout)
 }
 
-// StopJobRun stops the job's in-flight run instance (cron_stop_run /
+// StopJobRun stops the job's in-flight run instance (cron_action's stop_run /
 // the board's "stop run"). A task instance: the standard task cancel
 // (it settles as canceled). A COMMAND instance (the "" mark): its exec
 // is canceled — the backend terminates the process and the async run

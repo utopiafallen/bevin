@@ -60,7 +60,7 @@ func TestSecurityReviewToolSurface(t *testing.T) {
 	}
 	// The checklist's core reads are present (the reviewer must be
 	// able to work the checklist at all).
-	for _, want := range []string{"skill_search", "skill_load", "user_data_search", "cron_list", "cron_show", "vault_list"} {
+	for _, want := range []string{"skill_search", "skill_load", "user_data_search", "cron_view", "vault_list"} {
 		if !names[want] {
 			t.Errorf("the review surface lacks %q — the checklist cannot be worked", want)
 		}

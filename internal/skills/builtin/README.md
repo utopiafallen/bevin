@@ -11,7 +11,7 @@ The set can legitimately be small or even empty while skills are still
 being iterated — an empty `builtin/` is a valid build state (the loader
 treats it as "no harness skills in this build yet"). Shipped so far:
 `cron-hooks` (2026-11-30) — the Starlark authoring contract for the
-jobs system's cron hooks (the knowledge cron_create's description
+jobs system's cron hooks (the knowledge cron_define's description
 points at); `research` (2026-11-30) — the general multi-part working
 procedure (one loop, four modes: investigate / discover / assess /
 plan; the design log's HARNESS SKILLS section, draft v1.3);

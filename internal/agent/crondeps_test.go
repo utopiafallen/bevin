@@ -9,7 +9,7 @@
 // - A failed set (ANY dependency settled without a successful action,
 // or is gone) terminal-skips the dependent: one audit row naming
 // the failed dependency, then disabled — the graph edge ends.
-// - cron_run overrides the wait (an explicit "run it now").
+// - cron_action's run overrides the wait (an explicit "run it now").
 // - The set is replace-or-keep on update, and [] CLEARS it (the clear
 // path — no delete + recreate).
 // - Validation: one-shot to one-shot only, targets must exist, no
