@@ -108,6 +108,79 @@ func isASCIILetter(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+// userDirPath is the user's data directory on the SERVER side
+// (<dataDir>/users/<handle>) — the place the container backend maps its
+// data dir (ContainerDataDir) into.
+func (a *Agent) userDirPath(handle string) string {
+	return filepath.Join(a.dataDir, "users", handle)
+}
+
+// containerDataDir is the live backend's mapped data dir ("" when the
+// platform has no container backend — no user-environment view exists,
+// only the server-side paths).
+func (a *Agent) containerDataDir() string {
+	if bk := a.containerBackend(); bk != nil {
+		return bk.ContainerDataDir()
+	}
+	return ""
+}
+
+// relativeUnder returns p with the base prefix stripped ("" and false
+// when p is not strictly under base). Both sides compare in slash form,
+// case-INSENSITIVELY on windows (the model may write c:\data for
+// C:\data — the filesystem does not distinguish).
+func relativeUnder(base, p string) (string, bool) {
+	b := strings.TrimRight(strings.ReplaceAll(base, `\`, "/"), "/")
+	s := strings.ReplaceAll(p, `\`, "/")
+	if b == "" || len(s) <= len(b) {
+		return "", false
+	}
+	ok := strings.HasPrefix(s, b)
+	if runtime.GOOS == "windows" {
+		ok = strings.EqualFold(s[:len(b)], b)
+	}
+	if !ok || s[len(b)] != '/' {
+		return "", false
+	}
+	rest := strings.TrimLeft(s[len(b)+1:], "/")
+	return rest, rest != ""
+}
+
+// userPathForServerPath reports a file that lives in the user dir in the
+// form the USER'S ENVIRONMENT sees it: the server's <userDir>/<rel> is
+// the container's <containerDataDir>/<rel> (C:\data\... on windows,
+// /data/... on linux). Files outside the user dir — and platforms
+// without a container backend — come back unchanged (only the
+// server-side path is reachable there).
+func (a *Agent) userPathForServerPath(handle, serverPath string) string {
+	cdd := a.containerDataDir()
+	if cdd == "" {
+		return serverPath
+	}
+	rel, ok := relativeUnder(a.userDirPath(handle), serverPath)
+	if !ok {
+		return serverPath
+	}
+	return filepath.Join(cdd, rel)
+}
+
+// serverPathForUserPath is userPathForServerPath's inverse at READ time
+// (send_agent_mail's attachments): a path under the container's data dir
+// names a file in the user dir, which the server-side reader finds at
+// <userDir>/<rest>. Other paths (server-local files) come back
+// unchanged and are read where they are.
+func (a *Agent) serverPathForUserPath(handle, p string) string {
+	cdd := a.containerDataDir()
+	if cdd == "" {
+		return p
+	}
+	rel, ok := relativeUnder(cdd, p)
+	if !ok {
+		return p
+	}
+	return filepath.Join(a.userDirPath(handle), rel)
+}
+
 // refreshWorkspaceFileMeta updates the P12 metadata row when the edited
 // path is a WORKSPACE file (the default layout: a workspace folder under
 // the mapped data dir) so search/ingest sees the agent's edit. Non-

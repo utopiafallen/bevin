@@ -149,7 +149,13 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 			if !filepath.IsAbs(path) {
 				return fmt.Sprintf("send_agent_mail: attachment %q is not an absolute path — attachments take absolute paths in the user's environment.", path), nil
 			}
-			fi, err := os.Stat(path)
+			// The path is the USER-ENVIRONMENT view (what the browser
+			// screenshot reports and the model copies back). This executor
+			// reads from the SERVER filesystem, where that same file lives
+			// under the user dir — map it back. A path outside the data
+			// dir (a server-local file) is left where it is.
+			readPath := a.serverPathForUserPath(handle, path)
+			fi, err := os.Stat(readPath)
 			if err != nil {
 				return fmt.Sprintf("send_agent_mail: cannot read attachment %s: %v — the file must exist and be readable in the user's environment.", path, err), nil
 			}
@@ -163,7 +169,7 @@ func executeAgentMail(a *Agent) func(ctx context.Context, handle string, args js
 			if total > maxMailAttachmentsBytes {
 				return fmt.Sprintf("send_agent_mail: the attachments total more than the %d-byte cap.", maxMailAttachmentsBytes), nil
 			}
-			data, err := os.ReadFile(path)
+			data, err := os.ReadFile(readPath)
 			if err != nil {
 				return fmt.Sprintf("send_agent_mail: reading attachment %s: %v", path, err), nil
 			}

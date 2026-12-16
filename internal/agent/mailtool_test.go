@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/utopiafallen/bevin/internal/config"
+	"github.com/utopiafallen/bevin/internal/sandbox"
 )
 
 // configuredAgentMail is a live-configured agent-mail section (the test
@@ -220,6 +221,71 @@ func TestAgentMailAttachments(t *testing.T) {
 	}
 	if strings.Contains(res, "attachment") {
 		t.Errorf("the attachmentless result must not mention attachments: %.200s", res)
+	}
+}
+
+// TestAgentMailAttachmentUserPath — the browser screenshot REPORTS the
+// user-environment path (C:\data\... / /data/...), and the model hands
+// that exact spelling to send_agent_mail. The executor reads from the
+// SERVER filesystem, where the file lives under the user dir — so it
+// must map the user path back. This test pins the full loop: the file is
+// written where saveBrowserShot writes it (server-side, under the user
+// dir), the attachment is passed in user-environment form, and the seam
+// receives the bytes.
+func TestAgentMailAttachmentUserPath(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	cfg.AgentMail = configuredAgentMail()
+	a.cfgMu.Lock()
+	a.cfg.AgentMail = configuredAgentMail()
+	a.cfgMu.Unlock()
+	a.SetContainerBackend(func() sandbox.Backend { return newFakeContainerBackend() })
+	cdd := newFakeContainerBackend().ContainerDataDir()
+
+	// The server-side file, exactly where saveBrowserShot writes it.
+	userDir := filepath.Join(a.dataDir, "users", "alice")
+	shotDir := filepath.Join(userDir, ".browser-shots", "u1")
+	os.MkdirAll(shotDir, 0o755)
+	serverPath := filepath.Join(shotDir, "1700000000-1.png")
+	os.WriteFile(serverPath, []byte{0x89, 'P', 'N', 'G', 0x01, 0x02}, 0o644)
+
+	// The model sees (and sends back) the USER-environment spelling.
+	userPath := a.userPathForServerPath("alice", serverPath)
+	if userPath == serverPath {
+		t.Fatalf("the mapping must produce a distinct user-environment path: %q", userPath)
+	}
+	if !strings.HasPrefix(strings.ReplaceAll(userPath, `\`, "/"), strings.TrimRight(strings.ReplaceAll(cdd, `\`, "/"), "/")+"/") {
+		t.Fatalf("the user path must live under the container data dir %q: %q", cdd, userPath)
+	}
+
+	var gotAtts []MailAttachment
+	a.SendAgentMail = func(ctx context.Context, handle, convID, to, subject, body, bodyHTML string, atts []MailAttachment) (string, error) {
+		gotAtts = atts
+		return "alice@example.com", nil
+	}
+	tl, _ := a.tools.Get("send_agent_mail")
+	res, err := tl.Execute(context.Background(), "alice",
+		json.RawMessage(`{"to":"x@example.com","subject":"s","body":"b","attachments":[`+jsonPath(userPath)+`]}`))
+	if err != nil {
+		t.Fatalf("the send must be a result, not an error: %v", err)
+	}
+	if len(gotAtts) != 1 {
+		t.Fatalf("the seam got %d attachments, want 1 (the user path must map back to the server file): %s", len(gotAtts), res)
+	}
+	if gotAtts[0].Name != "1700000000-1.png" || string(gotAtts[0].Data) != string([]byte{0x89, 'P', 'N', 'G', 0x01, 0x02}) {
+		t.Errorf("the seam got the wrong attachment: %+v", gotAtts[0])
+	}
+
+	// A user path that maps to a NON-existent server file is a result
+	// (not a crash), naming the user path the model actually passed.
+	missingUser := filepath.Join(cdd, ".browser-shots", "u1", "nope.png")
+	res, err = tl.Execute(context.Background(), "alice",
+		json.RawMessage(`{"to":"x@example.com","subject":"s","body":"b","attachments":[`+jsonPath(missingUser)+`]}`))
+	if err != nil {
+		t.Fatalf("must be a result, not an error: %v", err)
+	}
+	if !strings.Contains(res, "cannot read attachment") || !strings.Contains(res, missingUser) {
+		t.Errorf("the missing-file result must name the user path: %.200s", res)
 	}
 }
 

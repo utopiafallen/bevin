@@ -35,7 +35,7 @@ Commands:
 - readItems (selector) — the items matching selector, in VISUAL order (not DOM order), deduped, text + first link, after the page settles (boilerplate — nav/header/footer/dialogs — is excluded).
 - collect (selector) — EVERY item matching selector on the page, lazy-loaded ones included: scrolls + settles + dedupes until the bottom or nothing new; ONE call, and the result says exactly how it stopped.
 - scroll (direction?, viewports?) — move whole viewports (direction down|up|top|bottom, default: down 1) and wait for settle; reports position + bottom reached.
-- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path + the capture attached as image N (for send_agent_mail attachments, image_analyze, image_regions)
+- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path in the user's environment (C:\data\... on windows, /data/... on linux — the same path a send_agent_mail attachment takes) + the capture attached as image N (for image_analyze, image_regions)
 - click (element|selector) — click #N, a CSS selector, or the element's visible text (when it is not in the table)
 - type (element|selector, text) — click + type (a trailing newline = Enter)
 - select (element|selector, value) — pick a <select> option (value or visible text)
@@ -291,11 +291,20 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			if err != nil {
 				return fmt.Sprintf("Screenshot of %s captured: %s, but saving the scratch file FAILED (%v) — no path, so no mail attachment; the capture is attached as image %d.", pageURL, screenshotDims(sc), err, n), nil
 			}
+			// The REPORTED path is the user-environment view: the user dir
+			// is mapped into the container at the backend's data dir, so
+			// what the server wrote at <userDir>/... is C:\data\... (or
+			// /data/...) where the model's exec and the user's files live.
+			// The server-side spelling was unreachable from the container
+			// (the 2026-12-16 field run: copy from the reported G:\...
+			// path failed with "cannot find the drive"); send_agent_mail
+			// maps the user path back for its server-side read.
+			reported := ag.userPathForServerPath(handle, path)
 			var box *browser.Clip
 			if a.Selector != "" {
 				box = opts.Clip
 			}
-			return screenshotResultLine(pageURL, sc, path, n, a.Selector, box), nil
+			return screenshotResultLine(pageURL, sc, reported, n, a.Selector, box), nil
 		case "click", "type", "select":
 			return doElementAction(ctx, inst, convID, a)
 		case "waitFor":
@@ -613,8 +622,10 @@ func screenshotDims(sc *browser.ScreenshotCapture) string {
 //
 //	Screenshot of <url> captured: W x H px (viewport VW px @ DPR), saved to PATH, attached as image N.
 //
-// The path is the load-bearing half — a same-turn send_agent_mail
-// references it. The large-file note rides only for ≥1 MB captures (the
+// The path is the load-bearing half — the USER-ENVIRONMENT view of the
+// scratch file (the call site maps the server-side path through
+// userPathForServerPath), and the same-turn send_agent_mail references
+// exactly this spelling (its executor maps it back server-side). The large-file note rides only for ≥1 MB captures (the
 // full_page-on-a-long-page risk). Element scope adds a clause — the
 // selector + its box in CSS px, the model's verification signal: capture
 // dims ≈ box × DPR, so a 40x40 capture of "the product image" means the

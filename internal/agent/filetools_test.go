@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -727,5 +728,103 @@ func TestEditFileLineEndings(t *testing.T) {
 	}
 	if bk.get(p) != "alpha\r\nbeta\r\n" {
 		t.Fatal("a near-miss must not modify the file")
+	}
+}
+
+// TestUserServerPathMapping pins the two-way mapping between the server's
+// user dir and the user environment's data dir (the browser screenshot
+// REPORTS the user-environment spelling — C:\data\... / /data/... — and
+// send_agent_mail READS it back through the same mapping): a file under
+// <dataDir>/users/<handle>/<rel> is <containerDataDir>/<rel>; the round
+// trip is the identity; files outside the user dir (server-local) and
+// platforms without a container backend pass through unchanged in both
+// directions.
+func TestUserServerPathMapping(t *testing.T) {
+	a := vaultTestAgent(t, nil)
+	bk := newFakeContainerBackend()
+	a.SetContainerBackend(func() sandbox.Backend { return bk })
+	cdd := bk.ContainerDataDir()
+
+	userFile := filepath.Join(a.dataDir, "users", "h1", ".browser-shots", "u1", "1700000000-1.png")
+	if got, want := a.userPathForServerPath("h1", userFile), cpath("/data/.browser-shots/u1/1700000000-1.png"); got != want {
+		t.Errorf("userPathForServerPath = %q, want %q", got, want)
+	}
+	if got, want := a.serverPathForUserPath("h1", cpath("/data/.browser-shots/u1/1700000000-1.png")), userFile; got != want {
+		t.Errorf("serverPathForUserPath = %q, want %q", got, want)
+	}
+	// Round trip: the user path maps back to the exact server file.
+	if got := a.serverPathForUserPath("h1", a.userPathForServerPath("h1", userFile)); got != userFile {
+		t.Errorf("round trip = %q, want %q", got, userFile)
+	}
+	// A workspace file (the other shape the mail attachments carry).
+	wsFile := filepath.Join(a.dataDir, "users", "h1", "workspaces", "w1", "shot.png")
+	if got, want := a.userPathForServerPath("h1", wsFile), cpath("/data/workspaces/w1/shot.png"); got != want {
+		t.Errorf("userPathForServerPath(ws) = %q, want %q", got, want)
+	}
+
+	// Server-local files (outside the user dir) are untouched in both
+	// directions.
+	local := filepath.Join(t.TempDir(), "local.png")
+	if got := a.userPathForServerPath("h1", local); got != local {
+		t.Errorf("a file outside the user dir must come back unchanged: %q", got)
+	}
+	if got := a.serverPathForUserPath("h1", local); got != local {
+		t.Errorf("a server-local path must come back unchanged: %q", got)
+	}
+	// Boundary: the data dir's SIBLING (<cdd>x\...) is a different dir,
+	// not under it.
+	sib := cpath("/datax/shot.png")
+	if got := a.serverPathForUserPath("h1", sib); got != sib {
+		t.Errorf("the sibling dir %q is not under the data dir: %q", sib, got)
+	}
+	// The data dir itself (no file under it) is not mapped.
+	if got := a.serverPathForUserPath("h1", cdd); got != cdd {
+		t.Errorf("the bare data dir must come back unchanged: %q", got)
+	}
+
+	if runtime.GOOS == "windows" {
+		// Windows paths are case-insensitive: c:\data\... names the same
+		// file as C:\data\... (the model may write either).
+		lc := strings.ToLower(cpath("/data/workspaces/w1/shot.png"))
+		if got, want := a.serverPathForUserPath("h1", lc), filepath.Join(a.dataDir, "users", "h1", "workspaces", "w1", "shot.png"); got != want {
+			t.Errorf("windows mapping must be case-insensitive: %q, want %q", got, want)
+		}
+	}
+
+	// No container backend: both directions are the identity (on such a
+	// host only the server-side paths are reachable).
+	bare := vaultTestAgent(t, nil)
+	if got := bare.userPathForServerPath("h1", userFile); got != userFile {
+		t.Errorf("no backend must leave the server path alone: %q", got)
+	}
+	if got := bare.serverPathForUserPath("h1", cpath("/data/x.png")); got != cpath("/data/x.png") {
+		t.Errorf("no backend must leave the user path alone: %q", got)
+	}
+}
+
+// TestRelativeUnder pins the prefix strip's edges: slash normalization,
+// the strict-under rule (the dir itself is not under itself), and the
+// sibling-dir boundary (C:\datax is not C:\data).
+func TestRelativeUnder(t *testing.T) {
+	cases := []struct {
+		base, p, want string
+		ok            bool
+	}{
+		{`C:\data`, `C:\data\a\b.png`, "a/b.png", true},
+		{`C:\data`, `C:/data/a/b.png`, "a/b.png", true}, // mixed separators
+		{`C:\data`, `C:\datax\b.png`, "", false},        // sibling dir
+		{`C:\data`, `C:\data`, "", false},               // the dir itself
+		{`C:\data`, `C:\data\`, "", false},              // trailing sep = the dir
+		{`C:\data`, `C:\other\b.png`, "", false},        // elsewhere
+	}
+	for _, c := range cases {
+		if got, ok := relativeUnder(c.base, c.p); got != c.want || ok != c.ok {
+			t.Errorf("relativeUnder(%q, %q) = (%q, %v), want (%q, %v)", c.base, c.p, got, ok, c.want, c.ok)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if got, ok := relativeUnder(`C:\data`, `c:\data\a.png`); got != "a.png" || !ok {
+			t.Errorf("windows fold: (%q, %v), want (a.png, true)", got, ok)
+		}
 	}
 }
