@@ -111,12 +111,19 @@ func (sm *SidecarManager) EnsureAll(ctx context.Context, cfg *config.ServerConfi
 	return nil
 }
 
-// EnsureConfigured (re-)provisions ONLY the sidecars recorded in cfg (a
-// non-empty endpoint). The normal-mode supervisor uses it: setup owns initial
-// provisioning (EnsureAll provisions everything and records the endpoints into
-// the config), and the supervisor's job is to keep the configured sidecars
-// alive — never to install a sidecar that setup never provisioned (a config
-// without sidecar endpoints stays sidecar-free).
+// EnsureConfigured (re-)provisions the sidecars: the process sidecars
+// (qdrant, llama-server) ONLY when recorded in cfg (a non-empty endpoint) —
+// a data store + a multi-GB model are never auto-installed on a running
+// server — and the filesystem sidecars (ffmpeg, poppler) ALWAYS: an empty
+// endpoint auto-provisions (the upgrade path — a server set up before the
+// kind existed gets the stateless binary retroactively; the probe-first
+// Ensure makes a recorded, healthy endpoint a no-op). A newly-landed
+// endpoint is persisted back to server.toml (persistRecordedSidecars) so the
+// on-disk config — the admin panel's + the next boot's source of truth —
+// matches the running state. The normal-mode supervisor calls it every tick:
+// setup owns initial provisioning (EnsureAll provisions everything and
+// records the endpoints into the config), and the supervisor keeps the
+// configured sidecars alive + picks up the filesystem kinds setup never saw.
 func (sm *SidecarManager) EnsureConfigured(ctx context.Context, cfg *config.ServerConfig) error {
 	if cfg.Sidecars.Qdrant != "" {
 		ep, err := sm.Ensure(ctx, cfg.DataDir, KindQdrant, cfg.Sidecars.Qdrant)
@@ -125,19 +132,32 @@ func (sm *SidecarManager) EnsureConfigured(ctx context.Context, cfg *config.Serv
 		}
 		cfg.Sidecars.Qdrant = ep
 	}
-	if cfg.Sidecars.FFmpeg != "" {
-		ef, err := sm.Ensure(ctx, cfg.DataDir, KindFFmpeg, cfg.Sidecars.FFmpeg)
-		if err != nil {
-			return fmt.Errorf("ffmpeg: %w", err)
-		}
-		cfg.Sidecars.FFmpeg = ef
+	// The filesystem sidecars (ffmpeg, poppler): no guard — an empty
+	// endpoint auto-provisions (see the method doc). The in-memory endpoints
+	// are live for the agent immediately (it reads the shared cfg); the
+	// persist below makes the on-disk config agree.
+	ffmpegBlank := cfg.Sidecars.FFmpeg == ""
+	ef, err := sm.Ensure(ctx, cfg.DataDir, KindFFmpeg, cfg.Sidecars.FFmpeg)
+	if err != nil {
+		return fmt.Errorf("ffmpeg: %w", err)
 	}
-	if cfg.Sidecars.Poppler != "" {
-		epo, err := sm.Ensure(ctx, cfg.DataDir, KindPoppler, cfg.Sidecars.Poppler)
-		if err != nil {
-			return fmt.Errorf("poppler: %w", err)
+	cfg.Sidecars.FFmpeg = ef
+	popplerBlank := cfg.Sidecars.Poppler == ""
+	epo, err := sm.Ensure(ctx, cfg.DataDir, KindPoppler, cfg.Sidecars.Poppler)
+	if err != nil {
+		return fmt.Errorf("poppler: %w", err)
+	}
+	cfg.Sidecars.Poppler = epo
+	// A newly-landed endpoint (empty → recorded) goes back to server.toml —
+	// the admin panel reads the on-disk config, and the next boot must not
+	// re-derive what this boot already installed (see
+	// persistRecordedSidecars for the lost-update rule).
+	if (ffmpegBlank && cfg.Sidecars.FFmpeg != "") || (popplerBlank && cfg.Sidecars.Poppler != "") {
+		if perr := persistRecordedSidecars(cfg); perr != nil {
+			// Best-effort: the in-memory endpoints already work; the
+			// re-derive at the next boot is idempotent (cached install).
+			log.Printf("bevin: sidecar: persist recorded endpoints: %v", perr)
 		}
-		cfg.Sidecars.Poppler = epo
 	}
 	if cfg.Sidecars.LlamaServer != "" {
 		ep, err := sm.Ensure(ctx, cfg.DataDir, KindLlamaServer, cfg.Sidecars.LlamaServer)
@@ -149,23 +169,41 @@ func (sm *SidecarManager) EnsureConfigured(ctx context.Context, cfg *config.Serv
 	return nil
 }
 
+// persistRecordedSidecars writes the recorded sidecar endpoints back to
+// server.toml. It re-loads the on-disk config and replaces ONLY its Sidecars
+// section (server-managed — no admin-editable field lives there), so an admin
+// edit that landed on disk after the boot-time load survives the write (the
+// boot-time snapshot is never written back whole). The save is atomic
+// (config.Save).
+func persistRecordedSidecars(cfg *config.ServerConfig) error {
+	onDisk, err := config.Load(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	onDisk.Sidecars = cfg.Sidecars
+	return config.Save(cfg.DataDir, onDisk)
+}
+
 // superviseInterval is how often the sidecar supervisor re-checks the sidecars
 // and respawns any that died mid-session.
 var superviseInterval = 30 * time.Second
 
-// Supervise keeps the CONFIGURED sidecars alive for the life of the process.
-// On start it ensures each one recorded in cfg is up (re-launching any that
-// are down — e.g. after a bevin restart or a machine reboot, since the
-// sidecars are separate processes bevin does not keep alive on its own), then
-// re-checks every superviseInterval and respawns any that died mid-session
-// (crash/OOM). A sidecar with no recorded endpoint (setup never provisioned
-// it) is left alone — the supervisor keeps configured sidecars alive, it does
-// not install new ones (EnsureConfigured). It returns when ctx is done. A down
-// sidecar is re-provisioned via the same idempotent Ensure (probe-first,
-// forward-only), so an already-running sidecar is never disturbed. It updates
-// cfg in place with the endpoints it lands on; it does not write server.toml
-// (the setup wizard + admin edit own the on-disk config, which is re-ensured
-// on the next boot).
+// Supervise keeps the sidecars alive for the life of the process. On start it
+// ensures each one recorded in cfg is up (re-launching any that are down —
+// e.g. after a bevin restart or a machine reboot, since the sidecars are
+// separate processes bevin does not keep alive on its own), then re-checks
+// every superviseInterval and respawns any that died mid-session (crash/OOM).
+// The filesystem sidecars (ffmpeg, poppler) additionally AUTO-PROVISION when
+// setup never recorded them (the upgrade path — a stateless binary is safe to
+// add to a running server); the process sidecars (qdrant, the llama-server
+// embedder) keep the never-install rule — a data store + a multi-GB model are
+// not auto-installed on a production server, so a sidecar-free config stays
+// sidecar-free for them. It returns when ctx is done. A down sidecar is
+// re-provisioned via the same idempotent Ensure (probe-first, forward-only),
+// so an already-running sidecar is never disturbed. It updates cfg in place
+// with the endpoints it lands on and writes a newly-landed endpoint back to
+// server.toml (persistRecordedSidecars — the Sidecars section only, from a
+// fresh on-disk load, so an admin edit is never clobbered).
 func (sm *SidecarManager) Supervise(ctx context.Context, cfg *config.ServerConfig) {
 	for {
 		if err := sm.EnsureConfigured(ctx, cfg); err != nil {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"net"
 	"strconv"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -176,23 +176,40 @@ func TestSuperviseRespawnsAndStops(t *testing.T) {
 	}
 }
 
-// TestSuperviseSkipsUnconfiguredSidecars verifies the supervisor NEVER installs
-// a sidecar that setup never provisioned (no recorded endpoint) — a sidecar-
-// free config stays sidecar-free for the life of the process.
-func TestSuperviseSkipsUnconfiguredSidecars(t *testing.T) {
+// TestSuperviseAutoProvisionsFilesystemSidecars verifies the supervisor's
+// retroactive provisioning: a sidecar-free config gets the FILESYSTEM kinds
+// (ffmpeg, poppler) installed (the upgrade path — a server set up before the
+// kind existed), while the PROCESS kinds (qdrant, the llama-server embedder)
+// stay sidecar-free — a data store + a multi-GB model are never auto-installed
+// on a running server. The landed endpoints are recorded in cfg AND persisted
+// back to server.toml (the on-disk config the admin panel reads).
+func TestSuperviseAutoProvisionsFilesystemSidecars(t *testing.T) {
 	old := superviseInterval
 	superviseInterval = 10 * time.Millisecond
 	defer func() { superviseInterval = old }()
 
-	var installs int32
+	var mu sync.Mutex
+	installs := map[string]int{}
 	sm := NewSidecarManager(
 		func(ctx context.Context, dataDir, kind, endpoint string) (bool, error) { return false, nil },
 		func(ctx context.Context, dataDir, kind string, preferredPort int) (string, error) {
-			atomic.AddInt32(&installs, 1)
+			mu.Lock()
+			installs[kind]++
+			mu.Unlock()
 			return "http://127.0.0.1:1", nil
 		},
 	)
-	cfg := &config.ServerConfig{DataDir: t.TempDir()} // no sidecar endpoints
+	dir := t.TempDir()
+	// One model entry: config.Load (the persist's re-read) requires at least
+	// one [[models]] row.
+	cfg := &config.ServerConfig{
+		DataDir: dir, // no sidecar endpoints
+		Auth:    config.Auth{SessionSecret: "seed"},
+		Models:  []config.Model{{ID: "m1", Provider: "openai", BaseURL: "http://127.0.0.1:1", ModelID: "m1", DisplayName: "M1", MaxContext: 4096, Slots: 1, Enabled: true}},
+	}
+	if err := config.Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -206,7 +223,142 @@ func TestSuperviseSkipsUnconfiguredSidecars(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("supervisor should stop when the context is canceled")
 	}
-	if got := atomic.LoadInt32(&installs); got != 0 {
-		t.Fatalf("supervisor installed %d sidecars for an unconfigured config; want 0", got)
+	mu.Lock()
+	got := map[string]int{}
+	for k, v := range installs {
+		got[k] = v
+	}
+	mu.Unlock()
+	if got[KindQdrant] != 0 || got[KindLlamaServer] != 0 {
+		t.Fatalf("supervisor installed a process sidecar for an unconfigured config: %+v (want qdrant=0 llama-server=0)", got)
+	}
+	if got[KindFFmpeg] < 1 || got[KindPoppler] < 1 {
+		t.Fatalf("supervisor did not auto-provision the filesystem sidecars: %+v (want ffmpeg>=1 poppler>=1)", got)
+	}
+	if cfg.Sidecars.FFmpeg == "" || cfg.Sidecars.Poppler == "" {
+		t.Fatalf("auto-provisioned endpoints not recorded in cfg: %+v", cfg.Sidecars)
+	}
+	onDisk, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.Sidecars.FFmpeg == "" || onDisk.Sidecars.Poppler == "" {
+		t.Fatalf("auto-provisioned endpoints not persisted to server.toml: %+v", onDisk.Sidecars)
+	}
+}
+
+// TestSuperviseUpgradesUnconfiguredPoppler pins the reported upgrade case: a
+// live server set up BEFORE the poppler kind existed (qdrant + llama-server +
+// ffmpeg recorded, poppler blank — the admin panel shows "not configured").
+// The first tick installs ONLY poppler (the healthy recorded sidecars are
+// probe no-ops) and persists the endpoint to server.toml without touching the
+// other recorded endpoints.
+func TestSuperviseUpgradesUnconfiguredPoppler(t *testing.T) {
+	old := superviseInterval
+	superviseInterval = 10 * time.Millisecond
+	defer func() { superviseInterval = old }()
+
+	var mu sync.Mutex
+	installs := map[string]int{}
+	sm := NewSidecarManager(
+		func(ctx context.Context, dataDir, kind, endpoint string) (bool, error) {
+			return kind != KindPoppler, nil // the pre-configured kinds are healthy
+		},
+		func(ctx context.Context, dataDir, kind string, preferredPort int) (string, error) {
+			mu.Lock()
+			installs[kind]++
+			mu.Unlock()
+			return "C:/sidecars/poppler/Library/bin/pdftotext.exe", nil
+		},
+	)
+	dir := t.TempDir()
+	cfg := &config.ServerConfig{
+		DataDir: dir,
+		Auth:    config.Auth{SessionSecret: "seed"},
+		Models:  []config.Model{{ID: "m1", Provider: "openai", BaseURL: "http://127.0.0.1:1", ModelID: "m1", DisplayName: "M1", MaxContext: 4096, Slots: 1, Enabled: true}},
+		Sidecars: config.Sidecars{
+			Qdrant:      "http://127.0.0.1:6333",
+			LlamaServer: "http://127.0.0.1:8080",
+			FFmpeg:      "C:/sidecars/ffmpeg/ffmpeg.exe",
+		},
+	}
+	if err := config.Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		sm.Supervise(ctx, cfg)
+		close(done)
+	}()
+	time.Sleep(100 * time.Millisecond) // several supervise ticks
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("supervisor should stop when the context is canceled")
+	}
+	mu.Lock()
+	got := map[string]int{}
+	for k, v := range installs {
+		got[k] = v
+	}
+	mu.Unlock()
+	if got[KindPoppler] < 1 {
+		t.Fatalf("supervisor did not install the unconfigured poppler: %+v (want >=1)", got)
+	}
+	if got[KindQdrant] != 0 || got[KindLlamaServer] != 0 || got[KindFFmpeg] != 0 {
+		t.Fatalf("healthy recorded sidecars were re-provisioned: %+v (want 0)", got)
+	}
+	onDisk, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.Sidecars.Poppler != "C:/sidecars/poppler/Library/bin/pdftotext.exe" {
+		t.Fatalf("poppler endpoint not persisted to server.toml: %+v", onDisk.Sidecars)
+	}
+	if onDisk.Sidecars.Qdrant != "http://127.0.0.1:6333" || onDisk.Sidecars.LlamaServer != "http://127.0.0.1:8080" || onDisk.Sidecars.FFmpeg != "C:/sidecars/ffmpeg/ffmpeg.exe" {
+		t.Fatalf("persist clobbered the pre-configured endpoints: %+v", onDisk.Sidecars)
+	}
+}
+
+// TestPersistRecordedSidecarsPreservesOnDiskEdits pins the persist's
+// lost-update rule: it re-loads the on-disk config and swaps ONLY the
+// Sidecars section — an admin edit (a non-sidecar field) that landed on disk
+// after the boot-time load survives the write (the boot-time snapshot is
+// never written back whole).
+func TestPersistRecordedSidecarsPreservesOnDiskEdits(t *testing.T) {
+	dir := t.TempDir()
+	boot := &config.ServerConfig{
+		DataDir:  dir,
+		Auth:     config.Auth{SessionSecret: "seed"},
+		Models:   []config.Model{{ID: "m1", Provider: "openai", BaseURL: "http://127.0.0.1:1", ModelID: "m1", DisplayName: "M1", MaxContext: 4096, Slots: 1, Enabled: true}},
+		Sidecars: config.Sidecars{Poppler: "C:/p/pdftotext.exe"},
+	}
+	if err := config.Save(dir, boot); err != nil {
+		t.Fatal(err)
+	}
+	// An admin edit lands on disk after the boot-time load (the in-memory
+	// cfg still holds the boot snapshot).
+	disk, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk.Logging.Level = "debug"
+	if err := config.Save(dir, disk); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistRecordedSidecars(boot); err != nil {
+		t.Fatal(err)
+	}
+	after, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Logging.Level != "debug" {
+		t.Fatalf("persist clobbered the on-disk admin edit: level %q (want debug)", after.Logging.Level)
+	}
+	if after.Sidecars.Poppler != "C:/p/pdftotext.exe" {
+		t.Fatalf("persist did not record the poppler endpoint: %+v", after.Sidecars)
 	}
 }

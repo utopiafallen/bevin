@@ -241,12 +241,16 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.NotifyJobChanged = func(handle, jobID string) {
 		a.events.broadcast(handle, event{Type: "job", ConversationID: jobID})
 	}
-	// Start the sidecar supervisor: it ensures the loopback sidecars (Qdrant,
-	// the llama-server embedder, ffmpeg) are up at boot (re-launching any that
-	// are down after a bevin restart or machine reboot) and respawns any that
-	// die mid-session. It runs in a background goroutine + is stopped by
-	// App.Close. It never blocks the app from coming up (a slow model load
-	// happens in the background; the agent degrades until the sidecar is up).
+	// Start the sidecar supervisor: it ensures the sidecars (Qdrant, the
+	// llama-server embedder, ffmpeg, poppler) are up at boot (re-launching any
+	// that are down after a bevin restart or machine reboot) and respawns any
+	// that die mid-session; the filesystem kinds (ffmpeg, poppler) also
+	// auto-provision when setup never recorded them (a server that predates
+	// the kind — the endpoints persist to server.toml on first landing). It
+	// runs in a background goroutine + is stopped by App.Close. It never
+	// blocks the app from coming up (a slow model load or a first-time
+	// download happens in the background; the agent degrades until the
+	// sidecar is up).
 	sm := setup.NewSidecarManager(nil, nil)
 	supCtx, supCancel := context.WithCancel(context.Background())
 	a.supCancel = supCancel
