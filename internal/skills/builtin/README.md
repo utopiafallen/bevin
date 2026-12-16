@@ -15,10 +15,10 @@ jobs system's cron hooks (the knowledge cron_define's description
 points at); `research` (2026-11-30) — the general multi-part working
 procedure (one loop, four modes: investigate / discover / assess /
 plan; the design log's HARNESS SKILLS section, draft v1.3);
-`email-branding` (2026-12-10) — the on-brand rich-HTML mail procedure
-(the knowledge send_agent_mail's body_html mode points at; the design
-content it reads is the brand doc seeded into every user's default
-workspace by ensureHarnessWorkspace). The tier's
+`agent-email` (2026-12-10, renamed from email-branding 2026-12-16) — the
+outbound-mail procedure (the knowledge send_agent_mail's description
+points at; the design content it reads is the brand doc seeded into
+every user's default workspace by ensureHarnessWorkspace). The tier's
 machinery stays testable for an empty set via
 `skills.RegisterForTest` (fixture seam; the embedded set wins on a
 name collision).

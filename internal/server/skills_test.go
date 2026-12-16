@@ -268,12 +268,12 @@ func TestHarnessSkillsEndpoint(t *testing.T) {
 		}
 		var eb string
 		for _, s := range d2.Harness {
-			if s.Name == "email-branding" {
+			if s.Name == "agent-email" {
 				eb = s.ContentHTML
 			}
 		}
 		if eb == "" || !strings.Contains(eb, "<h2>") {
-			t.Fatalf("email-branding content_html = %q (want the goldmark render with headings)", eb)
+			t.Fatalf("agent-email content_html = %q (want the goldmark render with headings)", eb)
 		}
 	}
 

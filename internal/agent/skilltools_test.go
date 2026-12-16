@@ -666,7 +666,7 @@ func TestHarnessSkills(t *testing.T) {
 	// The build also ships the 'email-branding' harness skill (the
 	// on-brand rich-HTML mail procedure; the brand doc it reads is
 	// seeded by ensureHarnessWorkspace).
-	if s := skills.ByName("email-branding"); s == nil || !strings.Contains(s.Description, "brand doc") {
+	if s := skills.ByName("agent-email"); s == nil || !strings.Contains(s.Description, "brand doc") {
 		t.Fatalf("email-branding harness skill missing or wrong: %+v", s)
 	}
 
