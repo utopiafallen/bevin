@@ -990,6 +990,56 @@ func TestQueueSelfHealWiring(t *testing.T) {
 	}
 }
 
+// TestQueueDupWiring pins the sent-row double-render contract (the
+// reported bug: the sent user message appears TWICE — two identical
+// settled rows a second apart — when the model selector is opened;
+// the selector is a timing red herring, the user is clicking it while
+// waiting at turn start). The delivery "queue" nudge (event channel)
+// and the "user" stream event (the turn's socket) tag the optimistic
+// row at different instants, and the nudge's pull takes its onScreen
+// snapshot when it is processed — a snapshot that can PREDATE the
+// tag: the pull's .then then runs after the tag, the untagged-row
+// adoption is skipped, the stale snapshot misses the row, and the
+// persisted row renders a second time. doSync's seqEx dedupe finds
+// the first tagged row and stops — no same-seq twin pruning — so the
+// pair persists. The contract: (1) pullNewUserRows re-checks the
+// LIVE log for the row's seq before rendering it (the snapshot is a
+// fast path, the live log is the truth); (2) solidifyQueuedRow
+// creates the .when the chip never had — a swapped-in delivered row
+// shows its persisted time the way a fresh load would render it;
+// (3) doSync prunes the same-seq twins of an on-screen user row —
+// the self-heal that repairs a pair an older build already stuck.
+func TestQueueDupWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return b.Bytes()
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The pull's live re-check (the race fix itself).
+		`if (chatLog.querySelector('[data-seq="' + m.seq + '"]')) return;`,
+		// The swap's timestamp creation (the chip never had a .when).
+		`// persisted time the way a fresh load would render it.`,
+		`var wd = new Date(m.created_at);`,
+		// doSync's same-seq user-row prune (the self-heal).
+		`// FIRST row carrying the seq is the record, its same-seq`,
+		`var twins = log.querySelectorAll('[data-seq="' + m.seq + '"]');`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the queue-dup wiring: %s", want)
+		}
+	}
+}
+
 // TestSkillsPopoverWiring pins the loaded-skills info popover: the
 // context bar's info icon (right of the context usage bar) opens a
 // popover listing the conversation's ACTIVE SKILL SET (name + one-line

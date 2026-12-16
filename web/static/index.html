@@ -4228,7 +4228,21 @@
       if (st && st.parentNode) st.parentNode.removeChild(st);
       var btns = el.querySelectorAll(".msg-queued-btn");
       for (var b = 0; b < btns.length; b++) btns[b].parentNode.removeChild(btns[b]);
-      if (m.created_at) el.setAttribute("data-ts", m.created_at);
+      if (m.created_at) {
+        el.setAttribute("data-ts", m.created_at);
+        // The chip never had a .when (a queued row has no persisted
+        // time) — the swap creates it, so the delivered row shows its
+        // persisted time the way a fresh load would render it.
+        var when = document.createElement("span");
+        when.className = "when";
+        var wd = new Date(m.created_at);
+        when.textContent = fmtWhen(wd);
+        when.title = wd.toUTCString(); // full UTC on hover
+        var who = el.querySelector(".who");
+        var head = el.querySelector(".msg-head");
+        if (who && who.parentNode) who.parentNode.insertBefore(when, who.nextSibling);
+        else if (head) head.appendChild(when);
+      }
       el.setAttribute("data-seq", String(m.seq));
     }
 
@@ -4254,6 +4268,14 @@
         var pulled = 0;
         (d.messages || []).forEach(function (m) {
           if (m.role !== "user" || typeof m.seq !== "number" || onScreen[String(m.seq)]) return;
+          // The onScreen snapshot was taken when the fetch started, and
+          // the "user" stream event (a different connection) may have
+          // tagged the row since then — re-check live before rendering
+          // (the snapshot is the fast path, the live log is the truth):
+          // a stale snapshot plus a late tag is the double-render race
+          // (the row adopted in place after the pull's .then would
+          // otherwise be rendered a second time).
+          if (chatLog.querySelector('[data-seq="' + m.seq + '"]')) return;
           var swapEl = findQueuedRowFor(m);
           if (swapEl) {
             // In-place swap: the row's queued row is on screen - no
@@ -5421,6 +5443,18 @@
               // after the reply landed, its note is beside a complete
               // message) is stale.
               retireStreamErr(seqEx);
+            } else if (m.role === "user") {
+              // Self-heal for the sent row's double-render (the
+              // nudge-channel snapshot / stream-event tag race can land
+              // the persisted row as a twin of the tagged one): the
+              // FIRST row carrying the seq is the record, its same-seq
+              // siblings are stuck twins — pruned here, so a pair an
+              // older build already duplicated repairs itself on the
+              // next sync.
+              var twins = log.querySelectorAll('[data-seq="' + m.seq + '"]');
+              for (var ti = 0; ti < twins.length; ti++) {
+                if (twins[ti] !== seqEx) twins[ti].remove();
+              }
             }
             return; // already on screen
           }
