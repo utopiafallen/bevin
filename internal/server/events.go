@@ -108,7 +108,8 @@ func sseEventWriter(w http.ResponseWriter, fl http.Flusher) func(string, any) er
 // long-lived SSE per signed-in tab. A second tab of the same user — desktop
 // + phone — learns a conversation changed and re-pulls it; the persisted
 // conversation is the source of truth, so the channel itself only keeps
-// breathing (a comment every 20s, against reverse-proxy and carrier idle
+// breathing (a ping event every 20s — the page's liveness watchdog reads
+// it as the channel's heartbeat — against reverse-proxy and carrier idle
 // drops). A dropped channel costs nothing: EventSource auto-reconnects, and
 // the client re-pulls on (re)connect and on the tab becoming visible again.
 func (a *App) userEvents(w http.ResponseWriter, r *http.Request) {
@@ -134,10 +135,13 @@ func (a *App) userEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+			// A NAMED "ping" event, not a comment line: a comment is
+			// invisible to the client (the liveness watchdog cannot read
+			// it); old clients ignore the unknown event name. writeEvent
+			// flushes.
+			if err := writeEvent("ping", map[string]any{}); err != nil {
 				return
 			}
-			flusher.Flush()
 		case e := <-ch:
 			if err := writeEvent(e.Type, e); err != nil {
 				return

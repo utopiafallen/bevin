@@ -3888,6 +3888,10 @@
           // The send stays enabled: a mid-turn send enqueues (the queue
           // strip shows it).
         }
+        // The queue re-render at the turn end (the send path's — the
+        // no-arg form pulls the queue state, so a delivery whose nudge
+        // was lost drops its chip without a reopen).
+        if (convID === id) renderQueuedRows();
         // The tail is free again — the final re-pull (the send path's).
         scheduleSync();
       }
@@ -4612,6 +4616,13 @@
         // Fire-and-forget: the stale-response guard inside keeps it safe
         // if the user navigated in flight.
         if (convID === streamConvID) loadConvMeta();
+        // The queue re-render at EVERY turn end (the no-arg form PULLS the
+        // queue state): a delivery that landed while this turn ran may
+        // have missed its "queue" nudge (a channel blip, the tab asleep
+        // mid-turn) — with the nudge lost, the delivered row's chip would
+        // otherwise survive until a conversation reopen. The pull sees the
+        // post-delivery queue and drops it.
+        if (convID === streamConvID) renderQueuedRows();
         // Multi-device sync: the tail is free again — a final re-pull
         // catches rows persisted while the stream was in flight (a sibling
         // tab's turn interleaved in the same conversation; the usual case
@@ -7239,10 +7250,51 @@ if (threadPaneEl) {
     var HISTORY_PAGE_SIZE = 25;
     var evSource = null;           // the tab's EventSource (null = not open)
     var evListTimer = 0;           // the conversation-list refresh debounce
+    // The nudge channel's liveness watchdog (openEventChannel starts it,
+    // closeEventChannel stops it): a SILENT socket death leaves the
+    // channel neither open nor errored — onopen/onerror never fire — and
+    // the tab would keep believing it is synced while a delivery's nudges
+    // fall into the dark. The server pings every 20s as the channel's
+    // heartbeat; if no event of any kind arrives within nudgeLivenessMs,
+    // run the same catch-up a reconnect does. Both constants are
+    // overridable at window level for the tests.
+    var nudgeWatchdogMs = 10000; // the watchdog's tick interval
+    var nudgeLivenessMs = 55000; // silence before the channel is stale
+    var nudgeLastAt = 0;         // when the last channel event arrived
+    var nudgeWatchTimer = 0;     // the watchdog's interval id (0 = off)
+
+    // The channel-just-recovered (or proved stale) catch-up: everything
+    // this tab may have missed while the channel was dark — the
+    // conversation list, and each open view's rows + queue (the no-arg
+    // queue re-render PULLS the queue state, so a delivery whose nudge
+    // was lost drops its chip here — the queued row's only other
+    // self-heal was a full conversation reopen).
+    function channelCatchUp() {
+      nudgeLastAt = Date.now();
+      scheduleListSync();
+      mainView.scheduleSync();
+      mainView.renderQueuedRows();
+      var tconv = threadView && threadView.getConvId();
+      if (tconv) {
+        threadView.scheduleSync();
+        threadView.renderQueuedRows();
+      }
+    }
+
     function openEventChannel() {
       if (!me || evSource) return;
       var es = new EventSource("/api/me/events");
       evSource = es;
+      // The server's 20s keep-alive ping is the channel's heartbeat: any
+      // event — including it — re-arms the liveness timer. A NAMED event
+      // (a comment line is invisible to the client); old clients ignore
+      // the unknown event name.
+      es.addEventListener("ping", function () { nudgeLastAt = Date.now(); });
+      if (nudgeWatchTimer) { clearInterval(nudgeWatchTimer); nudgeWatchTimer = 0; }
+      nudgeWatchTimer = setInterval(function () {
+        if (!me) return; // signed out mid-tick — closeEventChannel stopped it
+        if (Date.now() - nudgeLastAt > nudgeLivenessMs) channelCatchUp();
+      }, nudgeWatchdogMs);
       es.addEventListener("message", function (e) {
         var d; try { d = JSON.parse(e.data); } catch (err) { return; }
         // The thread pane's conversation (the design log's CHAT THREADS):
@@ -7315,8 +7367,11 @@ if (threadPaneEl) {
         if (qconv && d.conversation_id === qconv) nudgeView(threadView);
       });
       // A (re)connect is a catch-up point: the channel may have been down
-      // while the tab slept (a phone in the pocket) — re-pull.
-      es.onopen = function () { scheduleListSync(); mainView.scheduleSync(); };
+      // while the tab slept (a phone in the pocket) — re-pull everything
+      // the tab may have missed in the dark (the queue re-render included
+      // — a delivery whose nudge fell out with the channel drops its chip
+      // here).
+      es.onopen = function () { channelCatchUp(); };
       // onerror: EventSource reconnects on its own; but a DEAD session
       // 401s every retry forever — stop when signed out.
       es.onerror = function () { if (!me) closeEventChannel(); };
@@ -7326,6 +7381,7 @@ if (threadPaneEl) {
     // survives a signed-out state.
     function closeEventChannel() {
       if (evSource) { try { evSource.close(); } catch (e) {} evSource = null; }
+      if (nudgeWatchTimer) { clearInterval(nudgeWatchTimer); nudgeWatchTimer = 0; }
       mainView.resetSync();
       if (evListTimer) { clearTimeout(evListTimer); evListTimer = 0; }
     }

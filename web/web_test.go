@@ -935,6 +935,61 @@ func TestStreamDropRepairWiring(t *testing.T) {
 	}
 }
 
+// TestQueueSelfHealWiring pins the queue state's self-heal contract:
+// a queued chip commits when its delivery nudge arrives in-stream or
+// when doSync's user-row swap finds the queue's first item — but the
+// nudge can be LOST (a channel blip while the turn ran) and the
+// turn-end doSync can be GATED (the user scrolled up), and when both
+// happen nothing else touches the queue: the chip survives until a
+// conversation reopen (the old code's only other self-heal). The
+// contract: (1) every stream end (the sendChat / pumpInflightTurn
+// finallys) re-renders the queue from the server — the no-arg form
+// PULLS the queue state, so a committed row (gone from the queue
+// server-side) drops its chip even when its nudge never arrived;
+// ungated, no at-bottom check. (2) the event channel is
+// liveness-watched: the server's named "ping" (every 20 s) is the
+// heartbeat a dead WebSocket cannot fake — it fires no event — and
+// silence beyond nudgeLivenessMs, or a reconnect's onopen, runs the
+// full catch-up (the conversation list + each open view's rows and
+// queue re-pull).
+func TestQueueSelfHealWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return b.Bytes()
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The liveness constant (window-overridable for the tests).
+		`var nudgeLivenessMs = 55000; // silence before the channel is stale`,
+		// The catch-up helper and its two entry points: the
+		// watchdog's stale tick and the reconnect's onopen.
+		`function channelCatchUp() {`,
+		`if (Date.now() - nudgeLastAt > nudgeLivenessMs) channelCatchUp();`,
+		`es.onopen = function () { channelCatchUp(); };`,
+		// The named ping IS the heartbeat: re-arming on it is what
+		// makes a silent channel death detectable at all.
+		`es.addEventListener("ping", function () { nudgeLastAt = Date.now(); });`,
+		// The turn-boundary queue re-render: the no-arg form (it pulls
+		// the queue state), ungated in BOTH stream ends — the send
+		// path and the re-attach pump.
+		`if (convID === streamConvID) renderQueuedRows();`,
+		`if (convID === id) renderQueuedRows();`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the queue self-heal wiring: %s", want)
+		}
+	}
+}
+
 // TestSkillsPopoverWiring pins the loaded-skills info popover: the
 // context bar's info icon (right of the context usage bar) opens a
 // popover listing the conversation's ACTIVE SKILL SET (name + one-line
