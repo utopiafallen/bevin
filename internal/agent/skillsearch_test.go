@@ -133,6 +133,7 @@ func TestSkillSearchListMode(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	convID, us := newTestConversation(t, a, "u1")
+	a.ensureHarnessWorkspace("u1", us) // the always-active default
 	ctx := skCtx(t, convID)
 
 	if _, err := us.CreateSkill("list-alpha", "first of the list", "body a", nil); err != nil {
@@ -156,8 +157,10 @@ func TestSkillSearchListMode(t *testing.T) {
 	if strings.Contains(out, "(no skill matches") {
 		t.Fatalf("list mode is not a failed search:\n%s", out)
 	}
-	if !strings.Contains(out, "no workspace is loaded") {
-		t.Fatalf("the availability note is kept in list mode:\n%s", out)
+	// The default workspace is the active one (the always-active
+	// default) — the "no workspace is loaded" note is gone with it.
+	if strings.Contains(out, "no workspace is loaded") {
+		t.Fatalf("the availability note must not appear while the default workspace is active:\n%s", out)
 	}
 
 	// "*" is the same mode.

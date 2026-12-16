@@ -168,17 +168,19 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// search: only the global tier is available (no workspace loaded), and
-	// the result says so.
+	// search: the default workspace is active (the always-active default)
+	// but holds no skills — only the global tier is visible, and the old
+	// "no workspace is loaded" note is gone with the default.
+	a.ensureHarnessWorkspace("u1", us)
 	out = skToolRun(t, a, ctx, a.execSkillSearch, "u1", `{"q":"the"}`)
 	if !strings.Contains(out, "[global] deploy-cli") {
 		t.Fatalf("search without workspace = %s (want the global hit)", out)
 	}
 	if strings.Contains(out, "build-notes") {
-		t.Fatalf("workspace skill visible with no workspace loaded: %s", out)
+		t.Fatalf("skill of an un-pointed workspace is visible: %s", out)
 	}
-	if !strings.Contains(out, "no workspace is loaded") {
-		t.Fatalf("missing the availability note: %s", out)
+	if strings.Contains(out, "no workspace is loaded") {
+		t.Fatalf("the availability note must not appear while the default workspace is active: %s", out)
 	}
 
 	// Load the workspace: both tiers come into view.
@@ -444,8 +446,10 @@ func TestSetWorkspaceTool(t *testing.T) {
 	convID, us := newTestConversation(t, a, "u1")
 	ctx := skCtx(t, convID)
 
+	a.ensureHarnessWorkspace("u1", us) // the always-active default
+	defID, _ := harnessWorkspaceID(us)
 	out := skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{}`)
-	if !strings.Contains(out, "no workspace is loaded") {
+	if !strings.Contains(out, "default workspace "+defID) {
 		t.Fatalf("report (none) = %s", out)
 	}
 	out = skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"nope"}`)

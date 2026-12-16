@@ -2434,9 +2434,12 @@ type ConversationSummary struct {
 
 // conversationSummary builds a ConversationSummary from a store conversation,
 // resolving the display name (the user-facing model identity) from the
-// concrete active model ID. The row's message stats are filled by the
-// callers (Conversations batches them, Conversation fetches its one).
-func (a *Agent) conversationSummary(c store.Conversation) ConversationSummary {
+// concrete active model ID. WorkspaceID carries the ACTIVE workspace
+// (the explicit pointer, or the default harness workspace — the
+// always-active default), not the raw pointer. The row's message stats
+// are filled by the callers (Conversations batches them, Conversation
+// fetches its one).
+func (a *Agent) conversationSummary(us *store.UserStore, c store.Conversation) ConversationSummary {
 	archivedAt := ""
 	if c.ArchivedAt != nil {
 		archivedAt = *c.ArchivedAt
@@ -2449,7 +2452,7 @@ func (a *Agent) conversationSummary(c store.Conversation) ConversationSummary {
 	if c.OriginMessageID != nil {
 		originMsgID = *c.OriginMessageID
 	}
-	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: c.WorkspaceID, ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
+	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: activeWorkspaceID(us, c.WorkspaceID), ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
 }
 
 // Conversations lists the user's conversations, most recently active
@@ -2487,7 +2490,7 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 		if c.OwnerTaskID != nil {
 			continue // task substrate — board-only
 		}
-		s := a.conversationSummary(c)
+		s := a.conversationSummary(us, c)
 		if st, ok := stats[c.ID]; ok {
 			s.MessageCount = st.MessageCount
 			s.MaxDisplaySeq = st.MaxDisplaySeq
@@ -2514,7 +2517,7 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 	if err != nil {
 		return nil, err
 	}
-	s := a.conversationSummary(*c)
+	s := a.conversationSummary(us, *c)
 	st, err := us.ConversationStatsFor(convID)
 	if err != nil {
 		return nil, err
@@ -2642,7 +2645,7 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 	if err != nil {
 		return nil, err
 	}
-	s := a.conversationSummary(*c)
+	s := a.conversationSummary(us, *c)
 	st, err := us.ConversationStatsFor(convID)
 	if err != nil {
 		return nil, err
@@ -2735,7 +2738,7 @@ func (a *Agent) AgentsMDStatus(handle, convID string) string {
 	if err != nil || conv.SkillBlock == nil || conv.SkillBlockAgentsHash == nil || *conv.SkillBlockAgentsHash == "" {
 		return "none"
 	}
-	_, liveHash, _ := a.workspaceAgentsMD(handle, conv.WorkspaceID)
+	_, liveHash, _ := a.workspaceAgentsMD(handle, activeWorkspaceID(us, conv.WorkspaceID))
 	if liveHash != "" && liveHash == *conv.SkillBlockAgentsHash {
 		return "ok"
 	}
@@ -2775,9 +2778,10 @@ func (a *Agent) LoadedSkills(handle, convID string) []LoadedSkill {
 		return nil
 	}
 	keys := store.ParseSkillSet(conv.SkillSet)
+	wsID := activeWorkspaceID(us, conv.WorkspaceID) // the ACTIVE workspace (explicit or default)
 	out := make([]LoadedSkill, 0, len(keys))
 	for _, key := range keys {
-		sk, scope, ok := a.skillContentByKey(us, handle, conv.WorkspaceID, key)
+		sk, scope, ok := a.skillContentByKey(us, handle, wsID, key)
 		if !ok {
 			continue
 		}
@@ -2787,7 +2791,7 @@ func (a *Agent) LoadedSkills(handle, convID string) []LoadedSkill {
 			// own pointer (the workspace switch evicts the other
 			// workspaces' skills from the set) — the pointer IS the
 			// row's match key for the popover's viewer.
-			row.WorkspaceID = conv.WorkspaceID
+			row.WorkspaceID = wsID
 		}
 		out = append(out, row)
 	}

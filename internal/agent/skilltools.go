@@ -343,20 +343,23 @@ func (a *Agent) renderSkillBlockFromSources(us *store.UserStore, handle string, 
 		return "", "", nil
 	}
 	sort.Strings(keys)
+	// The conversation's ACTIVE workspace (the explicit pointer, or the
+	// default harness workspace — the always-active default).
+	wsID := activeWorkspaceID(us, conv.WorkspaceID)
 	kept := make([]string, 0, len(keys))
 	var b strings.Builder
 	b.WriteString("Loaded skills (this conversation):\n")
 	wroteAny := false
 	agentsHash := ""
 	for _, key := range keys {
-		f, scope, ok := a.skillContentByKey(us, handle, conv.WorkspaceID, key)
+		f, scope, ok := a.skillContentByKey(us, handle, wsID, key)
 		if !ok {
 			continue // unresolvable — pruned (not appended to kept)
 		}
 		kept = append(kept, key)
 		b.WriteString(fmt.Sprintf("\n### Skill: %s (%s)\n%s\n\n%s\n", f.Name, scope, f.Description, f.Content))
 		if key == codeSkillKey {
-			if content, hash, rel := a.workspaceAgentsMD(handle, conv.WorkspaceID); content != "" {
+			if content, hash, rel := a.workspaceAgentsMD(handle, wsID); content != "" {
 				heading := "### Project conventions (AGENTS.md)"
 				if rel != "" {
 					heading = "### Project conventions (AGENTS.md — " + rel + ")"
@@ -527,8 +530,10 @@ func skillTierLabel(ref skillRef) string {
 	return fmt.Sprintf("workspace %s", ref.wsID)
 }
 
-// loadedWorkspace is the workspace this conversation's pointer names (""
-// when none, or when the context has no conversation).
+// loadedWorkspace is the workspace this conversation is ACTIVE in: the
+// explicit pointer, or — when no pointer is set — the default harness
+// workspace (the always-active default). "" when the context has no
+// conversation, or the default cannot resolve.
 func (a *Agent) loadedWorkspace(handle, convID string) string {
 	if convID == "" {
 		return ""
@@ -541,7 +546,7 @@ func (a *Agent) loadedWorkspace(handle, convID string) string {
 	if err != nil {
 		return ""
 	}
-	return conv.WorkspaceID
+	return activeWorkspaceID(us, conv.WorkspaceID)
 }
 
 // resolveSkillRef resolves (name, tier) into a concrete reference: the
@@ -717,7 +722,7 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "set_workspace",
-		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it. Switching unloads the previous workspace's loaded skills. File placement rules: user_data_search \"workspace layout\" before placing files.",
+		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it back to the default (the harness bevin workspace — always the active workspace when no other is pointed). Switching unloads the previous workspace's loaded skills. File placement rules: user_data_search \"workspace layout\" before placing files.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -1163,10 +1168,14 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 	tier, wsID := ca.Tier, ca.Workspace
 	if tier == "" {
 		if wsID == "" {
-			// The default: workspace-local while a workspace is loaded, else
-			// global (the Skills decision's reflection preference).
-			if loaded := a.loadedWorkspace(handle, convID); loaded != "" {
-				tier, wsID = "workspace", loaded
+			// The default: workspace-local while a workspace is POINTED,
+			// else global (the Skills decision's reflection preference).
+			// The always-active default is a read-side scope (search,
+			// availability, the UI) — writes need the explicit pointer,
+			// so an unscoped conversation's ad-hoc skill stays global,
+			// never a skill of the reserved workspace.
+			if conv, cerr := us.GetConversation(convID); cerr == nil && conv.WorkspaceID != "" {
+				tier, wsID = "workspace", conv.WorkspaceID
 			} else {
 				tier = "global"
 			}
@@ -1425,11 +1434,16 @@ func (a *Agent) execSetWorkspace(ctx context.Context, handle string, args json.R
 		return id
 	}
 
+	defaultWS := activeWorkspaceID(us, "") // the always-active default
+
 	if ca.WorkspaceID == nil { // report the current pointer
-		if conv.WorkspaceID == "" {
-			return "no workspace is loaded in this conversation", nil
+		if conv.WorkspaceID != "" {
+			return fmt.Sprintf("this conversation works in workspace %s (\"%s\")", conv.WorkspaceID, wsTitle(conv.WorkspaceID)), nil
 		}
-		return fmt.Sprintf("this conversation works in workspace %s (\"%s\")", conv.WorkspaceID, wsTitle(conv.WorkspaceID)), nil
+		if defaultWS != "" {
+			return fmt.Sprintf("this conversation has no explicit workspace pointer — it works in the default workspace %s (\"%s\")", defaultWS, wsTitle(defaultWS)), nil
+		}
+		return "no workspace is loaded in this conversation", nil
 	}
 	target := strings.TrimSpace(*ca.WorkspaceID)
 	if target != "" {
@@ -1439,6 +1453,9 @@ func (a *Agent) execSetWorkspace(ctx context.Context, handle string, args json.R
 	}
 	if target == conv.WorkspaceID {
 		if target == "" {
+			if defaultWS != "" {
+				return fmt.Sprintf("this conversation already works in the default workspace %s (\"%s\") — no change", defaultWS, wsTitle(defaultWS)), nil
+			}
 			return "no workspace is loaded in this conversation (no change)", nil
 		}
 		return fmt.Sprintf("this conversation already works in workspace %s (\"%s\") — no change", target, wsTitle(target)), nil
@@ -1455,6 +1472,13 @@ func (a *Agent) execSetWorkspace(ctx context.Context, handle string, args json.R
 		}
 	}
 	if target == "" {
+		if defaultWS != "" {
+			out := fmt.Sprintf("the pointer was cleared — this conversation now works in the default workspace %s (\"%s\")", defaultWS, wsTitle(defaultWS))
+			if len(evicted) > 0 {
+				out += fmt.Sprintf("; its previously loaded skills were unloaded (%s)", strings.Join(evicted, ", "))
+			}
+			return out + ".", nil
+		}
 		out := "the workspace was cleared — this conversation now has no workspace"
 		if len(evicted) > 0 {
 			out += fmt.Sprintf("; its previously loaded skills were unloaded (%s)", strings.Join(evicted, ", "))

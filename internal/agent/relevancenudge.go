@@ -158,10 +158,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				loadedSkills[k] = true
 			}
 		}
-		if conv.WorkspaceID != "" {
-			wsID = conv.WorkspaceID
-			wsSkills = listWsSkills(a.wsSkillsDir(handle, conv.WorkspaceID))
-			if ws, err := us.GetWorkspace(conv.WorkspaceID); err == nil {
+		// The conversation's ACTIVE workspace (the explicit pointer, or
+		// the default harness workspace — the always-active default).
+		if wsID = activeWorkspaceID(us, conv.WorkspaceID); wsID != "" {
+			wsSkills = listWsSkills(a.wsSkillsDir(handle, wsID))
+			if ws, err := us.GetWorkspace(wsID); err == nil {
 				wsTitle = ws.Title
 			}
 		}
