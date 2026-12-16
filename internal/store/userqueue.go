@@ -32,14 +32,25 @@ const (
 	QueuedUserCanceled  = "canceled"
 )
 
-// QueuedImage is one attached image of a queued message (the base64 form —
-// the HTTP body already carries it base64; the agent decodes it into a
-// TurnImage at delivery).
+// QueuedImage is one attached image of a queued message. The PATH form is
+// the current one (the image-path standard): path names the file in the
+// user environment (it already lives in a workspace's attachments/ dir —
+// the explicit upload landed it before the message could be sent), and the
+// agent lifts it into a TurnImage at delivery (the bytes are read on
+// demand, at perception time). The BASE64 form (data) is the legacy of
+// rows an older build enqueued mid-flight: the agent still decodes it
+// (a graceful upgrade, not a bridge — the marker falls back to the name).
+// URL is the API layer's computed served path (the queue strip's grid —
+// the queued row's path is a user-environment address, which the browser
+// cannot resolve); store writes leave it empty, the server's queue
+// serialization fills it.
 type QueuedImage struct {
 	Name     string `json:"name"`
 	MimeType string `json:"mime_type"`
-	Data     string `json:"data"`
+	Data     string `json:"data,omitempty"`   // base64 (legacy rows only)
+	Path     string `json:"path,omitempty"`   // user-environment spelling (current form)
 	Source   string `json:"source,omitempty"` // "" = upload | "device"
+	URL      string `json:"url,omitempty"`    // served path (API layer only)
 }
 
 // QueuedLocation is the precise shared location (the agent's TurnLocation,

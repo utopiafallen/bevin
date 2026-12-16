@@ -8,10 +8,13 @@ package agent
 // decision): multi-param tools are where models fumble param passing, and
 // web_browser is the standing exception to that grain. Offered only while
 // visionOn (a pure vision tool — the same live-config gate as
-// image_analyze), and turn-scoped exactly like it: the image must ride the
-// CURRENT message. Browser screenshots join mid-turn via addTurnImage, so
-// the natural workflow (screenshot -> image_regions in one turn) works; a
-// cross-turn attempt gets the clear no-images refusal.
+// image_analyze), and turn-scoped exactly like it: the image resolves
+// against the turn's image set + the user environment (the image-path
+// standard — a path argument, the same resolver as image_analyze).
+// Browser screenshots join mid-turn via addTurnImage (their result text
+// names the file), so the natural workflow (screenshot -> image_regions
+// in one turn) works; a no-path call on an empty set gets the clear
+// no-images refusal.
 //
 // The perception call gains a REGIONS-MODE prompt (the base
 // perceptionSystemPrompt is untouched — additive only): a dimension line
@@ -41,13 +44,13 @@ import (
 func registerImageRegionsTool(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "image_regions",
-		Description: `Box named regions of an image attached to the user's current message: a vision model returns one line per region — the name in ALL CAPS + a JSON box {"x": <int>, "y": <int>, "width": <int>, "height": <int>} in integer pixels of the FILE itself, (0,0) top-left (no translation needed for a same-capture crop) — plus a brief description. The harness canonicalizes: an out-of-image box is flagged (never clamped), a malformed one is PARSE FAILED (re-request with a sharper prompt).`,
+		Description: `Box named regions of an image by file path: a vision model returns one line per region — the name in ALL CAPS + a JSON box {"x": <int>, "y": <int>, "width": <int>, "height": <int>} in integer pixels of the FILE itself, (0,0) top-left (no translation needed for a same-capture crop) — plus a brief description. Call it without a path to list this turn's images. The harness canonicalizes: an out-of-image box is flagged (never clamped), a malformed one is PARSE FAILED (re-request with a sharper prompt).`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"image": map[string]any{
-					"type":        "integer",
-					"description": "which attachment to box (1 = the first attached image); default 1",
+				"path": map[string]any{
+					"type":        "string",
+					"description": "the image's file path in the user environment (the user's attachments are named in the message's image marker; a capture's result names its own file); omit to list this turn's images",
 				},
 				"regions": map[string]any{
 					"type":        "string",
@@ -62,33 +65,29 @@ func registerImageRegionsTool(r *ToolRegistry, a *Agent) error {
 
 // imageRegionsArgs is one image_regions call's arguments (the model's JSON).
 type imageRegionsArgs struct {
-	Image   *int   `json:"image"`
+	Path    string `json:"path"`
 	Regions string `json:"regions"`
 }
 
-// imageRegions runs one regions-mode perception request. Every failure
-// mode is a result for the model, never a turn error (the
+// imageRegions runs one regions-mode perception request (the path
+// argument resolves exactly as image_analyze's — the same resolver).
+// Every failure mode is a result for the model, never a turn error (the
 // executeToolCall contract, same as image_analyze).
 func (a *Agent) imageRegions(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	var ir imageRegionsArgs
 	if err := json.Unmarshal(args, &ir); err != nil {
-		return "", fmt.Errorf("image_regions arguments: %v — pass {\"image\": <attachment number>, \"regions\": \"<what to box>\"}", err)
+		return "", fmt.Errorf("image_regions arguments: %v — pass {\"path\": \"<file path>\", \"regions\": \"<what to box>\"}", err)
 	}
 	if strings.TrimSpace(ir.Regions) == "" {
 		return "image_regions needs a regions argument — what to box (e.g. 'the main product image').", nil
 	}
-	images := turnImagesFromContext(ctx)
-	if len(images) == 0 {
-		return "no images are attached to this message (text only).", nil
+	if strings.TrimSpace(ir.Path) == "" {
+		return imageListing(ctx), nil
 	}
-	n := 1
-	if ir.Image != nil {
-		n = *ir.Image
+	img, reason := a.resolveTurnImage(ctx, handle, ir.Path)
+	if reason != "" {
+		return reason, nil
 	}
-	if n < 1 || n > len(images) {
-		return fmt.Sprintf("attachment %d does not exist — this message has %d image(s). Use one of 1..%d.", n, len(images), len(images)), nil
-	}
-	img := images[n-1]
 	aux, ok := a.visionAux()
 	if !ok {
 		return "no vision model is configured right now — the image cannot be analyzed.", nil
@@ -105,7 +104,7 @@ func (a *Agent) imageRegions(ctx context.Context, handle string, args json.RawMe
 	}
 	label := img.Name
 	if label == "" {
-		label = "the attached image"
+		label = img.Path
 	}
 	// The v2 harness-side parse (the field-run fix): canonical lines,
 	// PARSE FAILED reports for malformed boxes, bounds notes (flagged,

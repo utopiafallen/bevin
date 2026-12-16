@@ -7,51 +7,58 @@ import (
 
 // Attachment is one P20 row — the metadata half of a chat message's
 // attachment (IMAGE PERSISTENCE).
-// kind "image": the bytes live on disk under the user's attachments dir
-// (rel_path, relative to it) — the P12 pattern (disk holds the bytes, the
-// DB holds the metadata). kind "location": the record IS the row (the
-// payload JSON {lat, lon, accuracy_m}); there is no disk file, and the
-// store sits in the user's data dir. The model-facing marker lines live in
-// the user row's content and are unchanged; these rows serve the
-// persistent UI preview.
+// kind "image", two shapes: the COPIED form (workspace_id '' — device
+// captures and legacy rows) has its bytes on disk under the user's
+// attachments dir (rel_path, relative to it); the POINTER form
+// (workspace_id set — a chat upload under the image-path standard) has
+// no byte copy: the file is a workspace file, and rel_path is
+// WORKSPACE-RELATIVE (the served URL is /api/workspaces/<workspace_id>/
+// files/raw?path=rel_path, composed by the API layer). kind
+// "location": the record IS the row (the payload JSON {lat, lon,
+// accuracy_m}); there is no disk file, and the store sits in the user's
+// data dir. The model-facing marker lines live in the user row's content
+// and are unchanged; these rows serve the persistent UI preview.
 //
 // URL is set by the API layer (the served preview path) — store reads leave
 // it empty.
 type Attachment struct {
-	ID        int64  `json:"id"`
-	MessageID int64  `json:"message_id"`
-	Kind      string `json:"kind"` // image | location
-	Ord       int    `json:"ord"`  // position in the message (images 1..4; location 1)
-	Name      string `json:"name"` // original file name (images)
-	Mime      string `json:"mime"` // image/* (images)
-	Size      int64  `json:"size"` // payload bytes (images: the file)
-	SHA256    string `json:"sha256"`
-	RelPath   string `json:"rel_path"` // under the user's attachments dir (images)
-	Payload   string `json:"payload"`  // kind-specific structured record (location: JSON)
-	Source    string `json:"source"`   // upload | device (v1: upload)
-	Node      int    `json:"node"`     // capturing device 0..1 (0 in v1)
-	CreatedAt string `json:"created_at"`
-	URL       string `json:"url,omitempty"` // served preview path (API layer only)
+	ID          int64  `json:"id"`
+	MessageID   int64  `json:"message_id"`
+	Kind        string `json:"kind"` // image | location
+	Ord         int    `json:"ord"`  // position in the message (images 1..4; location 1)
+	Name        string `json:"name"` // original file name (images)
+	Mime        string `json:"mime"` // image/* (images)
+	Size        int64  `json:"size"` // payload bytes (images: the file)
+	SHA256      string `json:"sha256"`
+	RelPath     string `json:"rel_path"`     // under the user's attachments dir (copied images) | workspace-relative (pointer images)
+	WorkspaceID string `json:"workspace_id"` // set = pointer image (the file is this workspace's); '' = copied
+	Payload     string `json:"payload"`      // kind-specific structured record (location: JSON)
+	Source      string `json:"source"`       // upload | device (v1: upload)
+	Node        int    `json:"node"`         // capturing device 0..1 (0 in v1)
+	CreatedAt   string `json:"created_at"`
+	URL         string `json:"url,omitempty"` // served preview path (API layer only)
 }
 
-const attCols = `id, message_id, kind, ord, name, mime, size, sha256, rel_path, payload, source, node, created_at`
+const attCols = `id, message_id, kind, ord, name, mime, size, sha256, rel_path, workspace_id, payload, source, node, created_at`
 
 func scanAtt(rs interface{ Scan(...any) error }, a *Attachment) error {
 	return rs.Scan(&a.ID, &a.MessageID, &a.Kind, &a.Ord, &a.Name, &a.Mime, &a.Size,
-		&a.SHA256, &a.RelPath, &a.Payload, &a.Source, &a.Node, &a.CreatedAt)
+		&a.SHA256, &a.RelPath, &a.WorkspaceID, &a.Payload, &a.Source, &a.Node, &a.CreatedAt)
 }
 
 // PutAttachment inserts one P20 row for messageID and returns it (id +
-// created_at filled). The disk write for an image is the caller's job (the
-// agent owns the filesystem); the row and the file are written by the same
-// turn step, best-effort (a failure skips the attachment, never the turn).
+// created_at filled). The disk write for a COPIED image is the caller's
+// job (the agent owns the filesystem; a POINTER image — workspace_id set —
+// has no disk write: the file is already where it belongs). The row (and
+// the file, where there is one) is written by the same turn step,
+// best-effort (a failure skips the attachment, never the turn).
 func (s *UserStore) PutAttachment(messageID int64, a Attachment) (*Attachment, error) {
 	if a.Source == "" {
 		a.Source = "upload"
 	}
 	now := nowUTC()
-	res, err := s.db.Exec(`INSERT INTO attachments (message_id, kind, ord, name, mime, size, sha256, rel_path, payload, source, node, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		messageID, a.Kind, a.Ord, a.Name, a.Mime, a.Size, a.SHA256, a.RelPath, a.Payload, a.Source, a.Node, now)
+	res, err := s.db.Exec(`INSERT INTO attachments (message_id, kind, ord, name, mime, size, sha256, rel_path, workspace_id, payload, source, node, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		messageID, a.Kind, a.Ord, a.Name, a.Mime, a.Size, a.SHA256, a.RelPath, a.WorkspaceID, a.Payload, a.Source, a.Node, now)
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +70,7 @@ func (s *UserStore) PutAttachment(messageID int64, a Attachment) (*Attachment, e
 // GetAttachment returns one P20 row by id. ErrNotFound when there is none.
 func (s *UserStore) GetAttachment(id int64) (*Attachment, error) {
 	a := &Attachment{}
-	err := s.db.QueryRow(`SELECT `+attCols+` FROM attachments WHERE id = ?`, id).
-		Scan(&a.ID, &a.MessageID, &a.Kind, &a.Ord, &a.Name, &a.Mime, &a.Size,
-			&a.SHA256, &a.RelPath, &a.Payload, &a.Source, &a.Node, &a.CreatedAt)
+	err := scanAtt(s.db.QueryRow(`SELECT `+attCols+` FROM attachments WHERE id = ?`, id), a)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

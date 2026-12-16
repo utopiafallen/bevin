@@ -14,7 +14,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -780,22 +782,27 @@ func (a *App) models(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// chatImage is one image attachment in a chat message body (base64 inline —
-// the client contract, no upload endpoint: the bytes ride the message).
+// chatImage is one image attachment in a chat message body. The PATH form
+// is the current client contract (the image-path standard): the explicit
+// upload already landed the file in the workspace's attachments/ dir, and
+// path carries that file's user-environment address (the upload
+// response's user_path — the name authority). The BASE64 form (data) is
+// the unadvertised fallback for older clients: the bytes land through the
+// same workspace path at build time.
 type chatImage struct {
 	Name     string `json:"name"`
 	MimeType string `json:"mime_type"`
-	Data     string `json:"data"` // base64 (the client strips any data: prefix)
+	Data     string `json:"data"` // base64 (fallback form; the client strips any data: prefix)
+	Path     string `json:"path"` // user-environment spelling (current form)
 }
 
-// The chat message body's attachment limits (the client contract): up to
-// maxImagesPerMsg images of up to maxImageBytes each AFTER base64 decoding
-// (4 × 64 MiB ≈ 341 MiB of base64 + JSON), so the request-body cap sits a
-// little above that. Text-only messages are unaffected by the bigger cap.
-// The per-image cap is one number for the whole image path (uploads and,
-// later, device screenshots) — the stored bytes ride the disk under the
-// user's data dir, so the cap is a storage decision, not an inline-body
-// concern.
+// The chat message body's attachment limits: up to maxImagesPerMsg images
+// per message. The body cap serves the BASE64 fallback form (4 × 64 MiB
+// ≈ 341 MiB of base64 + JSON, so the cap sits a little above that); the
+// path form is text-only and rides far under it. The per-image cap is one
+// number for the whole image path (the upload endpoint, the fallback) —
+// the stored bytes ride the disk in the workspace, so the cap is a
+// storage decision, not an inline-body concern.
 const (
 	maxChatBodyBytes = 360 << 20
 	maxImagesPerMsg  = 4
@@ -806,13 +813,18 @@ const (
 // large — rather than a 400 malformed).
 var errImageTooLarge = errors.New("image over the size limit")
 
-// decodeChatImages validates + decodes the request's image attachments into
-// the agent's in-memory TurnImages (the agent's turn-scoped form — nothing
-// is persisted). It enforces the client contract: images only (image/* mime
-// type), at most maxImagesPerMsg, at most maxImageBytes each after
-// decoding. The error is a 413 (errImageTooLarge) when an attachment is
-// over the per-image size, a 400 otherwise.
-func decodeChatImages(raw []chatImage) ([]agent.TurnImage, error) {
+// resolveChatImages validates + normalizes the request's image
+// attachments to the turn's form: BOTH wire shapes come out as POINTERS
+// (Path set, Data empty — the bytes are read on demand at perception),
+// so the agent and the marker composition see one shape. The PATH form
+// is checked, not trusted: an image extension, a file under one of the
+// user's workspaces (the chat contract — a chat image is the explicit
+// upload, and the upload response is the name authority), and an image by
+// its content. The BASE64 form lands through saveChatImage — the same
+// workspace landing + validation as the upload endpoint — and comes out
+// the same pointer. The error is a 413 (errImageTooLarge) when a fallback
+// attachment is over the per-image size, a 400 otherwise.
+func (a *App) resolveChatImages(u *store.User, us *store.UserStore, convID string, raw []chatImage) ([]agent.TurnImage, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -821,22 +833,74 @@ func decodeChatImages(raw []chatImage) ([]agent.TurnImage, error) {
 	}
 	out := make([]agent.TurnImage, 0, len(raw))
 	for i, im := range raw {
-		if !strings.HasPrefix(im.MimeType, "image/") {
-			return nil, fmt.Errorf("attachment %d is not an image (mime type %q)", i+1, im.MimeType)
-		}
-		data, err := base64.StdEncoding.DecodeString(im.Data)
+		t, err := a.resolveOneChatImage(u, us, convID, i+1, im)
 		if err != nil {
-			return nil, fmt.Errorf("attachment %d is not valid base64: %v", i+1, err)
+			return nil, err
 		}
-		if len(data) == 0 {
-			return nil, fmt.Errorf("attachment %d is empty", i+1)
-		}
-		if len(data) > maxImageBytes {
-			return nil, fmt.Errorf("%w: attachment %d is %d bytes, the limit is %d MiB", errImageTooLarge, i+1, len(data), maxImageBytes>>20)
-		}
-		out = append(out, agent.TurnImage{Name: im.Name, MimeType: im.MimeType, Data: data})
+		out = append(out, t)
 	}
 	return out, nil
+}
+
+// resolveOneChatImage is one attachment's half of resolveChatImages (the
+// ordinal numbers the error lines 1..N, request order).
+func (a *App) resolveOneChatImage(u *store.User, us *store.UserStore, convID string, ord int, im chatImage) (agent.TurnImage, error) {
+	if im.Path != "" {
+		base := path.Base(filepath.ToSlash(im.Path))
+		if base == "" || base == "." || base == ".." {
+			return agent.TurnImage{}, fmt.Errorf("attachment %d has no file name", ord)
+		}
+		if !agent.IsChatImageExt(base) {
+			return agent.TurnImage{}, fmt.Errorf("attachment %d is not an image file (only png jpg jpeg gif webp avif bmp svg ico)", ord)
+		}
+		wsID, _ := a.ag.ChatImageWorkspacePath(u.Handle, im.Path)
+		if wsID == "" {
+			return agent.TurnImage{}, fmt.Errorf("attachment %d must be a file in one of your workspaces — chat images are uploaded first", ord)
+		}
+		if _, err := us.GetWorkspace(wsID); err != nil {
+			return agent.TurnImage{}, fmt.Errorf("attachment %d's workspace is not available", ord)
+		}
+		data, mime, reason := a.ag.ReadImageFile(u.Handle, im.Path)
+		if reason != "" {
+			return agent.TurnImage{}, fmt.Errorf("attachment %d: %s", ord, reason)
+		}
+		// The size cap guards the perception read, not the send (the file
+		// is already on disk) — but a multi-hundred-MB "image" would
+		// OOM the turn, so it still refuses.
+		if len(data) > maxImageBytes {
+			return agent.TurnImage{}, fmt.Errorf("%w: attachment %d is %d bytes, the limit is %d MiB", errImageTooLarge, ord, len(data), maxImageBytes>>20)
+		}
+		return agent.TurnImage{Name: base, MimeType: mime, Path: im.Path}, nil
+	}
+	// The unadvertised BASE64 fallback: the bytes land through
+	// saveChatImage — the same workspace landing + validation as the
+	// upload endpoint — and come out its pointer form.
+	if im.Data == "" {
+		return agent.TurnImage{}, fmt.Errorf("attachment %d is empty", ord)
+	}
+	data, err := base64.StdEncoding.DecodeString(im.Data)
+	if err != nil {
+		return agent.TurnImage{}, fmt.Errorf("attachment %d is not valid base64: %v", ord, err)
+	}
+	if len(data) == 0 {
+		return agent.TurnImage{}, fmt.Errorf("attachment %d is empty", ord)
+	}
+	if len(data) > maxImageBytes {
+		return agent.TurnImage{}, fmt.Errorf("%w: attachment %d is %d bytes, the limit is %d MiB", errImageTooLarge, ord, len(data), maxImageBytes>>20)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		return agent.TurnImage{}, err
+	}
+	wsID := agent.ActiveWorkspaceID(us, conv.WorkspaceID)
+	if wsID == "" {
+		return agent.TurnImage{}, fmt.Errorf("no active workspace for this conversation")
+	}
+	att, err := a.saveChatImage(u, us, wsID, im.Name, data)
+	if err != nil {
+		return agent.TurnImage{}, err
+	}
+	return agent.TurnImage{Name: att.Name, MimeType: att.Mime, Path: att.UserPath}, nil
 }
 
 // chatLocation is the user's shared precise location in a chat message body
@@ -1139,10 +1203,20 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	// The P20 attachments the display rows carry ride their SERVED preview
 	// URL (the web UI renders the restored image grid from it — the URL
-	// shape is the API layer's, so the agent/store stay URL-free).
+	// shape is the API layer's, so the agent/store stay URL-free). Two
+	// shapes: the COPIED row serves through the conversation's attachment
+	// endpoint (the bytes are in the conversation's attachments dir); the
+	// POINTER row (workspace_id set — a chat upload under the image-path
+	// standard) serves through the workspace's raw file endpoint (the
+	// file is the workspace's, addressed by its workspace-relative path).
 	for i := range msgs {
 		for j := range msgs[i].Attachments {
-			msgs[i].Attachments[j].URL = fmt.Sprintf("/api/conversations/%s/attachments/%d", id, msgs[i].Attachments[j].ID)
+			att := &msgs[i].Attachments[j]
+			if att.WorkspaceID != "" {
+				att.URL = "/api/workspaces/" + att.WorkspaceID + "/files/raw?path=" + url.QueryEscape(att.RelPath)
+			} else {
+				att.URL = fmt.Sprintf("/api/conversations/%s/attachments/%d", id, att.ID)
+			}
 		}
 	}
 	// The browser-flow cards (role browser_flow) carry a small JSON payload
@@ -1442,7 +1516,12 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a message, an image attachment, or a location is required"})
 		return
 	}
-	images, err := decodeChatImages(req.Images)
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+		return
+	}
+	images, err := a.resolveChatImages(u, us, id, req.Images)
 	if err != nil {
 		code := http.StatusBadRequest
 		if errors.Is(err, errImageTooLarge) {
@@ -1538,7 +1617,12 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a message, an image attachment, or a location is required"})
 		return
 	}
-	images, err := decodeChatImages(req.Images)
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+		return
+	}
+	images, err := a.resolveChatImages(u, us, id, req.Images)
 	if err != nil {
 		code := http.StatusBadRequest
 		if errors.Is(err, errImageTooLarge) {

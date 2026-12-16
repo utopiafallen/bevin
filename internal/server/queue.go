@@ -16,6 +16,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/utopiafallen/bevin/internal/agent"
@@ -37,6 +38,10 @@ func (a *App) queueNudge(handle, convID string) {
 // states are terminal — the strip shows the live queue only). A store
 // failure returns an empty list (the strip degrades to empty, like the
 // pending-agent-messages read in getMessages — a read never 500s a view).
+// The rows' PATH-form images get their SERVED URL here (the API layer's
+// job, like the attachment URLs in getMessages): the queued row carries
+// the user-environment path — an address the browser cannot resolve —
+// and the grid renders from the workspace's raw file endpoint instead.
 func (a *App) turnQueueRows(handle, convID string) []store.QueuedUserMessage {
 	us, err := a.ag.UserStoreFor(handle)
 	if err != nil {
@@ -47,16 +52,29 @@ func (a *App) turnQueueRows(handle, convID string) []store.QueuedUserMessage {
 		log.Printf("queue list %s %s: %v", handle, convID, err)
 		return nil
 	}
+	for i := range rows {
+		for j := range rows[i].Images {
+			im := &rows[i].Images[j]
+			if im.Path == "" || im.URL != "" {
+				continue
+			}
+			if wsID, rel := a.ag.ChatImageWorkspacePath(handle, im.Path); wsID != "" {
+				im.URL = "/api/workspaces/" + wsID + "/files/raw?path=" + url.QueryEscape(rel)
+			}
+		}
+	}
 	return rows
 }
 
 // enqueueChatMessage persists a POSTed chat message as a P27 queue row
 // (the turn's input is read from the row at the turn's start — an edit
 // or delete that lands while the turn waits for its slot wins). The
-// images ride the row base64 (the HTTP body already carried them that
-// way; the P20 attachment rows are keyed by the MESSAGE row, which
-// exists only at delivery). The "queue" nudge fires on every enqueue —
-// the sender's other clients see the chip appear.
+// images ride the row as their PATH (the image-path standard — the file
+// is in the workspace, the bytes are read on demand at perception; a
+// bytes-form image would ride its base64 instead) — the P20 attachment
+// rows are keyed by the MESSAGE row, which exists only at delivery. The
+// "queue" nudge fires on every enqueue — the sender's other clients see
+// the chip appear.
 func (a *App) enqueueChatMessage(handle, convID, content string, images []agent.TurnImage, loc *agent.TurnLocation) (*store.QueuedUserMessage, error) {
 	us, err := a.ag.UserStoreFor(handle)
 	if err != nil {
@@ -64,7 +82,7 @@ func (a *App) enqueueChatMessage(handle, convID, content string, images []agent.
 	}
 	qimgs := make([]store.QueuedImage, 0, len(images))
 	for _, im := range images {
-		qimgs = append(qimgs, store.QueuedImage{Name: im.Name, MimeType: im.MimeType, Data: base64.StdEncoding.EncodeToString(im.Data), Source: im.Source})
+		qimgs = append(qimgs, store.QueuedImage{Name: im.Name, MimeType: im.MimeType, Path: im.Path, Data: base64.StdEncoding.EncodeToString(im.Data), Source: im.Source})
 	}
 	var qloc *store.QueuedLocation
 	if loc != nil {
@@ -169,7 +187,12 @@ func (a *App) editQueueRow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "this message already left the queue"})
 		return
 	}
-	images, err := decodeChatImages(req.Images)
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+		return
+	}
+	images, err := a.resolveChatImages(u, us, r.PathValue("id"), req.Images)
 	if err != nil {
 		code := http.StatusBadRequest
 		if errors.Is(err, errImageTooLarge) {
@@ -183,14 +206,9 @@ func (a *App) editQueueRow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	us, err := a.ag.UserStoreFor(u.Handle)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
-		return
-	}
 	qimgs := make([]store.QueuedImage, 0, len(images))
 	for _, im := range images {
-		qimgs = append(qimgs, store.QueuedImage{Name: im.Name, MimeType: im.MimeType, Data: base64.StdEncoding.EncodeToString(im.Data), Source: im.Source})
+		qimgs = append(qimgs, store.QueuedImage{Name: im.Name, MimeType: im.MimeType, Path: im.Path, Data: base64.StdEncoding.EncodeToString(im.Data), Source: im.Source})
 	}
 	var qloc *store.QueuedLocation
 	if loc != nil {

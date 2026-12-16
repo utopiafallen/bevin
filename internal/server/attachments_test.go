@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,13 +15,15 @@ import (
 )
 
 // TestChatAttachmentPersistence pins the IMAGE PERSISTENCE contract end to
-// end: a send with an image + a
-// shared location stores the image bytes under the user's data dir (the
-// per-conversation directory, the exact bytes), the history endpoint
-// returns the P20 attachments (with their served URLs), the attachment
-// endpoint serves the stored file scoped to the owning conversation, and a
-// conversation delete removes the stored files. The marker text in the
-// persisted user row is untouched (the model-wire contract).
+// end under the image-path standard: a send with an image + a shared
+// location lands the image in the active workspace's attachments/ dir (the
+// base64 fallback's landing — the exact bytes), the history endpoint
+// returns the P20 attachments (the image as the POINTER row — its served
+// URL is the workspace's raw file endpoint — and the location), the raw
+// endpoint serves the file (scoped to the owning user), and a conversation
+// delete does NOT take the file (it is the workspace's, not the
+// conversation's). The marker text in the persisted user row names the
+// image by its path (the model-wire contract).
 func TestChatAttachmentPersistence(t *testing.T) {
 	a, _, _, _, _ := visionAuxApp(t)
 
@@ -67,15 +70,16 @@ func TestChatAttachmentPersistence(t *testing.T) {
 			Role        string `json:"role"`
 			Content     string `json:"content"`
 			Attachments []struct {
-				ID      int64  `json:"id"`
-				Kind    string `json:"kind"`
-				Ord     int    `json:"ord"`
-				Name    string `json:"name"`
-				Mime    string `json:"mime"`
-				Size    int64  `json:"size"`
-				SHA256  string `json:"sha256"`
-				URL     string `json:"url"`
-				Payload string `json:"payload"`
+				ID          int64  `json:"id"`
+				Kind        string `json:"kind"`
+				Ord         int    `json:"ord"`
+				Name        string `json:"name"`
+				Mime        string `json:"mime"`
+				Size        int64  `json:"size"`
+				SHA256      string `json:"sha256"`
+				WorkspaceID string `json:"workspace_id"`
+				URL         string `json:"url"`
+				Payload     string `json:"payload"`
 			} `json:"attachments"`
 		} `json:"messages"`
 	}
@@ -87,7 +91,11 @@ func TestChatAttachmentPersistence(t *testing.T) {
 	if len(hist.Messages) < 2 || hist.Messages[0].Role != "user" {
 		t.Fatalf("messages = %+v, want the user row first", hist.Messages)
 	}
-	// The marker contract is intact (the model-facing form).
+	// The marker contract is intact (the model-facing form): the image
+	// named by its path, the location marker line.
+	if !strings.Contains(hist.Messages[0].Content, "(1 image: ") || !strings.Contains(hist.Messages[0].Content, "cat.png") {
+		t.Fatalf("user row = %q, want the path marker", hist.Messages[0].Content)
+	}
 	if !strings.Contains(hist.Messages[0].Content, "[location shared: 47.60620, -122.33210 (accuracy ±12 m)]") {
 		t.Fatalf("user row = %q, want the location marker line", hist.Messages[0].Content)
 	}
@@ -96,15 +104,16 @@ func TestChatAttachmentPersistence(t *testing.T) {
 		t.Fatalf("attachments = %+v, want 2 (image + location)", atts)
 	}
 	var img, loc *struct {
-		ID      int64  `json:"id"`
-		Kind    string `json:"kind"`
-		Ord     int    `json:"ord"`
-		Name    string `json:"name"`
-		Mime    string `json:"mime"`
-		Size    int64  `json:"size"`
-		SHA256  string `json:"sha256"`
-		URL     string `json:"url"`
-		Payload string `json:"payload"`
+		ID          int64  `json:"id"`
+		Kind        string `json:"kind"`
+		Ord         int    `json:"ord"`
+		Name        string `json:"name"`
+		Mime        string `json:"mime"`
+		Size        int64  `json:"size"`
+		SHA256      string `json:"sha256"`
+		WorkspaceID string `json:"workspace_id"`
+		URL         string `json:"url"`
+		Payload     string `json:"payload"`
 	}
 	for i := range atts {
 		switch atts[i].Kind {
@@ -120,7 +129,23 @@ func TestChatAttachmentPersistence(t *testing.T) {
 	if img.Name != "cat.png" || img.Mime != "image/png" || img.Size != int64(len(pngAttachment)) {
 		t.Fatalf("image metadata = %+v", img)
 	}
-	if want := "/api/conversations/" + convID + fmt.Sprintf("/attachments/%d", img.ID); img.URL != want {
+	// The POINTER row: its served URL is the workspace's raw file
+	// endpoint (the file is the workspace's, addressed by its
+	// workspace-relative path).
+	us, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wss, err := us.ListWorkspaces()
+	if err != nil || len(wss) != 1 {
+		t.Fatalf("bob's workspaces = %d (%v), want exactly the seeded one", len(wss), err)
+	}
+	if img.WorkspaceID != wss[0].ID {
+		t.Fatalf("image workspace_id = %q, want %q (the pointer form)", img.WorkspaceID, wss[0].ID)
+	}
+	// The query value is URL-escaped (the endpoint decodes it; the same
+	// form the web UI's encodeURIComponent builds for workspace files).
+	if want := "/api/workspaces/" + wss[0].ID + "/files/raw?path=" + url.QueryEscape("attachments/cat.png"); img.URL != want {
 		t.Fatalf("image url = %q, want %q", img.URL, want)
 	}
 	var lp struct {
@@ -135,8 +160,8 @@ func TestChatAttachmentPersistence(t *testing.T) {
 		t.Fatalf("location payload = %+v", lp)
 	}
 
-	// 3. The attachment endpoint serves the stored file (the exact bytes,
-	// the stored mime type).
+	// 3. The pointer row's URL (the workspace's raw file endpoint)
+	// serves the file (the exact bytes, the extension's mime type).
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, img.URL, "tok-bob", nil))
 	if w.Code != http.StatusOK {
@@ -149,8 +174,10 @@ func TestChatAttachmentPersistence(t *testing.T) {
 		t.Fatalf("served bytes = %x, want %x", w.Body.Bytes(), pngAttachment)
 	}
 
-	// 4. Scoping: the attachment is reachable only through its own
-	// conversation.
+	// 4. Scoping: the conversation-scoped attachment endpoint still
+	// scopes each row to its conversation (a pointer row's id from
+	// another conversation is a 404), and the workspace raw URL is
+	// scoped to its OWNER (carol's store has no such workspace).
 	otherID := mkConv()
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+otherID+fmt.Sprintf("/attachments/%d", img.ID), "tok-bob", nil))
@@ -186,22 +213,34 @@ func TestChatAttachmentPersistence(t *testing.T) {
 		t.Fatalf("another user's session code = %d, want 404 (the conversation is not in carol's store)", w.Code)
 	}
 
-	// 5. The files live under the user's data dir (the per-conversation
-	// directory, named <seq>-<ord>.<ext>).
+	// 5. The file lives in the WORKSPACE's attachments dir (the upload's
+	// landing — the exact bytes), and NO byte copy exists in the
+	// conversation's attachments dir (the pointer row points, it does
+	// not copy).
+	wsFile := filepath.Join(wss[0].FolderPath, "attachments", "cat.png")
+	data, err := os.ReadFile(wsFile)
+	if err != nil {
+		t.Fatalf("workspace file missing: %v", err)
+	}
+	if !bytes.Equal(data, pngAttachment) {
+		t.Fatalf("workspace file bytes = %x, want %x", data, pngAttachment)
+	}
 	convDir := filepath.Join(a.dataDir, "users", "bob", "attachments", convID)
-	if _, err := os.Stat(filepath.Join(convDir, "0-1.png")); err != nil {
-		t.Fatalf("stored file missing: %v", err)
+	if _, err := os.Stat(convDir); !os.IsNotExist(err) {
+		t.Fatalf("a pointer image must not copy bytes into the conversation's attachments dir (stat err = %v)", err)
 	}
 
-	// 6. The conversation delete removes the stored files (+ the rows go
-	// via the cascade; the history 404s).
+	// 6. The conversation delete does NOT take the file (it is the
+	// workspace's — the user's upload, addressable from any conversation
+	// that references it); the rows go with the conversation via the
+	// cascade (the history 404s).
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodDelete, "/api/conversations/"+convID, "tok-bob", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("delete code = %d body=%s", w.Code, w.Body.String())
 	}
-	if _, err := os.Stat(convDir); !os.IsNotExist(err) {
-		t.Fatalf("attachment dir survived the delete (stat err = %v)", err)
+	if _, err := os.Stat(wsFile); err != nil {
+		t.Fatalf("the workspace file must survive the conversation delete: %v", err)
 	}
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/conversations/"+convID+"/messages", "tok-bob", nil))

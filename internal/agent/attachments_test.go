@@ -425,7 +425,7 @@ func TestDeleteConversationRemovesAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg, err := us.AppendMessage(conv.ID, roleUser, attachedImagesMarker(1), "", "", nil)
+	msg, err := us.AppendMessage(conv.ID, roleUser, attachedImagesMarker([]TurnImage{{Name: "a.png"}}), "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,5 +441,80 @@ func TestDeleteConversationRemovesAttachments(t *testing.T) {
 	}
 	if _, err := os.Stat(convDir); !os.IsNotExist(err) {
 		t.Fatalf("attachment dir survived the delete (stat err = %v)", err)
+	}
+}
+
+// TestPersistPointerAttachment pins the POINTER-row contract (the
+// image-path standard): a chat upload (Path set, Data empty) persists a
+// P20 row that POINTS at the workspace file (workspace_id + the
+// workspace-relative rel_path, the size from a stat, no sha — the content
+// is the workspace file's to fingerprint) and copies NO bytes into the
+// conversation's attachments dir (the file is the user's workspace file —
+// a conversation delete does not take it).
+func TestPersistPointerAttachment(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+
+	const handle = "u1"
+	us, err := a.userStore(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("t", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The upload's landing: the active (harness-seed) workspace's
+	// attachments/ dir. No container backend in the test — the server
+	// path IS the user-environment path.
+	wsID, ok := harnessWorkspaceID(us)
+	if !ok {
+		t.Fatal("no harness workspace seeded")
+	}
+	ws, err := us.GetWorkspace(wsID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(ws.FolderPath, "attachments", "cat.png")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The user row carries the marker the upload response's path names.
+	msg, err := us.AppendMessage(conv.ID, roleUser, storedUserText("", []TurnImage{{Name: "cat.png", MimeType: "image/png", Path: file}}, nil), "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a.persistTurnAttachments(handle, conv.ID, msg, []TurnImage{{Name: "cat.png", MimeType: "image/png", Path: file}}, nil, 0)
+
+	rows, err := us.AttachmentsForMessage(msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1: %+v", len(rows), rows)
+	}
+	r := rows[0]
+	if r.Kind != "image" || r.WorkspaceID != wsID || r.RelPath != "attachments/cat.png" {
+		t.Fatalf("pointer row = %+v, want the workspace pointer (workspace_id + the workspace-relative rel_path)", r)
+	}
+	if r.Name != "cat.png" || r.Mime != "image/png" {
+		t.Fatalf("pointer row name/mime = %q/%q", r.Name, r.Mime)
+	}
+	if r.Size != int64(len(pngBytes)) {
+		t.Fatalf("pointer row size = %d, want the stat size %d", r.Size, len(pngBytes))
+	}
+	if r.SHA256 != "" {
+		t.Fatalf("pointer row sha = %q, want empty (the content is the workspace file's to fingerprint)", r.SHA256)
+	}
+	// No byte copy in the conversation's attachments dir.
+	convDir := filepath.Join(dir, "users", handle, "attachments", conv.ID)
+	if _, err := os.Stat(convDir); !os.IsNotExist(err) {
+		t.Fatalf("a pointer row must not copy bytes (conv attachment dir stat err = %v)", err)
 	}
 }

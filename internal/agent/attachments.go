@@ -1,13 +1,19 @@
 // IMAGE PERSISTENCE: every image that
-// arrives in a conversation is persisted with it — the bytes land on disk
-// under the user's data dir (users/<handle>/attachments/<conv-id>/
-// <seq>-<ord>.<ext>) with a P20 metadata row, and a shared location gets
-// its P20 location row. The stored user row's marker text
-// (attachedImagesMarker / locationMarker) is the MODEL-facing form and is
-// unchanged — the P20 rows serve the PERSISTENT UI preview (the history
-// restore path: reopen the conversation, another tab, another device), so
-// the image grid and the location chip survive a reload the way the
-// assistant's tool-call rows already do.
+// arrives in a conversation is persisted with it, in one of two shapes,
+// each with its P20 metadata row: the POINTER row (the image-path
+// standard — a chat upload whose file already lives in the workspace's
+// attachments/ dir) points at the workspace file (workspace_id + the
+// workspace-relative rel_path; no byte copy — the file is the user's
+// workspace file, and a conversation delete does not take it); the
+// COPIED row (device captures, bytes-only legacy rows) has the bytes on
+// disk under the user's data dir (users/<handle>/attachments/<conv-id>/
+// <seq>-<ord>.<ext>). A shared location gets its P20 location row. The
+// stored user row's marker text (attachedImagesMarker / locationMarker)
+// is the MODEL-facing form (each image named by its path) — the P20 rows
+// serve the PERSISTENT UI preview (the history restore path: reopen the
+// conversation, another tab, another device), so the image grid and the
+// location chip survive a reload the way the assistant's tool-call rows
+// already do.
 //
 // Best-effort by design: an attachment failure (disk full,...) is logged
 // and skipped — the turn, the model wire, and the marker row are never
@@ -80,21 +86,24 @@ func IsChatImageExt(name string) bool {
 }
 
 // persistTurnAttachments commits the turn's attachments to the
-// conversation's persistent store: each image's bytes (stage + rename — a
-// crash must not leave a partial file posing as a stored attachment) under
-// the user's attachments dir with its P20 row, and a shared location's P20
-// location row (the payload JSON {lat, lon, accuracy_m} IS the record —
-// there is no disk file for a location, and the store sits in the user's
-// data dir; the marker line in the user row's content is the model-facing
-// form). Files are named <seq>-<ord>.<ext>: the USER row's conversation
-// sequence (always — msg's id may be a carrier's, but the user row's seq
-// is the file-name namespace: unique per turn) + the image's GLOBAL turn
-// ordinal. ordOffset is that ordinal's origin: the turn-start pass passes
-// 0 (the user's uploads are the turn's first images); the TAIL pass
-// (persistMidTurnAttachments) passes the group's first image's ordinal
-// minus 1 — so every image keeps its position in the turn's image set
-// (the turn's third image is <seq>-3, never <seq>-1 of a later group) and
-// its P20 Ord stays unique under its row.
+// conversation's persistent store: each image's P20 row (the POINTER
+// shape — a chat upload, Path set + Data empty — points at the
+// workspace file: workspace_id + workspace-relative rel_path, size from
+// a stat, no byte copy; the COPIED shape — Data set — stages the bytes +
+// renames under the user's attachments dir, so a crash must not leave a
+// partial file posing as a stored attachment), and a shared location's
+// P20 location row (the payload JSON {lat, lon, accuracy_m} IS the record
+// — there is no disk file for a location, and the store sits in the
+// user's data dir; the marker line in the user row's content is the
+// model-facing form). Copied files are named <seq>-<ord>.<ext>: the USER
+// row's conversation sequence (always — msg's id may be a carrier's, but
+// the user row's seq is the file-name namespace: unique per turn) + the
+// image's GLOBAL turn ordinal. ordOffset is that ordinal's origin: the
+// turn-start pass passes 0 (the user's uploads are the turn's first
+// images); the TAIL pass (persistMidTurnAttachments) passes the group's
+// first image's ordinal minus 1 — so every image keeps its position in
+// the turn's image set (the turn's third image is <seq>-3, never <seq>-1
+// of a later group) and its P20 Ord stays unique under its row.
 func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message, images []TurnImage, loc *TurnLocation, ordOffset int) {
 	if len(images) == 0 && loc == nil {
 		return
@@ -106,6 +115,41 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 	}
 	for i, im := range images {
 		ord := ordOffset + i + 1
+		if im.Path != "" && len(im.Data) == 0 {
+			// The POINTER row (the image-path standard): the file is
+			// already where it belongs (a chat upload landed in the
+			// workspace's attachments/ dir before the message could be
+			// sent — the upload response is the name authority). No
+			// byte copy; the row names the workspace file, the size
+			// comes from a stat, and the sha stays empty (the content
+			// is not the conversation's to fingerprint — it is a
+			// workspace file, indexed on its own).
+			wsID, rel := a.chatImagePathMeta(handle, im.Path)
+			if wsID == "" {
+				log.Printf("bevin: persist attachment: %s is not a workspace file — skipping the pointer row", im.Path)
+				continue
+			}
+			fi, serr := os.Stat(a.serverPathForUserPath(handle, im.Path))
+			if serr != nil {
+				log.Printf("bevin: persist attachment: stat %s: %v", im.Path, serr)
+				continue
+			}
+			if _, perr := us.PutAttachment(msg.ID, store.Attachment{
+				Kind:        "image",
+				Ord:         ord,
+				Name:        im.Name,
+				Mime:        im.MimeType,
+				Size:        fi.Size(),
+				RelPath:     rel,
+				WorkspaceID: wsID,
+				Source:      im.Source, // "" → the store's "upload" default
+				Node:        im.Node,
+			}); perr != nil {
+				log.Printf("bevin: persist attachment: %v", perr)
+				continue
+			}
+			continue
+		}
 		rel := filepath.Join(convID, fmt.Sprintf("%d-%d.%s", msg.Seq, ord, imageExt(im.MimeType)))
 		abs := filepath.Join(a.dataDir, "users", handle, "attachments", rel)
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {

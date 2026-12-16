@@ -189,6 +189,43 @@ func (a *Agent) UserPathForServerPath(handle, serverPath string) string {
 	return a.userPathForServerPath(handle, serverPath)
 }
 
+// ServerPathForUserPath is serverPathForUserPath's exported form: the
+// server package RECEIVES user-environment paths (the message body's
+// image attachments carry the upload response's user_path) and must
+// address the file where the SERVER sees it.
+func (a *Agent) ServerPathForUserPath(handle, userPath string) string {
+	return a.serverPathForUserPath(handle, userPath)
+}
+
+// chatImagePathMeta reports a user-environment path's WORKSPACE
+// addressing (the image-path standard's pointer halves): the workspace
+// id + the workspace-relative slash path, for a file under the
+// workspaces/ root (the layout every current workspace folder has:
+// <user dir>/workspaces/<id>/...). ("", "") when the path is not one
+// (a capture under a scratch dir, a stray file, a server-local path —
+// those keep their bytes-copied rows).
+func (a *Agent) chatImagePathMeta(handle, userPath string) (wsID, rel string) {
+	serverPath := a.serverPathForUserPath(handle, userPath)
+	rest, ok := relativeUnder(a.userDirPath(handle), serverPath)
+	if !ok {
+		return "", ""
+	}
+	parts := strings.SplitN(rest, "/", 3)
+	if len(parts) != 3 || parts[0] != "workspaces" || parts[1] == "" || parts[2] == "" {
+		return "", ""
+	}
+	return parts[1], parts[2]
+}
+
+// ChatImageWorkspacePath is chatImagePathMeta's exported form: the
+// server composes a workspace file's served URL from it (the queue
+// strip's image grid — the queued row carries the user-environment path,
+// which the browser cannot address; the URL it gets is
+// /api/workspaces/<wsID>/files/raw?path=<rel>).
+func (a *Agent) ChatImageWorkspacePath(handle, userPath string) (wsID, rel string) {
+	return a.chatImagePathMeta(handle, userPath)
+}
+
 // refreshWorkspaceFileMeta updates the P12 metadata row when the edited
 // path is a WORKSPACE file (the default layout: a workspace folder under
 // the mapped data dir) so search/ingest sees the agent's edit. Non-

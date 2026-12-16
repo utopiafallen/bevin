@@ -8,6 +8,8 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -110,9 +112,9 @@ func TestImageRegionsPromptConstruction(t *testing.T) {
 }
 
 // TestImageRegionsExecutorResults pins the executor's result contract:
-// missing regions, no attachments, an out-of-range attachment number, and
-// a call after the aux was removed are all RESULTS (the model adapts
-// within the turn), while malformed arguments are an error.
+// missing regions, no attachments, a missing path, and a resolved call
+// after the aux was removed are all RESULTS (the model adapts within the
+// turn), while malformed arguments are an error.
 func TestImageRegionsExecutorResults(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -121,9 +123,11 @@ func TestImageRegionsExecutorResults(t *testing.T) {
 		t.Fatal("image_regions must resolve")
 	}
 
-	// Missing the regions argument: a result naming what is needed.
-	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes}})
-	out, err := tl.Execute(ctx, "u1", json.RawMessage(`{}`))
+	// Missing the regions argument: a result naming what is needed (the
+	// regions check precedes the path check — an empty call is the
+	// listing, but a regions-only call is still refused for the missing
+	// regions).
+	out, err := tl.Execute(context.Background(), "u1", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("missing-regions must be a result, not an error: %v", err)
 	}
@@ -131,7 +135,8 @@ func TestImageRegionsExecutorResults(t *testing.T) {
 		t.Fatalf("missing-regions result = %q", out)
 	}
 
-	// No attachments: a result, not an error.
+	// No attachments: a result, not an error (the no-path listing on an
+	// empty set).
 	out, err = tl.Execute(context.Background(), "u1", json.RawMessage(`{"regions":"the product"}`))
 	if err != nil {
 		t.Fatalf("no-attachments must be a result, not an error: %v", err)
@@ -140,17 +145,19 @@ func TestImageRegionsExecutorResults(t *testing.T) {
 		t.Fatalf("no-attachments result = %q", out)
 	}
 
-	// An out-of-range attachment: a result naming what exists.
-	out, err = tl.Execute(ctx, "u1", json.RawMessage(`{"image":5,"regions":"x"}`))
+	// A missing path: a result naming the failure.
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes, Path: "a.png"}})
+	out, err = tl.Execute(ctx, "u1", json.RawMessage(`{"path":"nope.png","regions":"x"}`))
 	if err != nil {
-		t.Fatalf("out-of-range must be a result, not an error: %v", err)
+		t.Fatalf("missing path must be a result, not an error: %v", err)
 	}
-	if !strings.Contains(out, "attachment 5 does not exist") || !strings.Contains(out, "1 image") {
-		t.Fatalf("out-of-range result = %q", out)
+	if !strings.Contains(out, "does not exist") {
+		t.Fatalf("missing-path result = %q", out)
 	}
 
-	// No vision aux configured: a result, not an error.
-	out, err = tl.Execute(ctx, "u1", json.RawMessage(`{"regions":"x"}`))
+	// No vision aux configured: a result, not an error (the set image
+	// resolves by its path — the bytes ride the entry, no disk read).
+	out, err = tl.Execute(ctx, "u1", json.RawMessage(`{"path":"a.png","regions":"x"}`))
 	if err != nil {
 		t.Fatalf("no-aux must be a result, not an error: %v", err)
 	}
@@ -165,11 +172,12 @@ func TestImageRegionsExecutorResults(t *testing.T) {
 }
 
 // TestImageRegionsTurnEndToEnd drives the full loop: a message with an
-// attached image, the model calling image_regions, the regions-mode
-// perception request reaching the vision aux (the wire assertions — its
-// model id, the regions prompt WITH the dimension line of the real
-// attachment, the box contract, and the image's EXACT bytes as a data-URL
-// part), and the model's box lines coming back as the P7 result.
+// attached image (the pointer form), the model calling image_regions
+// with its path, the regions-mode perception request reaching the vision
+// aux (the wire assertions — its model id, the regions prompt WITH the
+// dimension line of the real attachment, the box contract, and the
+// image's EXACT bytes as a data-URL part, read from the file on demand),
+// and the model's box lines coming back as the P7 result.
 func TestImageRegionsTurnEndToEnd(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -178,9 +186,20 @@ func TestImageRegionsTurnEndToEnd(t *testing.T) {
 A product page: the main image shows a gray laptop bag; price and title sit to the right.`)
 	setVisionAux(t, a, config.AuxModel{Kinds: []string{"vision"}, Provider: "openai", BaseURL: vision.URL + "/v1", APIKey: "k", ModelID: "llava", Slots: 1})
 
+	// The attached image (the pointer form: the file is on disk, the
+	// turn carries its path — the bytes are read from the file on
+	// demand, at perception time).
 	shot := realPNG(t, 320, 200)
+	file := filepath.Join(t.TempDir(), "shot.png")
+	if err := os.WriteFile(file, shot, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(map[string]string{"path": file, "regions": "the main product image"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	fp := &scriptedProvider{script: []provider.Result{
-		{Text: "let me box it", ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "image_regions", Arguments: `{"regions":"the main product image"}`}}},
+		{Text: "let me box it", ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "image_regions", Arguments: string(args)}}},
 		{Text: "Boxed."},
 	}}
 	a.providers["m1"] = fp
@@ -190,7 +209,7 @@ A product page: the main image shows a gray laptop bag; price and title sit to t
 		t.Fatalf("EnsureConversation: %v", err)
 	}
 	_, reply, err := a.Turn(context.Background(), "u1", convID, "box the product image", []TurnImage{
-		{Name: "shot.png", MimeType: "image/png", Data: shot},
+		{Name: "shot.png", MimeType: "image/png", Path: file},
 	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)

@@ -48,19 +48,19 @@ func (a *Agent) SetQueueDeliveryHook(fn func(handle, convID string)) {
 
 // storedUserText is the transcript text of a user message: the content
 // plus the attachment/location markers. The transcript must carry the
-// fact of the attachment on EVERY turn the user attached images (the
-// count doubles as the image_analyze tool's attachment numbers), and the
-// precise location rides as its marker line (the geo tools use the exact
-// coordinates). The queue's turn-start delivery and the mid-loop
-// injection both build the row's text here, so the two paths persist
-// byte-identical rows.
-func storedUserText(content string, nImages int, loc *TurnLocation) string {
+// attached images on EVERY turn the user attached them (the marker names
+// each by its path — the perception tools' addressing argument — or its
+// name for a bytes-only legacy row), and the precise location rides as
+// its marker line (the geo tools use the exact coordinates). The queue's
+// turn-start delivery and the mid-loop injection both build the row's
+// text here, so the two paths persist byte-identical rows.
+func storedUserText(content string, images []TurnImage, loc *TurnLocation) string {
 	storedText := content
-	if nImages > 0 {
+	if len(images) > 0 {
 		if strings.TrimSpace(storedText) == "" {
-			storedText = attachedImagesMarker(nImages)
+			storedText = attachedImagesMarker(images)
 		} else {
-			storedText += "\n" + attachedImagesMarker(nImages)
+			storedText += "\n" + attachedImagesMarker(images)
 		}
 	}
 	if loc != nil {
@@ -73,13 +73,22 @@ func storedUserText(content string, nImages int, loc *TurnLocation) string {
 	return storedText
 }
 
-// queuedImagesToTurnImages decodes a queue row's images (base64) into the
-// turn's image set. The P20 attachment rows are written from these at
-// delivery — the same persistTurnAttachments path as a direct send. A
-// corrupt row's image is dropped, not a turn failure.
+// queuedImagesToTurnImages lifts a queue row's images into the turn's
+// image set. The PATH form (current — the file is in the workspace, the
+// bytes are read on demand at perception) is a plain lift; the BASE64
+// form (a row an older build enqueued mid-flight) is decoded the legacy
+// way — its marker falls back to the name (the image is no longer
+// addressable by path, a graceful upgrade edge, not a bridge). The P20
+// attachment rows are written from these at delivery — the same
+// persistTurnAttachments path as a direct send. A corrupt legacy row's
+// image is dropped, not a turn failure.
 func queuedImagesToTurnImages(imgs []store.QueuedImage) []TurnImage {
 	out := make([]TurnImage, 0, len(imgs))
 	for _, im := range imgs {
+		if im.Path != "" {
+			out = append(out, TurnImage{Name: im.Name, MimeType: im.MimeType, Path: im.Path, Source: im.Source})
+			continue
+		}
 		data, err := base64.StdEncoding.DecodeString(im.Data)
 		if err != nil {
 			continue
@@ -141,7 +150,7 @@ func (a *Agent) persistDeliveredHead(ctx context.Context, us *store.UserStore, h
 	}
 	loc := queuedLocationToTurnLocation(head.Location)
 	images := queuedImagesToTurnImages(head.Images)
-	userMsg, err := us.AppendMessage(convID, roleUser, storedUserText(head.Content, len(images), loc), "", "", nil)
+	userMsg, err := us.AppendMessage(convID, roleUser, storedUserText(head.Content, images, loc), "", "", nil)
 	if err != nil {
 		return err
 	}

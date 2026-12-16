@@ -278,6 +278,12 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 	if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN reflection_nudge`); err != nil {
 		t.Fatalf("dropping conversations.reflection_nudge: %v", err)
 	}
+	// v31 (chat-image pointer rows) sits above v30 the same way: the
+	// rollback drops its column or the re-open's v31 ALTER hits a
+	// duplicate.
+	if _, err := us.db.Exec(`ALTER TABLE attachments DROP COLUMN workspace_id`); err != nil {
+		t.Fatalf("dropping attachments.workspace_id: %v", err)
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {

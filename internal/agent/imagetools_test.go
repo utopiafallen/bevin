@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -92,11 +94,21 @@ func TestImageAnalyzeWireOffer(t *testing.T) {
 	_ = cfg
 }
 
-// TestImageAnalyzeExecutorResults pins the executor's result contract: a
-// call with no attachments, an out-of-range attachment number, and a call
-// after the aux was removed are all RESULTS (the model adapts within the
-// turn), while malformed arguments are an error (executeToolCall shapes
-// the failure row).
+// imgArgs is one perception tool call's JSON args (the model's form).
+func imgArgs(t *testing.T, v map[string]string) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestImageAnalyzeExecutorResults pins the executor's result contract:
+// a call with no attachments, a missing path, a non-image path, a
+// no-path listing, and a resolved call after the aux was removed are all
+// RESULTS (the model adapts within the turn), while malformed arguments
+// are an error (executeToolCall shapes the failure row).
 func TestImageAnalyzeExecutorResults(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -114,19 +126,51 @@ func TestImageAnalyzeExecutorResults(t *testing.T) {
 		t.Fatalf("no-attachments result = %q", out)
 	}
 
-	// An out-of-range attachment: a result naming what exists.
-	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes}})
-	out, err = tl.Execute(ctx, "u1", json.RawMessage(`{"image":5}`))
+	// A missing path: a result naming the failure (the model can find
+	// the file another way).
+	missing := filepath.Join(t.TempDir(), "missing.png")
+	out, err = tl.Execute(context.Background(), "u1", imgArgs(t, map[string]string{"path": missing}))
 	if err != nil {
-		t.Fatalf("out-of-range must be a result, not an error: %v", err)
+		t.Fatalf("missing path must be a result, not an error: %v", err)
 	}
-	if !strings.Contains(out, "attachment 5 does not exist") || !strings.Contains(out, "1 image") {
-		t.Fatalf("out-of-range result = %q", out)
+	if !strings.Contains(out, "does not exist") {
+		t.Fatalf("missing-path result = %q", out)
 	}
 
-	// No vision aux configured: a result, not an error (the model can
-	// answer from the text or ask the user to retry).
+	// A non-image file: a result (the content check — a .txt is not an
+	// image no matter what the model wants it to be).
+	dir := t.TempDir()
+	txt := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(txt, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = tl.Execute(context.Background(), "u1", imgArgs(t, map[string]string{"path": txt}))
+	if err != nil {
+		t.Fatalf("non-image path must be a result, not an error: %v", err)
+	}
+	if !strings.Contains(out, "not an image") {
+		t.Fatalf("non-image result = %q", out)
+	}
+
+	// A no-path call with a turn set: the structured listing (each image
+	// named by its reference — the path when it has one, the name
+	// otherwise).
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, []TurnImage{
+		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
+		{Name: "shot.png", MimeType: "image/png", Data: pngBytes, Path: "C:/x/shot.png"},
+	})
 	out, err = tl.Execute(ctx, "u1", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("listing must be a result, not an error: %v", err)
+	}
+	if !strings.Contains(out, "a.png") || !strings.Contains(out, "C:/x/shot.png") {
+		t.Fatalf("listing = %q, want both references (name + path)", out)
+	}
+
+	// A set image addressed by its path with no vision aux: a result,
+	// not an error (the model can answer from the text or ask the user
+	// to retry). The set hit carries bytes, so no disk read happens.
+	out, err = tl.Execute(ctx, "u1", imgArgs(t, map[string]string{"path": "C:/x/shot.png"}))
 	if err != nil {
 		t.Fatalf("no-aux must be a result, not an error: %v", err)
 	}
@@ -183,20 +227,33 @@ func (f *fakeVisionServer) count() int {
 }
 
 // TestImageAnalyzeTurnEndToEnd drives the full loop: a message with an
-// attached image, the model calling image_analyze, the perception request
-// reaching the vision aux (the wire assertions — its model id, the
-// perception system prompt + focus, and the image's EXACT bytes as a
-// data-URL part), and the description coming back as the P7 result the
-// final call sees.
+// attached image (the pointer form — the file is on disk, the turn
+// carries its path), the model calling image_analyze with that path, the
+// perception request reaching the vision aux (the wire assertions — its
+// model id, the perception system prompt + focus, and the image's EXACT
+// bytes as a data-URL part, read from the file on demand), and the
+// description coming back as the P7 result the final call sees.
 func TestImageAnalyzeTurnEndToEnd(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
 	fv, vision := newFakeVisionServer(t, "A red error dialog reads 'Disk full' on a C: drive.")
 	setVisionAux(t, a, config.AuxModel{Kinds: []string{"vision"}, Provider: "openai", BaseURL: vision.URL + "/v1", APIKey: "k", ModelID: "llava", Slots: 1})
 
-	// The main model: call 1 asks for the image, call 2 is the final reply.
+	// The attached image (the pointer form: the file is on disk, the
+	// turn carries its path).
+	file := filepath.Join(t.TempDir(), "shot.png")
+	if err := os.WriteFile(file, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The main model: call 1 asks for the image (by path), call 2 is the
+	// final reply.
+	args, err := json.Marshal(map[string]string{"path": file, "focus": "the error text"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	fp := &scriptedProvider{script: []provider.Result{
-		{Text: "let me look", ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "image_analyze", Arguments: `{"focus":"the error text"}`}}},
+		{Text: "let me look", ToolCalls: []provider.ToolCall{{ID: "call_1", Name: "image_analyze", Arguments: string(args)}}},
 		{Text: "It says 'Disk full'."},
 	}}
 	a.providers["m1"] = fp
@@ -206,7 +263,7 @@ func TestImageAnalyzeTurnEndToEnd(t *testing.T) {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
 	_, reply, err := a.Turn(context.Background(), "u1", convID, "what does it say?", []TurnImage{
-		{Name: "shot.png", MimeType: "image/png", Data: pngBytes},
+		{Name: "shot.png", MimeType: "image/png", Path: file},
 	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
@@ -315,6 +372,18 @@ func TestImageAnalyzeTurnEndToEnd(t *testing.T) {
 		t.Fatalf("P7 result = %q, want the named attachment's description", p7)
 	}
 
+	// The user row's marker names the image by its PATH (the model reads
+	// the path from it — the perception contract).
+	var userContent string
+	for _, msg := range msgs {
+		if msg.Role == roleUser {
+			userContent = msg.Content
+		}
+	}
+	if want := "what does it say?\n(1 image: " + file + ")"; userContent != want {
+		t.Fatalf("user row = %q, want %q", userContent, want)
+	}
+
 	// The second call's wire carried the description back to the model.
 	if !strings.Contains(fp.allCalls()[1].Messages[2].Text, "Disk full") {
 		t.Fatalf("second main-model call lacks the perception result: %+v", fp.allCalls()[1].Messages)
@@ -322,20 +391,26 @@ func TestImageAnalyzeTurnEndToEnd(t *testing.T) {
 }
 
 // TestImageOnlyMessageMarker pins the transcript contract for an image-only
-// message: the persisted user row carries the attachment marker (the bytes
-// themselves are never persisted), and the marker is what the model sees.
+// message: the persisted user row carries the attachment marker (named by
+// each image's PATH — the pointer form, the current one), and the marker
+// is what the model sees. The bytes form (a legacy row — no path) falls
+// back to the names.
 func TestImageOnlyMessageMarker(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
-	a.providers["m1"] = &scriptedProvider{script: []provider.Result{{Text: "ok"}}}
+	a.providers["m1"] = &scriptedProvider{script: []provider.Result{{Text: "ok"}, {Text: "ok"}}}
 
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
 	}
+	dir := t.TempDir()
+	p1, p2 := filepath.Join(dir, "a.png"), filepath.Join(dir, "b.png")
+
+	// 1. The pointer form (current): the marker names the paths.
 	_, _, err = a.Turn(context.Background(), "u1", convID, "", []TurnImage{
-		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
-		{Name: "b.png", MimeType: "image/png", Data: pngBytes},
+		{Name: "a.png", MimeType: "image/png", Path: p1},
+		{Name: "b.png", MimeType: "image/png", Path: p2},
 	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
@@ -354,8 +429,27 @@ func TestImageOnlyMessageMarker(t *testing.T) {
 			userContent = m.Content
 		}
 	}
-	if userContent != "(2 images attached)" {
-		t.Fatalf("persisted user row = %q, want the 2-image marker", userContent)
+	if want := "(2 images: " + p1 + ", " + p2 + ")"; userContent != want {
+		t.Fatalf("persisted user row = %q, want the 2-image path marker %q", userContent, want)
+	}
+
+	// 2. The bytes form (a legacy row — no path): the marker falls back
+	// to the names.
+	_, _, err = a.Turn(context.Background(), "u1", convID, "", []TurnImage{
+		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
+		{Name: "b.png", MimeType: "image/png", Data: pngBytes},
+	}, nil, 0)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	msgs, _ = us.ListMessages(convID)
+	for _, m := range msgs {
+		if m.Role == roleUser && strings.Contains(m.Content, "a.png") {
+			userContent = m.Content
+		}
+	}
+	if userContent != "(2 images: a.png, b.png)" {
+		t.Fatalf("persisted user row = %q, want the 2-image name marker", userContent)
 	}
 }
 
@@ -381,9 +475,11 @@ func TestTextImageMessageMarker(t *testing.T) {
 		t.Fatalf("userStore: %v", err)
 	}
 
+	file := filepath.Join(t.TempDir(), "shot.png")
+
 	// 1. Text + one image: text on top, marker on its own line below.
 	_, _, err = a.Turn(context.Background(), "u1", convID, "what's in this screenshot?", []TurnImage{
-		{Name: "shot.png", MimeType: "image/png", Data: pngBytes},
+		{Name: "shot.png", MimeType: "image/png", Path: file},
 	}, nil, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
@@ -398,15 +494,15 @@ func TestTextImageMessageMarker(t *testing.T) {
 			userContent = m.Content
 		}
 	}
-	want := "what's in this screenshot?\n(1 image attached)"
+	want := "what's in this screenshot?\n(1 image: " + file + ")"
 	if userContent != want {
 		t.Fatalf("persisted user row = %q, want %q", userContent, want)
 	}
-	// The wire carried the marker — that is the point: the model can know
-	// attachment #1 exists and call image_analyze on it.
+	// The wire carried the marker — that is the point: the model can read
+	// the image's path from it and call image_analyze on it.
 	sawMarker := false
 	for _, m := range fp.allCalls()[0].Messages {
-		if m.Role == "user" && strings.Contains(m.Text, "(1 image attached)") {
+		if m.Role == "user" && strings.Contains(m.Text, "(1 image: "+file+")") {
 			sawMarker = true
 		}
 	}
@@ -416,8 +512,9 @@ func TestTextImageMessageMarker(t *testing.T) {
 
 	// 2. Text + image + location: the image marker precedes the location
 	// marker (the UI mirrors the exact same order).
+	file2 := filepath.Join(t.TempDir(), "a.png")
 	_, _, err = a.Turn(context.Background(), "u1", convID, "where was this taken?", []TurnImage{
-		{Name: "a.png", MimeType: "image/png", Data: pngBytes},
+		{Name: "a.png", MimeType: "image/png", Path: file2},
 	}, &TurnLocation{Lat: 1, Lon: 2}, 0)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
@@ -428,7 +525,7 @@ func TestTextImageMessageMarker(t *testing.T) {
 			userContent = m.Content
 		}
 	}
-	want2 := "where was this taken?\n(1 image attached)\n[location shared: 1.00000, 2.00000]"
+	want2 := "where was this taken?\n(1 image: " + file2 + ")\n[location shared: 1.00000, 2.00000]"
 	if userContent != want2 {
 		t.Fatalf("persisted user row = %q, want %q", userContent, want2)
 	}
@@ -478,13 +575,13 @@ func TestImageAnalyzeSharedPoolSelfDeadlock(t *testing.T) {
 	)
 	err = a.sched.Submit(ctx, JobInfo{Handle: "u1", ConvID: convID, ModelID: m1.ID}, func(jobCtx context.Context) error {
 		c := context.WithValue(jobCtx, ctxConversationKey, convID)
-		c = context.WithValue(c, ctxTurnImagesKey, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes}})
+		c = context.WithValue(c, ctxTurnImagesKey, []TurnImage{{Name: "a.png", MimeType: "image/png", Data: pngBytes, Path: "a.png"}})
 		tl, ok := a.tools.Get("image_analyze")
 		if !ok {
 			t.Error("image_analyze missing from the registry")
 			return nil
 		}
-		out, exErr = tl.Execute(c, "u1", json.RawMessage(`{}`))
+		out, exErr = tl.Execute(c, "u1", imgArgs(t, map[string]string{"path": "a.png"}))
 		return nil
 	})
 	if err != nil {
@@ -558,13 +655,13 @@ func TestImageAnalyzeOwnPoolQueues(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		c := context.WithValue(ctx, ctxConversationKey, convID)
-		c = context.WithValue(c, ctxTurnImagesKey, []TurnImage{{Name: "cat.png", MimeType: "image/png", Data: pngBytes}})
+		c = context.WithValue(c, ctxTurnImagesKey, []TurnImage{{Name: "cat.png", MimeType: "image/png", Data: pngBytes, Path: "cat.png"}})
 		tl, ok := a.tools.Get("image_analyze")
 		if !ok {
 			t.Error("image_analyze missing from the registry")
 			return
 		}
-		out, exErr = tl.Execute(c, "u1", json.RawMessage(`{}`))
+		out, exErr = tl.Execute(c, "u1", imgArgs(t, map[string]string{"path": "cat.png"}))
 		close(done)
 	}()
 	select {

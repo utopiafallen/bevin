@@ -73,8 +73,12 @@ func (a *App) saveChatImage(u *store.User, us *store.UserStore, wsID, origName s
 	if !agent.IsChatImageExt(name) {
 		return nil, errChatImageExt
 	}
-	mime := http.DetectContentType(data)
-	if !strings.HasPrefix(mime, "image/") {
+	// Content is the authority (a .png of text is not an image); the
+	// extension is the fallback only for the sniff-less formats (svg,
+	// ico — shared with the message fallback and the perception tools'
+	// disk read, one content check for the whole image path).
+	mime := agent.SniffImageMime(name, data)
+	if mime == "" {
 		return nil, errChatImageKind
 	}
 	dir := filepath.Join(ws.FolderPath, "attachments")

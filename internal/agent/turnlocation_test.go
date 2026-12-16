@@ -96,11 +96,11 @@ func TestLocationMessageMarker(t *testing.T) {
 	}
 	msgs, _ = us.ListMessages(convID)
 	for _, m := range msgs {
-		if m.Role == roleUser && strings.Contains(m.Content, "(1 image attached)") {
+		if m.Role == roleUser && strings.Contains(m.Content, "(1 image: a.png)") {
 			userContent = m.Content
 		}
 	}
-	want3 := "(1 image attached)\n[location shared: 1.00000, 2.00000]"
+	want3 := "(1 image: a.png)\n[location shared: 1.00000, 2.00000]"
 	if userContent != want3 {
 		t.Fatalf("persisted user row = %q, want %q", userContent, want3)
 	}

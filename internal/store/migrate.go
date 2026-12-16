@@ -624,6 +624,21 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE conversations ADD COLUMN reflection_nudge TEXT NOT NULL DEFAULT '';
 		`,
 	},
+	{
+		// v31: attachments.workspace_id — the pointer half of the
+		// IMAGE-PATH standard: a chat image that lives in a workspace's
+		// attachments/ dir (an explicit upload — the file lands BEFORE
+		// the message can be sent) gets a P20 row that POINTS at the
+		// workspace file (workspace_id + the workspace-relative
+		// rel_path) instead of a byte copy in the conversation's
+		// attachments dir. '' = the copied form (device captures and
+		// legacy rows: the bytes are under the user's attachments dir,
+		// per rel_path).
+		version: 31,
+		up: `
+			ALTER TABLE attachments ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
+		`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 
