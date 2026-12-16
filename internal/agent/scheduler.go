@@ -41,6 +41,27 @@
 // a yielded (in-flight) job may — freezing gates new work, never work in
 // flight. The policy is installed by the host (SetMigration); without it a
 // job only ever runs in the pool it was submitted to.
+//
+// Queue failover (the 10-second rule, the model-switching half): a NEW job
+// that has waited in its pool's queue for more than QueueMigrateAfter — and
+// no same-model migration target had a free slot — is offered a free slot
+// in another healthy model's pool (the host's failover policy, SetFailover;
+// the candidates come in preference order). The job's EFFECTIVE MODEL
+// becomes the target's: its run closure executes the unit of work on that
+// model (a conversation turn runs on the target for the turn's duration —
+// per-turn, like the provider-down failover — the conversation's active
+// model is untouched and takes over from the next turn). A job fails over
+// AT MOST ONCE: its effective model is fixed for its life (if it later
+// yields it re-queues in the target's pool and may migrate between the
+// target's satisfying pools, but never to a third model). YIELDED
+// (in-flight) jobs never fail over — their run is already executing on its
+// model (the mid-turn model switch is the provider-down failover's
+// territory, not the scheduler's), and a frozen user's NEW work never
+// fails over either (the deferral holds). When every offer misses (no free
+// slot anywhere), the job's timer RE-ARMS after another QueueMigrateAfter,
+// so a job queued into a fully-loaded system gets an offer on every
+// threshold crossing until it runs. Without the policy a job can only
+// migrate between satisfying pools.
 package agent
 
 import (
@@ -100,15 +121,25 @@ type Scheduler struct {
 	// no cross-pool migration (the default: a job only ever runs in the
 	// pool it was submitted to).
 	satisfying func(modelID string) []string
+	// failover returns the pool IDs (in preference order) a NEW job waiting
+	// on modelID can fail over to after migrateAfter of waiting — another
+	// model that can serve the work (the agent resolves it from the live
+	// config + health state: healthy, available, and big enough; see
+	// modelFailoverPools). The job's effective model becomes the granted
+	// pool's. Nil = no queue failover. Shares the migration's threshold.
+	failover func(modelID string) []string
 	// migrateAfter is the queue wait after which a job becomes eligible
-	// for the cross-pool migration (used only when satisfying != nil).
+	// for the cross-pool migration AND the queue failover (the 10-second
+	// rule — the timer is the queue-offer timer, package doc).
 	migrateAfter time.Duration
 }
 
 // QueueMigrateAfter is the queue wait after which a job becomes eligible
 // for the cross-pool migration (a free slot in any other pool whose model
-// satisfies its own — the 10-second rule, package doc). The host installs
-// it with SetMigration.
+// satisfies its own) AND for the queue failover (a free slot in another
+// healthy model's pool) — the 10-second rule, package doc. The host
+// installs it with SetMigration (the failover policy, SetFailover, rides
+// the same threshold).
 const QueueMigrateAfter = 10 * time.Second
 
 type pool struct {
@@ -128,7 +159,15 @@ type job struct {
 	yielded  bool          // has yielded at least once (exempt from the frozen deferral — in-flight work, see the package doc)
 	pool     string        // the pool this job is CURRENTLY queued in or holding a slot in (a migrated job's pool changes mid-life — yield, release, and cancel all follow j.pool)
 	queuedAt time.Time
-	timer    *time.Timer // the queue-epoch migration timer (SetMigration), if armed
+	timer    *time.Timer // the queue-epoch offer timer (migration + failover), if armed
+	// failedOver + effectiveModel (the queue failover): the job failed over
+	// to another model's pool (effectiveModel = the target; "" = it runs on
+	// its submitted model — a same-model migration leaves it ""). A job
+	// fails over at most once; its effective model is fixed for its life
+	// (its run closure reads it when the job first runs — a yielded
+	// failed-over job resumes on the same model wherever it re-queues).
+	failedOver     bool
+	effectiveModel string
 }
 
 // NewScheduler builds a scheduler. slotsFor must be non-nil.
@@ -186,6 +225,20 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 // job actually holds (a migrated job's pool, not necessarily the one it was
 // submitted to).
 func (s *Scheduler) runJob(j *job, runCtx context.Context) error {
+	// Stamp the grant on the job context (the queue-failover contract): the
+	// model the run should execute on (the job's effective model — the
+	// failover target when the scheduler failed it over, else its
+	// submitted model — a same-model migration changes nothing) and the
+	// wait behind it (the run closure persists the failover notice with it
+	// when the model differs from the conversation's active model).
+	s.mu.Lock()
+	model := j.info.ModelID
+	waited := time.Since(j.queuedAt)
+	if j.effectiveModel != "" {
+		model = j.effectiveModel
+	}
+	s.mu.Unlock()
+	runCtx = context.WithValue(runCtx, queueGrantKey{}, queueGrant{model: model, waited: waited})
 	err := j.run(runCtx)
 	s.mu.Lock()
 	if j.held {
@@ -279,26 +332,31 @@ func (s *Scheduler) dispatchLocked(P string) {
 	}
 }
 
-// queueLocked appends j to the tail of q's queue and, when the migration is
-// installed, arms the job's migration timer for this queue epoch (the job
-// becomes eligible after s.migrateAfter of waiting). A fresh epoch (a yield)
-// re-arms it. Callers hold s.mu.
+// queueLocked appends j to the tail of q's queue and, when a queue-offer
+// policy is installed (the migration and/or the failover), arms the job's
+// offer timer for this queue epoch (the job becomes eligible after
+// s.migrateAfter of waiting). A fresh epoch (a yield) re-arms it. Callers
+// hold s.mu.
 func (s *Scheduler) queueLocked(q *pool, j *job) {
 	if j.timer != nil {
 		j.timer.Stop()
 		j.timer = nil
 	}
-	if s.satisfying != nil {
+	if s.satisfying != nil || s.failover != nil {
 		j.timer = time.AfterFunc(s.migrateAfter, func() { s.migrationTick(j) })
 	}
 	q.queue = append(q.queue, j)
 }
 
-// migrationTick is a queued job's migration timer (armed per queue epoch):
-// the job has waited long enough, so its pool's first eligible waiting job
-// is offered a free slot in a satisfying pool, if one is free. A no-op when
-// the job is no longer waiting (granted, migrated, or canceled) — the timer
-// is one-shot either way.
+// migrationTick is a queued job's offer timer (armed per queue epoch): the
+// job has waited long enough, so its pool's first eligible waiting job is
+// offered (1) a free slot in a satisfying pool (the same-model migration)
+// and, when that does not grant, (2) a free slot in a failover-candidate
+// pool (the queue failover — the job's effective model becomes the
+// target's). When neither grants, the timer RE-ARMS after another
+// s.migrateAfter: a job queued into a fully-loaded system gets an offer on
+// every threshold crossing until it runs. A no-op when the job is no longer
+// waiting (granted, migrated, or canceled).
 func (s *Scheduler) migrationTick(j *job) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -306,6 +364,17 @@ func (s *Scheduler) migrationTick(j *job) {
 		return
 	}
 	s.migrateFromLocked(j.pool)
+	if !s.queuedLocked(j) {
+		return // the migration granted this job (or took its slot — either way it no longer waits)
+	}
+	if s.failover != nil {
+		s.failoverFromLocked(j.pool)
+	}
+	if s.queuedLocked(j) && time.Since(j.queuedAt) > s.migrateAfter {
+		// Both offers missed (no free slot anywhere): re-arm — the offer
+		// cadence is every s.migrateAfter while the job is overdue.
+		j.timer = time.AfterFunc(s.migrateAfter, func() { s.migrationTick(j) })
+	}
 }
 
 // migrateFromLocked takes pool P's first eligible waiting job and grants it
@@ -324,7 +393,11 @@ func (s *Scheduler) migrateFromLocked(P string) {
 	if e == nil {
 		return
 	}
-	for _, pid := range s.satisfying(e.info.ModelID) {
+	// The job's current model: its effective model (a failed-over job's
+	// work runs on the target — it migrates between the TARGET's
+	// satisfying pools, never back to the home model's), else its
+	// submitted model.
+	for _, pid := range s.satisfying(s.jobModelLocked(e)) {
 		if pid == P {
 			continue
 		}
@@ -333,6 +406,67 @@ func (s *Scheduler) migrateFromLocked(P string) {
 			return
 		}
 	}
+}
+
+// jobModelLocked returns the model a job's work runs on: its effective
+// model (set by the queue failover) when one is set, else its submitted
+// model. Callers hold s.mu.
+func (s *Scheduler) jobModelLocked(j *job) string {
+	if j.effectiveModel != "" {
+		return j.effectiveModel
+	}
+	return j.info.ModelID
+}
+
+// failoverFromLocked takes pool P's first failover-eligible waiting job
+// and grants it a slot in the first failover-candidate pool (in the
+// policy's preference order) with free capacity — the queue failover from
+// the WAITING side (its home model's pool has waited long enough and no
+// same-model pool had room, but another healthy model does). The job's
+// effective model becomes the target's for its life (its run closure runs
+// the unit of work on that model — see the package doc); a job fails over
+// at most once. A no-op when no job is eligible or no candidate pool has
+// capacity. P may name a pool that has never seen work (no entry: empty by
+// definition — its whole capacity is free). Callers hold s.mu.
+func (s *Scheduler) failoverFromLocked(P string) {
+	var e *job
+	for _, w := range s.pools[P].queue {
+		if s.failoverEligibleLocked(w) {
+			e = w
+			break
+		}
+	}
+	if e == nil {
+		return
+	}
+	for _, pid := range s.failover(e.info.ModelID) {
+		if pid == P {
+			continue
+		}
+		if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
+			e.effectiveModel = pid
+			e.failedOver = true
+			s.grantLocked(e, pid)
+			return
+		}
+	}
+}
+
+// failoverEligibleLocked reports whether a queued job is eligible for the
+// queue failover: it has NOT started its run (a yielded, in-flight job is
+// excluded — its run is already executing on its model; the mid-turn model
+// switch is the provider-down failover's), it has not failed over yet (at
+// most one per job — the effective model is fixed for its life), it is not
+// a frozen user's new work (the deferral holds), and it has waited more
+// than s.migrateAfter in its current queue epoch. Callers hold s.mu.
+func (s *Scheduler) failoverEligibleLocked(j *job) bool {
+	if j.started || j.yielded || j.failedOver {
+		return false
+	}
+	if s.isFrozen(j.info.Handle) {
+		return false
+	}
+	return time.Since(j.queuedAt) > s.migrateAfter
 }
 
 // migrateIntoLocked grants pool P's free slot to the longest-waited eligible
@@ -490,6 +624,40 @@ func (s *Scheduler) SetMigration(satisfyingPools func(modelID string) []string, 
 	s.mu.Lock()
 	s.satisfying = satisfyingPools
 	s.migrateAfter = after
+	s.mu.Unlock()
+}
+
+// queueGrant is the scheduler's grant stamp (on the job's context — the
+// queue-failover contract): the model the job's run should execute on and
+// the queue wait behind it. The run closure compares the model against the
+// conversation's active model: equal = the common path (a same-model
+// migration changes nothing); a mismatch = the queue failover — the run
+// executes the unit of work on the target model and persists the harness
+// notice (runTurn).
+type queueGrant struct {
+	model  string
+	waited time.Duration
+}
+
+type queueGrantKey struct{}
+
+// queueGrantFromContext returns the job's grant stamp (ok=false outside a
+// scheduler job context — direct calls and pre-stamp test contexts).
+func queueGrantFromContext(ctx context.Context) (queueGrant, bool) {
+	g, ok := ctx.Value(queueGrantKey{}).(queueGrant)
+	return g, ok
+}
+
+// SetFailover installs the queue-failover policy: failoverPools returns the
+// pool IDs (in preference order) a NEW job waiting more than the migration
+// threshold on modelID can fail over to — another healthy model's pool (the
+// agent resolves it from the live config + health state; a nil callback
+// disables the failover). The job's effective model becomes the granted
+// pool's. Shares the migration's threshold (SetMigration's after). Installed
+// by the host; safe to call any time (read under s.mu on each use).
+func (s *Scheduler) SetFailover(failoverPools func(modelID string) []string) {
+	s.mu.Lock()
+	s.failover = failoverPools
 	s.mu.Unlock()
 }
 
