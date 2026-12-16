@@ -467,12 +467,14 @@ func TestCommitEdit(t *testing.T) {
 	}
 }
 
-// TestProvisionEditSkipsUnconfigured — in normal mode (a config already
-// exists) the provisioning run keeps only the CONFIGURED sidecars alive; a
-// config that records no sidecars gets none installed (setup mode, by
-// contrast, always provisions all three). The unconfigured kinds report
-// ready/skipped so the wizard's sidecars step can still advance.
-func TestProvisionEditSkipsUnconfigured(t *testing.T) {
+// TestProvisionEditAutoProvisionsFilesystemSidecars — in normal mode (a
+// config already exists) the provisioning run keeps the CONFIGURED sidecars
+// alive and AUTO-PROVISIONS the unconfigured filesystem kinds (ffmpeg,
+// poppler — a stateless binary is safe to add to a running server; the
+// supervisor's retroactive rule, mirrored); the PROCESS kinds (qdrant,
+// llama-server — a data store + a multi-GB model) are never auto-installed.
+// Every kind reports ready so the wizard's sidecars step can advance.
+func TestProvisionEditAutoProvisionsFilesystemSidecars(t *testing.T) {
 	dir := t.TempDir()
 	// A config that exists but records no sidecars.
 	cfg := &config.ServerConfig{
@@ -504,19 +506,25 @@ func TestProvisionEditSkipsUnconfigured(t *testing.T) {
 	if err := m.WaitForProvision(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if fs.installs != 0 {
-		t.Fatalf("edit-mode provisioning installed sidecars: %d installs (want 0 — the config recorded none)", fs.installs)
+	if fs.installs != 2 {
+		t.Fatalf("edit-mode provisioning: %d installs (want 2 — the unconfigured filesystem kinds ffmpeg + poppler; the process kinds stay untouched)", fs.installs)
 	}
 	done, running, statuses, sidecars := m.ProvisionStatus()
 	if !done || running {
 		t.Fatalf("run should be done (done=%v running=%v)", done, running)
 	}
-	if sidecars.Qdrant != "" || sidecars.LlamaServer != "" || sidecars.FFmpeg != "" {
-		t.Fatalf("unconfigured sidecars got recorded endpoints: %+v", sidecars)
+	if sidecars.Qdrant != "" || sidecars.LlamaServer != "" {
+		t.Fatalf("process sidecars got recorded endpoints (never auto-installed on a running server): %+v", sidecars)
+	}
+	if sidecars.FFmpeg == "" || sidecars.Poppler == "" {
+		t.Fatalf("unconfigured filesystem sidecars were not auto-provisioned: %+v", sidecars)
+	}
+	if len(statuses) != 4 {
+		t.Fatalf("want 4 sidecar statuses (the full provisionOrder), got %d", len(statuses))
 	}
 	for _, s := range statuses {
 		if s.Status != "ready" {
-			t.Fatalf("unconfigured sidecar %s shows %q (want ready/skipped so the wizard step can advance)", s.Kind, s.Status)
+			t.Fatalf("sidecar %s shows %q (want ready so the wizard step can advance)", s.Kind, s.Status)
 		}
 	}
 }

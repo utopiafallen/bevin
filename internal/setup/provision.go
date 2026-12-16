@@ -42,7 +42,7 @@ type provisionState struct {
 
 // provisionOrder is the provisioning order (fast sidecars first, the slow
 // llama-server — a CPU model load — last).
-var provisionOrder = []string{KindQdrant, KindFFmpeg, KindLlamaServer}
+var provisionOrder = []string{KindQdrant, KindFFmpeg, KindPoppler, KindLlamaServer}
 
 // SidecarMeta is a sidecar's display name + a short description (for the
 // wizard's progress view).
@@ -53,6 +53,7 @@ var SidecarMeta = map[string]struct {
 	KindQdrant:      {"Qdrant", "Vector database — workspace file search"},
 	KindFFmpeg:      {"ffmpeg", "Media decoding — workspace ingest"},
 	KindLlamaServer: {"llama-server", "Local embedder (embeddinggemma-2)"},
+	KindPoppler:     {"poppler", "PDF parsing — pdftotext/pdfimages"},
 }
 
 // StartProvision starts the provisioning run (idempotent: a second call while
@@ -151,6 +152,9 @@ func (m *Manager) recordedSidecarsLocked() config.Sidecars {
 	if rec.FFmpeg == "" {
 		rec.FFmpeg = m.state.Answers.Sidecars.FFmpeg
 	}
+	if rec.Poppler == "" {
+		rec.Poppler = m.state.Answers.Sidecars.Poppler
+	}
 	return rec
 }
 
@@ -159,11 +163,13 @@ func (m *Manager) recordedSidecarsLocked() config.Sidecars {
 // into this run's status map via the sidecarReport hook. It records each
 // sidecar's endpoint and finishes when all are done (or the first error).
 //
-// In SETUP mode it provisions all three (the design: sidecars are always
-// pulled at setup). In NORMAL mode (a config already exists) it only keeps
-// the CONFIGURED sidecars alive (probe + re-launch if down): it never installs
-// a sidecar that setup did not provision — a sidecar-free config stays
-// sidecar-free (the same rule the normal-mode supervisor follows).
+// In SETUP mode it provisions all four (the design: sidecars are always
+// pulled at setup). In NORMAL mode (a config already exists) the PROCESS
+// sidecars (qdrant, llama-server) keep the never-install rule — a data store +
+// a multi-GB model are not auto-installed on a running server (the same rule
+// the normal-mode supervisor follows); the FILESYSTEM sidecars (ffmpeg,
+// poppler) auto-provision even when unconfigured — a stateless binary is safe
+// to add to a running server (the supervisor's retroactive rule, mirrored).
 func (m *Manager) runProvision(st *provisionState) {
 	defer st.cancel()
 	defer func() {
@@ -185,9 +191,13 @@ func (m *Manager) runProvision(st *provisionState) {
 			return
 		}
 		existing := m.existingEndpoint(kind)
-		if editMode && existing == "" {
-			// Not configured: leave it alone — there is nothing to provision.
-			// Marked ready (not pending) so the wizard step can advance.
+		if editMode && existing == "" && (kind == KindQdrant || kind == KindLlamaServer) {
+			// A process sidecar setup never provisioned: leave it alone — a
+			// data store + a multi-GB model are never auto-installed on a
+			// running server (the supervisor's never-install rule). Marked
+			// ready (not pending) so the wizard step can advance. An
+			// unconfigured FILESYSTEM sidecar (ffmpeg, poppler) falls through
+			// to the Ensure below — a stateless binary, safe to add.
 			m.setProvision(kind, "ready", "Not configured — skipped", 100)
 			continue
 		}
@@ -229,6 +239,8 @@ func (m *Manager) recordEndpoint(kind, endpoint string) {
 			st.sidecars.LlamaServer = endpoint
 		case KindFFmpeg:
 			st.sidecars.FFmpeg = endpoint
+		case KindPoppler:
+			st.sidecars.Poppler = endpoint
 		}
 		if p, ok := st.status[kind]; ok {
 			p.Endpoint = endpoint
@@ -249,6 +261,8 @@ func (m *Manager) existingEndpoint(kind string) string {
 		return m.state.Answers.Sidecars.LlamaServer
 	case KindFFmpeg:
 		return m.state.Answers.Sidecars.FFmpeg
+	case KindPoppler:
+		return m.state.Answers.Sidecars.Poppler
 	}
 	return ""
 }
