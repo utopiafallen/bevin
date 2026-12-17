@@ -1633,3 +1633,91 @@ func TestChatImageUploadWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestComposerMobileContextWiring pins the mobile composer rework: the
+// context row collapses to ONE row (the model chip is the context menu —
+// name + chevron, its R/K/S micro-bars hidden on mobile), the workspace
+// pick + reasoning effort fold into the model card's context section
+// (the effort select's node itself relocates, per breakpoint), and the
+// input row puts the textarea + actions side by side. Desktop keeps the
+// old layout (the wrapper is a column there).
+func TestComposerMobileContextWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		// Line endings are not part of the wiring these tests pin.
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("index.html")
+	css := read("app.css")
+	for _, want := range []string{
+		// The model card's context section (the mobile context menu's
+		// body): the workspace row + its in-place list + the effort row
+		// that the select's node moves into.
+		`class="model-card-x"`,
+		`class="model-row model-ws-toggle"`,
+		`class="m-name model-ws-current"`,
+		`class="model-ws-list"`,
+		`class="model-x-effort"`,
+		`class="model-effort-slot"`,
+		// The input row wrapper (textarea + actions as one form child).
+		`class="chat-input"`,
+		// The per-view wiring: the breakpoint-driven node relocation, the
+		// card's workspace row (expand + pick refresh), and the pick's
+		// collapse of the in-card list.
+		`function placeEffortSelect() {`,
+		`ctxRowEl.insertBefore(effortSelectEl, ctxVizEl)`,
+		`var list = isMobileNav() ? modelWsListEl : workspaceListEl;`,
+		`modelWsToggleEl.addEventListener("click", function () {`,
+		`modelWsListCollapse();`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the mobile context wiring: %s", want)
+		}
+	}
+	// DOM order inside the form: the attachment preview (its own row)
+	// ABOVE the input row, the textarea before the actions.
+	form := bytes.Index(page, []byte(`<form id="chat" class="chat-form">`))
+	if form < 0 {
+		t.Fatalf("index.html: the chat form is missing")
+	}
+	preview := bytes.Index(page, []byte(`<div id="attachPreview"`))
+	inputRow := bytes.Index(page, []byte(`<div class="chat-input">`))
+	textarea := bytes.Index(page, []byte(`<textarea id="message"`))
+	actions := bytes.Index(page, []byte(`<div class="chat-actions">`))
+	if !(form < preview && preview < inputRow && inputRow < textarea && textarea < actions) {
+		t.Errorf("index.html: the composer DOM order moved (form=%d preview=%d inputRow=%d textarea=%d actions=%d)",
+			form, preview, inputRow, textarea, actions)
+	}
+	// Desktop: the wrapper is a column (the pre-wrapper layout).
+	// (Double-quoted: the pin is multi-line, and a backtick literal in
+	// a CRLF checkout would carry CRs the normalized page does not.)
+	if !bytes.Contains(css, []byte(".chat-input {\n  display: flex; flex-direction: column; gap: 0.45rem;\n}")) {
+		t.Errorf("app.css missing the desktop input-row rule")
+	}
+	for _, want := range []string{
+		// The context section is hidden outside the mobile breakpoint.
+		`.model-card-x { display: none; }`,
+		`.model-x-effort[hidden] { display: none; }`,
+		// Mobile: one context row (the chips' old rows are gone), the
+		// chip keeps only name + chevron, the input row is a row.
+		`.chat-ctx { flex-wrap: nowrap; gap: 0.4rem; padding: 0.4rem 0.1rem 0.5rem; }`,
+		`.chat-ctx .workspace-chip { display: none; }`,
+		`.chat-ctx .effort-select { display: none; }`,
+		`.model-chip-btn .metric { display: none; }`,
+		`.model-card-x { display: block; }`,
+		`.chat-input { flex-direction: row; align-items: flex-end; }`,
+	} {
+		if !bytes.Contains(css, []byte(want)) {
+			t.Errorf("app.css missing the mobile composer rule: %s", want)
+		}
+	}
+}

@@ -287,6 +287,31 @@
                  starts at the column's left edge (inside the ctx row's
                  flex it raced the usage bar for the same line). -->
             <div id="modelCard" class="model-card model-picker-card" hidden>
+              <!-- Mobile only (≤839px; the media query shows it — on
+                   desktop the ctx row carries its own workspace chip +
+                   effort select, so the card is the model picker alone):
+                   the ctx row's other controls fold into the card, which
+                   makes the model chip the single context menu on a
+                   narrow screen. The Workspace row expands its list in
+                   place (the .model-ws-list — its own class, not the
+                   card's .model-list, which the model rows' query
+                   matches); the effort select's node itself moves into
+                   .model-effort-slot while mobile (the view's
+                   placeEffortSelect, back into the ctx row on desktop) —
+                   the node, not a copy, so its listener + hidden state
+                   ride along. -->
+              <div class="model-card-x">
+                <button type="button" class="model-row model-ws-toggle" aria-expanded="false" title="The workspace this conversation works in — its skills are available and it's the default file scope for search.">
+                  <span class="mk model-x-label">Workspace</span>
+                  <span class="m-name model-ws-current">no workspace</span>
+                  <span class="model-x-caret" aria-hidden="true">&#8964;</span>
+                </button>
+                <div class="model-ws-list" hidden></div>
+                <div class="model-x-effort" hidden>
+                  <span class="mk model-x-label">Reasoning effort</span>
+                  <div class="model-effort-slot"></div>
+                </div>
+              </div>
               <input id="modelFilter" class="model-filter" type="text" placeholder="Filter models…" autocomplete="off">
               <div id="modelList" class="model-list"></div>
             </div>
@@ -311,23 +336,31 @@
               </button>
             </div>
             <form id="chat" class="chat-form">
-              <!-- The composer is a textarea (not an input): Enter sends,
-                   Shift+Enter inserts a newline; it word-wraps and grows
-                   down the page up to a fixed cap, then scrolls. -->
-              <textarea id="message" class="msg-input" rows="1" placeholder="Say something&hellip;" autocomplete="off"></textarea>
               <!-- The attachment preview: the items staged for the NEXT
                    send (image thumbnails + the location chip — hidden
-                   while there are none). Below the textarea on its OWN
-                   row (the composer is a column): items wrap horizontally,
-                   the strip grows to two rows, then scrolls on its own.
-                   The file input lives OUTSIDE the form below: an Enter
-                   in an in-form file input would submit the message. -->
+                   while there are none). ABOVE the input row on its OWN
+                   row (the chat-app convention; the same DOM order serves
+                   desktop and mobile): items wrap horizontally, the strip
+                   grows to two rows, then scrolls on its own. The file
+                   input lives OUTSIDE the form below: an Enter in an
+                   in-form file input would submit the message. -->
               <div id="attachPreview" class="attach-preview" hidden></div>
-              <div class="chat-actions">
-                <button type="button" class="btn attach-btn" id="attachBtn" title="Attach an image or share your location" aria-label="Attach an image or share your location" aria-haspopup="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
-                </button>
-                <button class="btn btn-primary send-btn" id="sendBtn" type="submit">Send</button>
+              <!-- The input row: the composer + the actions. The composer
+                   is a textarea (not an input): Enter sends, Shift+Enter
+                   inserts a newline; it word-wraps and grows down the
+                   page up to a fixed cap, then scrolls. Desktop stacks
+                   the actions below the textarea (right-aligned); mobile
+                   (the media query) puts them beside it, bottom-aligned.
+                   The wrapper is what the breakpoint flexes — the form
+                   itself stays a column (the preview stays its own row). -->
+              <div class="chat-input">
+                <textarea id="message" class="msg-input" rows="1" placeholder="Say something&hellip;" autocomplete="off"></textarea>
+                <div class="chat-actions">
+                  <button type="button" class="btn attach-btn" id="attachBtn" title="Attach an image or share your location" aria-label="Attach an image or share your location" aria-haspopup="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
+                  </button>
+                  <button class="btn btn-primary send-btn" id="sendBtn" type="submit">Send</button>
+                </div>
               </div>
             </form>
             <input type="file" id="attachInput" class="attach-file" accept="image/*" multiple hidden>
@@ -1844,6 +1877,15 @@
     var agentsMDHintEl = root.querySelector(".agents-md-hint");
     var skillsBtnEl = root.querySelector(".skills-btn");
     var skillsPopEl = root.querySelector(".skills-popover");
+    // The model card's context section (mobile: the card is the context
+    // menu — see the .model-card-x markup). Bound by class like the rest
+    // (the thread pane's clone strips its ids).
+    var modelWsToggleEl = modelCardEl.querySelector(".model-ws-toggle");
+    var modelWsListEl = modelCardEl.querySelector(".model-ws-list");
+    var modelWsCurrentEl = modelCardEl.querySelector(".model-ws-current");
+    var modelXEffortEl = modelCardEl.querySelector(".model-x-effort");
+    var modelEffortSlotEl = modelCardEl.querySelector(".model-effort-slot");
+    var ctxRowEl = root.querySelector(".chat-ctx");
 
     var convID = null;
     // The thread-pane split point (the design log's CHAT THREADS section):
@@ -2840,6 +2882,11 @@
         modelCardOpen = false;
         modelChipEl.setAttribute("aria-expanded", "false");
         modelChipEl.focus();
+        // The context section's expansion (mobile) resets with the card.
+        if (modelWsListEl && !modelWsListEl.hidden) {
+          modelWsListEl.hidden = true;
+          modelWsToggleEl.setAttribute("aria-expanded", "false");
+        }
       }
     }
     var currentEffort = "";
@@ -2851,9 +2898,11 @@
       if (!efforts.length) {
         sel.hidden = true;
         currentEffort = "";
+        if (modelXEffortEl) modelXEffortEl.hidden = true; // the card's effort row (mobile) follows
         return;
       }
       sel.hidden = false;
+      if (modelXEffortEl) modelXEffortEl.hidden = false;
       var def = document.createElement("option");
       def.value = "";
       def.textContent = "effort: default";
@@ -2869,6 +2918,27 @@
       currentEffort = sel.value;
       sel.disabled = false; // visibility (not a conversation) gates relevance
     }
+
+    // The effort select's home follows the app's breakpoint (isMobileNav,
+    // the same 839px the CSS media query uses): the ctx row on desktop,
+    // the model card's context section on mobile (the card is the single
+    // context surface there — the ctx row is one tap target). The NODE
+    // moves, so its change listener and hidden state ride along; the
+    // send's read (effortSelectEl.hidden ? "") is position-agnostic.
+    function placeEffortSelect() {
+      if (!effortSelectEl || !modelEffortSlotEl || !ctxRowEl) return;
+      if (isMobileNav()) {
+        if (effortSelectEl.parentNode !== modelEffortSlotEl) modelEffortSlotEl.appendChild(effortSelectEl);
+      } else if (effortSelectEl.parentNode !== ctxRowEl) {
+        ctxRowEl.insertBefore(effortSelectEl, ctxVizEl);
+      }
+    }
+    (function () {
+      var mq = window.matchMedia("(max-width: 839px)");
+      if (mq.addEventListener) mq.addEventListener("change", placeEffortSelect);
+      else if (mq.addListener) mq.addListener(placeEffortSelect);
+    })();
+    placeEffortSelect();
 
     // Reads the open conversation's row (title, active model, stored effort,
     // context usage) and points the controls at it. A 404 means the
@@ -3173,12 +3243,22 @@
       // The shown pick: the conversation's pointer, else the pre-create
       // pick (it is spent on the create when the first message is sent).
       var shown = currentWorkspaceID || pendingWorkspaceID;
-      chip.textContent = shown ? (wsTitles[shown] || shown) : "no workspace";
+      var label = shown ? (wsTitles[shown] || shown) : "no workspace";
+      chip.textContent = label;
+      // The model card's context section (mobile) shows the same pick —
+      // one value, two homes (the ctx-row chip on desktop, the card's
+      // workspace row on mobile).
+      if (modelWsCurrentEl) modelWsCurrentEl.textContent = label;
       chip.disabled = false; // a new chat may pick too (the pick rides on the create)
-      if (workspaceCardOpen) buildWorkspaceRows();
+      // Refresh whichever list is open (the desktop card / the mobile
+      // in-card list) so its active row follows the new pick.
+      if (workspaceCardOpen || (modelWsListEl && !modelWsListEl.hidden)) buildWorkspaceRows();
     }
     function buildWorkspaceRows() {
-      var list = workspaceListEl;
+      // The rows render into the ACTIVE card's list: the workspace card's
+      // on desktop, the model card's in-place list on mobile (its chip +
+      // card are hidden there — the model card is the context menu).
+      var list = isMobileNav() ? modelWsListEl : workspaceListEl;
       list.innerHTML = "";
       var mk = function (label, id, active) {
         var row = document.createElement("div");
@@ -3217,7 +3297,27 @@
         workspaceChipEl.focus();
       }
     }
+    // The model card's workspace row (the mobile context menu): expands
+    // the in-place list — a fresh build on every expand (the workspace
+    // set may have changed, and the active row must follow the shown
+    // pick). The row is INSIDE the card, so the card's outside-click
+    // closer already spares it.
+    function modelWsListCollapse() {
+      if (modelWsListEl && !modelWsListEl.hidden) {
+        modelWsListEl.hidden = true;
+        modelWsToggleEl.setAttribute("aria-expanded", "false");
+      }
+    }
+    if (modelWsToggleEl) {
+      modelWsToggleEl.addEventListener("click", function () {
+        var open = modelWsListEl.hidden;
+        modelWsListEl.hidden = !open;
+        modelWsToggleEl.setAttribute("aria-expanded", open ? "true" : "false");
+        if (open) buildWorkspaceRows();
+      });
+    }
     async function pickWorkspace(id) {
+      modelWsListCollapse(); // the in-card list (mobile): the row shows the new pick
       if (!convID) {
         // Brand-new chat: no conversation to PATCH — remember the pick
         // (it rides on the create when the first message is sent — the

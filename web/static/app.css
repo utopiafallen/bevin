@@ -581,6 +581,15 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   max-height: 180px;
 }
 
+/* The input row: the composer textarea + the actions, ONE flex item of
+   the form (the form's other child is the attachment preview, above it).
+   Desktop = column — the actions under the textarea, right-aligned, the
+   exact layout the form had before the wrapper. Mobile (the media
+   query) flexes this row: the textarea flexes, the actions sit
+   bottom-aligned beside it (bottom-right as the textarea grows). */
+.chat-input {
+  display: flex; flex-direction: column; gap: 0.45rem;
+}
 /* Attachments (image OR location — the attach button opens the item
    picker above the composer). The actions row carries the attach icon +
    Send; the attach button reuses the .btn box so it matches the Send
@@ -799,6 +808,45 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 .model-row .mscore { display: flex; align-items: center; gap: 0.3rem; }
 .model-row .mbar { flex: 1; width: auto; height: 0.6rem; }
 .model-row .mval { font-size: 0.78rem; }
+/* The model card's context section (workspace + effort): MOBILE ONLY —
+   the media query shows it; on desktop the ctx row carries its own
+   workspace chip + effort select, so the card is the model picker
+   alone. The Workspace row is a .model-row (the card's row
+   vocabulary): label + the current pick (the .m-name ellipsis) + a
+   caret; its list expands in place (the .model-list cap applies). The
+   effort row holds the select's NODE (the view's placeEffortSelect
+   moves it in while mobile, back on desktop) — the [hidden] pin
+   because the display override below beats the UA hidden style. */
+.model-card-x { display: none; }
+.model-x-label {
+  flex: none;
+  font-size: 0.68rem; font-weight: 700; color: var(--text-muted);
+  text-transform: uppercase; letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.model-x-caret {
+  flex: none; color: var(--text-muted);
+  font-size: 0.7rem; line-height: 1;
+  transition: transform 0.15s ease;
+}
+.model-ws-toggle[aria-expanded="true"] .model-x-caret { transform: rotate(180deg); }
+/* Own class (NOT .model-list): the card's model list is queried with
+   .model-list — a shared class here would make that query match the
+   first list in the card (this one). */
+.model-ws-list {
+  max-height: 42vh; overflow-y: auto;
+  margin: 0.1rem 0 0.25rem;
+}
+.model-x-effort {
+  display: flex; align-items: center; gap: 0.55rem;
+  padding: 0.32rem 0.5rem; font-size: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+.model-x-effort[hidden] { display: none; }
+.model-effort-slot select {
+  width: auto; max-width: 11rem;
+  padding: 0.3rem 0.5rem; font-size: 0.88rem;
+}
 .ctx-viz {
   flex: 1; min-width: 11rem;
   display: flex; align-items: center; gap: 0.5rem;
@@ -1076,9 +1124,47 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   .center-card { max-width: 100%; }
   .msg { max-width: 92%; }
   .msg-stats { margin-left: 0.1rem; }
-  .chat-ctx select { flex: 1; max-width: none; }
-  .chat-ctx .ctx-viz { min-width: 100%; }
-  #chat, .chat-form { padding: 0.5rem 0.05rem 0.55rem; }
+  /* The context row: ONE row (the old mobile layout stacked the effort
+     select full-width, the usage bar full-width, and the chips — four
+     rows above the input). The model chip is the context menu: name +
+     chevron (the R/K/S micro-bars are gone from the chip on mobile —
+     the picker card keeps them, where comparison happens), the usage
+     bar flexes beside it, the skills button stays. The workspace pick +
+     effort move into the model card (.model-card-x); the effort
+     select's node itself relocates (placeEffortSelect), so hiding its
+     old home is the belt that goes with it. */
+  .chat-ctx { flex-wrap: nowrap; gap: 0.4rem; padding: 0.4rem 0.1rem 0.5rem; }
+  .chat-ctx .workspace-chip { display: none; }
+  .chat-ctx .effort-select { display: none; } /* in the model card on mobile */
+  .chat-ctx .ctx-viz { flex: 1 1 auto; min-width: 0; }
+  .ctx-viz .ctx-bar { min-width: 2.5rem; }
+  .ctx-viz .ctx-label {
+    flex: 0 1 auto; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .agents-md-hint {
+    flex: 0 1 auto; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .model-chip-btn { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; }
+  .model-chip-btn .m-name {
+    flex: 0 1 auto; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .model-chip-btn .metric { display: none; }
+  .model-chip-btn::after {
+    content: "\2304";
+    flex: none; margin-left: 0.15rem;
+    font-size: 0.85rem; line-height: 1; color: var(--text-muted);
+  }
+  .model-card-x { display: block; }
+  /* The input row: the textarea flexes, the actions sit bottom-aligned
+     beside it (align-items pins them bottom-right as the textarea
+     grows to its cap). */
+  #chat, .chat-form { gap: 0.4rem; padding: 0.45rem 0.05rem 0.5rem; }
+  .chat-input { flex-direction: row; align-items: flex-end; }
+  .chat-input .msg-input { flex: 1 1 auto; min-width: 0; width: auto; }
+  .chat-actions { flex: none; gap: 0.4rem; }
 
   /* Model picker rows on mobile: the score value renders INSIDE the bar (a
      small chip at the right end) instead of beside it, so the three R/K/S
@@ -1094,23 +1180,10 @@ body:not(.page-chat) .thread-pane { display: none !important; }
     font-size: 0.58rem; font-weight: 700; color: var(--text);
     background: var(--surface); border-radius: 3px; padding: 0 1.5px; line-height: 1.1;
   }
-  /* Model chip (the main chat's model display, above the input) on mobile:
-     the picker fix above only covered the card rows — the chip's name + R/K/S
-     bars still wrapped to a new row. Keep them on ONE row: the name
-     ellipsizes to make room and the metrics compact (smaller labels + bars)
-     so the speed bar no longer wraps. */
-  .model-chip {
-    max-width: 100%;
-    flex-wrap: nowrap;
-    gap: 0.3rem 0.45rem;
-  }
-  .model-chip .m-name {
-    flex: 0 1 auto; min-width: 0;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .model-chip .metric { gap: 0.2rem; }
-  .model-chip .mk { font-size: 0.6rem; }
-  .model-chip .mbar { width: 1.4rem; height: 0.5rem; }
+  /* Model chip on mobile: the R/K/S micro-bars move out of the chip
+     (the .model-chip-btn .metric hide above) — the chip is the context
+     menu's door (name + chevron); the picker card's rows keep the
+     score bars, where comparison happens. */
 }
 
 /* ---- the workspaces page (master-detail, 2026-12-07 rework) ----
