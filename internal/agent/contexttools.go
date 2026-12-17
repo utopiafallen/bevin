@@ -134,7 +134,7 @@ func (a *Agent) execCompactContext(ctx context.Context, handle string, args json
 	// a.wireTools with the same inputs computes the turn's wire list —
 	// the checkpoint request must carry the SAME array (a different one
 	// invalidates the cached prefix).
-	from, to, compacted, err := a.compactIfNeeded(ctx, us, handle, conv, p, tokens, prof, true, a.wireTools(us, conv, handle), emitFromContext(ctx))
+	from, to, compacted, err := a.compactIfNeeded(ctx, us, handle, conv, p, conv.ActiveModelID, tokens, prof, true, a.wireTools(us, conv, handle), emitFromContext(ctx))
 	if err != nil {
 		return "compaction failed — the context is unchanged; continue or retry once.", nil
 	}

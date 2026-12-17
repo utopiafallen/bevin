@@ -3598,7 +3598,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// tools = this iteration's wire list (nil on the no-progress
 			// stop): the checkpoint request must carry the SAME array —
 			// a different one invalidates the cached prefix.
-			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, trigger, prof, firstThreadMessage, tools, emit); cerr != nil {
+			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, trigger, prof, firstThreadMessage, tools, emit); cerr != nil {
 				a.persistTurnFailure(us, conv, cerr)
 				return conv.ID, "", cerr
 			}
@@ -3624,16 +3624,28 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// every conversation's calls are cache-managed, system-owned
 		// included: their cache is released when the owning task settles —
 		// see the settle-release in tasks.go).
+		// The call runs under a per-call context the health monitor can
+		// cancel (cancelInflightCalls): the endpoint's death is proven by
+		// the probe's own connection, so a turn blocked on a dead
+		// connection is cut at the flip and fails over — it does not wait
+		// on a read nothing on the call side can break.
+		callCtx, callCancel := context.WithCancel(ctx)
+		inflight := a.registerInflightCall(usedModelID, callCancel)
+		defer func() {
+			callCancel()
+			a.deregisterInflightCall(usedModelID, inflight)
+		}()
 		if emit == nil {
-			res, err = p.Chat(ctx, apiName, req)
+			res, err = p.Chat(callCtx, apiName, req)
 		} else {
 			// Row identity: a new reply row begins (the UI's row-boundary
 			// signal — a tool-less reply emits no tool event).
 			if err := emit(provider.Chunk{ReplyStart: true}); err != nil {
 				return conv.ID, "", err
 			}
-			res, err = p.Stream(ctx, apiName, req, emit)
+			res, err = p.Stream(callCtx, apiName, req, emit)
 		}
+		err = a.reexpressHealthCancel(err, usedModelID, inflight)
 		if err != nil {
 			if isModelUnavailable(err) {
 				// The provider reports the model is unavailable — auto-disable it
@@ -3686,7 +3698,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// too, the error surfaces.
 				compactRetried = true
 				lastUsage = 0
-				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, 0, prof, true, tools, emit); cerr != nil {
+				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, 0, prof, true, tools, emit); cerr != nil {
 					a.persistTurnFailure(us, conv, err)
 					return conv.ID, "", err
 				}
@@ -4070,7 +4082,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if np.stopped() {
 		postTools = nil
 	}
-	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, actualTokens, prof, false, postTools, emit); cerr != nil {
+	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, actualTokens, prof, false, postTools, emit); cerr != nil {
 		log.Printf("compact after turn: %v", cerr)
 	}
 	return conv.ID, res.Text, nil

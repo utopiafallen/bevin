@@ -161,7 +161,11 @@ func (a *Agent) summarize(ctx context.Context, p provider.Provider, modelID, pre
 // nothing older to fold, an empty summary) — the callers that only care
 // about the error ignore the rest, and the compact_context tool reports
 // the outcome honestly.
-func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle string, conv *store.Conversation, p provider.Provider, actualTokens int, prof profile.Profile, force bool, tools []provider.Tool, emit func(provider.Chunk) error) (int, int, bool, error) {
+// modelID is the CATALOG model p serves (the turn's current model — after
+// a failover, not necessarily the conversation's pin): the compaction call
+// runs on p, so its wire model name and its health-cancel registration
+// both follow it.
+func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle string, conv *store.Conversation, p provider.Provider, modelID string, actualTokens int, prof profile.Profile, force bool, tools []provider.Tool, emit func(provider.Chunk) error) (int, int, bool, error) {
 	hist, err := us.ListMessages(conv.ID)
 	if err != nil {
 		return 0, 0, false, err
@@ -258,10 +262,20 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 		}
 	}
 	var summary string
+	// The compaction call is a model call on p: it runs under the health
+	// monitor's cancel seam like the turn's main call (a flip cuts it and
+	// re-expresses the failure — without the seam a dead endpoint would
+	// hang the call forever, the pre-probe-cancellation stuck-turn bug).
+	callCtx, callCancel := context.WithCancel(ctx)
+	inflight := a.registerInflightCall(modelID, callCancel)
+	defer func() {
+		callCancel()
+		a.deregisterInflightCall(modelID, inflight)
+	}()
 	if legacy {
-		summary, err = a.summarize(ctx, p, a.modelAPIName(conv.ActiveModelID), prevSummary, prof.ReasoningEffortFor(conv.ReasoningEffort), prof, toSummarize, toolCallsSubset(tcMap, toSummarize), emit)
+		summary, err = a.summarize(callCtx, p, a.modelAPIName(modelID), prevSummary, prof.ReasoningEffortFor(conv.ReasoningEffort), prof, toSummarize, toolCallsSubset(tcMap, toSummarize), emit)
 		if err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, a.reexpressHealthCancel(err, modelID, inflight)
 		}
 	} else {
 		req.Tools = tools
@@ -272,7 +286,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 		// reply TEXT never streams (it is the checkpoint block, not a
 		// message).
 		call := func() (*provider.Result, error) {
-			return p.Stream(ctx, a.modelAPIName(conv.ActiveModelID), req, func(c provider.Chunk) error {
+			return p.Stream(callCtx, a.modelAPIName(modelID), req, func(c provider.Chunk) error {
 				if emit != nil && c.ReasoningDelta != "" {
 					_ = emit(provider.Chunk{CompactionPhase: "reasoning", ReasoningDelta: c.ReasoningDelta})
 				}
@@ -293,7 +307,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 			if e := us.DeleteMessage(directive.ID); e != nil {
 				log.Printf("checkpoint row delete: %v", e)
 			}
-			return 0, 0, false, err
+			return 0, 0, false, a.reexpressHealthCancel(err, modelID, inflight)
 		}
 		summary = parseCheckpointBlock(res.Text)
 		if summary == "" {
@@ -330,7 +344,9 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	if summary == "" {
 		return 0, 0, false, nil
 	}
-	modelID := conv.ActiveModelID
+	// The summary row records the model that PRODUCED the summary — the
+	// turn's current model (p is bound to it; on a failed-over turn that
+	// is not the conversation's pin).
 	msg, err := us.AppendMessage(conv.ID, roleSummary, summary, "", "", &modelID)
 	if err != nil {
 		return 0, 0, false, err

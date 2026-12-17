@@ -108,7 +108,7 @@ func TestCompactionRebakesProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetConversation: %v", err)
 	}
-	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 0, profile.Default(), false, nil, nil); err != nil {
+	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, "m1", 0, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	msgs, err := us.ListMessages(convID)

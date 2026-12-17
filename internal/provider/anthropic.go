@@ -327,25 +327,16 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 		return nil, err
 	}
 	b, _ := json.Marshal(areq)
-	// The stream client has no client-level timeout (see the stall guard),
-	// so it bounds the call: a connection that quietly died (no FIN, no
-	// RST) would otherwise block the read forever.
-	sg := newStallGuard(ctx)
-	defer sg.Stop()
-	r, err := http.NewRequestWithContext(sg.Ctx(), http.MethodPost, a.BaseURL+"/v1/messages", bytes.NewReader(b))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, a.BaseURL+"/v1/messages", bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	a.header(r)
 	r.Header.Set("Accept", "text/event-stream")
-	resp, err := a.doStream(sg.Ctx(), r)
+	resp, err := a.doStream(ctx, r)
 	if err != nil {
-		if sg.Stalled() {
-			return nil, ErrStreamStalled
-		}
 		return nil, err
 	}
-	sg.Progress() // headers
 	defer resp.Body.Close()
 
 	var res Result
@@ -355,7 +346,6 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 
 	scanner := newLineScanner(resp.Body)
 	for scanner.Scan() {
-		sg.Progress() // any byte on the wire: the connection is alive
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
 			continue
@@ -434,13 +424,7 @@ func (a *Anthropic) Stream(ctx context.Context, model string, req ChatRequest, e
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		if sg.Stalled() {
-			return nil, ErrStreamStalled
-		}
-		return &res, err
-	}
-	return &res, nil
+	return &res, scanner.Err()
 }
 
 // Models lists Anthropic's static model catalog (no per-model modalities).

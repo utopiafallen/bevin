@@ -71,13 +71,7 @@ func (o *OpenAI) Stream(ctx context.Context, model string, req ChatRequest, emit
 		return nil, err
 	}
 	b, _ := json.Marshal(ocr)
-	// The stream client has no client-level timeout (a healthy model can
-	// take minutes before its first token), so the stall guard bounds the
-	// one thing nothing else can: a connection that quietly died mid-call
-	// (no FIN, no RST) — without it the read blocks forever.
-	sg := newStallGuard(ctx)
-	defer sg.Stop()
-	req2, err := http.NewRequestWithContext(sg.Ctx(), http.MethodPost, o.BaseURL+"/chat/completions", bytes.NewReader(b))
+	req2, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/chat/completions", bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
@@ -88,12 +82,8 @@ func (o *OpenAI) Stream(ctx context.Context, model string, req ChatRequest, emit
 	}
 	resp, err := o.StreamHTTP.Do(req2)
 	if err != nil {
-		if sg.Stalled() {
-			return nil, ErrStreamStalled
-		}
 		return nil, err
 	}
-	sg.Progress() // headers
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		bb, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -104,7 +94,6 @@ func (o *OpenAI) Stream(ctx context.Context, model string, req ChatRequest, emit
 	acc := newOAIToolAccumulator()
 	scanner := newLineScanner(resp.Body)
 	for scanner.Scan() {
-		sg.Progress() // any byte on the wire: the connection is alive
 		line := strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "data:"))
 		if line == "" || line == "[DONE]" {
 			continue
@@ -142,13 +131,7 @@ func (o *OpenAI) Stream(ctx context.Context, model string, req ChatRequest, emit
 		}
 	}
 	res.ToolCalls = acc.Result()
-	if err := scanner.Err(); err != nil {
-		if sg.Stalled() {
-			return nil, ErrStreamStalled
-		}
-		return &res, err
-	}
-	return &res, nil
+	return &res, scanner.Err()
 }
 
 func (o *OpenAI) Models(ctx context.Context) ([]ModelInfo, error) {

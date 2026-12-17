@@ -27,9 +27,11 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/config"
@@ -126,6 +128,9 @@ func (a *Agent) recordProbe(m config.Model, list []provider.ModelInfo, err error
 		h.modalities = oldModalities // keep the last known modalities (a dead endpoint reports none)
 	}
 	a.setHealthState(m.ID, h)
+	if !h.healthy {
+		a.cancelInflightCalls(m.ID) // the probe proved the death: kill in-flight calls now
+	}
 	// Log TRANSITIONS only (the first probe establishes the baseline —
 	// quiet boot, no "is back" for a model nobody saw down).
 	if old.checked && old.healthy != h.healthy {
@@ -226,9 +231,83 @@ func (a *Agent) markModelUnhealthy(modelID string, err error) {
 		modelListed: old.modelListed,
 	}
 	a.setHealthState(modelID, h)
+	a.cancelInflightCalls(modelID) // a live call died on this model: kill its siblings now
 	if old.healthy {
 		log.Printf("health: model %s went down mid-call: %v", modelID, err)
 	}
+}
+
+// inflightCall is a model call the health monitor can cancel: the
+// endpoint's death is proven by the PROBE'S OWN connection (a fresh
+// Models() call — independent of the dead one), so a turn blocked on a
+// connection nothing on the call side can see is canceled at the flip
+// instead of waiting out a client timeout or a silence window it might
+// false-positive on (a long prefill is legitimately silent).
+type inflightCall struct {
+	cancel context.CancelFunc
+	// harnessKilled distinguishes "the health flip canceled this call"
+	// (a provider failure — the turn fails over) from "the user's own
+	// context canceled it" (an aborted turn — no failover, even if the
+	// model happens to be marked unhealthy).
+	harnessKilled atomic.Bool
+}
+
+// registerInflightCall records a model call under the model it runs on
+// (callCancel is the cancellation seam — see cancelInflightCalls).
+func (a *Agent) registerInflightCall(modelID string, callCancel context.CancelFunc) *inflightCall {
+	c := &inflightCall{cancel: callCancel}
+	a.callsMu.Lock()
+	a.calls[modelID] = append(a.calls[modelID], c)
+	a.callsMu.Unlock()
+	return c
+}
+
+func (a *Agent) deregisterInflightCall(modelID string, c *inflightCall) {
+	a.callsMu.Lock()
+	defer a.callsMu.Unlock()
+	list := a.calls[modelID]
+	for i, x := range list {
+		if x == c {
+			a.calls[modelID] = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(a.calls[modelID]) == 0 {
+		delete(a.calls, modelID)
+	}
+}
+
+// cancelInflightCalls is the probe-driven cancel: the model just went
+// unhealthy (its probe failed, or a live call on it died), so every
+// in-flight call on it is canceled NOW — the turn gets the provider
+// failure immediately and fails over to a live provider. Idempotent (an
+// empty registry is a no-op).
+func (a *Agent) cancelInflightCalls(modelID string) {
+	a.callsMu.Lock()
+	list := a.calls[modelID]
+	delete(a.calls, modelID)
+	a.callsMu.Unlock()
+	for _, c := range list {
+		c.harnessKilled.Store(true)
+		c.cancel()
+	}
+}
+
+// reexpressHealthCancel re-expresses a harness-canceled call as the
+// provider failure that caused the flip: the call's own error is the
+// (synthetic) cancellation — the classifier would read it as an aborted
+// turn — while the endpoint's real error (the probe's, in the health
+// state) is what the failover should see (its status decides the
+// endpoint-ness: a refused connection narrows to a different URL, a 429
+// does not).
+func (a *Agent) reexpressHealthCancel(err error, modelID string, c *inflightCall) error {
+	if err != nil && errors.Is(err, context.Canceled) && c.harnessKilled.Load() {
+		if h := a.healthState(modelID); h != nil && h.lastErr != "" {
+			return fmt.Errorf("provider went unhealthy mid-turn: %s", oneLine(h.lastErr))
+		}
+		return errors.New("provider went unhealthy mid-turn")
+	}
+	return err
 }
 
 // isProviderDown reports whether err is a PROVIDER-LEVEL failure — the
@@ -236,8 +315,6 @@ func (a *Agent) markModelUnhealthy(modelID string, err error) {
 // problem, so the call deserves a retry against a healthy provider (the
 // turn-loop failover). The classification:
 //
-//   - a stalled stream (provider.ErrStreamStalled — the connection went
-//     dark mid-call with no FIN/RST; the endpoint is presumed dead);
 //   - a failure with NO HTTP status (the providers' shared error shape
 //     puts the status on the first line when one was received — a
 //     connection failure, a timeout, or a mid-stream break never gets
@@ -260,9 +337,6 @@ func (a *Agent) markModelUnhealthy(modelID string, err error) {
 func (a *Agent) isProviderDown(err error, usedModelID string) bool {
 	if err == nil {
 		return false
-	}
-	if errors.Is(err, provider.ErrStreamStalled) {
-		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -299,16 +373,12 @@ func (a *Agent) endpointUnhealthy(modelID string) bool {
 // ENDPOINT-LEVEL — the server itself is down, so EVERY model and key on
 // its URL is down together (the failover must not pick another catalog
 // entry on the same URL). Connection-level failures (no status — the
-// server never answered), stalled streams (the server went dark mid-call)
-// and gateway/5xx failures are endpoint-level; an entry-level failure
-// (401/403/429 — this entry's credentials or quota) is not: a different
-// key on the same URL may still serve.
+// server never answered) and gateway/5xx failures are endpoint-level; an
+// entry-level failure (401/403/429 — this entry's credentials or quota)
+// is not: a different key on the same URL may still serve.
 func endpointDownError(err error, unhealthy bool) bool {
 	if err == nil {
 		return false
-	}
-	if errors.Is(err, provider.ErrStreamStalled) {
-		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false

@@ -702,7 +702,7 @@ func TestCheckpointReentryGuard(t *testing.T) {
 	}
 	// Over budget (the usage floor) — the compaction WOULD fire without
 	// the guard.
-	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 9999, profile.Default(), false, nil, nil)
+	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, "m1", 9999, profile.Default(), false, nil, nil)
 	if err != nil {
 		t.Fatalf("compactIfNeeded: %v (the guard skips as a no-op, never an error)", err)
 	}
@@ -779,7 +779,7 @@ func TestCheckpointNeverExecutesTools(t *testing.T) {
 		t.Fatalf("GetConversation: %v", err)
 	}
 	seedTurns(t, us, convID, conv.ActiveModelID, 3)
-	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 9999, profile.Default(), false, nil, nil)
+	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, "m1", 9999, profile.Default(), false, nil, nil)
 	if err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
@@ -1182,7 +1182,7 @@ func TestCompactPreservesLastMessages(t *testing.T) {
 		}
 	}
 	// Force a compaction (the prompt is well over the budget).
-	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 0, profile.Default(), false, nil, nil); err != nil {
+	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, "m1", 0, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	// The request builder now sends the summary + the last KeepLastMessages
@@ -1257,7 +1257,7 @@ func TestCompactCountsToolLoopIterationsAsMessages(t *testing.T) {
 	// Drive the compaction via the API-reported usage (900 > the 800
 	// budget) — the content is a few chars, so only the reported number
 	// can trigger it.
-	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, 900, profile.Default(), false, nil, nil); err != nil {
+	if _, _, _, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, "m1", 900, profile.Default(), false, nil, nil); err != nil {
 		t.Fatalf("compactIfNeeded: %v", err)
 	}
 	msgs, err := us.ListMessages(convID)
