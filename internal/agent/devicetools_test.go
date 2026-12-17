@@ -3,8 +3,9 @@
 // only while the user has a paired device — the web_search live-state
 // pattern), the stray-call contract (a structured result, never a panic
 // or a turn error), the argument pass-through (the node receives the
-// tool's arguments), and device_screen (the capture joins the turn's
-// image set and the result hands the model the image number). The
+// tool's arguments), and device_screen (the capture is saved to the
+// .device-shots scratch root and joins the turn's image set, and the
+// result names its user-environment path). The
 // NodeBridge is the seam — the server side (pairing, the hub, routing)
 // is tested in internal/nodes.
 package agent
@@ -14,6 +15,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -171,11 +174,13 @@ func TestDeviceLaunchPassThrough(t *testing.T) {
 	}
 }
 
-// TestDeviceScreenJoinsTheTurn pins the capture path: the node's PNG
-// joins the turn's image set (source "device", named for the device) and
-// the result hands the model the image number so image_analyze can reach
-// the pixels. The P20 persistence of a device-sourced capture is pinned
-// separately (TestPersistTurnAttachmentsDeviceCapture).
+// TestDeviceScreenJoinsTheTurn pins the capture path: the node's PNG is
+// saved to the per-user .device-shots scratch root at capture time,
+// joins the turn's image set (source "device", named for the device, the
+// user-environment path set), and the result names that path so
+// image_analyze can reach the pixels. The P20 persistence of a
+// device-sourced capture is pinned separately
+// (TestPersistTurnAttachmentsDeviceCapture).
 func TestDeviceScreenJoinsTheTurn(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -193,14 +198,16 @@ func TestDeviceScreenJoinsTheTurn(t *testing.T) {
 	})
 
 	// The turn's image set the way runTurn builds it (no uploads this
-	// turn — a zero-image turn can still take a capture).
+	// turn — a zero-image turn can still take a capture) + the
+	// conversation key (the capture's scratch subdir is per-conversation).
 	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet(nil))
+	ctx = context.WithValue(ctx, ctxConversationKey, "conv1")
 	out, err := a.toolDeviceScreen(ctx, "u1", json.RawMessage(`{"device":"studio"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "image 1") || !strings.Contains(out, "studio") {
-		t.Fatalf("result = %q, want the image number + the device name", out)
+	if !strings.Contains(out, "saved to") || !strings.Contains(out, "studio") {
+		t.Fatalf("result = %q, want the saved path + the device name", out)
 	}
 	images := turnImagesFromContext(ctx)
 	if len(images) != 1 || images[0].Source != "device" || images[0].Name != "screenshot-studio" {
@@ -208,6 +215,12 @@ func TestDeviceScreenJoinsTheTurn(t *testing.T) {
 	}
 	if len(images[0].Data) != len(png) {
 		t.Fatalf("capture bytes = %d, want %d (the node's PNG intact)", len(images[0].Data), len(png))
+	}
+	if images[0].Path == "" || !strings.Contains(images[0].Path, filepath.Join(".device-shots", "conv1")) {
+		t.Fatalf("capture Path = %q, want the per-conversation .device-shots path", images[0].Path)
+	}
+	if _, err := os.Stat(images[0].Path); err != nil {
+		t.Fatalf("the capture must exist on disk at its reported path: %v", err)
 	}
 }
 

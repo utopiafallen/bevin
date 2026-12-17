@@ -7,8 +7,9 @@
 //	device_launch launch a saved shortcut on a device
 //	device_app invoke an app connector's capability on a device
 //	device_screen capture a device's display (native resolution — no
-//	 downscaling; the capture lands in the turn's image
-//	 set, so image_analyze can analyze it)
+//	 downscaling; the capture is saved to the per-user
+//	 .device-shots scratch root, and the result names its
+//	 user-environment path — the address image_analyze takes)
 //	device_file read/write/list files on a device (allowlisted dirs)
 //	device_shortcuts list/add/remove launch shortcuts on a device
 //
@@ -25,6 +26,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -135,7 +138,7 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "device_screen",
-			Description: "Capture a paired device's display at NATIVE resolution (never downscaled — the capture is as large as the display is) and attach it to this conversation's turn: the result names the attachment number (call image_analyze with it for the text description). device = the device's name.",
+			Description: "Capture a paired device's display at NATIVE resolution (never downscaled — the capture is as large as the display is) and attach it to this conversation's turn: the result names the scratch file's path (pass it to image_analyze for the text description). device = the device's name.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -301,6 +304,37 @@ func (a *Agent) registerDeviceJob(ctx context.Context, handle, device string, ra
 	_ = b.RegisterJob(ctx, handle, device, r.Job, convID)
 }
 
+// saveDeviceShot writes a device_screen capture to <dataDir>/users/
+// <handle>/.device-shots/<conv-id>/<unix-ts>-<n>.<ext> and returns the
+// path. The .browser-shots twin (saveBrowserShot): PER-USER, not the
+// shared dataDir root — the user dir is the only location the
+// user-environment view can address; the dot prefix keeps the scratch
+// dir out of the file-search ingestion; the per-conv subdir is the
+// attribution; <n> bumps while the name is taken (two same-second
+// captures — no counter state needed). sweepBrowserShotsOnBoot sweeps
+// both roots.
+func saveDeviceShot(dataDir, handle, convID, ext string, data []byte) (string, error) {
+	dir := filepath.Join(dataDir, "users", handle, ".device-shots", convID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	ts := time.Now().Unix()
+	var path string
+	for n := 1; ; n++ {
+		path = filepath.Join(dir, fmt.Sprintf("%d-%d.%s", ts, n, ext))
+		if _, err := os.Stat(path); err != nil { // a stat error (absent) is a free name
+			break
+		}
+		if n >= 999 {
+			return "", fmt.Errorf("no free screenshot name in %s", dir)
+		}
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.RawMessage) (string, error) {
 	b, err := a.bridgeOnly()
 	if err != nil {
@@ -335,16 +369,35 @@ func (a *Agent) toolDeviceScreen(ctx context.Context, handle string, args json.R
 	if scr.Mime == "" {
 		scr.Mime = "image/png"
 	}
-	n, ok := addTurnImage(ctx, TurnImage{
+	// The capture is saved to the per-user scratch root at CAPTURE time
+	// (the .browser-shots twin — the same boot sweep): the file is the
+	// durable form (the turn-end pass's P20 row points at it — row-only,
+	// no byte copy), and the result names the user-environment path the
+	// perception tools address. A save failure keeps the bytes on the
+	// turn (the copied-row fallback at turn end) and reports the missing
+	// path honestly — no invented address.
+	path, serr := saveDeviceShot(a.dataDir, handle, conversationFromContext(ctx), imageExt(scr.Mime), data)
+	if serr != nil {
+		_, _ = addTurnImage(ctx, TurnImage{
+			Name:     "screenshot-" + v.Device,
+			MimeType: scr.Mime,
+			Data:     data,
+			Source:   "device", // the P20 row's provenance (the device name rides in Name)
+		})
+		return fmt.Sprintf("Screenshot of %s captured at %dx%d (%s, %d bytes), but saving the scratch file FAILED (%v) — no path, so image_analyze cannot reach the capture.", v.Device, scr.W, scr.H, scr.Mime, len(data), serr), nil
+	}
+	reported := a.userPathForServerPath(handle, path)
+	_, ok := addTurnImage(ctx, TurnImage{
 		Name:     "screenshot-" + v.Device,
 		MimeType: scr.Mime,
 		Data:     data,
+		Path:     reported,
 		Source:   "device", // the P20 row's provenance (the device name rides in Name)
 	})
 	if !ok {
 		return "", fmt.Errorf("the screen capture could not be attached to this turn (no turn context)")
 	}
-	return fmt.Sprintf("Screenshot of %s captured at %dx%d (%s, %d bytes), attached as image %d.", v.Device, scr.W, scr.H, scr.Mime, len(data), n), nil
+	return fmt.Sprintf("Screenshot of %s captured at %dx%d (%s, %d bytes), saved to %s.", v.Device, scr.W, scr.H, scr.Mime, len(data), reported), nil
 }
 
 func (a *Agent) toolDeviceFile(ctx context.Context, handle string, args json.RawMessage) (string, error) {

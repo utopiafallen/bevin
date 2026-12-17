@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1410,6 +1413,141 @@ func TestAgentMailReceiveAttachments(t *testing.T) {
 		if !strings.Contains(w.text, want) {
 			t.Errorf("wake text missing %q:\n%s", want, w.text)
 		}
+	}
+}
+
+// recvStampedPNG is a stamped reply carrying one REAL png-magic image
+// (the wake-time landing sniffs content — the legacy fixture's "PNGDATA"
+// bytes would fail it). convID is the routing stamp's target; the png is
+// returned so the landing test can compare the landed bytes.
+func recvStampedPNG(convID string) (string, []byte) {
+	png := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4}
+	mid := "<bevin-" + convID + "-1732700000000000000-attpng@agentmail.test>"
+	return "From: Bob <bob@example.com>\r\n" +
+		"Subject: Re: shipping\r\n" +
+		"Message-ID: " + mid + "\r\n" +
+		"Date: Fri, 27 Nov 2026 10:00:00 +0000\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"bnd\"\r\n" +
+		"\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"Hello from Bob, with the picture.\r\n" +
+		"--bnd\r\n" +
+		"Content-Type: image/png\r\n" +
+		"Content-Transfer-Encoding: base64\r\n" +
+		"Content-Disposition: attachment; filename=\"photo.png\"\r\n" +
+		"\r\n" +
+		base64.StdEncoding.EncodeToString(png) + "\r\n" +
+		"--bnd--\r\n", png
+}
+
+// TestAgentMailReceiveImageLandsInWorkspace pins the WAKE-TIME LANDING
+// (the image-path standard's mail half): with an agent wired, the
+// message's image lands in the conversation's ACTIVE workspace's
+// attachments/ at wake time (the saveChatImage landing — a user-provided
+// file: searchable, user-owned, surviving conversation delete), the
+// wake's TurnImage is the POINTER form (the user-environment path, no
+// bytes), and the wake line carries the path (the stored row's marker
+// composes from the same fact).
+func TestAgentMailReceiveImageLandsInWorkspace(t *testing.T) {
+	f := startFakeReceiveIMAP(t, map[string]string{"dave@agentmail.test": "pw"},
+		map[uint32]string{})
+	a, srvStore := testAppWithAgentMail(t, receiveTestConfig(t, f))
+	// A real agent (the landing's store path + the active-workspace
+	// resolution); no model call runs (the wake is the seam). A model is
+	// configured so agent.New is a production-shaped build.
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	t.Cleanup(model.Close)
+	a.cfg.Models = []config.Model{{
+		ID: "m1", Provider: "openai", BaseURL: model.URL + "/v1",
+		APIKey: "k", ModelID: "gpt-4o", MaxContext: 1000, Slots: 1, Enabled: true,
+	}}
+	ag, err := newAgentForTest(a.cfg, a.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ag.Close)
+	a.ag = ag
+	if _, err := srvStore.CreateUser("dave", "Dave", "user"); err != nil {
+		t.Fatal(err)
+	}
+	seedReceiveIdentity(t, srvStore, "pw")
+
+	// The wake's target: dave's conversation, with an explicit active
+	// workspace (the landing's destination).
+	us, err := ag.UserStoreFor("dave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := us.CreateWorkspace("Mail", "", filepath.Join(a.dataDir, "users", "dave", "workspaces", "ws-mail"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The store row alone is not enough: the landing stats the
+	// workspace root, so the folder must exist on disk.
+	if err := os.MkdirAll(ws.FolderPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("inbound", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.SetConversationWorkspace(conv.ID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	type wakeRec struct {
+		handle, convID, text string
+		images               []agent.TurnImage
+	}
+	var wakes []wakeRec
+	a.agentMailWake = func(handle, convID, text string, images []agent.TurnImage) {
+		mu.Lock()
+		wakes = append(wakes, wakeRec{handle, convID, text, images})
+		mu.Unlock()
+	}
+
+	// The stamped reply arrives (the stamp names this conversation).
+	mail, png := recvStampedPNG(conv.ID)
+	f.mu.Lock()
+	f.msgs[1] = mail
+	f.mu.Unlock()
+	a.receiveAgentMail()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wakes) != 1 {
+		t.Fatalf("the stamped message must wake exactly once (wakes=%d)", len(wakes))
+	}
+	w := wakes[0]
+	if w.handle != "dave" || w.convID != conv.ID {
+		t.Errorf("wake routed to %s/%s, want dave/%s", w.handle, w.convID, conv.ID)
+	}
+	if len(w.images) != 1 {
+		t.Fatalf("want the one image, got %d: %+v", len(w.images), w.images)
+	}
+	im := w.images[0]
+	if im.Path == "" || len(im.Data) != 0 || im.Source != "mail" || !strings.HasSuffix(im.Path, "photo.png") {
+		t.Fatalf("image TurnImage = %+v, want the POINTER form (the workspace attachments path, no bytes)", im)
+	}
+	// The wake line carries the path (the stored row's marker composes
+	// from the same fact).
+	if !strings.Contains(w.text, "saved to "+im.Path) {
+		t.Errorf("wake text missing the saved path:\n%s", w.text)
+	}
+	// The file is the workspace's and carries the mail's bytes.
+	wsFile := filepath.Join(ws.FolderPath, "attachments", "photo.png")
+	b, err := os.ReadFile(wsFile)
+	if err != nil {
+		t.Fatalf("the landed image must be in the workspace's attachments dir: %v", err)
+	}
+	if !bytes.Equal(b, png) {
+		t.Fatalf("landed bytes = %q, want the mail's", b)
 	}
 }
 

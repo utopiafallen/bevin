@@ -35,7 +35,7 @@ Commands:
 - readItems (selector) — the items matching selector, in VISUAL order (not DOM order), deduped, text + first link, after the page settles (boilerplate — nav/header/footer/dialogs — is excluded).
 - collect (selector) — EVERY item matching selector on the page, lazy-loaded ones included: scrolls + settles + dedupes until the bottom or nothing new; ONE call, and the result says exactly how it stopped.
 - scroll (direction?, viewports?) — move whole viewports (direction down|up|top|bottom, default: down 1) and wait for settle; reports position + bottom reached.
-- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path (in the user's environment — the same path a send_agent_mail attachment takes) + the capture attached as image N (for image_analyze, image_regions)
+- screenshot (selector?, full_page?) — capture the settled page (or the element at selector) as a lossless PNG; the result carries the scratch file's path (in the user's environment — the same path a send_agent_mail attachment takes; pass it to image_analyze / image_regions for the text record)
 - click (element|selector) — click #N, a CSS selector, or the element's visible text (when it is not in the table)
 - type (element|selector, text) — click + type (a trailing newline = Enter)
 - select (element|selector, value) — pick a <select> option (value or visible text)
@@ -274,7 +274,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			if pageURL == "" {
 				pageURL = "the current tab" // a tab gone mid-call or an unreadable target list — the capture itself succeeded
 			}
-			n, ok := addTurnImage(ctx, TurnImage{
+			_, ok := addTurnImage(ctx, TurnImage{
 				Name:     "screenshot-" + shotName(pageURL),
 				MimeType: "image/png",
 				Data:     sc.Data,
@@ -289,7 +289,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			// reported honestly — no invented path.
 			path, err := saveBrowserShot(ag.dataDir, handle, convID, sc.Data)
 			if err != nil {
-				return fmt.Sprintf("Screenshot of %s captured: %s, but saving the scratch file FAILED (%v) — no path, so no mail attachment; the capture is attached as image %d.", pageURL, screenshotDims(sc), err, n), nil
+				return fmt.Sprintf("Screenshot of %s captured: %s, but saving the scratch file FAILED (%v) — no path, so no mail attachment and image_analyze cannot reach the capture.", pageURL, screenshotDims(sc), err), nil
 			}
 			// The REPORTED path is the user-environment view: the user dir
 			// is mapped into the container at the backend's data dir, so
@@ -304,7 +304,7 @@ func executeWebBrowser(bm *browser.Manager, ag *Agent) func(ctx context.Context,
 			if a.Selector != "" {
 				box = opts.Clip
 			}
-			return screenshotResultLine(pageURL, sc, reported, n, a.Selector, box), nil
+			return screenshotResultLine(pageURL, sc, reported, a.Selector, box), nil
 		case "click", "type", "select":
 			return doElementAction(ctx, inst, convID, a)
 		case "waitFor":
@@ -547,9 +547,10 @@ func saveBrowserShot(dataDir, handle, convID string, data []byte) (string, error
 // A boot pass, not a loop — the scratch PNGs are 0.1-1 MB hygiene, not
 // pressure. Both locations are swept: the LEGACY shared root
 // (<dataDir>/browser-shots — pre-2026-12-10 captures) and each user's
-// PER-USER dir (<dataDir>/users/<handle>/.browser-shots — the current
-// saveBrowserShot location). Best effort: a failure is logged and
-// skipped, never a boot failure (the dirs are hygiene, not state).
+// PER-USER dirs (<dataDir>/users/<handle>/.browser-shots — the current
+// saveBrowserShot location — and its .device-shots twin, saveDeviceShot).
+// Best effort: a failure is logged and skipped, never a boot failure
+// (the dirs are hygiene, not state).
 func sweepBrowserShotsOnBoot(dataDir string) {
 	sweepShotRoot(filepath.Join(dataDir, "browser-shots")) // the legacy location
 	entries, err := os.ReadDir(filepath.Join(dataDir, "users"))
@@ -561,6 +562,7 @@ func sweepBrowserShotsOnBoot(dataDir string) {
 			continue
 		}
 		sweepShotRoot(filepath.Join(dataDir, "users", e.Name(), ".browser-shots"))
+		sweepShotRoot(filepath.Join(dataDir, "users", e.Name(), ".device-shots"))
 	}
 }
 
@@ -620,7 +622,7 @@ func screenshotDims(sc *browser.ScreenshotCapture) string {
 // screenshotResultLine is the screenshot command's result contract (the
 // device_screen shape plus the file path):
 //
-//	Screenshot of <url> captured: W x H px (viewport VW px @ DPR), saved to PATH, attached as image N.
+//	Screenshot of <url> captured: W x H px (viewport VW px @ DPR), saved to PATH.
 //
 // The path is the load-bearing half — the USER-ENVIRONMENT view of the
 // scratch file (the call site maps the server-side path through
@@ -633,12 +635,12 @@ func screenshotDims(sc *browser.ScreenshotCapture) string {
 // by reading the dims). A capture <64 px on either side gets the
 // small-capture note (the same icon shape, seen from the other side —
 // with or without a selector).
-func screenshotResultLine(pageURL string, sc *browser.ScreenshotCapture, path string, n int, selector string, box *browser.Clip) string {
+func screenshotResultLine(pageURL string, sc *browser.ScreenshotCapture, path string, selector string, box *browser.Clip) string {
 	dims := screenshotDims(sc)
 	if mb := float64(len(sc.Data)) / (1024 * 1024); mb >= 1 {
 		dims += fmt.Sprintf(", a %.1f MB file", mb)
 	}
-	line := fmt.Sprintf("Screenshot of %s captured: %s, saved to %s, attached as image %d", pageURL, dims, path, n)
+	line := fmt.Sprintf("Screenshot of %s captured: %s, saved to %s", pageURL, dims, path)
 	if selector != "" {
 		if box != nil {
 			line += fmt.Sprintf("; element %s (box %s, %s, %s x %s css px)", selector,

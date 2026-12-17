@@ -409,6 +409,66 @@ func TestPersistMidTurnAttachmentsNoop(t *testing.T) {
 	}
 }
 
+// TestPersistMidTurnAttachmentsScratchPointer pins the capture half of
+// the tail pass's path standard: a Path-set capture (the .device-shots
+// file written at capture time) persists as a ROW-ONLY pointer — the
+// user-dir-relative scratch path (dot-prefixed), no workspace, and no
+// byte copy into the conversation's attachments dir.
+func TestPersistMidTurnAttachmentsScratchPointer(t *testing.T) {
+	a, _, dir := newTestAgent(t)
+	defer a.Close()
+
+	const handle = "u1"
+	us, err := a.userStore(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("t", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := us.AppendMessage(conv.ID, roleUser, "hi", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The scratch file as device_screen would have written it (any
+	// bytes — the pointer row does not sniff content).
+	shot := filepath.Join(dir, "users", handle, ".device-shots", conv.ID, "1700000000-1.png")
+	if err := os.MkdirAll(filepath.Dir(shot), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shot, []byte("SHOT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.WithValue(context.Background(), ctxTurnImagesKey, newTurnImageSet([]TurnImage{
+		{Name: "screenshot-studio", MimeType: "image/png", Path: shot, Source: "device"},
+	}))
+
+	// startCount 0: the snapshot is empty, so the capture is a
+	// mid-turn addition (the tail pass's whole job).
+	a.persistMidTurnAttachments(ctx, handle, conv.ID, msg, 0)
+
+	rows, err := us.AttachmentsForMessage(msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1: %+v", len(rows), rows)
+	}
+	r := rows[0]
+	wantRel := ".device-shots/" + conv.ID + "/1700000000-1.png"
+	if r.Kind != "image" || r.RelPath != wantRel || r.WorkspaceID != "" || r.Ord != 1 {
+		t.Fatalf("row = %+v, want the row-only pointer (rel %s, no workspace, ord 1)", r, wantRel)
+	}
+
+	// No byte copy: the conversation's attachments dir is untouched.
+	if _, err := os.Stat(filepath.Join(dir, "users", handle, "attachments", conv.ID)); !os.IsNotExist(err) {
+		t.Fatalf("the scratch pointer must not copy the file into the conversation's attachments dir")
+	}
+}
+
 // TestDeleteConversationRemovesAttachments pins the delete sweep: removing
 // the conversation removes its attachment directory (the disk half) — the
 // P20 rows go with the conversation via the cascade (store test).

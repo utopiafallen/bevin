@@ -723,7 +723,7 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 				log.Printf("agent mail: %s: UID %d already processed (Message-ID %s) — not waking again", id.Handle, m.UID, m.MessageID)
 			} else {
 				if a.agentMailWake != nil {
-					wakeText, wakeImages := mailWake(m)
+					wakeText, wakeImages := mailWake(m, a.mailImageSaver(id.Handle, convID))
 					a.agentMailWake(id.Handle, convID, wakeText, wakeImages)
 				}
 				if perr := a.srv.MarkAgentMailSeen(id.Handle, m.MessageID, nowUTCStr()); perr != nil {
@@ -734,7 +734,7 @@ func (a *App) receiveMailbox(cfg config.AgentMail, id *store.AgentMailIdentity) 
 			}
 		} else {
 			if a.agentMailWake != nil {
-				wakeText, wakeImages := mailWake(m)
+				wakeText, wakeImages := mailWake(m, a.mailImageSaver(id.Handle, convID))
 				a.agentMailWake(id.Handle, convID, wakeText, wakeImages)
 			}
 			log.Printf("agent mail: %s: UID %d routed to %s via %s (from %q; no Message-ID — not deduped)", id.Handle, m.UID, convID, source, m.From)
@@ -788,18 +788,30 @@ const maxMailTextAttachments = 4
 // message text (the [agent mail] routing header — the marker tells the
 // model this is external mail, not the user's own web input — + the
 // sender headers + the body + the attachment summary + inlined text
-// attachments) and the turn's images (the message's image attachments).
-// The body prefers text/plain; the HTML part is the fallback (it is also
+// attachments) and the turn's images (the message's image attachments —
+// the pointer form when the saver lands them, the bytes otherwise). The
+// body prefers text/plain; the HTML part is the fallback (it is also
 // where the stamp comment lives, so an HTML-only reply still routes).
 //
-// Attachment handling, one pass, in document order: image/* parts attach
-// to the turn under the CHAT's image contract (maxImagesPerMsg of
-// maxImageBytes each — the same limits a chat upload gets, defined in
-// server.go); text/* parts that carry a filename are inlined under a
-// shared mailBodyCap rune budget (first maxMailTextAttachments);
-// everything else is NAMED ONLY — without the summary line the model
-// could not even tell the user one arrived.
-func mailWake(m agentmail.Inbound) (string, []agent.TurnImage) {
+// Attachment handling, one pass, in document order: image/* parts land
+// in the conversation's ACTIVE workspace's attachments/ at wake time
+// (the saveChatImage landing, through the save seam — a user-provided
+// file: searchable, user-owned, surviving conversation delete) and
+// attach to the turn as the POINTER form (the user-environment path —
+// the wake line and the stored row's marker both carry it), under the
+// CHAT's image contract (maxImagesPerMsg of maxImageBytes each — the
+// same limits a chat upload gets, defined in server.go); a part the
+// saver cannot land (or no saver is wired) rides its bytes — the
+// graceful fallback; text/* parts that carry a filename are inlined
+// under a shared mailBodyCap rune budget (first
+// maxMailTextAttachments); everything else is NAMED ONLY — without the
+// summary line the model could not even tell the user one arrived.
+//
+// save is the WAKE-TIME LANDING seam (a.mailImageSaver at the production
+// call sites; nil in fixtures without an agent): it lands one image in
+// the conversation's active workspace's attachments/ and reports the
+// final name + the user-environment path.
+func mailWake(m agentmail.Inbound, save func(origName string, data []byte) (finalName, userPath string, ok bool)) (string, []agent.TurnImage) {
 	body := m.PlainText
 	if strings.TrimSpace(body) == "" {
 		body = m.HTML
@@ -816,6 +828,22 @@ func mailWake(m agentmail.Inbound) (string, []agent.TurnImage) {
 		}
 		switch {
 		case a.ImageData != nil && len(a.ImageData) <= maxImageBytes && len(images) < maxImagesPerMsg:
+			// The WAKE-TIME LANDING (the image-path standard's mail
+			// half): the image goes to the active workspace's
+			// attachments/ (the saveChatImage landing — user-provided
+			// files live there), and the wake line carries the path.
+			if save != nil {
+				if finalName, userPath, ok := save(a.Name, a.ImageData); ok {
+					images = append(images, agent.TurnImage{
+						Name:     finalName,
+						MimeType: a.MediaType,
+						Path:     userPath,
+						Source:   "mail",
+					})
+					fmt.Fprintf(&sb, "- %s (%s, %s) — saved to %s (view it with image_analyze)\n", label, a.MediaType, humanByteSize(a.Size), userPath)
+					continue
+				}
+			}
 			images = append(images, agent.TurnImage{
 				Name:     a.Name,
 				MimeType: a.MediaType,
@@ -858,6 +886,43 @@ func mailWake(m agentmail.Inbound) (string, []agent.TurnImage) {
 		b.WriteString(tb.String())
 	}
 	return b.String(), images
+}
+
+// mailImageSaver is mailWake's save seam built at a wake: the
+// saveChatImage landing (the same name authority + P12 row as a chat
+// upload) into the conversation's ACTIVE workspace's attachments/ dir.
+// nil when the landing cannot resolve — no agent wired (testApp
+// fixtures), no user store, no conversation, or no active workspace:
+// the images then ride their bytes (the legacy form, the wake line says
+// so).
+func (a *App) mailImageSaver(handle, convID string) func(origName string, data []byte) (string, string, bool) {
+	if a.ag == nil {
+		return nil
+	}
+	us, err := a.ag.UserStoreFor(handle)
+	if err != nil {
+		return nil
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		return nil
+	}
+	wsID := agent.ActiveWorkspaceID(us, conv.WorkspaceID)
+	if wsID == "" {
+		return nil
+	}
+	u, err := a.srv.GetUser(handle)
+	if err != nil {
+		return nil
+	}
+	return func(origName string, data []byte) (string, string, bool) {
+		att, err := a.saveChatImage(u, us, wsID, origName, data)
+		if err != nil {
+			log.Printf("agent mail: %s: mail image %q: %v (riding its bytes)", handle, origName, err)
+			return "", "", false
+		}
+		return att.Name, att.UserPath, true
+	}
 }
 
 // humanByteSize renders a byte count in the wake text's units.

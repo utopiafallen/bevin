@@ -19,10 +19,13 @@
 // The unadvertised BASE64 message form survives as a fallback for older
 // clients: the server lands its bytes through the same workspace path at
 // build time and normalizes them to the same pointer form, so the agent
-// (and the marker composition) sees one shape. Mid-turn CAPTURES
-// (device_screen, browser screenshots) keep riding their bytes (TurnImage
-// Data) — they are the agent's own, they persist as byte copies, and the
-// capture's result text names its file path for the perception tools.
+// (and the marker composition) sees one shape. Mid-turn CAPTURES keep
+// riding their bytes (TurnImage Data) for the turn's perception, and the
+// capture's result text names its file path for the perception tools:
+// device_screen saves the file to the per-user .device-shots scratch
+// root at capture time (its P20 row is a row-only pointer at turn end);
+// a browser screenshot's scratch file is saved the same way, its P20 row
+// the byte-copy form.
 //
 // The image_analyze tool is registered unconditionally like the other
 // tools, but wireTools OFFERS it only while the live config has a
@@ -75,7 +78,7 @@ type TurnImage struct {
 	Name     string
 	MimeType string
 	Data     []byte
-	Path     string // user-environment spelling ("" for a bytes-only legacy/capture image)
+	Path     string // user-environment spelling ("" for a bytes-only legacy image)
 	Source   string // "" = upload | "device"
 	Node     int    // capturing device ordinal (the P20 row's v1 value: 0)
 	// CarrierMsgID: the assistant carrier row that GENERATED this capture

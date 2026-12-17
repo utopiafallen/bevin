@@ -2,12 +2,16 @@
 // arrives in a conversation is persisted with it, in one of two shapes,
 // each with its P20 metadata row: the POINTER row (the image-path
 // standard — a chat upload whose file already lives in the workspace's
-// attachments/ dir) points at the workspace file (workspace_id + the
-// workspace-relative rel_path; no byte copy — the file is the user's
-// workspace file, and a conversation delete does not take it); the
-// COPIED row (device captures, bytes-only legacy rows) has the bytes on
-// disk under the user's data dir (users/<handle>/attachments/<conv-id>/
-// <seq>-<ord>.<ext>). A shared location gets its P20 location row. The
+// attachments/ dir, or a capture saved to a scratch root at capture
+// time) points at the file with no byte copy: the upload row carries
+// workspace_id + the workspace-relative rel_path (the file is the
+// user's workspace file, and a conversation delete does not take it);
+// the capture row carries the user-dir-relative scratch path (the
+// dot-prefixed .device-shots form — the serving route roots there for
+// such rows). The COPIED row (bytes-only images — browser screenshots,
+// legacy rows) has the bytes on disk under the user's data dir
+// (users/<handle>/attachments/<conv-id>/<seq>-<ord>.<ext>). A shared
+// location gets its P20 location row. The
 // stored user row's marker text (attachedImagesMarker / locationMarker)
 // is the MODEL-facing form (each image named by its path) — the P20 rows
 // serve the PERSISTENT UI preview (the history restore path: reopen the
@@ -115,24 +119,34 @@ func (a *Agent) persistTurnAttachments(handle, convID string, msg *store.Message
 	}
 	for i, im := range images {
 		ord := ordOffset + i + 1
-		if im.Path != "" && len(im.Data) == 0 {
+		if im.Path != "" {
 			// The POINTER row (the image-path standard): the file is
-			// already where it belongs (a chat upload landed in the
-			// workspace's attachments/ dir before the message could be
-			// sent — the upload response is the name authority). No
-			// byte copy; the row names the workspace file, the size
+			// already on disk — a chat upload in the workspace's
+			// attachments/ dir (the upload response is the name
+			// authority), or a capture saved at capture time under a
+			// scratch root. No byte copy; the row points, the size
 			// comes from a stat, and the sha stays empty (the content
-			// is not the conversation's to fingerprint — it is a
-			// workspace file, indexed on its own).
-			wsID, rel := a.chatImagePathMeta(handle, im.Path)
-			if wsID == "" {
-				log.Printf("bevin: persist attachment: %s is not a workspace file — skipping the pointer row", im.Path)
-				continue
-			}
-			fi, serr := os.Stat(a.serverPathForUserPath(handle, im.Path))
+			// is not the conversation's to fingerprint — a workspace
+			// file is indexed on its own; a scratch file is the
+			// producer's).
+			serverPath := a.serverPathForUserPath(handle, im.Path)
+			fi, serr := os.Stat(serverPath)
 			if serr != nil {
 				log.Printf("bevin: persist attachment: stat %s: %v", im.Path, serr)
 				continue
+			}
+			wsID, rel := a.chatImagePathMeta(handle, im.Path)
+			if wsID == "" {
+				// A scratch capture: the row is USER-DIR-relative (the
+				// dot-prefixed .device-shots path — the serving route
+				// roots there for such rows; a conversation's
+				// attachments dir otherwise).
+				r, rerr := filepath.Rel(a.userDirPath(handle), serverPath)
+				if rerr != nil || filepath.IsAbs(r) || strings.HasPrefix(string(r), "..") {
+					log.Printf("bevin: persist attachment: %s is not addressable under the user dir — skipping the pointer row", im.Path)
+					continue
+				}
+				rel = filepath.ToSlash(r)
 			}
 			if _, perr := us.PutAttachment(msg.ID, store.Attachment{
 				Kind:        "image",

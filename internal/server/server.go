@@ -1327,7 +1327,14 @@ func (a *App) getAttachment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "this attachment has no stored file"})
 		return
 	}
+	// The COPIED row is user-dir-relative under the conversation's
+	// attachments root; a SCRATCH capture row (the .device-shots pointer
+	// — dot-prefixed; a conversation id can never be one) is
+	// user-dir-relative under the user dir itself.
 	root := filepath.Join(a.dataDir, "users", u.Handle, "attachments")
+	if strings.HasPrefix(att.RelPath, ".") {
+		root = filepath.Join(a.dataDir, "users", u.Handle)
+	}
 	target, err := joinSafe(root, att.RelPath)
 	if err != nil || resolveInside(root, target) != nil {
 		log.Printf("attachment %d: stored path escapes the attachments root (%s)", att.ID, att.RelPath)
