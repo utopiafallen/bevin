@@ -51,6 +51,10 @@ type fakeProvider struct {
 	// call's error path (the 5xx drop-retry sequence) without consuming
 	// the reply cycle. Test-only.
 	callErrs []error
+	// reasoning, when set, rides on EVERY chat result — the reasoning-only
+	// completion's pin (the dud gate's boundary: a completion with a trace
+	// is not a dud). Test-only.
+	reasoning string
 	// alwaysToolCalls, when set, rides the toolCalls on EVERY chat call
 	// (not just the first) — the stuck-model scenario (the no-progress
 	// tests). Test-only.
@@ -132,6 +136,9 @@ func (f *fakeProvider) Chat(_ context.Context, model string, req provider.ChatRe
 	if f.usage != nil {
 		res.Usage = f.usage
 	}
+	if f.reasoning != "" {
+		res.Reasoning = f.reasoning
+	}
 	if first && len(f.toolCalls) > 0 {
 		res.ToolCalls = f.toolCalls
 	} else if f.ridesToolCalls(req) {
@@ -206,6 +213,9 @@ func (f *fakeProvider) Stream(_ context.Context, model string, req provider.Chat
 	res := &provider.Result{Text: reply}
 	if usage != nil {
 		res.Usage = usage
+	}
+	if f.reasoning != "" {
+		res.Reasoning = f.reasoning
 	}
 	if first && len(f.toolCalls) > 0 {
 		res.ToolCalls = f.toolCalls

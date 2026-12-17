@@ -26,6 +26,15 @@ const roleHarnessNotice = "harness_notice"
 // the row itself is display-only and never in the wire).
 const brokenMessageNotice = "Bevin note: the model kept emitting malformed results, so the broken message was replaced with this notice. The conversation is clean — the assistant may need a user message to stop generating malformed results; send a new message to continue."
 
+// emptyResponseNotice is the replacement notice's text: the model returned
+// empty responses in a row — a successful call with no text, no reasoning,
+// and no tool call, which left alone ends the turn with an "(empty reply)"
+// row and stops the work. The harness re-issued the conversation once; the
+// model came back empty AGAIN, so this row replaces the dud instead of
+// looping (the user's next message starts a clean request — the row itself
+// is display-only and never in the wire).
+const emptyResponseNotice = "Bevin note: the model returned empty responses in a row (no text, no tool call), so this turn ended without a reply. The conversation is clean — send a new message to continue."
+
 // latestAssistantCarrier returns the newest assistant row in hist that
 // carries P7 tool-call rows (a "carrier" — the only row shape that can
 // break the provider's request encoding: a tool_calls payload the

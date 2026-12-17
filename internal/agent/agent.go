@@ -3557,6 +3557,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// the model emitted a broken message again — the harness replaces it
 	// with the UI-only notice and ends the turn. No drop loops.
 	brokenRetried := false
+	// dudRetried: the empty-response recovery (the model answered a
+	// successful call with NOTHING — no text, no reasoning, no tool call —
+	// which left alone the loop takes for the final answer and the turn
+	// ends with an "(empty reply)" row: the work stops). The FIRST dud
+	// re-issues the conversation (the dud was never persisted — nothing to
+	// drop — and the request goes out again unchanged); a SECOND dud in the
+	// same turn ends it with the UI-only notice. No retry loops.
+	dudRetried := false
 	// lastAcceptedSeq: the newest row in the last SUCCESSFUL model call's
 	// request (-1 = no successful call yet this turn) — the 5xx suspect
 	// boundary: a carrier persisted after it is the row the provider
@@ -3833,6 +3841,35 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
 				log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
 			}
+		}
+		// The empty-response recovery: the call succeeded, but the model
+		// emitted NOTHING — no text, no reasoning, no tool call. Left alone
+		// the loop takes it for the final answer and the turn ends with an
+		// "(empty reply)" row: the work stops. Re-issue the conversation —
+		// the dud was never persisted (the reply row lands post-loop, or on
+		// the queue-extended branch below, both after this gate), so there
+		// is nothing to drop; the UI's empty untagged reply row is reused
+		// for the retry's reply (the reply_start rule). A reasoning-only
+		// completion is NOT a dud — the model produced a completion (the
+		// genuine empty-reply class, the restored history renders it as
+		// "(empty reply)"). The forced text-only call (the no-progress stop)
+		// is exempt: an empty answer there ends the turn with the stopped
+		// notice, which is what the user needs to see. One retry per turn
+		// (like the 5xx self-heal): a second dud ends the turn with the
+		// harness's UI-only notice (the user's next message starts a clean
+		// request).
+		if len(res.ToolCalls) == 0 && strings.TrimSpace(res.Text) == "" && strings.TrimSpace(res.Reasoning) == "" && !np.stopped() {
+			if !dudRetried {
+				dudRetried = true
+				log.Printf("bevin: empty response on %s — re-issuing the conversation (one retry)", convID)
+				continue
+			}
+			if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
+				if _, nerr := us.AppendMessage(convID, roleHarnessNotice, emptyResponseNotice, "", "", nil); nerr != nil {
+					log.Printf("bevin: empty-response notice %s: %v", convID, nerr)
+				}
+			}
+			return conv.ID, "", errors.New("the model returned empty responses in a row (no text, no tool call) — send a new message to continue")
 		}
 		if len(res.ToolCalls) == 0 {
 			// A final answer is final ONLY when the queue is empty - a
