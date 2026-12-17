@@ -2021,13 +2021,15 @@ func (a *Agent) SearchConversationsInConversation(ctx context.Context, handle, c
 // rankConversationLeg runs the conversation leg's hits through the
 // unified ranker under the conversation row (the explicit search's
 // floor is 0 — the top-N is the recall contract) and carries the fused
-// score back onto the hits (the render's displayed score). Day-one the
-// fused score IS the raw cosine — behavior-neutral; the calibration
-// pass changes the row, not the wiring.
+// score back onto the hits (the render's displayed score). The
+// KindConversation row in kindCal (a percentile fit to the measured
+// text reference — see kindCal) maps the raw cosine onto the shared
+// scale; the leg is COSINE-ONLY (no lexical channel), so fused =
+// a*cos + b with a > 0 — the leg's own ranking is untouched.
 func (a *Agent) rankConversationLeg(handle, query string, hits []SearchHit) {
 	cands := make([]RankCandidate, len(hits))
 	for i, h := range hits {
-		cands[i] = RankCandidate{Cosine: h.Score}
+		cands[i] = RankCandidate{Kind: KindConversation, Cosine: h.Score}
 	}
 	// 0 — the explicit search surface's floor (the top-N recall
 	// contract; the nudge surface passes its own threshold).

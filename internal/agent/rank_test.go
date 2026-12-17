@@ -42,9 +42,10 @@ func TestRankTableDayOneNeutral(t *testing.T) {
 // TestKindCalibrationAnchors pins the FIT's contract: each unit kind's
 // raw cosine maps onto the shared (text) scale by its fitted anchors —
 // the negative band stays at the text negative level (0.58), the GT
-// band lands on the text operating point (0.75, the floor). text-chunk
-// and a missing kind are the identity anchor. The transform is monotone
-// (every slope > 0) and clamped to the cosine scale [0,1].
+// band lands on the text operating point (0.75, the floor), the
+// conversation row anchors the text reference's percentile pair.
+// text-chunk and a missing kind are the identity anchor. The transform
+// is monotone (every slope > 0) and clamped to the cosine scale [0,1].
 func TestKindCalibrationAnchors(t *testing.T) {
 	cases := []struct {
 		kind string
@@ -57,8 +58,10 @@ func TestKindCalibrationAnchors(t *testing.T) {
 		{UnitVideoFrames, 0.7018, 0.75},
 		{UnitImage, 0.601, 0.58},
 		{UnitImage, 0.793, 0.75},
-		{UnitTextChunk, 0.71, 0.71}, // the anchor: identity
-		{"", 0.71, 0.71},            // a pre-unit legacy point: identity
+		{KindConversation, 0.7326058, 0.69459414},  // the text reference's p50
+		{KindConversation, 0.76572096, 0.73114336}, // the text reference's p90
+		{UnitTextChunk, 0.71, 0.71},                // the anchor: identity
+		{"", 0.71, 0.71},                           // a pre-unit legacy point: identity
 	}
 	for _, c := range cases {
 		if got := calibrateKind(c.kind, c.raw); math.Abs(got-c.want) > 1e-9 {
@@ -153,9 +156,9 @@ func TestRankSearchLegLogs(t *testing.T) {
 
 // TestSearchAllRankWiring pins the wiring end-to-end: the conversation
 // and file legs run through the ranker — the conversation hits keep the
-// index's order + raw scores (the identity anchor), the file hit carries
-// its CALIBRATED score (the per-kind shared scale), and the calibration
-// stream carries both legs (the file leg's unit kind tagged).
+// index's order, their scores on the CALIBRATED conv scale, the file
+// hits carry their CALIBRATED scores (the per-kind shared scale), and
+// the calibration stream carries both legs (the kinds tagged).
 func TestSearchAllRankWiring(t *testing.T) {
 	a, _, f, _, convID := nudgeSetup(t)
 	ctx := context.Background()
@@ -169,8 +172,8 @@ func TestSearchAllRankWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchConversations: %v", err)
 	}
-	if len(hits) != 2 || hits[0].Score != 0.8 || hits[1].Score != 0.65 {
-		t.Fatalf("hits = %+v, want the index order + the raw scores kept", hits)
+	if len(hits) != 2 || hits[0].Score != calibrateKind(KindConversation, 0.8) || hits[1].Score != calibrateKind(KindConversation, 0.65) {
+		t.Fatalf("hits = %+v, want the index order + the calibrated conv scores", hits)
 	}
 
 	// The file leg: the hits come back in FUSED DESC order (the render's
@@ -212,6 +215,9 @@ func TestSearchAllRankWiring(t *testing.T) {
 	for _, l := range lines {
 		switch l.Leg {
 		case RankLegConversation:
+			if l.Kind != KindConversation {
+				t.Fatalf("conversation line kind = %q, want the conv scale tag", l.Kind)
+			}
 			convLines++
 		case RankLegFile:
 			switch l.Kind {
@@ -270,15 +276,17 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 
 	// THE USER floor (0.75): the two above-floor hits — the audio window
 	// on its CALIBRATED score (it outranks the 0.8 conversation hit), the
-	// conversation hit raw (the identity anchor). The skill pool is empty
-	// here — no user skills in the fixture.
+	// conversation hit on its CALIBRATED score (the conv fit row — fused
+	// 0.75 is the operating point, ~0.7828 in raw space). The skill
+	// pool is empty here — no user skills in the fixture.
 	wantAudio := calibrateKind(UnitAudioWindow, 0.78)
+	wantConv := calibrateKind(KindConversation, 0.8)
 	hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	if len(hits) != 2 {
 		t.Fatalf("nudge hits = %+v, want the two above-floor hits", hits)
 	}
-	if hits[0].score != wantAudio || hits[1].score != 0.8 {
-		t.Fatalf("order/scores = %v/%v, want the calibrated audio %v then the 0.8 conversation hit", hits[0].score, hits[1].score, wantAudio)
+	if hits[0].score != wantAudio || hits[1].score != wantConv {
+		t.Fatalf("order/scores = %v/%v, want the calibrated audio %v then the calibrated conversation hit %v", hits[0].score, hits[1].score, wantAudio, wantConv)
 	}
 
 	// THE ASSISTANT floor (0.85): only the calibrated audio clears it —
@@ -299,6 +307,9 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 		}
 		switch l.Leg {
 		case RankLegConversation:
+			if l.Kind != KindConversation {
+				t.Fatalf("conversation line kind = %q, want the conv scale tag", l.Kind)
+			}
 			conv++
 		case RankLegFile:
 			file++

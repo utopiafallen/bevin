@@ -83,17 +83,32 @@ var rankTable = map[string]RankWeights{
 //	             raw 0.7018 (the GT-window medians' median) -> 0.75
 //	image         raw 0.601  (a negative-query max)         -> 0.58
 //	             raw 0.793  (the GT hit)                    -> 0.75
+//	conversation  percentile alignment to the measured text
+//	             reference (no clean negative baseline exists —
+//	             the negative query recalled no conversation
+//	             points), 2026-12-17 clean stream:
+//	             raw p50 0.73260580 -> text p50 0.69459414
+//	             raw p90 0.76572096 -> text p90 0.73114336
 //
 // 0.58 = the text-chunk negative level, 0.75 = the text operating
 // point (the nudge's user floor passes ~1 hit per typical query). The
 // fitted slopes are all > 0 — the transform is monotone: it reorders
 // nothing WITHIN a kind, it only aligns the kinds' scales.
+// KindConversation is the conversation leg's calibration scale tag. A
+// conversation's message points are a distinct cosine distribution
+// (short messages run hotter than file chunks — the measured conv p50
+// 0.7326 vs text 0.6946), so the leg carries its own fitted affine onto
+// the shared text scale (a kindCal row, below). The file leg's
+// text-chunk points stay the identity anchor.
+const KindConversation = "conversation"
+
 type kindCalRow struct{ a, b float64 }
 
 var kindCal = map[string]kindCalRow{
-	UnitAudioWindow: {a: 1.4925373134328361, b: -0.2931343283582091},
-	UnitVideoFrames: {a: 1.4554794520547947, b: -0.27145547945205484},
-	UnitImage:       {a: 0.8854166666666666, b: 0.04786458333333332},
+	UnitAudioWindow:  {a: 1.4925373134328361, b: -0.2931343283582091},
+	UnitVideoFrames:  {a: 1.4554794520547947, b: -0.27145547945205484},
+	UnitImage:        {a: 0.8854166666666666, b: 0.04786458333333332},
+	KindConversation: {a: 1.1037005407795104, b: -0.11398327763820582},
 }
 
 // calibrateKind maps one unit kind's raw cosine onto the shared scale
@@ -138,16 +153,18 @@ func Rank(w RankWeights, c RankCandidate) float64 {
 }
 
 // rankSearchLeg fuses one leg's candidates under the leg's table row,
-// in the order they were given (the index's cosine order — the fused
-// order only for a kind-less leg; the file leg re-sorts on the fused
+// in the order they were given (the index's cosine order — a
+// single-kind leg's fused order is the same order under its fitted
+// affine; the file leg, which mixes kinds, re-sorts on the fused
 // score in rankFileLeg, where the order is consumed) and logs the run
 // for the
 // calibration pass at the SURFACE's floor: 0 on the explicit search
 // surface (the per-leg top-N is the recall contract), the nudge's
 // 0.75/0.85 on the nudge surface. The logged floor verdict is the
-// surface's own gate — the nudge gates on the fused score (identity
-// for a kind-less candidate, so the conversation leg's gate is
-// unchanged by the calibration).
+// surface's own gate — the nudge gates on the FUSED score: a fitted
+// row moves that leg's gate onto the shared scale (the conv leg gates
+// at fused 0.75/0.85), a kind-less candidate's fused is its raw, so a
+// leg without a row is gated unchanged.
 func (a *Agent) rankSearchLeg(handle, leg, query string, floor float64, cands []RankCandidate) []RankCandidate {
 	w := rankTable[leg]
 	for i := range cands {

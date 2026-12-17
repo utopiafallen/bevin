@@ -208,24 +208,36 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// (its recent turns are already in context — a self-nudge would
 	// point at what the model just said).
 	if hits, err := vi.SearchFilterEx(ctx, handle, query, nudgeMaxHits*2, nil, map[string]string{"conversation_id": convID}); err == nil {
-		swept := map[string]bool{}
 		// The instrument's candidates (the leg's raw consideration
 		// set — every non-file point, pre-gate: the sub-floor rows are
 		// the floor's data, the nudge's 0.75/0.85 operating point's
-		// calibration input). Orphans are swept only when they clear
-		// the floor (the pre-existing cost order), so a rare
-		// crash-window residue may ride a log line un-swept — the
-		// instrument tolerates its rank noise.
-		cands := make([]RankCandidate, 0, len(hits))
+		// calibration input). File-chunk points carry no
+		// conversation_id — the file leg owns them (a mustNot exclusion
+		// can't express "kind != file", so the bogus conversation
+		// entries are dropped here).
+		convHits := make([]SearchHit, 0, len(hits))
 		for _, h := range hits {
-			// File-chunk points carry no conversation_id — the file leg
-			// owns them (a mustNot exclusion can't express "kind !=
-			// file", so the bogus conversation entry is dropped here).
 			if h.ConversationID == "" {
 				continue
 			}
-			cands = append(cands, RankCandidate{Cosine: h.Score})
-			if h.Score < threshold {
+			convHits = append(convHits, h)
+		}
+		cands := make([]RankCandidate, len(convHits))
+		for i, h := range convHits {
+			cands[i] = RankCandidate{Kind: KindConversation, Cosine: h.Score}
+		}
+		ranked := a.rankSearchLeg(handle, RankLegConversation, query, threshold, cands)
+		swept := map[string]bool{}
+		for i := range ranked {
+			h := convHits[i]
+			// THE GATE: the floor gates the FUSED score (the
+			// KindConversation row maps the raw cosine onto the shared
+			// scale — fused 0.75/0.85 is the operating point, the raw
+			// threshold it implies). The lookup stays passer-only (the
+			// pre-existing cost order), so a rare crash-window orphan
+			// below the floor may ride a log line un-swept — the
+			// instrument tolerates its rank noise.
+			if ranked[i].Fused < threshold {
 				continue
 			}
 			// The title lookup doubles as the ORPHAN check: a point
@@ -248,10 +260,9 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 				key:      fmt.Sprintf("msg:%s:%d", h.ConversationID, h.Seq),
 				identity: fmt.Sprintf("conversation %q (%s)", c.Title, h.Role),
 				text:     h.Content,
-				score:    h.Score,
+				score:    ranked[i].Fused,
 			})
 		}
-		a.rankSearchLeg(handle, RankLegConversation, query, threshold, cands)
 	}
 	// THE FILE leg: ingested doc chunks, all workspaces (the domain
 	// knowledge corpus — the nudge's flagship leg).
