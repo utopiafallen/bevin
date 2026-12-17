@@ -1505,3 +1505,73 @@ func TestBevinMDLineEndingNormalization(t *testing.T) {
 		}
 	}
 }
+
+// TestChatImageUploadWiring pins the UI half of the IMAGE-PATH STANDARD
+// (the image-path-standard's Part D): a picked image uploads to the
+// conversation's active workspace BEFORE the message can carry it (the
+// server owns the landing + the final name — the response is the name
+// authority), the send is gated until every upload lands (an in-flight
+// or failed upload blocks the send; a failure is a retryable composer
+// state, never a degraded send), the message carries the upload's
+// user_path (not base64), and the optimistic marker is composed from
+// the same paths the server bakes into the persisted row (byte-identical
+// to internal/agent's attachedImagesMarker).
+func TestChatImageUploadWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		// The explicit upload (multipart; the response's user_path is
+		// the name authority the message's marker composes from).
+		`function uploadImageFile(im) {`,
+		`fd.append("file", im.file, im.name);`,
+		`fetch("/api/conversations/" + convID + "/attachments", { method: "POST", body: fd })`,
+		`im.userPath = f.user_path || "";`,
+		// A pick starts the upload when a conversation exists; a
+		// new-chat pick stays deferred until the send's create.
+		`if (convID) uploadImageFile(im).catch(function () {});`,
+		// The send gate: an in-flight or failed upload blocks the send
+		// (the deferred pick does not — the send awaits it after the
+		// create).
+		`if (gs === "failed" || gs === "uploading") { gateState = gs; break; }`,
+		`var pendingUploads = sentImages.filter(function (im) { return (im.state || "ready") === "deferred"; });`,
+		// A failed deferred upload restores the composer's staging (the
+		// failed state rides along — retry or remove, then send).
+		`ue.upload = true;`,
+		`if (err && err.upload) {`,
+		`pendingImages = sentImages;`,
+		// The payload carries the paths, never the bytes.
+		`payload.images = sentImages.map(function (im) {`,
+		`return { path: im.userPath };`,
+		// The optimistic marker names each image by its path (the
+		// server's attachedImagesMarker, byte-for-byte).
+		`refs.push(imgs[i].userPath || imgs[i].name);`,
+		`"(1 image: " + refs[0] + ")"`,
+		// The queued row's grid renders the server-composed URL (the
+		// pointer row's served address; base64 is the legacy fallback).
+		`var src = im.url || (im.data ? "data:" + (im.mime_type || "image/*") + ";base64," + im.data : null);`,
+		// The failed upload's retry lives in the composer's preview.
+		`ry.addEventListener("click", function () { uploadImageFile(im).catch(function () {}); });`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the image-upload wiring: %s", want)
+		}
+	}
+	// The old wire form is gone: no base64 in the message payload, no
+	// count-only marker (the marker names the paths).
+	for _, gone := range []string{
+		`data: im.dataURL.slice(im.dataURL.indexOf(",") + 1)`,
+		`"(1 image attached)"`,
+	} {
+		if bytes.Contains(page, []byte(gone)) {
+			t.Errorf("index.html still carries the old image wire form: %s", gone)
+		}
+	}
+}

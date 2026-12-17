@@ -660,6 +660,17 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   border-radius: 999px; cursor: pointer;
 }
 .attach-x:hover { background: var(--brand); color: var(--brand-contrast); }
+/* The upload STATE of a staged attachment (the image-path standard):
+   in-flight (the send waits for it) or failed (retry or remove — the
+   send gate blocks until it does). */
+.attach-thumb.attach-busy img { opacity: 0.55; }
+.attach-thumb.attach-busy .attach-name { color: var(--brand); }
+.attach-thumb.attach-failed img { opacity: 0.55; border-color: var(--danger); }
+.attach-thumb.attach-failed .attach-name { color: var(--danger); }
+.attach-x.attach-retry {
+  top: auto; right: auto; bottom: -0.35rem; left: -0.35rem;
+  color: var(--brand);
+}
 /* The drag-over highlight on the composer card (a dropped image stages). */
 .chat-card.dragging {
   outline: 2px dashed var(--brand); outline-offset: -2px;

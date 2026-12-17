@@ -1785,6 +1785,7 @@
     var attachPickImage = root.querySelector(".attach-pick-image");
     var attachPickLocation = root.querySelector(".attach-pick-location");
     var attachPreview = root.querySelector(".attach-preview");
+    var sendBtn = root.querySelector(".send-btn"); // the upload's send gate
     // The queued rows (the user message queue, P27) render in the log as
     // user-message rows in their queued state (the render section below).
     // They are the log's LAST children (the newest entries): every
@@ -3200,7 +3201,13 @@
       }
     }
     var visionAvailable = false;
-    var pendingImages = []; // [{name, mime, dataURL}]
+    var pendingImages = []; // [{name, mime, dataURL, file, state, userPath, error}]
+    //   file — the picked File (the upload's body; kept for retry)
+    //   state — "deferred" (picked before a conversation existed — the
+    //           send's create gives it a destination) | "uploading" |
+    //           "ready" (userPath set — the upload response's name
+    //           authority) | "failed" (error set — retry or remove)
+    //   dataURL — the local PREVIEW only (the bytes never ride a message)
     var imagesReading = 0;  // files still being decoded (the 4-cap counts them)
     var pendingLocation = null; // {lat, lon, accuracy}
     function locationMarkerText(loc) {
@@ -3234,6 +3241,9 @@
       pendingImages.forEach(function (im, i) {
         var t = document.createElement("div");
         t.className = "attach-thumb";
+        var st = im.state || "ready";
+        if (st === "uploading") t.classList.add("attach-busy");
+        if (st === "failed") t.classList.add("attach-failed");
         // A button, not an anchor: clicking opens the chat's own
         // image viewer modal (a data-URL anchor opens a blank tab).
         var a = document.createElement("button");
@@ -3248,8 +3258,28 @@
         t.appendChild(a);
         var name = document.createElement("span");
         name.className = "attach-name";
-        name.textContent = im.name || "image";
+        if (st === "uploading") {
+          name.textContent = (im.name || "image") + " — uploading…";
+        } else if (st === "failed") {
+          name.textContent = (im.name || "image") + " — upload failed";
+          name.title = im.error || "the upload failed";
+        } else {
+          name.textContent = im.name || "image";
+        }
         t.appendChild(name);
+        if (st === "failed") {
+          // The failed upload's retry (the send gate blocks the send
+          // until the upload lands — or the remove below takes the
+          // attachment out of the message).
+          var ry = document.createElement("button");
+          ry.type = "button";
+          ry.className = "attach-x attach-retry";
+          ry.title = "Retry upload";
+          ry.setAttribute("aria-label", "Retry upload");
+          ry.textContent = "↻";
+          ry.addEventListener("click", function () { uploadImageFile(im).catch(function () {}); });
+          t.appendChild(ry);
+        }
         var x = document.createElement("button");
         x.type = "button";
         x.className = "attach-x";
@@ -3290,6 +3320,19 @@
         chip.appendChild(lx);
         p.appendChild(chip);
       }
+      // The upload's SEND GATE (the image-path standard): a send with an
+      // in-flight or failed attachment is blocked — the states above are
+      // the feedback (retry or remove, then send). A "deferred" pick (no
+      // conversation at pick time) does not block: the send's create
+      // gives it a destination, and its upload is awaited right after.
+      if (sendBtn) {
+        var gateBlocked = false;
+        for (var gi = 0; gi < pendingImages.length; gi++) {
+          var gs = pendingImages[gi].state || "ready";
+          if (gs === "uploading" || gs === "failed") { gateBlocked = true; break; }
+        }
+        sendBtn.disabled = gateBlocked;
+      }
     }
 
     // Stage image files (the attach button, a paste, or a drag-and-drop).
@@ -3317,8 +3360,16 @@
         var reader = new FileReader();
         reader.onload = function () {
           imagesReading--;
-          pendingImages.push({ name: f.name || "image", mime: f.type || "image/png", dataURL: reader.result });
+          // The dataURL is the local PREVIEW only (the bytes never ride
+          // a message): the file's address is the upload's user_path.
+          // The upload starts now when a conversation exists (its active
+          // workspace is the landing); a new-chat pick stays "deferred"
+          // until the send's create (the upload is awaited right after
+          // it — the send never degrades on a failure).
+          var im = { name: f.name || "image", mime: f.type || "image/png", dataURL: reader.result, file: f, state: "deferred", userPath: "", error: "" };
+          pendingImages.push(im);
           renderAttachPreview();
+          if (convID) uploadImageFile(im).catch(function () {}); // the entry's state + the preview carry the result
         };
         reader.onerror = function () {
           imagesReading--;
@@ -3328,13 +3379,54 @@
       });
     }
 
-    // The transcript text of a turn's attached images (must match the
-    // server's stored marker, so the optimistic bubble and the persisted
-    // row — and the model's wire — all agree): the whole bubble's text
-    // when the message is image-only, a line under the user's text when
-    // text and images ride together.
-    function attachedMarker(n) {
-      return n === 1 ? "(1 image attached)" : "(" + n + " images attached)";
+    // The explicit upload (the image-path standard): the picked file
+    // lands in the conversation's active workspace's attachments/ dir
+    // BEFORE the message can carry it. The server owns the destination
+    // + the final name (a collision may suffix it — the display name
+    // follows), and the response is the NAME AUTHORITY: the message's
+    // marker and the perception tools address the image by its
+    // user_path, nothing else. A failure is a state on the entry (retry
+    // or remove — the send gate blocks the send), never a degraded
+    // send.
+    function uploadImageFile(im) {
+      im.state = "uploading";
+      im.error = "";
+      renderAttachPreview();
+      var fd = new FormData();
+      fd.append("file", im.file, im.name);
+      return fetch("/api/conversations/" + convID + "/attachments", { method: "POST", body: fd })
+        .then(function (r) {
+          var j = null;
+          return r.json().then(function (jj) { j = jj; }, function () { }).then(function () {
+            if (!r.ok) throw new Error((j && j.error) || ("the upload failed (HTTP " + r.status + ")"));
+            var f = j.file || {};
+            im.userPath = f.user_path || "";
+            im.name = f.name || im.name; // the server-assigned final name
+            im.state = "ready";
+          });
+        })
+        .catch(function (err) {
+          im.state = "failed";
+          im.error = (err && err.message) || "the upload failed";
+          renderAttachPreview();
+          throw err; // the caller decides: the retry button, or the send's failure
+        })
+        .then(function () { renderAttachPreview(); });
+    }
+
+    // The transcript text of a turn's attached images — MUST MATCH the
+    // server's stored marker byte-for-byte (internal/agent/imagetools.go's
+    // attachedImagesMarker), so the optimistic bubble, the persisted
+    // row, and the model's wire all agree: the whole bubble's text when
+    // the message is image-only, a line under the user's text when text
+    // and images ride together. Each image is named by its PATH (the
+    // upload response's user_path — the address the perception tools
+    // take), else its name (a legacy bytes-only row the server fell
+    // back from).
+    function attachedMarker(imgs) {
+      var refs = [];
+      for (var i = 0; i < imgs.length; i++) refs.push(imgs[i].userPath || imgs[i].name);
+      return refs.length === 1 ? "(1 image: " + refs[0] + ")" : "(" + refs.length + " images: " + refs.join(", ") + ")";
     }
     function handleStreamEvent(evt, p) {
       // Getter/setter alias onto the module bubble state, so this
@@ -3938,16 +4030,21 @@
         var grid = document.createElement("div");
         grid.className = "msg-attach";
         row.images.forEach(function (im) {
-          if (!im.data) return;
+          // The PATH form (the current rows): the server-composed URL of
+          // the workspace file (the pointer row's served address); the
+          // base64 form is the legacy fallback (a row an older build
+          // queued mid-flight).
+          var src = im.url || (im.data ? "data:" + (im.mime_type || "image/*") + ";base64," + im.data : null);
+          if (!src) return;
           var b = document.createElement("button");
           b.type = "button";
           b.className = "msg-attach-open";
           b.title = (im.name || "image") + " \u2014 click to view";
           var i = document.createElement("img");
-          i.src = "data:" + (im.mime_type || "image/*") + ";base64," + im.data;
+          i.src = src;
           i.alt = im.name || "image";
           b.appendChild(i);
-          b.addEventListener("click", function () { openImageViewer(i.src, im.name || "image"); });
+          b.addEventListener("click", function () { openImageViewer(src, im.name || "image"); });
           grid.appendChild(b);
         });
         if (grid.children.length) bubble.appendChild(grid);
@@ -4331,6 +4428,24 @@
       var images = pendingImages; // the staged attachments (vision only)
       var loc = pendingLocation;  // the staged shared location
       if (!text && !images.length && !loc) return;
+      // The upload's send gate (the image-path standard): the message
+      // carries each attachment's PATH — the upload's user_path — so a
+      // send is impossible while one is in flight, and a failed upload
+      // blocks the send until retried or removed (it never degrades the
+      // message). A "deferred" pick (no conversation at pick time) does
+      // not block: the send's create gives it a destination, and its
+      // upload is awaited right after (below).
+      var gateState = null;
+      for (var gi = 0; gi < images.length; gi++) {
+        var gs = images[gi].state || "ready";
+        if (gs === "failed" || gs === "uploading") { gateState = gs; break; }
+      }
+      if (gateState) {
+        addErrorMsg(gateState === "failed"
+          ? "⚠ An attachment failed to upload — retry or remove it, then send."
+          : "⚠ Still uploading an attachment — the send opens when it lands.");
+        return;
+      }
       // Guard the whole send against a broken page state (a mid-transition
       // DOM where the chat log is gone): bail WITHOUT consuming the text so
       // the user can retry, instead of crashing into a stuck state.
@@ -4343,30 +4458,14 @@
       var sentImages = images.slice();
       var sentLocation = loc ? { lat: loc.lat, lon: loc.lon, accuracy: loc.accuracy } : null;
       clearPendingImages();
-      // The message text as the server persists it: a send's attached
-      // images carry the marker (the whole text when image-only, a line
-      // under the user's text otherwise - the bytes are never persisted,
-      // the image_analyze tool result is the record); a shared location
-      // appends its marker line (the marker text IS the record - the
-      // coordinates are the content).
-      var userText = text || "";
-      if (sentImages.length) userText = userText ? userText + "\n" + attachedMarker(sentImages.length) : attachedMarker(sentImages.length);
-      if (sentLocation) userText = userText ? userText + "\n" + locationMarkerText(sentLocation) : locationMarkerText(sentLocation);
-      // The optimistic user row renders the instant the user presses
-      // send (the pre-queue behavior; creating it after the round trip
-      // left a blank window and the row popped in late - the send
-      // flicker). It is only correct when the queue is (as far as this
-      // view knows) EMPTY: otherwise the turn's input is the queue's
-      // HEAD (a survivor row, e.g. after an errored turn), not this
-      // send, and rendering it would show the wrong text - a
-      // known-pending queue defers the render to the busy answer's
-      // queue state (styled queued from the start). A failed send
-      // persisted nothing: the "user" stream event (which tags the row)
-      // never arrived, so the catch removes an untagged row (the ghost).
+      // userText + the optimistic row it renders are composed AFTER the
+      // deferred uploads land (the marker names each image by its
+      // user_path — the upload response's name authority): see the block
+      // after the conversation's create. A failed send persisted
+      // nothing: the "user" stream event (which tags the row) never
+      // arrived, so the catch removes an untagged row (the ghost).
+      var userText = null;
       var optimisticRow = null;
-      if (!queuedEls.length) {
-        try { optimisticRow = addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) { optimisticRow = null; }
-      }
       // The Thinking... bubble is created AFTER the POST's content-type
       // check (the SSE branch only - a BUSY conversation's send answers
       // with the queue state, JSON, not a stream). The bubble is
@@ -4434,11 +4533,14 @@
             threadCommitting = false;
             if (commitErr) throw commitErr; // the outer catch: the error note + state cleanup
           } else {
-          // The title comes from the FIRST line (a multi-line message
-          // would otherwise embed newlines in the conversation list); a
-          // location-only send gets a short label (the full marker is too
-          // long for the conversation list).
-          var firstLine = userText.split("\n")[0];
+          // The title comes from the FIRST line of the RAW text (a
+          // multi-line message would otherwise embed newlines in the
+          // conversation list; the marker line is never the title); an
+          // image-only or location-only send gets a short label (the
+          // marker — a file path, or the coordinates — is too long for
+          // the conversation list).
+          var firstLine = text.split("\n")[0];
+          if (!text && sentImages.length) firstLine = "Image shared";
           if (!text && sentLocation && !sentImages.length) firstLine = "Location shared";
           var title = firstLine.length > 40 ? firstLine.slice(0, 40) + "…" : firstLine;
           var effortSel = effortSelectEl;
@@ -4470,23 +4572,62 @@
           refreshHistory(); // the panel list always reflects the open conversation
           }
         }
+        // The deferred uploads (picked in a new chat — or a draft
+        // thread — before the conversation existed): the create above
+        // gave them a destination. Land them BEFORE the message can
+        // carry their paths (a failure is the composer's failed state —
+        // the catch restores the staging with retry, and the send never
+        // degrades).
+        var pendingUploads = sentImages.filter(function (im) { return (im.state || "ready") === "deferred"; });
+        if (pendingUploads.length) {
+          await Promise.all(pendingUploads.map(function (im) {
+            return uploadImageFile(im).catch(function (err) {
+              var ue = new Error("attachment " + (im.name || "image") + " did not upload: " + ((err && err.message) || "the upload failed"));
+              ue.upload = true; // the catch restores the composer's staging
+              throw ue;
+            });
+          }));
+        }
+        // The message text as the server persists it — composed the way
+        // internal/agent's storedUserText composes it, so the optimistic
+        // bubble matches the persisted row byte-for-byte: the attached
+        // images carry the marker (the whole text when image-only, a
+        // line under the user's text otherwise — each named by its
+        // user_path; the bytes are never persisted, the file is the
+        // workspace's), and a shared location appends its marker line
+        // (the marker text IS the record — the coordinates are the
+        // content). The PAYLOAD carries the raw text — the server bakes
+        // these markers from the attachments it resolves.
+        userText = text || "";
+        if (sentImages.length) userText = userText ? userText + "\n" + attachedMarker(sentImages) : attachedMarker(sentImages);
+        if (sentLocation) userText = userText ? userText + "\n" + locationMarkerText(sentLocation) : locationMarkerText(sentLocation);
+        // The optimistic user row renders as soon as the send's input is
+        // settled (the pre-queue behavior; creating it after the round
+        // trip left a blank window and the row popped in late - the send
+        // flicker). It is only correct when the queue is (as far as this
+        // view knows) EMPTY: otherwise the turn's input is the queue's
+        // HEAD (a survivor row, e.g. after an errored turn), not this
+        // send, and rendering it would show the wrong text - a
+        // known-pending queue defers the render to the busy answer's
+        // queue state (styled queued from the start).
+        if (!queuedEls.length) {
+          try { optimisticRow = addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) { optimisticRow = null; }
+        }
         // Track the in-flight stream per conversation (the user may navigate
         // away mid-turn: the turn keeps running server-side and is persisted,
         // and aborting the fetch just stops the live view). The
         // AbortController is what openConversation / startNewChat / showPage
         // abort when the user leaves this conversation.
         var ac = new AbortController();
-        // The payload: the text ("" for an image-only send) + the staged
-        // images as raw base64 (the data: prefix is stripped — the server
-        // wants bare base64).
+        // The payload: the RAW text ("" for an image-only send — the
+        // server bakes the image + location markers from what it
+        // resolves) + the landed images by PATH (each upload response's
+        // user_path — the name authority; the bytes never ride the
+        // message, the file is the workspace's).
         var payload = { message: text };
         if (sentImages.length) {
           payload.images = sentImages.map(function (im) {
-            return {
-              name: im.name,
-              mime_type: im.mime,
-              data: im.dataURL.slice(im.dataURL.indexOf(",") + 1)
-            };
+            return { path: im.userPath };
           });
         }
         if (sentLocation) {
@@ -4593,6 +4734,17 @@
         // never tagged the row) persisted nothing: drop the optimistic
         // row (the ghost), whatever the failure.
         if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove();
+        // A failed DEFERRED UPLOAD (the new-chat pick that rode the
+        // send's create): restore the composer's staging WITH the
+        // failed state (retry or remove — the gate blocks the re-send
+        // until it does) and the text. Nothing was sent.
+        if (err && err.upload) {
+          pendingImages = sentImages;
+          input.value = text;
+          fitMsgInput();
+          renderAttachPreview();
+          return;
+        }
         // An intentional abort (the user navigated away mid-turn) is NOT an
         // error: the turn continues server-side (its context is detached)
         // and is persisted — loadHistory renders it when the user returns.
