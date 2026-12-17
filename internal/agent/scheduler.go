@@ -113,6 +113,12 @@ type Scheduler struct {
 	// for the cross-pool migration (the 10-second rule — the timer is the
 	// queue-offer timer, package doc).
 	migrateAfter time.Duration
+	// onQueue fires when a job ENTERS the queue from Submit (the pool is
+	// full or the user is frozen) — outside the scheduler lock,
+	// synchronously in the caller's Submit, with the job's info. Nil = no
+	// hook. The yield park does NOT fire it: that queue entry saves at its
+	// own seam (the agent's saveKVBeforeYield).
+	onQueue func(JobInfo)
 }
 
 // QueueMigrateAfter is the queue wait after which a job becomes eligible
@@ -144,6 +150,17 @@ type job struct {
 // NewScheduler builds a scheduler. slotsFor must be non-nil.
 func NewScheduler(slotsFor func(modelID string) int) *Scheduler {
 	return &Scheduler{pools: map[string]*pool{}, slotsFor: slotsFor}
+}
+
+// SetOnQueue installs the queue-entry hook (nil = none): called with the
+// job's info when a job ENTERS the queue from Submit (the pool is full or
+// the user is frozen) — outside the scheduler lock, synchronously in the
+// caller's Submit. The agent installs the RELEASE-save rule's queue-entry
+// seam there (a llama conversation's slot cache is saved at entry).
+func (s *Scheduler) SetOnQueue(f func(JobInfo)) {
+	s.mu.Lock()
+	s.onQueue = f
+	s.mu.Unlock()
 }
 
 func (s *Scheduler) poolFor(modelID string) *pool {
@@ -179,7 +196,11 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 	// The pool is full OR the user is frozen (over their disk cap — their
 	// work stays queued until they're back under it): wait in the FIFO queue.
 	s.queueLocked(q, j)
+	onQ := s.onQueue
 	s.mu.Unlock()
+	if onQ != nil {
+		onQ(info)
+	}
 	select {
 	case <-j.waitCh:
 		// A slot was granted; run holding it.

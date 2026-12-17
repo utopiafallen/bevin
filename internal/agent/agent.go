@@ -181,6 +181,13 @@ type Agent struct {
 	health             map[string]*modelHealth
 	healthProbeEnabled bool
 
+	// callsMu guards calls: the IN-FLIGHT model calls per model — the
+	// health monitor's cancellation seam (a health flip cancels every
+	// in-flight call on the model: cancelInflightCalls). A call registers
+	// under the model it runs on and carries its own cancel func.
+	callsMu sync.Mutex
+	calls   map[string][]*inflightCall
+
 	// ptySessions is the task-bound pty session tracker (a pty session's lifetime is bound to its task — task end, whatever the outcome, ends the sessions). conversation id →
 	// the session ids the conversation started (env_pty_start records
 	// here; the task runner's settle path closes them).
@@ -291,6 +298,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 		cfg:         cfg,
 		dataDir:     dataDir,
 		providers:   map[string]provider.Provider{},
+		calls:       map[string][]*inflightCall{},
 		users:       map[string]*store.UserStore{},
 		ptySessions: map[string]map[string]bool{},
 		ptySessCmd:  map[string]string{},
@@ -299,6 +307,30 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 		o(a)
 	}
 	a.sched = NewScheduler(a.modelSlots)
+	// The RELEASE-save rule's queue-entry seam: a conversation that ENTERS
+	// the queue (pool full, or the user frozen) may wait a long time while
+	// its llama slot's live KV is at risk (a same-slot neighbor's prefill
+	// clobbers it — a slot is stable per conversation but not exclusive);
+	// re-saving at entry keeps the file current even if the previous
+	// release-save failed. The other two queue entries save at their own
+	// seams (saveKVBeforeYield, saveKVOnRelease). Llama only (the only
+	// provider with explicit cache management); the save runs on its own
+	// short context (never the job's — a canceled job is exactly one way a
+	// queue entry happens) and is best-effort (a failure never blocks the
+	// enqueue). A never-pinned conversation is a no-op in the save itself.
+	a.sched.SetOnQueue(func(info JobInfo) {
+		p, ok := a.providerFor(info.ModelID)
+		if !ok {
+			return
+		}
+		ll, ok := p.(*provider.Llama)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		ll.SaveConversationCache(ctx, info.ConvID)
+	})
 	// The cross-pool migration (the 10-second rule, scheduler package doc):
 	// a queued job that out-waits its pool becomes eligible for a free slot
 	// in any other pool serving the same upstream model (the same model, a
