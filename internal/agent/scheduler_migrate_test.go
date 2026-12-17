@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,22 @@ func migrateSched(t *testing.T, m1Slots, m2Slots int, after time.Duration) *Sche
 		}
 	}, after)
 	return s
+}
+
+// waitLoad polls a predicate on the scheduler's load until it holds or the
+// deadline passes.
+func waitLoad(t *testing.T, s *Scheduler, what string, ok func(map[string]PoolLoad) bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if ok(s.Load()) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s (load: %+v)", what, s.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // TestSchedulerMigratesAfterThreshold — the rule itself: a job that waits
@@ -530,11 +547,13 @@ func TestSchedulerMigratesYieldedJob(t *testing.T) {
 	}
 }
 
-// TestAgentMigrationWiring — the host wiring: two catalog entries for the
-// SAME upstream model (same provider + base URL + model ID, different
-// internal IDs) satisfy each other's pools, and a long-waiting job queued on
-// one actually runs in the other's free slot. The threshold is shortened for
-// the test — the production default is QueueMigrateAfter, installed by New.
+// TestAgentMigrationWiring — the host wiring: catalog entries for the SAME
+// upstream model (same provider + model ID — including a DIFFERENT
+// endpoint/machine, the user's other machines running that model) satisfy
+// each other's pools, and a long-waiting job queued on one actually runs in
+// another's free slot (the run's grant stamp names the granted pool). The
+// threshold is shortened for the test — the production default is
+// QueueMigrateAfter, installed by New.
 func TestAgentMigrationWiring(t *testing.T) {
 	cfg := &config.ServerConfig{
 		Version: config.ConfigVersion,
@@ -550,13 +569,13 @@ func TestAgentMigrationWiring(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer a.Close()
-	// The satisfying relation: same endpoint + model (m1, m2); a different
-	// endpoint (m3) and an aux-owned pool id satisfy only themselves.
-	if got := a.modelSatisfyingPools("m1"); len(got) != 2 || got[0] != "m1" || got[1] != "m2" {
-		t.Fatalf("satisfying(m1) = %v, want [m1 m2]", got)
+	// The satisfying relation: the same upstream model on any endpoint —
+	// m1 + m2 share a URL, m3 is the SAME model on another machine.
+	if got := a.modelSatisfyingPools("m1"); len(got) != 3 || got[0] != "m1" || got[1] != "m2" || got[2] != "m3" {
+		t.Fatalf("satisfying(m1) = %v, want [m1 m2 m3]", got)
 	}
-	if got := a.modelSatisfyingPools("m3"); len(got) != 1 || got[0] != "m3" {
-		t.Fatalf("satisfying(m3) = %v, want [m3] (a different endpoint is a different model)", got)
+	if got := a.modelSatisfyingPools("m3"); len(got) != 3 || got[0] != "m1" || got[1] != "m2" || got[2] != "m3" {
+		t.Fatalf("satisfying(m3) = %v, want [m1 m2 m3] (the same model, symmetric)", got)
 	}
 	if got := a.modelSatisfyingPools("aux-x"); len(got) != 1 || got[0] != "aux-x" {
 		t.Fatalf("satisfying(aux-x) = %v, want [aux-x] (an aux-owned pool)", got)
@@ -565,55 +584,62 @@ func TestAgentMigrationWiring(t *testing.T) {
 	// scheduler tests; this pins the wiring through the agent's scheduler).
 	a.sched.SetMigration(a.modelSatisfyingPools, 100*time.Millisecond)
 
-	holderStarted := make(chan struct{})
-	releaseHolder := make(chan struct{})
-	doneHolder := make(chan error, 1)
-	go func() {
-		doneHolder <- a.sched.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c0", ModelID: "m1"}, func(context.Context) error {
-			close(holderStarted)
-			<-releaseHolder
-			return nil
-		})
-	}()
-	<-holderStarted
+	// Holders keep m1's and m2's only slots: the job's migration target is
+	// m3 — the same upstream model on a DIFFERENT endpoint (the user's
+	// other machine).
+	releaseHolders := map[string]chan struct{}{}
+	doneHolders := map[string]chan error{}
+	for _, mid := range []string{"m1", "m2"} {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- a.sched.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c0", ModelID: mid}, func(context.Context) error {
+				close(started)
+				<-release
+				return nil
+			})
+		}()
+		releaseHolders[mid] = release
+		doneHolders[mid] = done
+		<-started
+	}
 
 	jobStarted := make(chan struct{})
 	releaseJob := make(chan struct{})
 	done := make(chan error, 1)
+	var grantMu sync.Mutex
+	var gotModel string
 	go func() {
-		done <- a.sched.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c1", ModelID: "m1"}, func(context.Context) error {
-			close(jobStarted) // holds m2's slot for the observation window
+		done <- a.sched.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c1", ModelID: "m1"}, func(ctx context.Context) error {
+			if g, ok := queueGrantFromContext(ctx); ok {
+				grantMu.Lock()
+				gotModel = g.model
+				grantMu.Unlock()
+			}
+			close(jobStarted) // holds m3's slot for the observation window
 			<-releaseJob
 			return nil
 		})
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if l := a.sched.Load()["m1"]; l.Busy == 1 && len(l.Waiting) == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("job did not settle in m1's queue (load: %+v)", a.sched.Load()["m1"])
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// It migrates to m2 (the duplicate model's pool) after the threshold.
-	deadline = time.Now().Add(2 * time.Second)
-	for {
-		l2 := a.sched.Load()["m2"]
-		if l2.Busy == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the long-waiting job did not migrate to m2 (m2: %+v, m1: %+v)", l2, a.sched.Load()["m1"])
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitLoad(t, a.sched, "the job to settle in m1's queue", func(l map[string]PoolLoad) bool {
+		return l["m1"].Busy == 1 && len(l["m1"].Waiting) == 1
+	})
+	// It migrates to m3 (the same model on the other endpoint) after the
+	// threshold — m1 and m2 are full.
+	waitLoad(t, a.sched, "the job to migrate to m3", func(l map[string]PoolLoad) bool {
+		return l["m3"].Busy == 1
+	})
 	select {
 	case <-jobStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the migrated job did not start")
 	}
+	grantMu.Lock()
+	if gotModel != "m3" {
+		t.Fatalf("grant stamp pool = %q, want m3 (the endpoint the job's slot is in)", gotModel)
+	}
+	grantMu.Unlock()
 	close(releaseJob)
 	select {
 	case err := <-done:
@@ -623,6 +649,8 @@ func TestAgentMigrationWiring(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the migrated job did not complete")
 	}
-	close(releaseHolder)
-	<-doneHolder
+	for _, mid := range []string{"m1", "m2"} {
+		close(releaseHolders[mid])
+		<-doneHolders[mid]
+	}
 }
