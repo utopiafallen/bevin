@@ -22,13 +22,19 @@ func TestRankFusesChannels(t *testing.T) {
 	if got := Rank(RankWeights{Cosine: 0.5, Lexical: 0.25}, RankCandidate{Cosine: 0.8, Lexical: 0.6, Extras: 0.1}); got != want {
 		t.Fatalf("Rank = %v, want %v", got, want)
 	}
+	// The clamp: both live channels at full overshoot — the score
+	// space stays [0,1].
+	if got := Rank(RankWeights{Cosine: 1, Lexical: 0.10}, RankCandidate{Cosine: 0.99, Lexical: 1.0}); got != 1 {
+		t.Fatalf("Rank = %v, want 1 (0.99 + 0.10 overshoots the score space)", got)
+	}
 }
 
-// TestRankTableDayOneNeutral pins the day-one contract: under the
-// initial table every leg's fused score IS its raw cosine for a
-// kind-less candidate — the anchor the per-kind calibration is made
-// against (a missing kind is the identity, so the other legs are
-// untouched by the file leg's fit).
+// TestRankTableDayOneNeutral pins the bare-candidate contract: a
+// candidate carrying no kind and no lexical gets its raw cosine under
+// EVERY row (the cosine weights are all 1, the channel weights act on
+// channel values the bare candidate lacks) — the anchor the per-kind
+// calibration is made against (a missing kind is the identity, so the
+// other legs are untouched by the file leg's fit).
 func TestRankTableDayOneNeutral(t *testing.T) {
 	for leg, w := range rankTable {
 		for _, c := range []float64{0, 0.37, 0.75, 1} {
@@ -78,6 +84,34 @@ func TestKindCalibrationAnchors(t *testing.T) {
 	}
 	if got := calibrateKind(UnitAudioWindow, 2); got != 1 {
 		t.Fatalf("calibrateKind(audio, 2) = %v, want the 1 clamp", got)
+	}
+}
+
+// TestLexicalCoverage pins the LEXICAL channel: the query's distinct
+// significant tokens vs the content's — case-folded, stopword-blind on
+// the query, EXACT on the term (a compound identifier is one token;
+// split spellings are the cosine channel's).
+func TestLexicalCoverage(t *testing.T) {
+	cases := []struct {
+		query, content string
+		want           float64
+	}{
+		{"roleTask convergence", "the roleTask convergence decision", 1.0},                    // verbatim, case-folded
+		{"roleTask convergence", "the task role convergence decision", 0.5},                   // "role task" ≠ "roletask" — the exact-term semantics
+		{"what is an eigenvector of a matrix", "an eigenvector of a matrix is a vector", 1.0}, // the stopwords carry no signal
+		{"eigenvector matrix", "diagonalization of a matrix", 0.5},
+		{"lecture topic", "notes/card.png", 0.0},
+		{"lecture topic", "the lecture notes on the topic", 1.0},
+		{"alpha beta gamma delta", "alpha beta", 0.5}, // the denominator is the query's distinct tokens
+		{"Bevin-FS 2", "the bevin-fs build 2", 1.0},   // hyphens + digits tokenize
+		{"", "anything", 0.0},         // no query — no signal
+		{"the a an", "the a an", 0.0}, // all stopwords — no signal
+		{"x", "", 0.0},                // empty content — nothing to cover against
+	}
+	for _, c := range cases {
+		if got := lexicalCoverage(c.query, c.content); got != c.want {
+			t.Fatalf("lexicalCoverage(%q, %q) = %v, want %v", c.query, c.content, got, c.want)
+		}
 	}
 }
 
@@ -172,8 +206,13 @@ func TestSearchAllRankWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchConversations: %v", err)
 	}
-	if len(hits) != 2 || hits[0].Score != calibrateKind(KindConversation, 0.8) || hits[1].Score != calibrateKind(KindConversation, 0.65) {
-		t.Fatalf("hits = %+v, want the index order + the calibrated conv scores", hits)
+	// FUSED order = index order here (the calibrated cosine and the
+	// coverage agree: the first hit carries every query token, the
+	// second half — "the zephyr plan" → {zephyr, plan}).
+	if len(hits) != 2 ||
+		hits[0].Score != calibrateKind(KindConversation, 0.8)+rankLexicalWeight*1.0 ||
+		hits[1].Score != calibrateKind(KindConversation, 0.65)+rankLexicalWeight*0.5 {
+		t.Fatalf("hits = %+v, want the fused order + the calibrated conv scores + the lexical share", hits)
 	}
 
 	// The file leg: the hits come back in FUSED DESC order (the render's
@@ -218,8 +257,14 @@ func TestSearchAllRankWiring(t *testing.T) {
 			if l.Kind != KindConversation {
 				t.Fatalf("conversation line kind = %q, want the conv scale tag", l.Kind)
 			}
+			if (l.Cosine == 0.8 && l.Lexical != 1.0) || (l.Cosine == 0.65 && l.Lexical != 0.5) {
+				t.Fatalf("conversation line %+v: want the coverage (1.0 on the full match, 0.5 on the half)", l)
+			}
 			convLines++
 		case RankLegFile:
+			if l.Lexical != 0 {
+				t.Fatalf("file line %+v: the query shares no token with the fixture's paths — want coverage 0", l)
+			}
 			switch l.Kind {
 			case UnitAudioWindow:
 				fileAudio++
@@ -274,13 +319,14 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 		{ID: 4, Score: 0.5, Payload: map[string]any{"kind": "file", "workspace_id": ws.ID, "path": "notes.md", "name": "notes.md", "chunk": float64(0), "content": "unrelated notes"}},
 	}
 
-	// THE USER floor (0.75): the two above-floor hits — the audio window
-	// on its CALIBRATED score (it outranks the 0.8 conversation hit), the
-	// conversation hit on its CALIBRATED score (the conv fit row — fused
-	// 0.75 is the operating point, ~0.7828 in raw space). The skill
-	// pool is empty here — no user skills in the fixture.
-	wantAudio := calibrateKind(UnitAudioWindow, 0.78)
-	wantConv := calibrateKind(KindConversation, 0.8)
+	// THE USER floor (0.75): the two above-floor hits — the audio
+	// window on its CALIBRATED cosine + lexical share (its name/path
+	// carries one significant query token, "lecture") outranking the
+	// 0.8 conversation hit's calibrated cosine + lexical share (it
+	// carries two — "dot", "product"). The skill pool is empty here —
+	// no user skills in the fixture.
+	wantAudio := calibrateKind(UnitAudioWindow, 0.78) + rankLexicalWeight*0.2
+	wantConv := calibrateKind(KindConversation, 0.8) + rankLexicalWeight*0.4
 	hits, _ := a.relevanceNudge(context.Background(), us, "u1", convID, query, nudgeThresholdUser)
 	if len(hits) != 2 {
 		t.Fatalf("nudge hits = %+v, want the two above-floor hits", hits)
@@ -310,14 +356,26 @@ func TestRelevanceNudgeRankWiring(t *testing.T) {
 			if l.Kind != KindConversation {
 				t.Fatalf("conversation line kind = %q, want the conv scale tag", l.Kind)
 			}
+			if l.Cosine == 0.8 && l.Lexical != 0.4 {
+				t.Fatalf("conversation line %+v: the 0.8 hit carries dot+product — want coverage 0.4", l)
+			}
+			if l.Cosine == 0.6 && l.Lexical != 0 {
+				t.Fatalf("conversation line %+v: the 0.6 hit carries no query token — want coverage 0", l)
+			}
 			conv++
 		case RankLegFile:
 			file++
 			if l.Cosine == 0.78 && l.Kind != UnitAudioWindow {
 				t.Fatalf("file line %+v: the 0.78 audio window must carry its unit kind", l)
 			}
+			if l.Cosine == 0.78 && l.Lexical != 0.2 {
+				t.Fatalf("file line %+v: the audio window's name/path covers one significant query token — want 0.2", l)
+			}
 			if l.Cosine == 0.5 && l.Kind != "" {
 				t.Fatalf("file line %+v: the text chunk carries no kind (the axis is absent)", l)
+			}
+			if l.Cosine == 0.5 && l.Lexical != 0 {
+				t.Fatalf("file line %+v: the notes chunk carries no query token — want coverage 0", l)
 			}
 		default:
 			t.Fatalf("line %+v: leg %s is not wired (no stream row expected)", l, l.Leg)

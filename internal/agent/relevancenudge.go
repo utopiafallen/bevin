@@ -224,7 +224,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 		}
 		cands := make([]RankCandidate, len(convHits))
 		for i, h := range convHits {
-			cands[i] = RankCandidate{Kind: KindConversation, Cosine: h.Score}
+			cands[i] = RankCandidate{
+				Kind:    KindConversation,
+				Cosine:  h.Score,
+				Lexical: lexicalCoverage(query, h.Content),
+			}
 		}
 		ranked := a.rankSearchLeg(handle, RankLegConversation, query, threshold, cands)
 		swept := map[string]bool{}
@@ -232,11 +236,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			h := convHits[i]
 			// THE GATE: the floor gates the FUSED score (the
 			// KindConversation row maps the raw cosine onto the shared
-			// scale — fused 0.75/0.85 is the operating point, the raw
-			// threshold it implies). The lookup stays passer-only (the
-			// pre-existing cost order), so a rare crash-window orphan
-			// below the floor may ride a log line un-swept — the
-			// instrument tolerates its rank noise.
+			// scale, the lexical channel adds the exact-term coverage
+			// — fused 0.75/0.85 is the operating point). The lookup
+			// stays passer-only (the pre-existing cost order), so a
+			// rare crash-window orphan below the floor may ride a log
+			// line un-swept — the instrument tolerates its rank noise.
 			if ranked[i].Fused < threshold {
 				continue
 			}
@@ -275,16 +279,21 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 			// split's axis).
 			cands := make([]RankCandidate, len(hits))
 			for i, h := range hits {
-				cands[i] = RankCandidate{Cosine: h.Score, Kind: h.Unit}
+				cands[i] = RankCandidate{
+					Cosine:  h.Score,
+					Kind:    h.Unit,
+					Lexical: lexicalCoverage(query, fileLexText(h)),
+				}
 			}
 			ranked := a.rankSearchLeg(handle, RankLegFile, query, threshold, cands)
 			for i := range hits {
 				// THE GATE: the floor gates the FUSED score (the
-				// shared, per-kind calibrated scale) — not the raw
-				// cosine: a media hit the calibration lifts onto the
-				// text scale clears the floor as a text hit of the
-				// same strength would (a text-chunk hit's fused IS its
-				// raw — the anchor is identity). The lookup stays
+				// shared scale — per-kind calibrated cosine + the
+				// lexical coverage) — not the raw cosine: a media hit
+				// the calibration lifts onto the text scale clears the
+				// floor as a text hit of the same strength would (a
+				// text-chunk hit's cosine scale is identity — its
+				// fused is its raw + its coverage). The lookup stays
 				// passer-only (the pre-existing cost order).
 				if ranked[i].Fused < threshold {
 					continue

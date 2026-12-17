@@ -2056,23 +2056,38 @@ func (a *Agent) SearchConversationsInConversation(ctx context.Context, handle, c
 
 // rankConversationLeg runs the conversation leg's hits through the
 // unified ranker under the conversation row (the explicit search's
-// floor is 0 — the top-N is the recall contract) and carries the fused
-// score back onto the hits (the render's displayed score). The
-// KindConversation row in kindCal (a percentile fit to the measured
-// text reference — see kindCal) maps the raw cosine onto the shared
-// scale; the leg is COSINE-ONLY (no lexical channel), so fused =
-// a*cos + b with a > 0 — the leg's own ranking is untouched.
+// floor is 0 — the top-N is the recall contract) and carries the
+// fused score back onto the hits, in FUSED order (the render's
+// contract): the cosine on its KindConversation scale (a percentile
+// fit to the measured text reference — see kindCal) + the LEXICAL
+// channel (query-token coverage over the message text — the exact-
+// term signal: a message carrying the query's verbatim terms outranks
+// a semantically warmer message that lacks them).
 func (a *Agent) rankConversationLeg(handle, query string, hits []SearchHit) {
 	cands := make([]RankCandidate, len(hits))
 	for i, h := range hits {
-		cands[i] = RankCandidate{Kind: KindConversation, Cosine: h.Score}
+		cands[i] = RankCandidate{
+			Kind:    KindConversation,
+			Cosine:  h.Score,
+			Lexical: lexicalCoverage(query, h.Content),
+		}
 	}
 	// 0 — the explicit search surface's floor (the top-N recall
 	// contract; the nudge surface passes its own threshold).
 	ranked := a.rankSearchLeg(handle, RankLegConversation, query, 0, cands)
-	for i := range hits {
-		hits[i].Score = ranked[i].Fused
+	order := make([]int, len(ranked))
+	for i := range order {
+		order[i] = i
 	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return ranked[order[i]].Fused > ranked[order[j]].Fused
+	})
+	sorted := make([]SearchHit, len(hits))
+	for i, o := range order {
+		sorted[i] = hits[o]
+		sorted[i].Score = ranked[o].Fused
+	}
+	copy(hits, sorted)
 }
 
 // discardOrphanHits is the search leg's self-heal: a hit whose

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -19,12 +20,12 @@ import (
 // vault keyword-first, …). The fused score is what a floor gates and
 // the render orders by.
 //
-// The table is still day-one ({Cosine:1} everywhere — the lexical
-// channel lands when a leg computes it), but the per-kind calibration
-// is IN: the file leg's unit kinds carry a fitted monotone affine
-// (kindCal, below) that maps each kind's raw cosine onto the shared
-// text-calibrated scale. The mechanism is stable; the table rows and
-// the fit are what the stream below keeps re-fitting.
+// Two channels are live: the per-kind cosine calibration (kindCal,
+// below) maps each kind's raw cosine onto the shared text-calibrated
+// scale, and the lexical channel (query-token coverage — the file and
+// conversation rows carry rankLexicalWeight) carries the exact-term
+// signal the cosine cannot. The mechanism is stable; the table rows
+// and the fits are what the stream below keeps re-fitting.
 //
 // The ranker carries the calibration INSTRUMENT with it: every leg run
 // logs one JSONL line per candidate (ranklog.jsonl in the user's data
@@ -53,19 +54,33 @@ type RankWeights struct {
 }
 
 // rankTable — the rows. {Cosine:1} on a cosine leg is the raw-cosine
-// passthrough; the other channels are 0 until a leg computes them (the
-// lexical channel lands with the file leg's name/path coverage; the
-// memory leg's blend lands with its wiring). The file leg's per-kind
-// split is the kindCal table below (a transform of the cosine channel,
-// not a row weight — an affine has an offset a weight can't carry).
+// passthrough on the calibrated scale; the file and conversation rows
+// carry the LEXICAL channel (rankLexicalWeight — query-token coverage,
+// the exact-term signal); the other rows' channels stay 0 until those
+// legs compute them (the memory leg's blend lands with its wiring).
+// The file leg's per-kind split is the kindCal table below (a
+// transform of the cosine channel, not a row weight — an affine has an
+// offset a weight can't carry).
 var rankTable = map[string]RankWeights{
 	RankLegWorkspace:    {Cosine: 1},
-	RankLegFile:         {Cosine: 1},
-	RankLegConversation: {Cosine: 1},
+	RankLegFile:         {Cosine: 1, Lexical: rankLexicalWeight},
+	RankLegConversation: {Cosine: 1, Lexical: rankLexicalWeight},
 	RankLegMemory:       {Cosine: 1},
 	RankLegVault:        {Cosine: 1},
 	RankLegSkill:        {Cosine: 1},
 }
+
+// rankLexicalWeight — the lexical channel's day-one weight (the
+// search-scoring doc's "query-token coverage in the chunk"). 0.10 =
+// the memory ranker's established lexical magnitude (memWfts — the
+// +0.10 FTS bonus in its blend): a FULL-coverage match (every
+// significant query token in the content) adds what a word match adds
+// there. The shift is bounded (+0.10 ceiling; most content covers a
+// fraction of a multi-token query, so typically far less) and the
+// floors it touches are re-fittable from the stream — the instrument
+// logs the raw channel alongside the fused score, the calibration pass
+// re-fits the weight and floors the way it re-fits the kindCal rows.
+const rankLexicalWeight = 0.10
 
 // kindCal — the per-unit-kind cosine calibration (the calibration
 // pass's FIT — the search-scoring doc's LIVE-lecture-probe fit): the
@@ -130,9 +145,94 @@ func calibrateKind(kind string, c float64) float64 {
 	return v
 }
 
+// The LEXICAL channel — the search-scoring doc's "query-token coverage
+// in the chunk": the fraction of the query's distinct SIGNIFICANT
+// tokens that the content carries. It is the exact-term signal the
+// cosine channel cannot give — a rare verbatim identifier (a function
+// name, a code tag like roleTask) matches itself and nothing else —
+// the designed fix for the rare-term query shape (the conv-leg case
+// study, the search-scoring doc).
+//
+// Tokenization is [a-z0-9]+ runs, case-folded: identifiers match their
+// verbatim spelling and nothing else ("roleTask" ≠ "role task" — the
+// compound is the identifier; split-spelling coverage is the cosine
+// channel's). Significance drops the STOPWORDS — the function words
+// that appear in nearly every text (a query of pure function words
+// carries no lexical signal). The list is conservative: function
+// words, pronouns, interrogatives, modals. Extend, never trim, as the
+// stream shows a word earning its keep.
+var lexStopwords = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields(`a after above also am an and are as at be because been before below being between both but by can cannot could did do does doing down during each few for from further had has have having he her here hers him his how i if in into is it its itself just me may might more most my must myself no nor none not now of off on once only or other our ours out over own same she shall should so some such than that the their theirs them themselves then there these they this those through to too under until up upon us very was we were what when where which while who whom whose why will with would you your yours`) {
+		m[t] = true
+	}
+	return m
+}()
+
+// lexTokens — the text's [a-z0-9]+ runs, case-folded, deduped in
+// first-seen order (the coverage's denominator wants distinct tokens;
+// the order keeps the function deterministic).
+func lexTokens(s string) []string {
+	var out []string
+	seen := map[string]bool{}
+	start := -1
+	flush := func(end int) {
+		t := strings.ToLower(s[start:end])
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	for i := range s {
+		r := rune(s[i])
+		isTok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if isTok {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			flush(i)
+			start = -1
+		}
+	}
+	if start >= 0 {
+		flush(len(s))
+	}
+	return out
+}
+
+// lexicalCoverage — the LEXICAL channel value for one (query, content)
+// pair: |significant query tokens ∩ content tokens| / |significant
+// query tokens| — [0,1]. 0 when the query carries no significant
+// tokens (an all-stopword query has no lexical signal) or the content
+// is empty (nothing to cover against).
+func lexicalCoverage(query, content string) float64 {
+	q := make([]string, 0, 8)
+	for _, t := range lexTokens(query) {
+		if !lexStopwords[t] {
+			q = append(q, t)
+		}
+	}
+	if len(q) == 0 || content == "" {
+		return 0
+	}
+	cs := make(map[string]bool, len(q)*2)
+	for _, t := range lexTokens(content) {
+		cs[t] = true
+	}
+	hit := 0
+	for _, t := range q {
+		if cs[t] {
+			hit++
+		}
+	}
+	return float64(hit) / float64(len(q))
+}
+
 // RankCandidate is one candidate of a leg run: its raw channels (the
-// cosine — every leg's native score; the lexical coverage, 0 until the
-// leg computes it) and the leg's scalar extras (0 on day one). Kind is
+// cosine — every leg's native score; the lexical coverage — query-
+// token coverage, computed by the file and conversation legs, 0
+// elsewhere) and the leg's scalar extras (0 on day one). Kind is
 // the file leg's unit kind (the Unit* constants) — the axis the
 // per-kind calibration splits on; "" for a leg without the axis.
 type RankCandidate struct {
@@ -145,26 +245,37 @@ type RankCandidate struct {
 
 // Rank fuses one candidate under a leg's row: the weighted channels
 // (the cosine channel on its CALIBRATED scale — the per-unit-kind
-// affine, identity for a kind without a row) + the candidate's extras.
-// The candidate's Cosine field stays RAW: the instrument logs it as
-// the calibration's re-fit input.
+// affine, identity for a kind without a row; the lexical coverage, 0
+// on a leg without the channel) + the candidate's extras, clamped to
+// the score space [0,1] (a candidate carrying both live channels at
+// full can overshoot once the table weights sum past one). The
+// candidate's Cosine and Lexical fields stay RAW: the instrument logs
+// them as the calibration's re-fit input.
 func Rank(w RankWeights, c RankCandidate) float64 {
-	return w.Cosine*calibrateKind(c.Kind, c.Cosine) + w.Lexical*c.Lexical + c.Extras
+	v := w.Cosine*calibrateKind(c.Kind, c.Cosine) + w.Lexical*c.Lexical + c.Extras
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
 
 // rankSearchLeg fuses one leg's candidates under the leg's table row,
-// in the order they were given (the index's cosine order — a
-// single-kind leg's fused order is the same order under its fitted
-// affine; the file leg, which mixes kinds, re-sorts on the fused
-// score in rankFileLeg, where the order is consumed) and logs the run
-// for the
+// in the order they were given (the index's cosine order — the fused
+// order only where the channels preserve it; the explicit-search legs
+// re-sort on the fused score where the order is consumed: the file
+// leg mixes kinds, and the conv leg's lexical channel reorders within
+// its kind) and logs the run for the
 // calibration pass at the SURFACE's floor: 0 on the explicit search
 // surface (the per-leg top-N is the recall contract), the nudge's
 // 0.75/0.85 on the nudge surface. The logged floor verdict is the
 // surface's own gate — the nudge gates on the FUSED score: a fitted
 // row moves that leg's gate onto the shared scale (the conv leg gates
-// at fused 0.75/0.85), a kind-less candidate's fused is its raw, so a
-// leg without a row is gated unchanged.
+// at fused 0.75/0.85); a candidate's fused is its (calibrated) cosine
+// + its lexical share — the gate is the fused score, whatever
+// channels the leg carries.
 func (a *Agent) rankSearchLeg(handle, leg, query string, floor float64, cands []RankCandidate) []RankCandidate {
 	w := rankTable[leg]
 	for i := range cands {
@@ -179,14 +290,20 @@ func (a *Agent) rankSearchLeg(handle, leg, query string, floor float64, cands []
 // axis (the payload's unit: text-chunk / image / audio-window /
 // video-frames; "" on a pre-unit point) — and carries the fused score
 // back onto the hits, in FUSED order: the fused score is the shared
-// scale (the per-kind calibrated cosine), and the render orders by it
-// (a media hit the calibration lifted onto the text scale ranks where
-// a text hit of the same fused strength would — stable, so the index's
-// cosine order breaks ties).
+// scale (the per-kind calibrated cosine + the lexical coverage), and
+// the render orders by it (a media hit the calibration lifted onto
+// the text scale ranks where a text hit of the same fused strength
+// would; a name/path that covers the query's verbatim terms outranks
+// a warmer cosine that lacks them — stable, so the index's cosine
+// order breaks ties).
 func (a *Agent) rankFileLeg(handle, query string, hits []FileHit) {
 	cands := make([]RankCandidate, len(hits))
 	for i, h := range hits {
-		cands[i] = RankCandidate{Cosine: h.Score, Kind: h.Unit}
+		cands[i] = RankCandidate{
+			Cosine:  h.Score,
+			Kind:    h.Unit,
+			Lexical: lexicalCoverage(query, fileLexText(h)),
+		}
 	}
 	// 0 — the explicit search surface's floor (the top-N recall
 	// contract; the nudge surface passes its own threshold).
@@ -204,6 +321,16 @@ func (a *Agent) rankFileLeg(handle, query string, hits []FileHit) {
 		sorted[i].Score = ranked[o].Fused
 	}
 	copy(hits, sorted)
+}
+
+// fileLexText — the file leg's lexical content: the unit's text + the
+// file's name + path (the design's "lexical coverage over the unit's
+// text + name/path token terms"). A media unit carries no content
+// text (its payload's content is empty — the unit embeds only the
+// title|path prefix), so for a media unit this IS the name/path-only
+// coverage the design specifies.
+func fileLexText(h FileHit) string {
+	return h.Content + " " + h.Name + " " + h.Path
 }
 
 // rankLogLine — one candidate's row in the calibration stream (the raw
