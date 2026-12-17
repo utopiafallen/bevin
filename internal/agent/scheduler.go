@@ -113,12 +113,18 @@ type Scheduler struct {
 	// for the cross-pool migration (the 10-second rule — the timer is the
 	// queue-offer timer, package doc).
 	migrateAfter time.Duration
-	// onQueue fires when a job ENTERS the queue from Submit (the pool is
-	// full or the user is frozen) — outside the scheduler lock,
-	// synchronously in the caller's Submit, with the job's info. Nil = no
-	// hook. The yield park does NOT fire it: that queue entry saves at its
-	// own seam (the agent's saveKVBeforeYield).
-	onQueue func(JobInfo)
+	// onRelease fires when a job RETURNS a slot it held — the pool-exit
+	// seam (the RELEASE-save rule): the conversation is leaving its pool,
+	// and its llama slot's live KV must be persisted while it is still
+	// resident, before eviction or a same-server neighbor can clobber it.
+	// Fires outside the scheduler lock, synchronously in the releasing
+	// path, with the job's info — and BEFORE the freed slot's pool
+	// dispatches its next job, so the persistence completes before a
+	// neighbor can take the slot (the release-save ordering). Every
+	// held-slot return fires it: the turn-end release, the
+	// cancel-while-holding drop, the yield park, and the slot returned at
+	// a cancel-moment grant. Nil = no hook.
+	onRelease func(JobInfo)
 }
 
 // QueueMigrateAfter is the queue wait after which a job becomes eligible
@@ -152,14 +158,14 @@ func NewScheduler(slotsFor func(modelID string) int) *Scheduler {
 	return &Scheduler{pools: map[string]*pool{}, slotsFor: slotsFor}
 }
 
-// SetOnQueue installs the queue-entry hook (nil = none): called with the
-// job's info when a job ENTERS the queue from Submit (the pool is full or
-// the user is frozen) — outside the scheduler lock, synchronously in the
-// caller's Submit. The agent installs the RELEASE-save rule's queue-entry
-// seam there (a llama conversation's slot cache is saved at entry).
-func (s *Scheduler) SetOnQueue(f func(JobInfo)) {
+// SetOnRelease installs the pool-exit hook (nil = none): called with the
+// job's info when a job RETURNS a slot it held (the RELEASE-save rule's
+// seam — the agent persists the conversation's llama slot cache there).
+// It runs outside the scheduler lock, synchronously in the releasing path,
+// and before the freed slot's pool dispatches its next job.
+func (s *Scheduler) SetOnRelease(f func(JobInfo)) {
 	s.mu.Lock()
-	s.onQueue = f
+	s.onRelease = f
 	s.mu.Unlock()
 }
 
@@ -196,11 +202,7 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 	// The pool is full OR the user is frozen (over their disk cap — their
 	// work stays queued until they're back under it): wait in the FIFO queue.
 	s.queueLocked(q, j)
-	onQ := s.onQueue
 	s.mu.Unlock()
-	if onQ != nil {
-		onQ(info)
-	}
 	select {
 	case <-j.waitCh:
 		// A slot was granted; run holding it.
@@ -229,15 +231,36 @@ func (s *Scheduler) runJob(j *job, runCtx context.Context) error {
 	s.mu.Unlock()
 	runCtx = context.WithValue(runCtx, queueGrantKey{}, queueGrant{model: model, waited: waited})
 	err := j.run(runCtx)
+	s.releaseHeld(j)
+	return err
+}
+
+// releaseHeld returns j's held slot and fires the pool-exit hook for it —
+// between the release and the pool's next dispatch, outside the scheduler
+// lock (the release-save ordering: the hook's persistence completes before
+// a neighbor can take the freed slot; a slow hook delays the pool's next
+// job, never the scheduler). The slot returned is the one j holds (a
+// migrated job's pool, not necessarily the one it was submitted to). A job
+// that does not hold a slot (never granted, or yielded and parked) releases
+// nothing and fires nothing.
+func (s *Scheduler) releaseHeld(j *job) {
 	s.mu.Lock()
-	if j.held {
+	info, poolID, rel := j.info, j.pool, j.held
+	if rel {
 		j.held = false
 		removeRunningLocked(s.pools[j.pool], j)
 		s.pools[j.pool].busy--
-		s.dispatchLocked(j.pool)
 	}
+	onR := s.onRelease
 	s.mu.Unlock()
-	return err
+	if rel {
+		if onR != nil {
+			onR(info)
+		}
+		s.mu.Lock()
+		s.dispatchLocked(poolID)
+		s.mu.Unlock()
+	}
 }
 
 // dropJob is the canceled path: the job was queued (or parked in the queue
@@ -248,22 +271,23 @@ func (s *Scheduler) runJob(j *job, runCtx context.Context) error {
 func (s *Scheduler) dropJob(j *job) error {
 	s.mu.Lock()
 	if j.held {
-		j.held = false
-		removeRunningLocked(s.pools[j.pool], j)
-		s.pools[j.pool].busy--
-		s.dispatchLocked(j.pool)
-	} else {
-		j.started = true
-		if j.timer != nil {
-			j.timer.Stop()
-			j.timer = nil
-		}
-		q := s.pools[j.pool]
-		for i, w := range q.queue {
-			if w == j {
-				q.queue = append(q.queue[:i], q.queue[i+1:]...)
-				break
-			}
+		// A slot was granted at the same moment as the cancel: return it
+		// (firing the pool-exit hook — the conversation is leaving its
+		// pool) without running.
+		s.mu.Unlock()
+		s.releaseHeld(j)
+		return j.ctx.Err()
+	}
+	j.started = true
+	if j.timer != nil {
+		j.timer.Stop()
+		j.timer = nil
+	}
+	q := s.pools[j.pool]
+	for i, w := range q.queue {
+		if w == j {
+			q.queue = append(q.queue[:i], q.queue[i+1:]...)
+			break
 		}
 	}
 	s.mu.Unlock()
@@ -630,7 +654,10 @@ func (y *jobYielder) Yield() error {
 		y.s.mu.Unlock()
 		return j.ctx.Err()
 	}
-	// Release the slot and re-queue this job at the tail.
+	// Release the slot and re-queue this job at the tail — the release
+	// fires the pool-exit hook (the yield-save) before the pool dispatches
+	// its next job, so the conversation's KV persists before the neighbor
+	// that takes the freed slot can clobber it.
 	j.held = false
 	j.yielded = true
 	j.queuedAt = time.Now() // this wait starts now (dashboard wait time)
@@ -639,7 +666,15 @@ func (y *jobYielder) Yield() error {
 	removeRunningLocked(q, j)
 	q.busy--
 	y.s.queueLocked(q, j)
-	y.s.startNextLocked(j.pool)
+	poolID := j.pool
+	onR := y.s.onRelease
+	info := j.info
+	y.s.mu.Unlock()
+	if onR != nil {
+		onR(info)
+	}
+	y.s.mu.Lock()
+	y.s.startNextLocked(poolID)
 	y.s.mu.Unlock()
 	select {
 	case <-j.waitCh:
@@ -647,24 +682,22 @@ func (y *jobYielder) Yield() error {
 	case <-j.ctx.Done():
 		y.s.mu.Lock()
 		if j.held {
-			// Granted at the cancel moment: return the slot without
-			// resuming and let the next queued job take it.
-			j.held = false
-			removeRunningLocked(y.s.pools[j.pool], j)
-			y.s.pools[j.pool].busy--
-			y.s.dispatchLocked(j.pool)
-		} else {
-			j.started = true
-			if j.timer != nil {
-				j.timer.Stop()
-				j.timer = nil
-			}
-			q := y.s.pools[j.pool]
-			for i, w := range q.queue {
-				if w == j {
-					q.queue = append(q.queue[:i], q.queue[i+1:]...)
-					break
-				}
+			// Granted at the cancel moment: return the slot (the pool-exit
+			// hook fires for it) without resuming.
+			y.s.mu.Unlock()
+			y.s.releaseHeld(j)
+			return j.ctx.Err()
+		}
+		j.started = true
+		if j.timer != nil {
+			j.timer.Stop()
+			j.timer = nil
+		}
+		q := y.s.pools[j.pool]
+		for i, w := range q.queue {
+			if w == j {
+				q.queue = append(q.queue[:i], q.queue[i+1:]...)
+				break
 			}
 		}
 		y.s.mu.Unlock()

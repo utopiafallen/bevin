@@ -693,16 +693,11 @@ func (a *Agent) flowYieldIfBusy(ctx context.Context, handle, convID string) func
 		return nil
 	}
 	modelID := conv.ActiveModelID // the pool this turn's job runs in
-	// The yield-save target: the provider this turn's model calls run on
-	// (resolved at construction — the conversation's model cannot change
-	// mid-turn, and the slot's KV is what THIS provider wrote).
-	p, _ := a.providerFor(modelID)
 	return func() error {
 		if a.sched.QueueLen(modelID) > 0 {
-			// The slot is about to go to another conversation — persist
-			// this conversation's KV cache first (the release-save rule,
-			// the flow-wait seam).
-			a.saveKVBeforeYield(ctx, p, convID)
+			// The slot is about to go to another conversation: the yield's
+			// slot return fires the pool-exit save (the scheduler's
+			// release-save seam, before the freed slot's next dispatch).
 			return yield()
 		}
 		return nil

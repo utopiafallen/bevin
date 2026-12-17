@@ -307,18 +307,22 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 		o(a)
 	}
 	a.sched = NewScheduler(a.modelSlots)
-	// The RELEASE-save rule's queue-entry seam: a conversation that ENTERS
-	// the queue (pool full, or the user frozen) may wait a long time while
-	// its llama slot's live KV is at risk (a same-slot neighbor's prefill
-	// clobbers it — a slot is stable per conversation but not exclusive);
-	// re-saving at entry keeps the file current even if the previous
-	// release-save failed. The other two queue entries save at their own
-	// seams (saveKVBeforeYield, saveKVOnRelease). Llama only (the only
-	// provider with explicit cache management); the save runs on its own
-	// short context (never the job's — a canceled job is exactly one way a
-	// queue entry happens) and is best-effort (a failure never blocks the
-	// enqueue). A never-pinned conversation is a no-op in the save itself.
-	a.sched.SetOnQueue(func(info JobInfo) {
+	// The RELEASE-save rule's single seam: the conversation is LEAVING its
+	// pool (turn end, cancel, or yield — the scheduler fires the hook at
+	// every held-slot return, before the freed slot's pool dispatches its
+	// next job), so its llama slot's live KV is persisted NOW — while it
+	// is still resident, before eviction or a same-server neighbor can
+	// clobber it. Llama only (the only provider with explicit cache
+	// management); a conversation whose slot was never pinned is a no-op
+	// in the save itself. A known-unhealthy pool is skipped: the save
+	// could not reach the endpoint, and the file already holds the last
+	// healthy turn's state (every healthy exit saved). Own deadline: never
+	// the job's context (a canceled job is exactly one way a pool exit
+	// happens); best-effort: a failure never blocks the release.
+	a.sched.SetOnRelease(func(info JobInfo) {
+		if h := a.healthState(info.ModelID); h != nil && h.checked && !h.healthy {
+			return
+		}
 		p, ok := a.providerFor(info.ModelID)
 		if !ok {
 			return
@@ -2387,45 +2391,6 @@ func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string)
 	}
 }
 
-// saveKVBeforeYield persists the conversation's KV cache on its llama
-// backend before the turn yields its scheduler slot to queued work — one
-// seam of the RELEASE-save rule (the other is the turn's end:
-// saveKVOnRelease). The yield hands the slot to another conversation, whose
-// prefill may clobber this conversation's in-slot KV on the same llama slot
-// (a slot assignment is stable per conversation but not exclusive — a full
-// pool reuses). Saving first makes the restore path (prepareSlotCache) bring
-// the full prefix back on resume, even across a server restart in the gap.
-// Llama only (the only provider with explicit cache management) — other
-// providers are no-ops. Best-effort: a save failure never blocks the yield.
-func (a *Agent) saveKVBeforeYield(ctx context.Context, p provider.Provider, convID string) {
-	if ll, ok := p.(*provider.Llama); ok {
-		ll.SaveConversationCache(ctx, convID)
-	}
-}
-
-// saveKVOnRelease persists the conversation's KV cache on its llama backend
-// when the turn releases its scheduler slot — the turn-end seam of the
-// RELEASE-save rule. The turn ends here in every case (final answer, error,
-// cancellation); runJob takes the slot back as soon as it returns, and the
-// next conversation on this llama slot may clobber this one's in-slot KV
-// (a slot is stable per conversation but not exclusive). Saving at the
-// release keeps the file current through the last slot release — for an
-// uncontended conversation (an empty pool queue never yields) that is every
-// turn's end, so a bevin or llama-server restart between turns loses
-// nothing. The turn's own ctx must NOT drive the save: a canceled ctx is
-// exactly one way a turn ends, and the handoff still happens, so the save
-// runs on its own short context. Llama only; best-effort: a save failure
-// never blocks the turn's end (it is a defer).
-func (a *Agent) saveKVOnRelease(p provider.Provider, convID string) {
-	ll, ok := p.(*provider.Llama)
-	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	ll.SaveConversationCache(ctx, convID)
-}
-
 // ConversationSummary is one row of the user's conversation list: the
 // identity + scheduling facts the UI needs (no frozen prompt, no messages).
 type ConversationSummary struct {
@@ -3307,19 +3272,6 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if !ok {
 		return conv.ID, "", fmt.Errorf("no enabled provider for active model %q", conv.ActiveModelID)
 	}
-	// RELEASE-save rule: the turn releases its scheduler slot when it
-	// returns (runJob takes it back), whatever the outcome — persist the
-	// conversation's KV cache at the handoff (see saveKVOnRelease). No
-	// per-message save: between releases the conversation HOLDS the slot, so
-	// its in-slot KV is safe, and the file is current through the last
-	// release. Registered before any further return path: a turn that dies
-	// before its first model call has nothing new to save (the pinned
-	// slot's KV is unchanged since the last release, and a conversation this
-	// provider never pinned is a no-op). The closure reads p at RELEASE
-	// time (not the value now): a provider-down failover (PROVIDER HEALTH)
-	// re-assigns p mid-turn, and the KV to save at the handoff is the one
-	// the turn ENDED on.
-	defer func() { a.saveKVOnRelease(p, convID) }()
 	// Persist the user message first, so history is always durable/consistent.
 	// A turn with attached images persists the attachment marker — as the
 	// whole row when the message is image-only, or as a line under the
@@ -4088,10 +4040,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// final-answer path breaks out of the loop above: no yield after the
 		// last message.
 		if yield := YieldFromContext(ctx); yield != nil && a.sched.QueueLen(conv.ActiveModelID) > 0 {
-			// The slot is about to go to another conversation — persist this
-			// conversation's KV cache first (the release-save rule, yield
-			// seam).
-			a.saveKVBeforeYield(ctx, p, convID)
+			// The slot is about to go to another conversation: the yield's
+			// slot return fires the pool-exit save (the scheduler's
+			// release-save seam, before the freed slot's next dispatch).
 			if yerr := yield(); yerr != nil {
 				return conv.ID, "", yerr
 			}
