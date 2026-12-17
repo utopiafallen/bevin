@@ -7213,24 +7213,27 @@ if (threadPaneEl) {
     }
 
     // The popup's input capture (attached once; every handler is a no-op
-    // while no popup is open — flowPop.es is the open guard).
+    // while no popup is open — flowPop.es is the open guard). POINTER events
+    // (not mouse events) so a touch screen can drive a flow too — the
+    // stage/canvas carry touch-action: none (brand.css) so the browser
+    // never claims the gesture for scrolling or zoom.
     (function () {
       var stage = $("flowStage");
       var canvas = $("flowCanvas");
       var BUTTONS = { 0: "left", 1: "middle", 2: "right" };
-      canvas.addEventListener("mousedown", function (e) {
+      canvas.addEventListener("pointerdown", function (e) {
         if (!flowPop.es) return;
         e.preventDefault();
         var xy = flowXY(e);
         sendFlowInput({ kind: "mouse", type: "mousePressed", button: BUTTONS[e.button] || "left", click_count: e.detail || 1, x: xy.x, y: xy.y, modifiers: flowModifiers(e) });
       });
-      canvas.addEventListener("mouseup", function (e) {
+      canvas.addEventListener("pointerup", function (e) {
         if (!flowPop.es) return;
         e.preventDefault();
         var xy = flowXY(e);
         sendFlowInput({ kind: "mouse", type: "mouseReleased", button: BUTTONS[e.button] || "left", click_count: e.detail || 1, x: xy.x, y: xy.y, modifiers: flowModifiers(e) });
       });
-      canvas.addEventListener("mousemove", function (e) {
+      canvas.addEventListener("pointermove", function (e) {
         if (!flowPop.es) return;
         var xy = flowXY(e);
         sendFlowInput({ kind: "mouse", type: "mouseMoved", x: xy.x, y: xy.y, modifiers: flowModifiers(e) });

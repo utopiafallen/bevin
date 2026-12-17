@@ -463,8 +463,8 @@ input:focus, textarea:focus, select:focus {
 .flow-popup-state { flex: none; font-size: 0.7rem; font-weight: 700; padding: 0.1rem 0.5rem; border-radius: 999px; }
 .flow-popup-state.live { color: var(--ok); background: var(--surface-2); animation: thinking-pulse 1.6s ease-in-out infinite; }
 .flow-popup-state.done { color: var(--text-muted); background: var(--surface-2); }
-.flow-stage { position: relative; flex: 1; background: #000; outline: none; }
-#flowCanvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+.flow-stage { position: relative; flex: 1; background: #000; outline: none; touch-action: none; }
+#flowCanvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
 .flow-hint {
   position: absolute; left: 50%; bottom: 0.6rem; transform: translateX(-50%);
   font-size: 0.74rem; color: rgba(255, 255, 255, 0.85); background: rgba(0, 0, 0, 0.55);
