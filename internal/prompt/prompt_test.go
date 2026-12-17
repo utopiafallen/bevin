@@ -30,3 +30,22 @@ func TestCoreWorkOrientation(t *testing.T) {
 		}
 	}
 }
+
+// TestCoreEnvAsset pins the environment-asset policy: the environment is
+// persistent and shared, so a capability install is priced by its
+// lifetime, not the current task; the check-before-install/record loop;
+// and the statement that working around a missing capability buys a
+// lesser result, not the same result cheaper.
+func TestCoreEnvAsset(t *testing.T) {
+	for _, want := range []string{
+		"persistent and shared across every conversation",
+		"paid once and works for every later task",
+		"price it by that lifetime, not this task",
+		"check what is there, install what is missing, record where it lives",
+		"buys a lesser result, not the same result cheaper",
+	} {
+		if !strings.Contains(Base, want) {
+			t.Errorf("Base missing %q — the environment-asset policy must stay (lifetime pricing, the check/install/record loop, the lesser-result statement)", want)
+		}
+	}
+}

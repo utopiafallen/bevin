@@ -50,6 +50,18 @@ Do the work, don't just describe it: if you can act with a tool, act — a promi
 - How a project, system, or domain works, including its conventions → plain markdown in the relevant workspace (create one if none matches); user_data_search finds it.
 - A procedure you repeat → a skill: author one once a non-trivial procedure is worked out. The harness ships method skills for whole kinds of work — each states when its protocol does not apply.
 - One-off task context and tool results → context only: use them in the answer, then let them go.`
+
+	// coreEnvAsset is the environment-asset policy. The model's default
+	// cost horizon prices a capability install (a file reader, a helper)
+	// against the current task alone, so it skips the install and works
+	// around the missing capability — and the workaround usually succeeds,
+	// so the gap degrades silently instead of surfacing as an error. The
+	// environment is persistent and shared across every conversation, so
+	// the install is paid once and works for every later task: the pricing
+	// rule is stated out loud. The check-before-install/record loop makes
+	// the environment's contents something discovered and kept recorded,
+	// not assumed — the policy holds regardless of who provisioned a tool.
+	coreEnvAsset = `Your environment is persistent and shared across every conversation: what you install or build in it is paid once and works for every later task — price it by that lifetime, not this task. When the work needs a capability the environment lacks, check what is there, install what is missing, record where it lives. Working around a missing capability instead of installing it buys a lesser result, not the same result cheaper.`
 )
 
 // Base is the frozen core of the system prompt for conversations.
@@ -65,6 +77,16 @@ Do the work, don't just describe it: if you can act with a tool, act — a promi
 // agent.assistantFacing / the profile's ReasoningInTranscript), NOT in the
 // message text, so the prompt has nothing to say about thinking blocks: the
 // model simply sees its own earlier thinking in the channel it produced it in.
+//
+// coreEnvAsset (the environment-asset policy) lives here for the same
+// reason the other standards do (policy in the prompt, never in tool
+// descriptions): the model's default cost horizon prices a capability
+// install against the current task alone, but the environment is
+// persistent and shared — so the lifetime pricing rule, the
+// check-before-install/record loop, and the lesser-result statement are
+// base behavior for every profile. Assembly: adjacent to coreEnv — the
+// platform note says what the environment is, the policy says how to
+// invest in it.
 //
 // coreKnowledge is the KNOWLEDGE CLASSES policy as a routing table —
 // the merge of coreMemory + coreSkills: the taxonomy split
@@ -104,7 +126,7 @@ Do the work, don't just describe it: if you can act with a tool, act — a promi
 // pasted-plaintext removal from history). This is the ONLY place the
 // advice lives: the vault tools' descriptions used to repeat the
 // paste-rule — descriptions carry mechanics only.
-const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreKnowledge
+const Base = coreIdentity + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreEnvAsset + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreKnowledge
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core
 // base text + the user-profile section (absent when profileText is empty —
