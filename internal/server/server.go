@@ -1391,7 +1391,14 @@ func (a *App) searchConversations(w http.ResponseWriter, r *http.Request) {
 // across every source (conversations semantically + memories + profile
 // lexically) in one query. scope is the workspace id to limit file hits to
 // ("" = the default: all of the user's data). q is required; limit defaults
-// to 10 (max 25).
+// to 10 (max 100) and caps every leg the caller does not name.
+//
+// Each leg the page paginates may carry its OWN top-N — the conversations,
+// memories, profile, and files params (the workspace-file leg; "files"
+// because "workspace" is already the scope param). The page's per-category
+// "load more" raises one leg at a time (a top-N is a superset of a top-N',
+// so a refetch needs no offsets): the endpoint fetches with the largest
+// requested N and trims each leg to its own.
 func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -1399,16 +1406,39 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "q is required"})
 		return
 	}
+	const maxLimit = 100
 	limit := 10
 	if v := r.URL.Query().Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			limit = n
 		}
 	}
-	if limit > 25 {
-		limit = 25
+	if limit > maxLimit {
+		limit = maxLimit
 	}
-	out, err := a.ag.SearchAll(r.Context(), u.Handle, q, r.URL.Query().Get("conversation"), r.URL.Query().Get("workspace"), limit)
+	legs := map[string]int{
+		"conversations": limit,
+		"memories":      limit,
+		"profile":       limit,
+		"files":         limit,
+	}
+	for name := range legs {
+		if v := r.URL.Query().Get(name); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				if n > maxLimit {
+					n = maxLimit
+				}
+				legs[name] = n
+			}
+		}
+	}
+	fetchLimit := limit
+	for _, n := range legs {
+		if n > fetchLimit {
+			fetchLimit = n
+		}
+	}
+	out, err := a.ag.SearchAll(r.Context(), u.Handle, q, r.URL.Query().Get("conversation"), r.URL.Query().Get("workspace"), fetchLimit)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation or workspace not found"})
 		return
@@ -1417,7 +1447,19 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	trimAny(out, "conversations", legs["conversations"])
+	trimAny(out, "memories", legs["memories"])
+	trimAny(out, "profile", legs["profile"])
+	trimAny(out, "workspace", legs["files"])
 	writeJSON(w, http.StatusOK, out)
+}
+
+// trimAny cuts a SearchAll leg (a []any of its hits) to its top-N prefix in
+// place — a no-op when the leg is shorter (a partial page, nothing left).
+func trimAny(out map[string]any, key string, n int) {
+	if s, ok := out[key].([]any); ok && len(s) > n {
+		out[key] = s[:n]
+	}
 }
 
 // ── Jobs (the board) ─────────────────────────────

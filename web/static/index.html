@@ -368,22 +368,21 @@
 
           <!-- The dedicated search page: searches everything bevin has on
                the user (conversations, profile, memories, workspace files),
-               with independent scope selectors for a specific conversation
-               and/or a specific workspace. -->
+               optionally scoped to one workspace. Results paginate per
+               category — each source that comes back with a full page
+               offers "Load more". Conversation hits deep-link to the
+               message (the row flashes on landing); file hits open the
+               file's workspace and preview the file. -->
           <section class="page-card" id="searchPage" style="display:none;">
             <div class="page-content">
             <div class="eyebrow">Search</div>
             <h3 style="margin:.3rem 0 .2rem;">Search everything</h3>
             <p class="muted" style="margin-top:.2rem;">
               Across all of your data — conversations, your profile, bevin's
-              memories, and workspace files. Scope it to one conversation
-              and/or one workspace.
+              memories, and workspace files. Scope it to one workspace.
             </p>
             <form id="searchForm" style="display:flex; gap:.5rem; flex-wrap:wrap; margin-top:.6rem;">
               <input id="searchInput" placeholder="What are you looking for?" autocomplete="off" style="flex:1; min-width:12rem;">
-              <select id="convScopeSelect" title="Conversation scope" style="width:auto; max-width:13rem;">
-                <option value="">All conversations</option>
-              </select>
               <select id="scopeSelect" title="Workspace scope" style="width:auto; max-width:12rem;">
                 <option value="">All workspaces</option>
               </select>
@@ -1123,7 +1122,7 @@
       $("taskboardBtn").classList.toggle("active", name === "jobs");
       $("devicesBtn").classList.toggle("active", name === "devices");
       $("auditBtn").classList.toggle("active", name === "audit");
-      if (name === "search") { loadScopes(); loadConvScopes(); setTimeout(function () { $("searchInput").focus(); }, 120); }
+      if (name === "search") { loadScopes(); setTimeout(function () { $("searchInput").focus(); }, 120); }
       if (name === "workspace") loadWorkspaceCards();
       if (name === "skills") loadSkillsPage();
       if (name === "vault") loadVaultPage();
@@ -5515,6 +5514,28 @@
       }
     }
 
+    // focusMessage: the search page's deep link — scroll the open
+    // conversation to the hit's row (its persisted seq) and flash it
+    // (.msg-focus). The initial page is the NEWEST HISTORY_PAGE_SIZE rows,
+    // so the target may sit ABOVE the loaded window: page backward until
+    // the row is on screen. A seq that is within the loaded window but has
+    // no row (a deleted message — the hit is stale), or a conversation with
+    // no more pages, stops quietly. The guard bounds a pathological seq.
+    async function focusMessage(seq) {
+      var target = String(seq);
+      for (var page = 0; page < 200; page++) {
+        var row = chatLog.querySelector('[data-seq="' + target + '"]');
+        if (row) {
+          row.scrollIntoView({ block: "center" });
+          row.classList.add("msg-focus");
+          setTimeout(function () { row.classList.remove("msg-focus"); }, 2500);
+          return;
+        }
+        if (!historyHasMore || historyOldestSeq === null || seq >= historyOldestSeq) return;
+        await loadOlderMessages();
+      }
+    }
+
     // ---- Multi-device sync: one persistent nudge channel per tab (SSE).
     // The channel carries events only — "this conversation changed,
     // re-pull" — never message content: the persisted conversation is the
@@ -6054,7 +6075,7 @@
     // The store's timestamps are RFC3339 UTC ("…Z") on the wire; parseUtc
     // normalizes them for the local display (it also tolerates the legacy
     // space-separated "YYYY-MM-DD HH:MM:SS" form).
-    function openConversation(id) {
+    function openConversation(id, focusSeq) {
       if (!id) return;
       // Leaving a conversation that has an in-flight turn: abort the live
       // view (the turn continues server-side and is persisted —
@@ -6089,6 +6110,7 @@
       loadHistory().then(function () {
         applyThreadMask();
         attachInflightTurn(id);
+        if (focusSeq != null) focusMessage(focusSeq);
       }).catch(function () {});
       loadModels().then(function () { loadConvMeta(id); });
       if (!transcriptMode) refreshHistory(); // re-highlight the open row in the panel
@@ -8537,8 +8559,7 @@ if (threadPaneEl) {
         var convs = d.conversations || [];
         await loadWorkspaces(); // workspace labels for the rows
         convSummaries = convs;
-        loadScopes(); // the search page's scope dropdowns (sanctioned sources)
-        loadConvScopes();
+        loadScopes(); // the search page's scope dropdown (sanctioned source)
         renderConvLists();
         // The thread layer's late reshape (the design log's CHAT THREADS):
         // the list just landed — the open conversation's thread state can
@@ -8579,13 +8600,24 @@ if (threadPaneEl) {
     // ---- the dedicated search page. One query fans out server-side across
     // the user's data (conversations semantically, memories + profile
     // lexically, the selected workspace's files by name/path) and the
-    // results render grouped by source.
-    // The scope dropdowns are populated from the SANCTIONED list
-    // endpoints — GET /api/workspaces (the picker's `workspaces` global,
-    // refreshed by refreshHistory) and /api/conversations (convSummaries,
-    // kept by the same routine) — so they are filled on first page load,
-    // not after a first search (the search response no longer echoes the
-    // lists).
+    // results render grouped by source, one section per source.
+    //
+    // PAGINATION is per CATEGORY: each section shows SEARCH_PAGE_SIZE hits;
+    // a section whose page came back FULL (a full page may have more)
+    // offers "Load more", which raises that section's top-N by a page and
+    // re-requests the whole search with the raised param. A top-N is a
+    // superset of a top-N', so the refetch needs no offsets — every
+    // section re-renders from the fresh response (a superset of what was
+    // on screen); a SHORT page is the end (no button).
+    //
+    // The workspace scope dropdown is populated from the SANCTIONED list
+    // endpoint (GET /api/workspaces — the picker's `workspaces` global,
+    // refreshed by refreshHistory) so it is filled on first page load, not
+    // after a first search. convSummaries is the conversation list's data
+    // (the list + the thread layer — kept by refreshHistory).
+    var SEARCH_PAGE_SIZE = 10;
+    var searchLegs = ["conversations", "memories", "profile", "files"];
+    var searchState = null; // the active query: {q, ws, more: {leg: 0|page count}}
     var convSummaries = [];
     function loadScopes() {
       // Populate the workspace scope selector (the picker's list).
@@ -8600,22 +8632,24 @@ if (threadPaneEl) {
       });
       sel.value = (workspaces || []).some(function (w) { return w.id === keep; }) ? keep : "";
     }
-    function loadConvScopes() {
-      // Populate the conversation scope selector (the conversation list —
-      // its labels: the rolling purpose in place of the title).
-      var keep = $("convScopeSelect").value;
-      var sel = $("convScopeSelect");
-      while (sel.options.length > 1) sel.remove(1);
-      (convSummaries || []).forEach(function (c) {
-        var o = document.createElement("option");
-        o.value = c.id;
-        o.textContent = c.purpose || c.title || "(untitled)";
-        sel.appendChild(o);
-      });
-      sel.value = (convSummaries || []).some(function (c) { return c.id === keep; }) ? keep : "";
+
+    // searchFetchUrl: the request for the CURRENT pagination state — the
+    // base page (SEARCH_PAGE_SIZE per leg) plus each leg's raised top-N
+    // (its "Load more" count). "files" is the workspace-file leg's param
+    // ("workspace" is already the scope param).
+    function searchFetchUrl(q, ws, more) {
+      var url = "/api/search?q=" + encodeURIComponent(q) + "&limit=" + SEARCH_PAGE_SIZE;
+      if (ws) url += "&workspace=" + encodeURIComponent(ws);
+      for (var i = 0; i < searchLegs.length; i++) {
+        var leg = searchLegs[i];
+        if (more[leg] > 0) url += "&" + leg + "=" + (SEARCH_PAGE_SIZE + more[leg]);
+      }
+      return url;
     }
 
-    function searchSection(label, items, render) {
+    // searchSection: one source's section — its hits + a "Load more"
+    // button when the page came back full (items.length === wanted).
+    function searchSection(label, items, wanted, render, onMore) {
       if (!items || !items.length) return;
       var sec = document.createElement("div");
       sec.className = "search-sec";
@@ -8624,31 +8658,62 @@ if (threadPaneEl) {
       h.textContent = label;
       sec.appendChild(h);
       items.forEach(function (it) { sec.appendChild(render(it)); });
+      if (onMore && items.length === wanted) {
+        var more = document.createElement("button");
+        more.type = "button";
+        more.className = "btn btn-ghost search-more";
+        more.textContent = "Load more";
+        more.addEventListener("click", function () {
+          if (more.disabled) return;
+          more.disabled = true;
+          more.textContent = "loading…";
+          onMore();
+        });
+        sec.appendChild(more);
+      }
       $("searchResults").appendChild(sec);
     }
+
+    // searchHitItem: one result row (the shared card look; clickable =
+    // pointer + hover).
+    function searchHitItem(clickable) {
+      var item = document.createElement("div");
+      item.className = "search-hit";
+      item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem;" + (clickable ? " cursor:pointer;" : "");
+      item.onmouseenter = function () { item.style.background = "var(--surface-2);"; };
+      item.onmouseleave = function () { item.style.background = ""; };
+      return item;
+    }
+    // runSearch: a NEW query — reset the pagination state (every leg back
+    // to the base page) and render. searchRender draws the CURRENT state
+    // (the base page, or one leg raised by its "Load more").
     async function runSearch() {
       var q = $("searchInput").value.trim();
-      var box = $("searchResults");
       if (!q) return;
-      var ws = $("scopeSelect").value;
-      var conv = $("convScopeSelect").value;
+      searchState = {
+        q: q,
+        ws: $("scopeSelect").value,
+        more: { conversations: 0, memories: 0, profile: 0, files: 0 }
+      };
+      return searchRender();
+    }
+
+    async function searchRender() {
+      var box = $("searchResults");
+      var st = searchState;
       box.hidden = false;
       box.innerHTML = '<p class="muted" style="font-size:.85rem;">searching…</p>';
       try {
-        var r = await fetch("/api/search?q=" + encodeURIComponent(q) + "&limit=10" + (ws ? "&workspace=" + encodeURIComponent(ws) : "") + (conv ? "&conversation=" + encodeURIComponent(conv) : ""));
+        var r = await fetch(searchFetchUrl(st.q, st.ws, st.more));
         if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
         var d = await r.json();
         box.innerHTML = "";
         var any = false;
-        var convNote = conv ? " · this conversation" : "";
+        var wsNote = st.ws ? " · this workspace" : "";
 
-        searchSection("Conversations" + convNote, d.conversations, function (h) {
+        searchSection("Conversations", d.conversations, SEARCH_PAGE_SIZE + st.more.conversations, function (h) {
           any = true;
-          var item = document.createElement("div");
-          item.className = "search-hit";
-          item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; cursor:pointer;";
-          item.onmouseenter = function () { item.style.background = "var(--surface-2);"; };
-          item.onmouseleave = function () { item.style.background = ""; };
+          var item = searchHitItem(true);
           var head = document.createElement("div");
           head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
           var when = "";
@@ -8661,15 +8726,16 @@ if (threadPaneEl) {
           body.textContent = text;
           item.appendChild(head);
           item.appendChild(body);
-          item.addEventListener("click", function () { showPage("chat"); mainView.open(h.conversation_id); });
+          // The deep link: open the conversation and scroll its history to
+          // the hit's row (the hit's seq — focusMessage flashes the
+          // landing).
+          item.addEventListener("click", function () { showPage("chat"); mainView.open(h.conversation_id, h.seq); });
           return item;
-        });
+        }, function () { st.more.conversations += SEARCH_PAGE_SIZE; return searchRender(); });
 
-        searchSection("Memories" + convNote, d.memories, function (m) {
+        searchSection("Memories", d.memories, SEARCH_PAGE_SIZE + st.more.memories, function (m) {
           any = true;
-          var item = document.createElement("div");
-          item.className = "search-hit";
-          item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem;";
+          var item = searchHitItem(false);
           var head = document.createElement("div");
           head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
           head.textContent = "bevin's memory" + (m.facet ? " · " + m.facet : "");
@@ -8679,31 +8745,41 @@ if (threadPaneEl) {
           item.appendChild(head);
           item.appendChild(body);
           return item;
-        });
+        }, function () { st.more.memories += SEARCH_PAGE_SIZE; return searchRender(); });
 
-        searchSection("Profile", d.profile, function (kv) {
+        searchSection("Profile", d.profile, SEARCH_PAGE_SIZE + st.more.profile, function (kv) {
           any = true;
-          var item = document.createElement("div");
-          item.className = "search-hit";
-          item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem;";
+          var item = searchHitItem(false);
           var body = document.createElement("div");
           body.style.cssText = "font-size:.9rem;";
           body.textContent = kv.key + ": " + kv.value;
           item.appendChild(body);
           return item;
-        });
+        }, function () { st.more.profile += SEARCH_PAGE_SIZE; return searchRender(); });
 
-        searchSection("Workspace files", d.workspace, function (f) {
+        searchSection("Workspace files" + wsNote, d.workspace, SEARCH_PAGE_SIZE + st.more.files, function (f) {
           any = true;
-          var item = document.createElement("div");
-          item.className = "search-hit";
-          item.style.cssText = "padding:.45rem .55rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem;";
+          var item = searchHitItem(true);
+          var head = document.createElement("div");
+          head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
+          head.textContent = "workspace file";
           var body = document.createElement("div");
           body.style.cssText = "font-size:.9rem;";
           body.textContent = (f.name || f.relative_path) + (f.relative_path && f.name ? " · " + f.relative_path : "");
+          item.appendChild(head);
           item.appendChild(body);
+          // The deep link: open the file's workspace and preview the file
+          // (the hit's relative_path is the browser's path field).
+          item.addEventListener("click", function () {
+            var title = "";
+            (workspaces || []).forEach(function (w) { if (w.id === f.workspace_id) title = w.title; });
+            showPage("workspace");
+            openWorkspace(f.workspace_id, title || "Workspace").then(function () {
+              openWsPreviewAt(f.workspace_id, { name: f.name, path: f.relative_path, size: f.size });
+            });
+          });
           return item;
-        });
+        }, function () { st.more.files += SEARCH_PAGE_SIZE; return searchRender(); });
 
         if (!any) {
           box.innerHTML = '<p class="muted" style="font-size:.85rem;">no matches in your data.</p>';

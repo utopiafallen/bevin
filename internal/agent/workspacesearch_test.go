@@ -141,10 +141,7 @@ func TestSearchAllWorkspacesLeg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchAll: %v", err)
 	}
-	ws, ok := out["workspaces"].([]workspaceHit)
-	if !ok {
-		t.Fatalf("workspaces = %T, want []workspaceHit", out["workspaces"])
-	}
+	ws := anySlice[workspaceHit](out["workspaces"])
 	if len(ws) != 1 || ws[0].Workspace.Title != "Deployment Runbook" {
 		t.Fatalf("workspaces = %+v, want the one matching workspace", ws)
 	}
@@ -156,7 +153,7 @@ func TestSearchAllWorkspacesLeg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchAll: %v", err)
 	}
-	ws2, _ := out2["workspaces"].([]workspaceHit)
+	ws2 := anySlice[workspaceHit](out2["workspaces"])
 	if len(ws2) != 0 {
 		t.Fatalf("workspaces = %+v, want empty for a non-matching query", ws2)
 	}

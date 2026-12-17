@@ -2167,10 +2167,13 @@ type profileHit struct {
 // SearchAll backs the dedicated search page + the search tool: it searches
 // the user's data across every source at once — conversations (semantic,
 // the per-user vector index), memories (recall's hybrid blend — semantic +
-// confidence + recency + the lexical floor),
-// the profile (case-insensitive substring over keys + values), and, when a
-// workspace is named, that workspace's files (name + path match — file
-// CONTENTS are not indexed yet, metadata only).
+// confidence + recency + the lexical floor), the profile (case-insensitive
+// substring over keys + values), and, when a workspace is named, that
+// workspace's files (name + path match — file CONTENTS are the separate
+// file_content leg). limit caps EVERY source (default 10 when <= 0): the
+// page's per-category pagination re-requests a leg with a larger top-N and
+// the endpoint slices the response (a ranked leg's top-N is a superset of
+// its top-N' — no offset).
 //
 // Two independent, optional scopes: conversationID restricts the
 // CONVERSATION leg to that conversation (a Qdrant payload filter) and the
@@ -2179,9 +2182,8 @@ type profileHit struct {
 // is the user's global context, with no conversation or workspace
 // dimension. Empty scopes = all of the user's data.
 //
-// The user's workspaces are returned in `workspaces` (and their
-// conversations' summaries in `conversations_scope`) so the search page's
-// scope selectors can offer them. The vector-index leg is best-effort (an
+// Every section is a []any of its typed hit ([]any{} when empty — the
+// readers normalize with anySlice). The vector-index leg is best-effort (an
 // unconfigured index or a sidecar blip leaves the local sources intact);
 // a store failure is a real error.
 func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, workspaceID string, limit int) (map[string]any, error) {
@@ -2199,10 +2201,10 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	}
 	if conversationID != "" {
 		if hits, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
-			out["conversations"] = hits
+			out["conversations"] = toAnySection(hits)
 		}
 	} else if hits, err := a.SearchConversations(ctx, handle, query, limit); err == nil {
-		out["conversations"] = hits
+		out["conversations"] = toAnySection(hits)
 	}
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -2221,19 +2223,26 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// Best-effort like the conversation leg: a store failure here leaves
 	// the other sources intact.
 	if mems, merr := a.rankMemories(ctx, us, query, conversationID, limit); merr == nil && mems != nil {
-		out["memories"] = mems
+		out["memories"] = toAnySection(mems)
 	}
 	kv, err := us.GetProfile()
 	if err != nil {
 		return nil, err
 	}
-	var profileHits []any
+	var profileHits []profileHit
 	for k, v := range kv {
 		if strings.Contains(strings.ToLower(k), strings.ToLower(query)) || strings.Contains(strings.ToLower(v), strings.ToLower(query)) {
 			profileHits = append(profileHits, profileHit{k, v})
 		}
 	}
-	out["profile"] = profileHits
+	// The profile has no ranking: sort by key so the section is
+	// DETERMINISTIC (the search page paginates it like every leg — a page
+	// must not reshuffle between requests), then cap like the rest.
+	sort.Slice(profileHits, func(i, j int) bool { return profileHits[i].Key < profileHits[j].Key })
+	if len(profileHits) > limit {
+		profileHits = profileHits[:limit]
+	}
+	out["profile"] = toAnySection(profileHits)
 	if workspaceID != "" {
 		if _, err := us.GetWorkspace(workspaceID); err != nil {
 			return nil, err
@@ -2242,7 +2251,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 		if err != nil {
 			return nil, err
 		}
-		out["workspace"] = files
+		out["workspace"] = toAnySection(files)
 	}
 	// THE FILE CONTENT leg:
 	// ingested doc chunks, semantic — the domain-knowledge corpus (the
@@ -2254,7 +2263,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	if vi := a.vectorIndex(); vi != nil {
 		if hits, err := vi.SearchFiles(ctx, handle, query, workspaceID, limit); err == nil && len(hits) > 0 {
 			a.rankFileLeg(handle, query, hits)
-			out["file_content"] = hits
+			out["file_content"] = toAnySection(hits)
 		}
 	}
 	// THE WORKSPACES leg: title + description, hybrid (lexical + Go-side
@@ -2262,7 +2271,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// global, like the profile: "does a workspace already cover this?"
 	// has no conversation/workspace scope of its own.
 	if wsHits := a.searchWorkspaces(ctx, us, query, limit); len(wsHits) > 0 {
-		out["workspaces"] = wsHits
+		out["workspaces"] = toAnySection(wsHits)
 	}
 	// THE VAULT leg: the stored credentials' name + label (the
 	// description), hybrid — the workspaces precedent (a handful of
@@ -2273,9 +2282,19 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// leg reads the public shape; the section's reader renders
 	// @vault: usage, not secrets).
 	if vHits := a.searchVault(ctx, handle, query, limit); len(vHits) > 0 {
-		out["vault"] = vHits
+		out["vault"] = toAnySection(vHits)
 	}
 	return out, nil
+}
+
+// toAnySection lifts a typed SearchAll section into the wire's []any shape
+// (every section is a []any of its typed hit — see SearchAll's doc).
+func toAnySection[T any](s []T) []any {
+	out := make([]any, 0, len(s))
+	for _, e := range s {
+		out = append(out, e)
+	}
+	return out
 }
 
 // DeleteConversation removes the user's conversation — and, with it, the

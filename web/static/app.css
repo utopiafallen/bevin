@@ -987,6 +987,16 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   margin-bottom: 0.45rem;
 }
 .search-hit { transition: background 0.15s; }
+/* The search page's per-category pagination: one ghost button under each
+   section that came back with a full page (a short page is the end). */
+.search-more { margin-top: 0.15rem; font-size: 0.8rem; padding: 0.35rem 0.8rem; }
+/* The search deep link's landing flash: the row the conversation scrolled
+   to (a brief accent glow that fades — the answer to "where was that?"). */
+@keyframes msg-focus-flash {
+  0% { background: color-mix(in srgb, var(--accent) 24%, transparent); box-shadow: 0 0 0 2px var(--accent); }
+  100% { background: transparent; box-shadow: 0 0 0 2px transparent; }
+}
+.msg-focus { animation: msg-focus-flash 2.4s ease-out; border-radius: 10px; }
 
 .profile-section { margin-top: 1.3rem; }
 .profile-section h4 {
