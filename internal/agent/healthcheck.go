@@ -436,39 +436,73 @@ func (a *Agent) pickFallbackModel(usedModelID string, promptTokens int, endpoint
 	if cur == nil {
 		return ""
 	}
+	// Each tier prefers a candidate whose POOL has a free slot (the
+	// scheduler's live load): the failed-over call runs on the candidate's
+	// endpoint WITHOUT taking a slot there (the job keeps its home pool's
+	// slot), so a candidate whose pool is full would run beside its
+	// running job, unaccounted — a single-slot llama endpoint thrashes
+	// (two conversations' prefills alternating on one slot) while a free
+	// sibling endpoint sits idle. Catalog order breaks ties; when no
+	// candidate's pool is free, the first healthy candidate stands (a
+	// failover is better than a failed turn).
 	// Tier 1: the same upstream model on a different endpoint.
-	for _, m := range models {
-		if m.ID == usedModelID || !a.modelHealthyNow(m) {
-			continue
+	for _, free := range []bool{true, false} {
+		for _, m := range models {
+			if m.ID == usedModelID || !a.modelHealthyNow(m) {
+				continue
+			}
+			if m.Provider != cur.Provider || m.ModelID != cur.ModelID {
+				continue
+			}
+			if endpointDown && m.BaseURL == cur.BaseURL {
+				continue // a different key hits the same dead server
+			}
+			if m.BaseURL == cur.BaseURL && m.APIKey == cur.APIKey {
+				continue // the same endpoint — never a fallback for itself
+			}
+			if free != a.poolHasFreeSlot(m.ID) {
+				continue
+			}
+			return m.ID
 		}
-		if m.Provider != cur.Provider || m.ModelID != cur.ModelID {
-			continue
-		}
-		if endpointDown && m.BaseURL == cur.BaseURL {
-			continue // a different key hits the same dead server
-		}
-		if m.BaseURL == cur.BaseURL && m.APIKey == cur.APIKey {
-			continue // the same endpoint — never a fallback for itself
-		}
-		return m.ID
 	}
 	// Tier 2: any other healthy main model with room for the prompt.
-	for _, m := range models {
-		if m.ID == usedModelID || !a.modelHealthyNow(m) {
-			continue
+	for _, free := range []bool{true, false} {
+		for _, m := range models {
+			if m.ID == usedModelID || !a.modelHealthyNow(m) {
+				continue
+			}
+			if m.BaseURL == cur.BaseURL && m.APIKey == cur.APIKey {
+				continue // the same endpoint — never a fallback for itself
+			}
+			if endpointDown && m.BaseURL == cur.BaseURL {
+				continue // the server is down — its other models are down too
+			}
+			if m.MaxContext > 0 && m.MaxContext < promptTokens {
+				continue
+			}
+			if free != a.poolHasFreeSlot(m.ID) {
+				continue
+			}
+			return m.ID
 		}
-		if m.BaseURL == cur.BaseURL && m.APIKey == cur.APIKey {
-			continue // the same endpoint — never a fallback for itself
-		}
-		if endpointDown && m.BaseURL == cur.BaseURL {
-			continue // the server is down — its other models are down too
-		}
-		if m.MaxContext > 0 && m.MaxContext < promptTokens {
-			continue
-		}
-		return m.ID
 	}
 	return ""
+}
+
+// poolHasFreeSlot reports whether the model's pool currently has a free
+// scheduler slot (the failover's occupancy preference). A pool that has
+// never seen work is free; a pool whose busy count reached its slot count
+// is not. It reads the scheduler's live load (never blocking) and the
+// catalog's slot count — the two locks are taken in the documented order
+// and never nested.
+func (a *Agent) poolHasFreeSlot(modelID string) bool {
+	load := a.sched.Load()
+	pl, ok := load[modelID]
+	if !ok {
+		return true
+	}
+	return pl.Busy < a.modelSlots(modelID)
 }
 
 // firstNonEmpty returns the first non-empty string of ss ("" when all are

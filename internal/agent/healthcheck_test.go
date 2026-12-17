@@ -201,6 +201,62 @@ func TestPickFallbackModelTiers(t *testing.T) {
 	}
 }
 
+// TestPickFallbackModelPrefersFreePool pins the occupancy preference: among
+// healthy candidates the one whose POOL has a free slot wins — the
+// failed-over call runs on the candidate's endpoint without taking a slot
+// there, so a catalog-first candidate whose pool is full would run beside
+// its running job, unaccounted (a single-slot llama endpoint thrashes) —
+// and when no pool is free the first healthy candidate stands.
+func TestPickFallbackModelPrefersFreePool(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	cfg.Models = []config.Model{
+		{ID: "cur", Provider: "openai", BaseURL: "http://u1", APIKey: "k1", ModelID: "x", DisplayName: "X", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "busy-url", Provider: "openai", BaseURL: "http://u2", APIKey: "k2", ModelID: "x", DisplayName: "X", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "free-url", Provider: "openai", BaseURL: "http://u3", APIKey: "k3", ModelID: "x", DisplayName: "X", MaxContext: 1000, Slots: 1, Enabled: true},
+	}
+	// busy-url (earlier in the catalog) has its only slot occupied by a
+	// gated holder; free-url is idle.
+	holderStarted := make(chan struct{})
+	releaseHolder := make(chan struct{})
+	doneHolder := make(chan error, 1)
+	go func() {
+		doneHolder <- a.sched.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "c0", ModelID: "busy-url"}, func(context.Context) error {
+			close(holderStarted)
+			<-releaseHolder
+			return nil
+		})
+	}()
+	<-holderStarted
+	if got := a.pickFallbackModel("cur", 100, true); got != "free-url" {
+		t.Fatalf("pick (catalog-first candidate busy) = %q, want free-url (the free pool beats catalog order)", got)
+	}
+	// Both pools busy: the catalog-first healthy candidate stands (a
+	// failover is better than a failed turn).
+	holder2Started := make(chan struct{})
+	releaseHolder2 := make(chan struct{})
+	doneHolder2 := make(chan error, 1)
+	go func() {
+		doneHolder2 <- a.sched.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: "c1", ModelID: "free-url"}, func(context.Context) error {
+			close(holder2Started)
+			<-releaseHolder2
+			return nil
+		})
+	}()
+	<-holder2Started
+	if got := a.pickFallbackModel("cur", 100, true); got != "busy-url" {
+		t.Fatalf("pick (all pools busy) = %q, want busy-url (the first healthy candidate stands)", got)
+	}
+	close(releaseHolder)
+	if err := <-doneHolder; err != nil {
+		t.Fatalf("holder: %v", err)
+	}
+	close(releaseHolder2)
+	if err := <-doneHolder2; err != nil {
+		t.Fatalf("holder 2: %v", err)
+	}
+}
+
 // TestHealthProbeTransitions pins the monitor's state machine: a good probe
 // marks healthy (+ records the modalities), a failed probe marks unhealthy
 // (the model-level state untouched), a listing backend that drops the model
