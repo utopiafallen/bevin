@@ -99,6 +99,7 @@ func TestIsProviderDownClassification(t *testing.T) {
 		want  bool
 	}{
 		{"nil", nil, "m1", false},
+		{"stream stalled (endpoint went dark mid-call)", provider.ErrStreamStalled, "m1", true},
 		{"connection refused (no status)", errors.New("openai: Post http://u1: dial tcp: connection refused"), "m1", true},
 		{"mid-stream break (bare io error)", errors.New("read tcp 127.0.0.1:1->127.0.0.1:9: connection reset by peer"), "m1", true},
 		{"context canceled (turn aborted)", context.Canceled, "m1", false},

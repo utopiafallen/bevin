@@ -236,6 +236,8 @@ func (a *Agent) markModelUnhealthy(modelID string, err error) {
 // problem, so the call deserves a retry against a healthy provider (the
 // turn-loop failover). The classification:
 //
+//   - a stalled stream (provider.ErrStreamStalled — the connection went
+//     dark mid-call with no FIN/RST; the endpoint is presumed dead);
 //   - a failure with NO HTTP status (the providers' shared error shape
 //     puts the status on the first line when one was received — a
 //     connection failure, a timeout, or a mid-stream break never gets
@@ -258,6 +260,9 @@ func (a *Agent) markModelUnhealthy(modelID string, err error) {
 func (a *Agent) isProviderDown(err error, usedModelID string) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, provider.ErrStreamStalled) {
+		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -294,12 +299,16 @@ func (a *Agent) endpointUnhealthy(modelID string) bool {
 // ENDPOINT-LEVEL — the server itself is down, so EVERY model and key on
 // its URL is down together (the failover must not pick another catalog
 // entry on the same URL). Connection-level failures (no status — the
-// server never answered) and gateway/5xx failures are endpoint-level; an
-// entry-level failure (401/403/429 — this entry's credentials or quota)
-// is not: a different key on the same URL may still serve.
+// server never answered), stalled streams (the server went dark mid-call)
+// and gateway/5xx failures are endpoint-level; an entry-level failure
+// (401/403/429 — this entry's credentials or quota) is not: a different
+// key on the same URL may still serve.
 func endpointDownError(err error, unhealthy bool) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, provider.ErrStreamStalled) {
+		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false

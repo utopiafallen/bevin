@@ -86,7 +86,12 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 		ocr.SlotID = &slot
 	}
 	body, _ := json.Marshal(ocr)
-	req2, err := http.NewRequestWithContext(ctx, http.MethodPost, l.BaseURL+"/chat/completions", bytes.NewReader(body))
+	// The stream client has no client-level timeout (see the stall guard),
+	// so it bounds the call; the pre-stream slot-cache calls above carry
+	// their own timeouts and keep the original context.
+	sg := newStallGuard(ctx)
+	defer sg.Stop()
+	req2, err := http.NewRequestWithContext(sg.Ctx(), http.MethodPost, l.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -97,8 +102,12 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 	}
 	resp, err := l.StreamHTTP.Do(req2)
 	if err != nil {
+		if sg.Stalled() {
+			return nil, ErrStreamStalled
+		}
 		return nil, err
 	}
+	sg.Progress() // headers
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		bb, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -109,6 +118,7 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 	acc := newOAIToolAccumulator()
 	scanner := newLineScanner(resp.Body)
 	for scanner.Scan() {
+		sg.Progress() // any byte on the wire: the connection is alive
 		line := strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "data:"))
 		if line == "" || line == "[DONE]" {
 			continue
@@ -151,6 +161,9 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 	// prefix match can't reach past the divergence — the slot (and any
 	// cache saved from it at the turn's release) stays valid.
 	if err := scanner.Err(); err != nil {
+		if sg.Stalled() {
+			return nil, ErrStreamStalled
+		}
 		return &res, err
 	}
 	return &res, nil
