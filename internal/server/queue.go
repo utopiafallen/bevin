@@ -74,8 +74,10 @@ func (a *App) turnQueueRows(handle, convID string) []store.QueuedUserMessage {
 // bytes-form image would ride its base64 instead) — the P20 attachment
 // rows are keyed by the MESSAGE row, which exists only at delivery. The
 // "queue" nudge fires on every enqueue — the sender's other clients see
-// the chip appear.
-func (a *App) enqueueChatMessage(handle, convID, content string, images []agent.TurnImage, loc *agent.TurnLocation) (*store.QueuedUserMessage, error) {
+// the chip appear. clientToken is the client's name for the row (the
+// ROW-IDENTITY contract — the optimistic row's data-pid; "" when the
+// client sent none).
+func (a *App) enqueueChatMessage(handle, convID, content string, images []agent.TurnImage, loc *agent.TurnLocation, clientToken string) (*store.QueuedUserMessage, error) {
 	us, err := a.ag.UserStoreFor(handle)
 	if err != nil {
 		return nil, err
@@ -88,7 +90,7 @@ func (a *App) enqueueChatMessage(handle, convID, content string, images []agent.
 	if loc != nil {
 		qloc = &store.QueuedLocation{Lat: loc.Lat, Lon: loc.Lon, AccuracyM: loc.AccuracyM}
 	}
-	row, err := us.EnqueueUserMessage(convID, content, qloc, qimgs)
+	row, err := us.EnqueueUserMessage(convID, content, qloc, qimgs, clientToken)
 	if err != nil {
 		return nil, err
 	}
@@ -301,6 +303,35 @@ func (a *App) deleteQueueRow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	a.queueNudge(u.Handle, r.PathValue("id"))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queue": a.turnQueueRows(u.Handle, r.PathValue("id"))})
+}
+
+// deleteQueueRowByToken is DELETE /api/conversations/{id}/queue/token/{token}:
+// the UNCONFIRMED send's remove. The client's optimistic row never learned
+// the row's queue id (the turn-start POST opens a stream — no id in the
+// response), so the client removes with the name it generated. Same
+// semantics as the id form (canceled lifecycle record; the "queue" nudge
+// follows); 404 when no queued row carries the token (the send never
+// reached the server, or the row already left the queue — the message is
+// in the transcript and cannot be unsent). The client treats the 404 as
+// "nothing to remove server-side" — it drops its local row either way.
+func (a *App) deleteQueueRowByToken(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	token := r.PathValue("token")
+	if token == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty client token"})
+		return
+	}
+	us, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+		return
+	}
+	if err := us.CancelQueuedUserMessageByToken(r.PathValue("id"), token); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no queued row carries this token (not in the queue)"})
 		return
 	}
 	a.queueNudge(u.Handle, r.PathValue("id"))

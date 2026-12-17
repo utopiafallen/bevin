@@ -1040,6 +1040,64 @@ func TestQueueDupWiring(t *testing.T) {
 	}
 }
 
+// TestRowIdentityWiring pins the row-identity contract: the client
+// generates a token (pid) at send, the optimistic row is born with
+// data-pid=token, the POST carries client_token, and every binder
+// (the "user" stream event, the in-stream pull, the sync) adopts by
+// token BEFORE the positional fallback. A send whose "user" event
+// never arrives (a flaky network) becomes UNCONFIRMED — a visible
+// "sending…"/"send failed" chip with a ✕ that removes the row and
+// deletes the queued row by token (DELETE /queue/token/{token}).
+func TestRowIdentityWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return b.Bytes()
+	}
+	page := read("index.html")
+	for _, want := range []string{
+		// The optimistic row's identity (the send's data-pid).
+		`if (pid) m.setAttribute("data-pid", pid);`,
+		// The send's token generation + the POST body.
+		`var sendToken = (window.crypto && crypto.randomUUID)`,
+		`var payload = { message: text, client_token: sendToken };`,
+		// The "user" stream event's token-first binding (the positional
+		// lastUserRow is the fallback for a token-less server).
+		`if (p.client_token) uRow = chatLog.querySelector('[data-pid="' + p.client_token + '"]');`,
+		// The in-stream pull's token adoption (before the positional).
+		`var pidRow = m.client_token ? chatLog.querySelector('[data-pid="' + m.client_token + '"]') : null;`,
+		// The sync's token adoption (before the positional).
+		`var pidRow2 = m.client_token ? log.querySelector('[data-pid="' + m.client_token + '"]') : null;`,
+		// The UNCONFIRMED state (the flaky-network feedback) and its
+		// undo (a late confirmation strips the stale chip).
+		`function markUnconfirmed(row, token, failed) {`,
+		`function clearUnconfirmed(row) {`,
+		`clearUnconfirmed(uRow); // a late confirmation undoes the "send failed" mark`,
+		`if (unconfRow.isConnected && !unconfRow.getAttribute("data-seq")) markUnconfirmed(unconfRow, sendToken, false);`,
+		`markUnconfirmed(optimisticRow, sendToken, true);`,
+		// The ✕'s server-side remove (best-effort, by token).
+		`fetch("/api/conversations/" + convID + "/queue/token/" + encodeURIComponent(token), { method: "DELETE" })`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the row-identity wiring: %s", want)
+		}
+	}
+	css := read("app.css")
+	for _, want := range []string{".unconf-chip {", ".unconf-x {"} {
+		if !bytes.Contains(css, []byte(want)) {
+			t.Errorf("app.css missing the unconfirmed-state styles: %s", want)
+		}
+	}
+}
+
 // TestSkillsPopoverWiring pins the loaded-skills info popover: the
 // context bar's info icon (right of the context usage bar) opens a
 // popover listing the conversation's ACTIVE SKILL SET (name + one-line

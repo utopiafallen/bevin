@@ -639,6 +639,24 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE attachments ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
 		`,
 	},
+	{
+		// v32: client_token on both row types of the send path — the
+		// ROW-IDENTITY contract. The client's send POST carries a
+		// client-generated token for the row it renders optimistically
+		// (the turn-start bubble, born with data-pid). The token rides
+		// the queue row (the send's P27) and the persisted user row
+		// (the P3 delivered from it), and the "user" stream event
+		// echoes it — so every path that must answer "which on-screen
+		// row is this persisted row?" matches on the token instead of
+		// guessing (the last-untagged-row heuristic, the snapshot
+		// taken at fetch start). '' = a row the client never named
+		// (old clients, task/wake rows).
+		version: 32,
+		up: `
+			ALTER TABLE queued_user_messages ADD COLUMN client_token TEXT NOT NULL DEFAULT '';
+			ALTER TABLE messages ADD COLUMN client_token TEXT NOT NULL DEFAULT '';
+		`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

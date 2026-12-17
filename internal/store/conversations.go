@@ -1064,18 +1064,25 @@ type Message struct {
 	// (the row is filtered from the display like a check-in; the state
 	// is server-side machinery).
 	CheckpointState string `json:"-"`
+	// ClientToken: the client's name for this row (the ROW-IDENTITY
+	// contract — the send's optimistic row, born with the same token as
+	// data-pid). Set on the turn's user row (delivered from the named
+	// queue row); '' on every other row. Sent to the client: the
+	// /messages reader's match key — the in-stream pull binds the
+	// token's on-screen row instead of adopting positionally.
+	ClientToken string `json:"client_token,omitempty"`
 }
 
 // Messages are searched in the per-user vector DB (semantic) + FTS5 (lexical);
 // they carry no local embedding column.
-const msgCols = `id, conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to, from_display, am_kind, am_from_conversation, am_reply_to, am_attach, agent_message_id, checkpoint_state`
+const msgCols = `id, conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, compacted_from, compacted_to, from_display, am_kind, am_from_conversation, am_reply_to, am_attach, agent_message_id, checkpoint_state, client_token`
 
 func scanMsg(rs interface{ Scan(...any) error }, m *Message) error {
 	var (
 		replyTo sql.NullInt64
 		srcAMID sql.NullInt64
 	)
-	if err := rs.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.Reasoning, &m.ReasoningSignature, &m.Seq, &m.CreatedAt, &m.ModelID, &m.CompactedFrom, &m.CompactedTo, &m.FromDisplay, &m.AMKind, &m.AMFromConv, &replyTo, &m.AMAttach, &srcAMID, &m.CheckpointState); err != nil {
+	if err := rs.Scan(&m.ID, &m.ConversationID, &m.Role, &m.Content, &m.Reasoning, &m.ReasoningSignature, &m.Seq, &m.CreatedAt, &m.ModelID, &m.CompactedFrom, &m.CompactedTo, &m.FromDisplay, &m.AMKind, &m.AMFromConv, &replyTo, &m.AMAttach, &srcAMID, &m.CheckpointState, &m.ClientToken); err != nil {
 		return err
 	}
 	if replyTo.Valid {
@@ -1090,8 +1097,17 @@ func scanMsg(rs interface{ Scan(...any) error }, m *Message) error {
 // AppendMessage adds a message to a conversation with the next seq (atomic).
 // reasoning (the model's thinking trace for an assistant turn) +
 // reasoningSignature (its per-turn signature, Anthropic) and modelID may be
-// empty/nil.
+// empty/nil. The row carries no client token (the send path's user rows use
+// AppendMessageWithClientToken).
 func (s *UserStore) AppendMessage(convID, role, content, reasoning, reasoningSignature string, modelID *string) (*Message, error) {
+	return s.AppendMessageWithClientToken(convID, role, content, reasoning, reasoningSignature, modelID, "")
+}
+
+// AppendMessageWithClientToken is AppendMessage + the client token (the
+// ROW-IDENTITY contract): the turn's user row is persisted under the name
+// the client gave it — the "user" event's echo and the /messages reader
+// match the on-screen row by token instead of adopting positionally.
+func (s *UserStore) AppendMessageWithClientToken(convID, role, content, reasoning, reasoningSignature string, modelID *string, clientToken string) (*Message, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("append: begin: %w", err)
@@ -1111,8 +1127,8 @@ func (s *UserStore) AppendMessage(convID, role, content, reasoning, reasoningSig
 	if role == "checkpoint" {
 		state = CheckpointPending
 	}
-	res, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, checkpoint_state) VALUES (?,?,?,?,?,?,?,?,?)`,
-		convID, role, content, reasoning, reasoningSignature, next, now, modelID, state)
+	res, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, reasoning, reasoning_signature, seq, created_at, model_id, checkpoint_state, client_token) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		convID, role, content, reasoning, reasoningSignature, next, now, modelID, state, clientToken)
 	if err != nil {
 		return nil, fmt.Errorf("append: insert: %w", err)
 	}
@@ -1132,7 +1148,7 @@ func (s *UserStore) AppendMessage(convID, role, content, reasoning, reasoningSig
 		// and a hook that blocks or panics can't roll the row back.
 		s.AfterAppend(convID, next)
 	}
-	return &Message{ID: id, ConversationID: convID, Role: role, Content: content, Reasoning: reasoning, ReasoningSignature: reasoningSignature, Seq: next, CreatedAt: now, ModelID: modelID, CheckpointState: state}, nil
+	return &Message{ID: id, ConversationID: convID, Role: role, Content: content, Reasoning: reasoning, ReasoningSignature: reasoningSignature, Seq: next, CreatedAt: now, ModelID: modelID, CheckpointState: state, ClientToken: clientToken}, nil
 }
 
 // AppendAgentMessageRow appends one DELIVERY row (role is set by the

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/utopiafallen/bevin/internal/provider"
+	"github.com/utopiafallen/bevin/internal/store"
 )
 
 // TestTurnStreamQueueExtensionRowEvents pins the row-identity chunk
@@ -40,7 +41,7 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 		t.Fatalf("userStore: %v", err)
 	}
 	// The queued row: the turn's final answer extends the turn for it.
-	if _, err := us.EnqueueUserMessage(convID, "and now the extension", nil, nil); err != nil {
+	if _, err := us.EnqueueUserMessage(convID, "and now the extension", nil, nil, ""); err != nil {
 		t.Fatalf("EnqueueUserMessage: %v", err)
 	}
 
@@ -149,5 +150,88 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 	}
 	if !strings.Contains(msgs[3].Content, "and now the extension") {
 		t.Fatalf("delivered row content = %q, want the queued row's content", msgs[3].Content)
+	}
+}
+
+// TestTurnStreamClientTokenEcho pins the row-identity echo: the client
+// token the send POST named (on the queued row) must ride the "user"
+// chunk (Chunk.ClientToken) — the key the client binds its optimistic
+// row by — and persist on the user row (Message.ClientToken, the key
+// the pull/sync adoption binds by). An old client's send (no token)
+// echoes nothing (the omitempty keeps the wire field absent).
+func TestTurnStreamClientTokenEcho(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		write := func(s string) { _, _ = w.Write([]byte(s)); f.Flush() }
+		write("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\n")
+		write("data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	a.providers["m1"] = &provider.OpenAI{BaseURL: srv.URL, APIKey: "k", HTTP: &http.Client{}, StreamHTTP: &http.Client{}}
+
+	run := func(tok string) (*provider.Chunk, *store.Message) {
+		t.Helper()
+		q, err := us.EnqueueUserMessage(convID, "one send", nil, nil, tok)
+		if err != nil {
+			t.Fatalf("EnqueueUserMessage: %v", err)
+		}
+		var userChunk *provider.Chunk
+		_, _, err = a.TurnStream(context.Background(), "u1", convID, "", nil, nil, q.ID, func(c provider.Chunk) error {
+			if c.UserSeq != nil && userChunk == nil {
+				cc := c
+				userChunk = &cc
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("TurnStream: %v", err)
+		}
+		msgs, err := us.ListMessages(convID)
+		if err != nil {
+			t.Fatalf("ListMessages: %v", err)
+		}
+		var last *store.Message // this run's user row (the newest one)
+		for i := range msgs {
+			if msgs[i].Role == "user" {
+				last = &msgs[i]
+			}
+		}
+		if last == nil {
+			t.Fatal("no user message persisted")
+		}
+		return userChunk, last
+	}
+
+	// A token-bearing send: the echo rides the "user" chunk AND the row.
+	chunk, m := run("tok-abc")
+	if chunk == nil || chunk.ClientToken == nil || *chunk.ClientToken != "tok-abc" {
+		t.Fatalf("the user chunk must echo the client token: %+v", chunk)
+	}
+	if m.ClientToken != "tok-abc" {
+		t.Fatalf("the persisted user row must carry the token: %q", m.ClientToken)
+	}
+
+	// A tokenless send (an old client): the chunk carries no token field
+	// (omitempty) and the row's token is empty.
+	chunk2, m2 := run("")
+	if chunk2 == nil || chunk2.ClientToken != nil {
+		t.Fatalf("a tokenless send must echo no token: %+v", chunk2)
+	}
+	if m2.ClientToken != "" {
+		t.Fatalf("a tokenless send must persist an empty token: %q", m2.ClientToken)
 	}
 }

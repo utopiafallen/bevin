@@ -284,6 +284,14 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 	if _, err := us.db.Exec(`ALTER TABLE attachments DROP COLUMN workspace_id`); err != nil {
 		t.Fatalf("dropping attachments.workspace_id: %v", err)
 	}
+	// v32 (row identity — the client token) sits above v31 the same way:
+	// the rollback drops its column in BOTH tables, or the re-open's v32
+	// ALTERs hit duplicates.
+	for _, tbl := range []string{"queued_user_messages", "messages"} {
+		if _, err := us.db.Exec(`ALTER TABLE ` + tbl + ` DROP COLUMN client_token`); err != nil {
+			t.Fatalf("dropping %s.client_token: %v", tbl, err)
+		}
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {

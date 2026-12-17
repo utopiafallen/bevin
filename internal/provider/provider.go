@@ -203,6 +203,16 @@ type Chunk struct {
 	// row id (sqlite integer PK, never 0).
 	QueueRowID *int64
 
+	// ClientToken: the client's name for the delivered row (the
+	// ROW-IDENTITY contract — the send POST's client_token, stored on
+	// the queue row and the persisted user row). It rides the "user"
+	// event's payload (client_token) so the client BINDS its optimistic
+	// row by key: the row born with data-pid == the event's token is
+	// the row the event's seq belongs to. Nil = the client sent no
+	// token (old clients — the event payload omits the field and the
+	// client falls back to its positional adoption).
+	ClientToken *string
+
 	// Harness-level context-compaction indicator (the backends never set
 	// these; the agent's compaction emits them so the UI can show a live
 	// "Compacting context…" row while the summarizer runs, stream the

@@ -68,7 +68,7 @@ func TestQueueTurnStartDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := us.EnqueueUserMessage(convID, "the queued question", nil, nil)
+	q, err := us.EnqueueUserMessage(convID, "the queued question", nil, nil, "")
 	if err != nil {
 		t.Fatalf("EnqueueUserMessage: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestQueueTurnStartCanceledRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := us.EnqueueUserMessage(convID, "deleted mid-flight", nil, nil)
+	q, err := us.EnqueueUserMessage(convID, "deleted mid-flight", nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestQueueMidLoopInjection(t *testing.T) {
 	}
 	// The user's steering message, queued while the turn is (about to be)
 	// running — the batch boundary below delivers it.
-	q, err := us.EnqueueUserMessage(convID, "steer: skip the tool", nil, nil)
+	q, err := us.EnqueueUserMessage(convID, "steer: skip the tool", nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestQueueFinalAnswerExtension(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := us.EnqueueUserMessage(convID, "actually, do this instead", nil, nil)
+	q, err := us.EnqueueUserMessage(convID, "actually, do this instead", nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +404,7 @@ func TestQueueHeldNotDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := us.EnqueueUserMessage(convID, "being edited", nil, nil)
+	q, err := us.EnqueueUserMessage(convID, "being edited", nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +490,7 @@ func TestQueueStopRescind(t *testing.T) {
 		n := execs
 		mu.Unlock()
 		if n == 2 {
-			if _, err := us.EnqueueUserMessage(convID, "stop looping, answer", nil, nil); err != nil {
+			if _, err := us.EnqueueUserMessage(convID, "stop looping, answer", nil, nil, ""); err != nil {
 				t.Errorf("enqueue from tool: %v", err)
 			}
 		}
@@ -601,10 +601,10 @@ func TestQueueTurnStartFIFO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := us.EnqueueUserMessage(convID, "survivor", nil, nil); err != nil {
+	if _, err := us.EnqueueUserMessage(convID, "survivor", nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := us.EnqueueUserMessage(convID, "fresh", nil, nil)
+	fresh, err := us.EnqueueUserMessage(convID, "fresh", nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

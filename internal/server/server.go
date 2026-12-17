@@ -460,6 +460,7 @@ func (a *App) routes() {
 	mux.HandleFunc("PATCH /api/conversations/{id}/queue/{qid}", a.chatGate(a.diskGate(a.editQueueRow)))
 	mux.HandleFunc("POST /api/conversations/{id}/queue/{qid}/hold", a.chatGate(a.holdQueueRow))
 	mux.HandleFunc("DELETE /api/conversations/{id}/queue/{qid}", a.chatGate(a.deleteQueueRow))
+	mux.HandleFunc("DELETE /api/conversations/{id}/queue/token/{token}", a.chatGate(a.deleteQueueRowByToken))
 	mux.HandleFunc("GET /api/email", a.requireAuth(a.emailAddress))
 	mux.HandleFunc("PUT /api/email", a.requireAuth(a.setEmail))
 	// The user's profile page: what bevin currently knows about them + their
@@ -1507,6 +1508,12 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 		Message  string        `json:"message"`
 		Images   []chatImage   `json:"images"`   // image attachments (vision aux only)
 		Location *chatLocation `json:"location"` // the user's shared precise location
+		// ClientToken: the client's name for the row it renders
+		// optimistically (the ROW-IDENTITY contract — the send's
+		// optimistic row, born with the same token as data-pid). The
+		// "user" event echoes it so the client binds by key, not by
+		// DOM position. Absent on old clients.
+		ClientToken string `json:"client_token"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -1539,7 +1546,7 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// turn's input (the turn reads the queue's head at its start — an
 	// edit or delete that lands while the turn waits for its slot
 	// wins), and the queue state is the busy reply.
-	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc)
+	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc, req.ClientToken)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1608,6 +1615,12 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		Message  string        `json:"message"`
 		Images   []chatImage   `json:"images"`   // image attachments (vision aux only)
 		Location *chatLocation `json:"location"` // the user's shared precise location
+		// ClientToken: the client's name for the row it renders
+		// optimistically (the ROW-IDENTITY contract — the send's
+		// optimistic row, born with the same token as data-pid). The
+		// "user" event echoes it so the client binds by key, not by
+		// DOM position. Absent on old clients.
+		ClientToken string `json:"client_token"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxChatBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -1641,7 +1654,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	// with the queue state as PLAIN JSON, no hanging stream: the
 	// client's send flow reads the content type and renders the chip
 	// instead of opening an event stream).
-	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc)
+	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc, req.ClientToken)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1775,6 +1788,12 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 				// The delivered queue row's identity (the client's
 				// queued-row dedupe — see provider.Chunk.QueueRowID).
 				userPayload["queue_row"] = *c.QueueRowID
+			}
+			if c.ClientToken != nil {
+				// The client's name for the row (the optimistic row's
+				// data-pid — the binder's key, see provider.Chunk.
+				// ClientToken).
+				userPayload["client_token"] = *c.ClientToken
 			}
 			emitEvent("user", userPayload)
 			return nil

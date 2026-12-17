@@ -3202,6 +3202,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// (or the idle sweep).
 	turnToolCalls := 0
 	var queuedHeadID int64
+	var queuedHeadToken string // the delivered row's client token (the ROW-IDENTITY contract)
 	if queueID != 0 {
 		// The INTERACTIVE turn: the turn's input is the head of the
 		// conversation's queue (P27) — strict FIFO (a survivor row from
@@ -3221,6 +3222,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			return conv.ID, "", errQueuedCanceled
 		}
 		queuedHeadID = head.ID
+		queuedHeadToken = head.ClientToken
 		userText = head.Content
 		images = queuedImagesToTurnImages(head.Images)
 		loc = queuedLocationToTurnLocation(head.Location)
@@ -3297,7 +3299,18 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if isTaskTurn {
 			turnRole = roleTask
 		}
-		userMsg, err := us.AppendMessage(convID, turnRole, storedUserText(userText, images, loc), "", "", nil)
+		// Row identity (the ROW-IDENTITY contract): the turn's user row
+		// is persisted under the name the client gave it — the token
+		// the delivered queue row carries (for an idle-queue send, the
+		// just-sent row: the head IS the send). The "user" event echoes
+		// it and /messages carries it, so every binder (the stream
+		// event, the in-stream pull, the sync) matches the on-screen
+		// row by KEY — no positional adoption, no snapshot timing.
+		var clientToken string
+		if queueID != 0 {
+			clientToken = queuedHeadToken
+		}
+		userMsg, err := us.AppendMessageWithClientToken(convID, turnRole, storedUserText(userText, images, loc), "", "", nil, clientToken)
 		if err != nil {
 			return conv.ID, "", err
 		}
@@ -3314,6 +3327,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// lists it.
 				qid := queuedHeadID
 				chunk.QueueRowID = &qid
+				// The client's name for the row (the optimistic row's
+				// data-pid) — the binder's key (see provider.Chunk.
+				// ClientToken). Absent when the client sent none.
+				if tok := queuedHeadToken; tok != "" {
+					chunk.ClientToken = &tok
+				}
 			}
 			if err := emit(chunk); err != nil {
 				return conv.ID, "", err

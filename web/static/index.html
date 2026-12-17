@@ -1888,9 +1888,14 @@
       var log = chatScroll;
       if (log) log.scrollTop = log.scrollHeight;
     }
-    function addUserMsg(text, iso, imgs, loc) {
+    function addUserMsg(text, iso, imgs, loc, pid) {
       var m = document.createElement("div");
       m.className = "msg msg-user";
+      // Row identity: the client token generated at send time (the send's
+      // data-pid). The server echoes it on the "user" event and rides it
+      // in the pulled rows (Message.client_token) — the bind to THIS
+      // element is by identity, not position.
+      if (pid) m.setAttribute("data-pid", pid);
       m.innerHTML = '<div class="msg-head"><span class="who"></span><span class="when"></span></div><div class="bubble md-bubble"></div>';
       m.querySelector(".who").textContent = (me && (me.display_name || me.handle)) || "you";
       var d = new Date(iso);
@@ -1940,6 +1945,48 @@
       chatLog.appendChild(m);
       if (!noAutoScroll) chatScroll.scrollTop = chatScroll.scrollHeight;
       return m;
+    }
+
+    // The UNCONFIRMED state (the send's failure feedback, instead of a
+    // silent ghost drop): the row stands wearing a "sending…"/
+    // "send failed" chip and a ✕. The ✕ removes the row locally and
+    // deletes the send's queued row by client token server-side (best
+    // effort — a 404 means it never reached the queue, or already
+    // delivered: both fine).
+    function markUnconfirmed(row, token, failed) {
+      if (!row || !row.isConnected) return;
+      if (row.getAttribute("data-seq")) return; // confirmed meanwhile
+      if (row.getAttribute("data-unconfirmed")) return;
+      row.setAttribute("data-unconfirmed", failed ? "failed" : "pending");
+      var head = row.querySelector(".msg-head") || row;
+      var chip = document.createElement("span");
+      chip.className = "unconf-chip";
+      chip.textContent = failed ? "send failed" : "sending…";
+      var x = document.createElement("button");
+      x.type = "button";
+      x.className = "unconf-x";
+      x.textContent = "✕";
+      x.title = failed ? "Remove the failed send" : "Cancel this send";
+      x.addEventListener("click", function () {
+        row.remove();
+        if (token && convID) {
+          fetch("/api/conversations/" + convID + "/queue/token/" + encodeURIComponent(token), { method: "DELETE" }).catch(function () {});
+        }
+      });
+      head.appendChild(chip);
+      head.appendChild(x);
+    }
+
+    // The confirmation's undo for markUnconfirmed: the "user" event (or
+    // a pull/sync adoption) tagged the row AFTER it was marked — the
+    // chip is stale (the send went through), strip it.
+    function clearUnconfirmed(row) {
+      if (!row || !row.getAttribute("data-unconfirmed")) return;
+      row.removeAttribute("data-unconfirmed");
+      var chip = row.querySelector(".unconf-chip");
+      if (chip) chip.remove();
+      var x = row.querySelector(".unconf-x");
+      if (x) x.remove();
     }
 
     // Creates the assistant message element (head + optional reasoning +
@@ -3526,8 +3573,17 @@
         // the optimistic row with its seq now, at render time, instead of
         // waiting for the done event. A re-attaching view already has the
         // row from history (tagged) — the event is a no-op for it.
-        var uRow = lastUserRow();
-        if (uRow && !uRow.getAttribute("data-seq")) uRow.setAttribute("data-seq", String(p.seq));
+        // Identity-first binding: the client token (the send's data-pid,
+        // echoed by the server) names THIS exact row; lastUserRow
+        // (positional) is the fallback for a server without the token
+        // (old builds — the echo is additive, they never send it).
+        var uRow = null;
+        if (p.client_token) uRow = chatLog.querySelector('[data-pid="' + p.client_token + '"]');
+        if (!uRow) uRow = lastUserRow();
+        if (uRow && !uRow.getAttribute("data-seq")) {
+          uRow.setAttribute("data-seq", String(p.seq));
+          clearUnconfirmed(uRow); // a late confirmation undoes the "send failed" mark
+        }
         // The delivered head's queue identity (the queued-row dedupe):
         // retire a queued twin already on screen for that id (a
         // pre-headers nudge rendered it beside the untagged optimistic
@@ -4389,12 +4445,25 @@
             pulled++;
             return;
           }
+          // Identity-first adoption: the row's client token (the send's
+          // data-pid) names the exact optimistic row — no positional
+          // guess (a positional bind is what raced before).
+          var pidRow = m.client_token ? chatLog.querySelector('[data-pid="' + m.client_token + '"]') : null;
+          if (pidRow && !pidRow.getAttribute("data-seq")) {
+            pidRow.setAttribute("data-seq", String(m.seq));
+            clearUnconfirmed(pidRow);
+            onScreen[String(m.seq)] = true;
+            pulled++;
+            return;
+          }
           // The optimistic row (an idle send whose "user" event has not
           // been processed yet - the delivery nudge's pull beat the
           // stream event): adopt it in place instead of rendering a
           // duplicate. An untagged user row can only exist before the
           // in-flight turn's "user" event; a mid-turn delivery arrives
-          // after it, so this cannot swallow a different row.
+          // after it, so this cannot swallow a different row. (The
+          // positional fallback — token adoption above covers the sends
+          // that carry one.)
           var optRow = lastUserRow();
           if (optRow && !optRow.getAttribute("data-seq")) {
             optRow.setAttribute("data-seq", String(m.seq));
@@ -4461,11 +4530,17 @@
       // userText + the optimistic row it renders are composed AFTER the
       // deferred uploads land (the marker names each image by its
       // user_path — the upload response's name authority): see the block
-      // after the conversation's create. A failed send persisted
-      // nothing: the "user" stream event (which tags the row) never
-      // arrived, so the catch removes an untagged row (the ghost).
+      // after the conversation's create.
       var userText = null;
       var optimisticRow = null;
+      // Row identity: this send's client token — the row's data-pid,
+      // sent in the request body, echoed by the server on the "user"
+      // event and in the pulled rows. The bind to the row is by this
+      // identity, not by position (the positional bind raced across the
+      // nudge-pull and the stream event). A send that never confirmed
+      // stands as the unconfirmed row (the "sending…" chip + the ✕),
+      // never a silently dropped ghost.
+      var sendToken = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : "p" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
       // The Thinking... bubble is created AFTER the POST's content-type
       // check (the SSE branch only - a BUSY conversation's send answers
       // with the queue state, JSON, not a stream). The bubble is
@@ -4611,7 +4686,18 @@
         // known-pending queue defers the render to the busy answer's
         // queue state (styled queued from the start).
         if (!queuedEls.length) {
-          try { optimisticRow = addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation); } catch (e) { optimisticRow = null; }
+          try { optimisticRow = addUserMsg(userText, new Date().toISOString(), sentImages, sentLocation, sendToken); } catch (e) { optimisticRow = null; }
+        }
+        // The UNCONFIRMED state: the "user" event (the send's confirmation)
+        // should tag the row within the round trip; if 5 s pass untagged
+        // (a flaky network, a server that never received it) the row gets
+        // the visible "sending…" + ✕ instead of standing silently (a
+        // confirmed send clears the condition — the tag is set by then).
+        if (optimisticRow) {
+          var unconfRow = optimisticRow;
+          setTimeout(function () {
+            if (unconfRow.isConnected && !unconfRow.getAttribute("data-seq")) markUnconfirmed(unconfRow, sendToken, false);
+          }, 5000);
         }
         // Track the in-flight stream per conversation (the user may navigate
         // away mid-turn: the turn keeps running server-side and is persisted,
@@ -4623,8 +4709,10 @@
         // server bakes the image + location markers from what it
         // resolves) + the landed images by PATH (each upload response's
         // user_path — the name authority; the bytes never ride the
-        // message, the file is the workspace's).
-        var payload = { message: text };
+        // message, the file is the workspace's) + this send's client
+        // token (the row-identity bind — the server persists it on the
+        // queued + user rows and echoes it on the "user" event).
+        var payload = { message: text, client_token: sendToken };
         if (sentImages.length) {
           payload.images = sentImages.map(function (im) {
             return { path: im.userPath };
@@ -4731,9 +4819,11 @@
         }
       } catch (err) {
         // A send that never reached the turn (the "user" stream event
-        // never tagged the row) persisted nothing: drop the optimistic
-        // row (the ghost), whatever the failure.
-        if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove();
+        // never tagged the row) is UNCONFIRMED, not dropped: the user
+        // sees it failed (a silently dropped ghost would look like the
+        // message was sent) and has the ✕ to remove it (which also
+        // deletes the queued row by token, in case it landed).
+        if (optimisticRow && !optimisticRow.getAttribute("data-seq")) markUnconfirmed(optimisticRow, sendToken, true);
         // A failed DEFERRED UPLOAD (the new-chat pick that rode the
         // send's create): restore the composer's staging WITH the
         // failed state (retry or remove — the gate blocks the re-send
@@ -5647,6 +5737,15 @@
               placePulledUserRow(m.seq, [swapEl]);
               return;
             }
+            // Identity-first adoption: the row's client token (the send's
+            // data-pid) names the exact optimistic row (no positional
+            // guess — the bind that raced before).
+            var pidRow2 = m.client_token ? log.querySelector('[data-pid="' + m.client_token + '"]') : null;
+            if (pidRow2 && !pidRow2.getAttribute("data-seq")) {
+              pidRow2.setAttribute("data-seq", String(m.seq));
+              clearUnconfirmed(pidRow2);
+              return;
+            }
             // SAFETY NET: the user row is normally tagged by the "user"
             // stream event (at turn start). An untagged optimistic row
             // here means that event was missed (a stream drop in the
@@ -5654,10 +5753,13 @@
             // duplicating. No text match: the last untagged user row is
             // this turn's optimistic row (one in-flight turn per
             // conversation — a second send 409s), and a rendered bubble
-            // is not verbatim (markdown rewrites the text).
+            // is not verbatim (markdown rewrites the text). (The
+            // positional fallback — token adoption above covers the
+            // sends that carry one.)
             var lastUser = lastUserRow();
             if (lastUser && !lastUser.getAttribute("data-seq")) {
               lastUser.setAttribute("data-seq", String(m.seq));
+              clearUnconfirmed(lastUser);
               return;
             }
           } else if (m.role === "assistant" && m.content) {

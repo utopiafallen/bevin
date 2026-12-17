@@ -1690,3 +1690,28 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   resize: none;
 }
 .msg-queued-acts { display: flex; gap: 0.4rem; margin-top: 0.35rem; }
+
+/* ---- The UNCONFIRMED send state (the row whose "user" event never
+   tagged it — a flaky network, or a server that never received the
+   send): the row stands wearing a "sending…"/"send failed" chip and a
+   ✕ that cancels the send (removes the row + deletes its queued row by
+   client token). Sits in the row's head, beside the timestamp. */
+.unconf-chip {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  font-weight: 500;
+  opacity: 0.85;
+  margin-left: 0.4rem;
+}
+.unconf-x {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--text-muted);
+  opacity: 0.6;
+  font-size: 0.8rem;
+  line-height: 1;
+  padding: 0.1rem 0.25rem;
+  border-radius: 4px;
+}
+.unconf-x:hover { background: var(--border); opacity: 1; }

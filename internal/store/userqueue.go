@@ -73,20 +73,27 @@ type QueuedUserMessage struct {
 	Held           bool            `json:"held"`
 	CreatedAt      string          `json:"created_at"`
 	DeliveredAt    string          `json:"delivered_at,omitempty"`
+	// ClientToken: the client's name for this row (the send POST's
+	// client_token — the row the client rendered optimistically, born
+	// with the same token as data-pid). '' = a row the client never
+	// named (old clients). The "user" event's client_token echo + the
+	// P3 row's column are the token's journey (the row-identity
+	// contract: bind by key, not by DOM position).
+	ClientToken string `json:"client_token,omitempty"`
 }
 
 // queuedSelect is the P27 row's column list (every reader uses it, so the
 // scan shape has one definition). delivered_at is COALESCEd: fresh rows
 // carry NULL (a NULL would not scan into a string).
-const queuedSelect = `id, conversation_id, content, location, images, state, held, created_at, COALESCE(delivered_at, '') AS delivered_at`
+const queuedSelect = `id, conversation_id, content, location, images, state, held, created_at, COALESCE(delivered_at, '') AS delivered_at, client_token`
 
 // queueRowToMsg decodes one P27 row (the location/images JSON, the held
-// flag, the optional delivered_at).
-func queueRowToMsg(id int64, convID, content, locStr, imgStr, state string, held int, createdAt, deliveredAt string) (*QueuedUserMessage, error) {
+// flag, the optional delivered_at, the client token).
+func queueRowToMsg(id int64, convID, content, locStr, imgStr, state string, held int, createdAt, deliveredAt, clientToken string) (*QueuedUserMessage, error) {
 	m := &QueuedUserMessage{
 		ID: id, ConversationID: convID, Content: content,
 		State: state, Held: held != 0, CreatedAt: createdAt,
-		DeliveredAt: deliveredAt,
+		DeliveredAt: deliveredAt, ClientToken: clientToken,
 	}
 	if locStr != "" {
 		var loc QueuedLocation
@@ -106,8 +113,10 @@ func queueRowToMsg(id int64, convID, content, locStr, imgStr, state string, held
 // EnqueueUserMessage appends a queued user message to the conversation's
 // FIFO (the P27 row). The conversation must exist; an empty message (no
 // content, images, or location) is rejected — the send path validates the
-// same way it rejects empty turns today.
-func (s *UserStore) EnqueueUserMessage(convID, content string, loc *QueuedLocation, images []QueuedImage) (*QueuedUserMessage, error) {
+// same way it rejects empty turns today. clientToken is the client's name
+// for the row (the send's optimistic row's data-pid; "" when the client
+// sent none).
+func (s *UserStore) EnqueueUserMessage(convID, content string, loc *QueuedLocation, images []QueuedImage, clientToken string) (*QueuedUserMessage, error) {
 	if _, err := s.GetConversation(convID); err != nil {
 		return nil, err
 	}
@@ -130,26 +139,27 @@ func (s *UserStore) EnqueueUserMessage(convID, content string, loc *QueuedLocati
 		imgStr = string(b)
 	}
 	var (
-		id        int64
-		content2  string
-		loc2Str   string
-		img2Str   string
-		state     string
-		held      int
-		createdAt string
-		delivAt   string
-		convID2   string
+		id         int64
+		content2   string
+		loc2Str    string
+		img2Str    string
+		state      string
+		held       int
+		createdAt  string
+		delivAt    string
+		convID2    string
+		clientTok2 string
 	)
 	err := s.db.QueryRow(
-		`INSERT INTO queued_user_messages (conversation_id, content, location, images, state, held, created_at)
-		 VALUES (?, ?, ?, ?, ?, 0, ?)
+		`INSERT INTO queued_user_messages (conversation_id, content, location, images, state, held, created_at, client_token)
+		 VALUES (?, ?, ?, ?, ?, 0, ?, ?)
 		 RETURNING `+queuedSelect,
-		convID, content, locStr, imgStr, QueuedUserQueued, nowUTC(),
-	).Scan(&id, &convID2, &content2, &loc2Str, &img2Str, &state, &held, &createdAt, &delivAt)
+		convID, content, locStr, imgStr, QueuedUserQueued, nowUTC(), clientToken,
+	).Scan(&id, &convID2, &content2, &loc2Str, &img2Str, &state, &held, &createdAt, &delivAt, &clientTok2)
 	if err != nil {
 		return nil, err
 	}
-	return queueRowToMsg(id, convID2, content2, loc2Str, img2Str, state, held, createdAt, delivAt)
+	return queueRowToMsg(id, convID2, content2, loc2Str, img2Str, state, held, createdAt, delivAt, clientTok2)
 }
 
 // GetQueuedUserMessage returns one P27 row by id (any state) or nil when
@@ -164,17 +174,18 @@ func (s *UserStore) GetQueuedUserMessage(id int64) (*QueuedUserMessage, error) {
 		state              string
 		held               int
 		createdAt, delivAt string
+		clientToken        string
 	)
 	err := s.db.QueryRow(
 		`SELECT `+queuedSelect+` FROM queued_user_messages WHERE id = ?`, id,
-	).Scan(&id2, &convID, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt)
+	).Scan(&id2, &convID, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt, &clientToken)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return queueRowToMsg(id2, convID, content, locStr, imgStr, state, held, createdAt, delivAt)
+	return queueRowToMsg(id2, convID, content, locStr, imgStr, state, held, createdAt, delivAt, clientToken)
 }
 
 // PeekQueuedUserMessage returns the head of the conversation's queue (the
@@ -187,12 +198,13 @@ func (s *UserStore) PeekQueuedUserMessage(convID string) (*QueuedUserMessage, er
 		content, locStr, imgStr, state string
 		held                           int
 		createdAt, delivAt             string
+		clientToken                    string
 	)
 	err := s.db.QueryRow(
 		`SELECT `+queuedSelect+` FROM queued_user_messages
 		 WHERE conversation_id = ? AND state = ?
 		 ORDER BY id LIMIT 1`, convID, QueuedUserQueued,
-	).Scan(&id, &convID2, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt)
+	).Scan(&id, &convID2, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt, &clientToken)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -201,7 +213,7 @@ func (s *UserStore) PeekQueuedUserMessage(convID string) (*QueuedUserMessage, er
 	}
 	// The row's conversation_id is the parameter (the WHERE clause) — the
 	// throwaway scan keeps the shared select list intact.
-	return queueRowToMsg(id, convID, content, locStr, imgStr, state, held, createdAt, delivAt)
+	return queueRowToMsg(id, convID, content, locStr, imgStr, state, held, createdAt, delivAt, clientToken)
 }
 
 // ListQueuedUserMessages returns the conversation's queued rows in FIFO
@@ -224,11 +236,12 @@ func (s *UserStore) ListQueuedUserMessages(convID string) ([]QueuedUserMessage, 
 			content, locStr, imgStr, state string
 			held                           int
 			createdAt, delivAt             string
+			clientToken                    string
 		)
-		if err := rows.Scan(&id, &convID2, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt); err != nil {
+		if err := rows.Scan(&id, &convID2, &content, &locStr, &imgStr, &state, &held, &createdAt, &delivAt, &clientToken); err != nil {
 			return nil, err
 		}
-		m, err := queueRowToMsg(id, convID, content, locStr, imgStr, state, held, createdAt, delivAt)
+		m, err := queueRowToMsg(id, convID, content, locStr, imgStr, state, held, createdAt, delivAt, clientToken)
 		if err != nil {
 			return nil, err
 		}
@@ -304,6 +317,31 @@ func (s *UserStore) CancelQueuedUserMessage(id int64) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("queued message %d: not in the queue", id)
+	}
+	return nil
+}
+
+// CancelQueuedUserMessageByToken cancels the conversation's queued row the
+// client named with this token — the UNCONFIRMED send's remove: the
+// client's optimistic row never learned the row's queue id (the
+// turn-start POST opens a stream, no id in the response), so the client's
+// own token is the only key it holds. Same semantics as the id form
+// (canceled lifecycle record, queued rows only); 0 rows = the token named
+// nothing still queued (the send never reached the server, or the row
+// already delivered — the caller treats both as "nothing to remove").
+func (s *UserStore) CancelQueuedUserMessageByToken(convID, token string) error {
+	if token == "" {
+		return fmt.Errorf("queued message: empty client token")
+	}
+	res, err := s.db.Exec(
+		`UPDATE queued_user_messages SET state = ?
+		 WHERE conversation_id = ? AND client_token = ? AND state = ?`,
+		QueuedUserCanceled, convID, token, QueuedUserQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("queued message: token named no queued row (not in the queue)")
 	}
 	return nil
 }

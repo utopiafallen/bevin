@@ -23,37 +23,37 @@ func TestUserMessageQueue(t *testing.T) {
 	}
 
 	// An empty message (no content, images, or location) is rejected.
-	if _, err := us.EnqueueUserMessage(conv.ID, "", nil, nil); err == nil {
+	if _, err := us.EnqueueUserMessage(conv.ID, "", nil, nil, ""); err == nil {
 		t.Fatal("an empty queued message must be rejected")
 	}
 	// Enqueue into an unknown conversation is rejected.
-	if _, err := us.EnqueueUserMessage("nope", "hi", nil, nil); err == nil {
+	if _, err := us.EnqueueUserMessage("nope", "hi", nil, nil, ""); err == nil {
 		t.Fatal("enqueue into an unknown conversation must fail")
 	}
 
 	// FIFO: three plain rows, then one with a location, one with images.
-	m1, err := us.EnqueueUserMessage(conv.ID, "first", nil, nil)
+	m1, err := us.EnqueueUserMessage(conv.ID, "first", nil, nil, "")
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	if m1.State != QueuedUserQueued {
 		t.Fatalf("a fresh row must be queued: %+v", m1)
 	}
-	m2, err := us.EnqueueUserMessage(conv.ID, "second", nil, nil)
+	m2, err := us.EnqueueUserMessage(conv.ID, "second", nil, nil, "")
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
-	m3, err := us.EnqueueUserMessage(conv.ID, "third", nil, nil)
+	m3, err := us.EnqueueUserMessage(conv.ID, "third", nil, nil, "")
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	loc := &QueuedLocation{Lat: 37.7, Lon: -122.4, AccuracyM: 12.4}
-	m4, err := us.EnqueueUserMessage(conv.ID, "with loc", loc, nil)
+	m4, err := us.EnqueueUserMessage(conv.ID, "with loc", loc, nil, "")
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	imgs := []QueuedImage{{Name: "a.png", MimeType: "image/png", Data: "aGVsbG8="}}
-	m5, err := us.EnqueueUserMessage(conv.ID, "with img", nil, imgs)
+	m5, err := us.EnqueueUserMessage(conv.ID, "with img", nil, imgs, "")
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestUserMessageQueue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	if _, err := us.EnqueueUserMessage(delConv.ID, "doomed msg", nil, nil); err != nil {
+	if _, err := us.EnqueueUserMessage(delConv.ID, "doomed msg", nil, nil, ""); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	if err := us.DeleteConversation(delConv.ID); err != nil {
@@ -189,11 +189,116 @@ func TestUserMessageQueueContentVerbatim(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 	orig := "hello [location shared: 1.00000, 2.00000] world"
-	m, err := us.EnqueueUserMessage(conv.ID, orig, nil, nil)
+	m, err := us.EnqueueUserMessage(conv.ID, orig, nil, nil, "")
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	if m.Content != orig || !strings.Contains(m.Content, "[location shared:") {
 		t.Fatalf("content must be stored verbatim: %q", m.Content)
+	}
+}
+
+// TestUserMessageQueueClientToken is the store-level half of the row-
+// identity contract: the client token the send POST names rides the P27
+// row (the key the UNCONFIRMED send's remove cancels by), survives an
+// edit (the identity outlives the content), and is scoped to the
+// conversation (a token names nothing in another conversation's queue).
+func TestUserMessageQueueClientToken(t *testing.T) {
+	us, err := OpenUser(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenUser: %v", err)
+	}
+	defer us.Close()
+
+	conv, err := us.CreateConversation("token conv", "m")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	conv2, err := us.CreateConversation("token conv 2", "m")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	tok := "p-abc-123"
+	m, err := us.EnqueueUserMessage(conv.ID, "with token", nil, nil, tok)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if m.ClientToken != tok {
+		t.Fatalf("token round-trip: %q, want %q", m.ClientToken, tok)
+	}
+
+	// A tokenless row (an old client) carries the empty string.
+	m2, err := us.EnqueueUserMessage(conv.ID, "no token", nil, nil, "")
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if m2.ClientToken != "" {
+		t.Fatalf("a tokenless row must have an empty token: %q", m2.ClientToken)
+	}
+
+	// An edit rewrites the content but NOT the token (the row's identity
+	// outlives its text).
+	if err := us.EditQueuedUserMessage(m.ID, "with token (edited)", nil, nil); err != nil {
+		t.Fatalf("Edit: %v", err)
+	}
+	edited, err := us.GetQueuedUserMessage(m.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if edited.ClientToken != tok {
+		t.Fatalf("the edit must keep the token: %q", edited.ClientToken)
+	}
+
+	// Cancel by token drops the queued row (canceled lifecycle record).
+	if err := us.CancelQueuedUserMessageByToken(conv.ID, tok); err != nil {
+		t.Fatalf("CancelByToken: %v", err)
+	}
+	got, err := us.GetQueuedUserMessage(m.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != QueuedUserCanceled {
+		t.Fatalf("cancel by token must mark the row canceled: %+v", got)
+	}
+	// The row is out of the live FIFO (the survivor is the only row left).
+	list, err := us.ListQueuedUserMessages(conv.ID)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != m2.ID {
+		t.Fatalf("the live FIFO must hold only the survivor: %+v", list)
+	}
+
+	// A second cancel of the same token (it named nothing still queued)
+	// fails — the caller treats it as "nothing to remove".
+	if err := us.CancelQueuedUserMessageByToken(conv.ID, tok); err == nil {
+		t.Fatal("canceling the same token twice must fail")
+	}
+	if err := us.CancelQueuedUserMessageByToken(conv.ID, "nope"); err == nil {
+		t.Fatal("an unknown token must fail")
+	}
+	if err := us.CancelQueuedUserMessageByToken(conv.ID, ""); err == nil {
+		t.Fatal("an empty token must fail")
+	}
+
+	// Conversation scope: a row in another conversation under the same
+	// token is invisible to this conversation's cancel.
+	m3, err := us.EnqueueUserMessage(conv2.ID, "elsewhere", nil, nil, tok)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if err := us.CancelQueuedUserMessageByToken(conv.ID, tok); err == nil {
+		t.Fatal("a token must not reach another conversation's queue")
+	}
+	if err := us.CancelQueuedUserMessageByToken(conv2.ID, tok); err != nil {
+		t.Fatalf("cancel in the row's own conversation: %v", err)
+	}
+	got3, err := us.GetQueuedUserMessage(m3.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got3.State != QueuedUserCanceled {
+		t.Fatalf("the own-conversation cancel must land: %+v", got3)
 	}
 }
