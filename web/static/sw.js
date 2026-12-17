@@ -19,7 +19,7 @@
  */
 "use strict";
 
-const VERSION = "shell-v3";
+const VERSION = "shell-v4";
 const CACHE = "bevin-" + VERSION;
 
 // The app shell, precached at install so first open after install works
