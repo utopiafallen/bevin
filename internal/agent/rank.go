@@ -85,17 +85,26 @@ const rankLexicalWeight = 0.10
 // kindCal — the per-unit-kind cosine calibration (the calibration
 // pass's FIT — the search-scoring doc's LIVE-lecture-probe fit): the
 // monotone affine a·c+b that maps each unit kind's raw cosine onto the
-// shared (text-chunk-calibrated) scale. text-chunk and "" (a pre-unit
-// legacy point) are the ANCHOR: identity, deliberately absent.
+// shared (text-chunk-calibrated) scale. text-chunk (docx/pdf text
+// units) and "" (plain-text files — the IndexFile path writes no unit
+// payload) are the ANCHOR: identity, deliberately absent.
 //
-// Fit anchors (2026-12-15; the instrument keeps logging the raw
-// cosine, so the fit is re-runnable as the stream grows):
+// Fit anchors (2026-12-15; the video-frames row re-fitted 2026-12-18
+// when frame units first appeared in negative-query log lines — the
+// instrument keeps logging the raw cosine, so the fit is re-runnable
+// as the stream grows):
 //
 //	audio-window  raw 0.585  (a negative-query median)      -> 0.58
-//	             raw 0.6989 (the GT-window medians' median) -> 0.75
-//	video-frames  raw 0.585  (the audio proxy — the negative
-//	             query's recall carried no frame units)     -> 0.58
-//	             raw 0.7018 (the GT-window medians' median) -> 0.75
+//	             raw 0.6989 (the Q1 top on-topic window —
+//	             the eigenvector-computation segment; the GT
+//	             definition window is 0.6969, one slot below) -> 0.75
+//	video-frames  raw 0.5691 (the measured negative median —
+//	             the limit-25 negative probe, n=13, band
+//	             0.5652-0.5754; the 12-15 anchor was an audio
+//	             proxy, the negative recall carried no frames) -> 0.58
+//	             raw 0.7044 (the max frame inside a GT range —
+//	             the characteristic-polynomial segment, pure
+//	             content)                                   -> 0.75
 //	image         raw 0.601  (a negative-query max)         -> 0.58
 //	             raw 0.793  (the GT hit)                    -> 0.75
 //	conversation  percentile alignment to the measured text
@@ -121,7 +130,7 @@ type kindCalRow struct{ a, b float64 }
 
 var kindCal = map[string]kindCalRow{
 	UnitAudioWindow:  {a: 1.4925373134328361, b: -0.2931343283582091},
-	UnitVideoFrames:  {a: 1.4554794520547947, b: -0.27145547945205484},
+	UnitVideoFrames:  {a: 1.257092962172446, b: -0.1354439120614669},
 	UnitImage:        {a: 0.8854166666666666, b: 0.04786458333333332},
 	KindConversation: {a: 1.1037005407795104, b: -0.11398327763820582},
 }

@@ -60,14 +60,14 @@ func TestKindCalibrationAnchors(t *testing.T) {
 	}{
 		{UnitAudioWindow, 0.585, 0.58},
 		{UnitAudioWindow, 0.6989, 0.75},
-		{UnitVideoFrames, 0.585, 0.58},
-		{UnitVideoFrames, 0.7018, 0.75},
+		{UnitVideoFrames, 0.5691257, 0.58},  // the measured negative median (2026-12-18)
+		{UnitVideoFrames, 0.70435834, 0.75}, // the max frame inside a GT range
 		{UnitImage, 0.601, 0.58},
 		{UnitImage, 0.793, 0.75},
 		{KindConversation, 0.7326058, 0.69459414},  // the text reference's p50
 		{KindConversation, 0.76572096, 0.73114336}, // the text reference's p90
 		{UnitTextChunk, 0.71, 0.71},                // the anchor: identity
-		{"", 0.71, 0.71},                           // a pre-unit legacy point: identity
+		{"", 0.71, 0.71},                           // a plain-text file point (no unit payload): identity
 	}
 	for _, c := range cases {
 		if got := calibrateKind(c.kind, c.raw); math.Abs(got-c.want) > 1e-9 {
