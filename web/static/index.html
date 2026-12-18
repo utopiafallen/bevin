@@ -4166,6 +4166,10 @@
       var m = document.createElement("div");
       m.className = "msg msg-user msg-queued" + (row.held ? " msg-queued-held" : "");
       m.setAttribute("data-qid", String(row.id));
+      // Row identity: the send's client token (the optimistic twin's
+      // data-pid) — the delivered row's client_token echo binds the
+      // commit to this element by key, not by content match.
+      if (row.client_token) m.setAttribute("data-pid", row.client_token);
       var head = document.createElement("div");
       head.className = "msg-head";
       var who = document.createElement("span");
@@ -4294,7 +4298,16 @@
       // snapshot's time); the remembered ids carry the snapshot's time.
       // A delivered row never re-queues, so the filter never drops a
       // live row.
-      shown = shown.filter(function (r) { return !deliveredQueueIds[String(r.id)]; });
+      shown = shown.filter(function (r) {
+        if (deliveredQueueIds[String(r.id)]) return false;
+        // A stale snapshot (fetched before the delivery's mark, resolved
+        // after) still names a row this tab already committed: its client
+        // token wears a data-seq on screen (the solid row) — re-rendering
+        // the chip would duplicate it, and the chip's tail pin would then
+        // break the pulled-row placement.
+        if (r.client_token && chatLog.querySelector('[data-pid="' + r.client_token + '"][data-seq]')) return false;
+        return true;
+      });
       // The editor's row, if it is still shown: repainted below with the
       // captured state, and the hold STAYS set (the editor still owns the
       // row). Row gone (delivered/deleted/skipped head): release the hold
@@ -4452,6 +4465,16 @@
     // the text).
     function findQueuedRowFor(m) {
       var qEls = chatLog.querySelectorAll(".msg-queued");
+      // Identity first: the chip carries the send's client token
+      // (data-pid) and the delivered row carries it back (client_token)
+      // — an unambiguous bind where the content match below is not (an
+      // image send's persisted content is the raw text + the attachment
+      // marker line, the chip's is the raw text).
+      if (m.client_token) {
+        for (var q0 = 0; q0 < qEls.length; q0++) {
+          if (qEls[q0].getAttribute("data-pid") === m.client_token) return qEls[q0];
+        }
+      }
       for (var q = 0; q < qEls.length; q++) {
         var qid = qEls[q].getAttribute("data-qid");
         var qr = null;
@@ -4460,7 +4483,15 @@
         }
         if (!qr) continue;
         if ((qr.content || "") !== (m.content || "")) continue;
-        if ((qr.images || []).length !== (m.images || []).length) continue;
+        // The /messages wire has no images field — the attachments ride
+        // P20 rows; count the image-kind ones (m.images: legacy fallback).
+        var mImgs = m.images ? m.images.length : 0;
+        if (!mImgs && m.attachments) {
+          for (var mi = 0; mi < m.attachments.length; mi++) {
+            if (m.attachments[mi].kind === "image") mImgs++;
+          }
+        }
+        if ((qr.images || []).length !== mImgs) continue;
         return qEls[q];
       }
       return null;
@@ -5389,9 +5420,20 @@
         log.appendChild(tk);
       }
       // Tag every element this row added (a message may add several — the
-      // bubble + tool rows) with the persisted seq.
+      // bubble + tool rows) with the persisted seq. The appendChild
+      // wrapper pins the queue chips to the log's TAIL (re-appending them
+      // after every element this row added), so this row's elements sit
+      // just BEFORE the chip run and the blind [before..tail] range
+      // would tag the chips instead (a queue row must never wear a seq —
+      // the queue layer places it) and miss the real rows: the pulled
+      // row then sat untagged at the queue area, "stuck in the queue",
+      // until a later sync adopted it. Start before the chip run and
+      // skip any chip that sneaks in.
       if (typeof m.seq === "number") {
-        for (var t = before; t < log.children.length; t++) {
+        var kq = 0;
+        while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
+        for (var t = before - kq; t < log.children.length - kq; t++) {
+          if (String(log.children[t].className).indexOf("msg-queued") !== -1) continue;
           log.children[t].setAttribute("data-seq", String(m.seq));
         }
       }
@@ -5646,8 +5688,18 @@
     // tagged rows when it looks for the first higher-seq anchor.
     function collectPulledGroup(log, before, seq, out) {
       if (typeof seq !== "number") return;
+      // The tag pass's tail-invariant rule: the row's elements sit just
+      // before the pinned queue chip run (the appendChild wrapper
+      // re-appends the chips after every element the render added), so
+      // the blind [before..] range would collect the chips and miss the
+      // rows. Start before the run, skip any chip.
+      var kq = 0;
+      while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
       var els = [];
-      for (var i = before; i < log.children.length; i++) els.push(log.children[i]);
+      for (var i = before - kq; i < log.children.length - kq; i++) {
+        if (String(log.children[i].className).indexOf("msg-queued") !== -1) continue;
+        els.push(log.children[i]);
+      }
       out.push({ seq: seq, els: els });
     }
 

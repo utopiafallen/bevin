@@ -150,7 +150,15 @@ func (a *Agent) persistDeliveredHead(ctx context.Context, us *store.UserStore, h
 	}
 	loc := queuedLocationToTurnLocation(head.Location)
 	images := queuedImagesToTurnImages(head.Images)
-	userMsg, err := us.AppendMessage(convID, roleUser, storedUserText(head.Content, images, loc), "", "", nil)
+	// AppendMessageWithClientToken: the row-identity contract the
+	// turn-start path already honors (see there) — the mid-turn row
+	// carries the send's client token, so the client's pull binds the
+	// commit to the queued row's element by key. A content match cannot:
+	// the persisted text carries the attachment/location marker lines the
+	// chip's raw content doesn't, so image and location sends never
+	// solidified in place and their pulled rows mis-placed (stuck in the
+	// queue area until a later sync).
+	userMsg, err := us.AppendMessageWithClientToken(convID, roleUser, storedUserText(head.Content, images, loc), "", "", nil, head.ClientToken)
 	if err != nil {
 		return err
 	}
