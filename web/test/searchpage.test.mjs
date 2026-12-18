@@ -1,16 +1,20 @@
-// The search page's UI contract (per-category pagination + deep links +
-// the scope surface):
+// The search page's UI contract (per-category PAGED pagination + deep
+// links + the scope surface):
 //
 //   A. The CONVERSATION SCOPE is gone from the page: no #convScopeSelect
 //      in the DOM, and no search request carries a conversation= param
 //      (the server keeps the param for the agent's surface — the page
-//      just no longer exposes it).
-//   B. PAGINATION is PER CATEGORY: the base page is 10 per leg; a section
-//      that comes back FULL (a full page may have more) offers "Load
-//      more", a SHORT page is the end (no button). The button raises
-//      ONLY that leg's top-N by a page and re-requests the whole search
-//      (a top-N is a superset of a top-N' — no offsets; the other legs
-//      re-render as-is).
+//      just no longer exposes it). The request names every leg's top-N
+//      (the page it is showing).
+//   B. PAGINATION is PER CATEGORY and PAGED (not appended): every section
+//      is a pager over its own page of 10 (the page window + Prev/Next),
+//      driven by the server's has_more flag — never by row counts (a
+//      full-looking page that came back with no more is the end). Paging
+//      one section re-requests the shared search (that leg's top-N raised
+//      by a page — a top-N is a superset of a top-N', no offsets) and
+//      re-renders ONLY that section: the other sections are the same DOM
+//      nodes, the list is one page of the results, the page does not
+//      grow.
 //   C. CONVERSATION hits deep-link: the click opens the conversation and
 //      scrolls its history to the hit's row (the .msg-focus flash) —
 //      paging backward when the row sits above the initial page (the
@@ -18,6 +22,7 @@
 //   D. FILE hits deep-link: the click opens the file's workspace and
 //      previews the file (the hit's relative_path is the browser's path
 //      field).
+//   E. A new query RESETS the pagers (every category back to page one).
 //
 // Run: cd web/test && node searchpage.test.mjs
 
@@ -96,19 +101,22 @@ function parseQuery(u) {
   return q;
 }
 
-// searchResponse: mirrors the endpoint's per-leg pagination — each leg is
-// its source sliced to the requested top-N (the param, else the global
-// limit); the file leg exists only with a workspace scope (the server's
-// gating).
+// searchResponse: mirrors the endpoint's per-leg paged response — each of
+// the four page legs is {has_more, items}: the source sliced to the
+// leg's requested top-N, with has_more set from the one-row-over fetch the
+// server does (the source extends past N). The file leg exists only with a
+// workspace scope (the server's gating).
+// NOTE the profile source is EXACTLY 10: its first page is full-looking
+// but has_more is false — the pager must believe the flag, not the count.
 function searchResponse(u) {
   const q = parseQuery(u);
-  const base = parseInt(q.limit || "10", 10);
-  const leg = (name) => (q[name] ? parseInt(q[name], 10) : base);
+  const leg = (name) => (q[name] ? parseInt(q[name], 10) : 10);
+  const wrap = (src, n) => ({ has_more: src.length > n, items: src.slice(0, Math.min(src.length, n)) });
   return {
-    conversations: convHits.slice(0, Math.min(convHits.length, leg("conversations"))),
-    memories: mems.slice(0, Math.min(mems.length, leg("memories"))),
-    profile: profs.slice(0, Math.min(profs.length, leg("profile"))),
-    workspace: q.workspace ? fileHits.slice(0, Math.min(fileHits.length, leg("files"))) : [],
+    conversations: wrap(convHits, leg("conversations")),
+    memories: wrap(mems, leg("memories")),
+    profile: wrap(profs, leg("profile")),
+    workspace: q.workspace ? wrap(fileHits, leg("files")) : { has_more: false, items: [] },
     file_content: [],
     workspaces: [],
     vault: []
@@ -255,7 +263,12 @@ const sections = () => Array.prototype.slice.call(results().querySelectorAll(".s
 const sectionByName = (name) =>
   sections().find((s) => s.querySelector(".search-sec-head").textContent.indexOf(name) === 0);
 const hitsIn = (sec) => Array.prototype.slice.call(sec.querySelectorAll(".search-hit"));
-const moreBtn = (sec) => sec.querySelector("button.search-more");
+const pagerBtn = (sec, text) =>
+  Array.prototype.slice.call(sec.querySelectorAll(".search-pager button")).find((b) => b.textContent === text) || null;
+const rangeText = (sec) => {
+  const el = sec.querySelector(".search-pager-range");
+  return el ? el.textContent : "";
+};
 const pageVisible = (id) => {
   const el = document.getElementById(id);
   return !!el && el.style.display !== "none";
@@ -281,38 +294,53 @@ await sleep(120);
 
 check("A: one search request", searchCalls.length, 1);
 check("A: the request carries no conversation= param", searchCalls[0].indexOf("conversation=") >= 0, false);
-check("A: the base request shape", searchCalls[0], "/api/search?q=runbook%20deploy&limit=10&workspace=ws1");
+check("A: the request names every leg's page", searchCalls[0], "/api/search?q=runbook%20deploy&workspace=ws1&conversations=10&memories=10&profile=10&files=10");
 
-// ---- B: per-category pagination
+// ---- B: per-category PAGED pagers (flag-driven, one section at a time)
 const convSec = sectionByName("Conversations");
 const memSec = sectionByName("Memories");
 const profSec = sectionByName("Profile");
 const fileSec = sectionByName("Workspace files");
 check("B: four sections render", [!!convSec, !!memSec, !!profSec, !!fileSec], [true, true, true, true]);
-check("B: the base page is 10 conversation hits", hitsIn(convSec).length, 10);
-check("B: the full page offers Load more", !!moreBtn(convSec), true);
+check("B: the first page is 10 conversation hits", hitsIn(convSec).length, 10);
+check("B: the pager offers Prev/Next", Array.prototype.slice.call(convSec.querySelectorAll(".search-pager button")).map((b) => b.textContent), ["Prev", "Next"]);
+check("B: page one: Prev disabled, Next enabled (has_more)", [pagerBtn(convSec, "Prev").disabled, pagerBtn(convSec, "Next").disabled], [true, false]);
+check("B: the page window reads 1–10", rangeText(convSec), "Showing 1–10");
 check("B: the short memories page renders its 3", hitsIn(memSec).length, 3);
-check("B: no Load more on a short page", !!moreBtn(memSec), false);
-check("B: the full profile page offers Load more", !!moreBtn(profSec), true);
-check("B: the single file hit, no Load more", [hitsIn(fileSec).length, !!moreBtn(fileSec)], [1, false]);
+check("B: a short page's pager is all-disabled", [pagerBtn(memSec, "Prev").disabled, pagerBtn(memSec, "Next").disabled], [true, true]);
+check("B: the full-looking profile page (exactly 10) has has_more=false → Next disabled", [hitsIn(profSec).length, pagerBtn(profSec, "Next").disabled], [10, true]);
+check("B: the single file hit, pager all-disabled", [hitsIn(fileSec).length, pagerBtn(fileSec, "Prev").disabled, pagerBtn(fileSec, "Next").disabled], [1, true, true]);
 
-moreBtn(convSec).click();
+pagerBtn(convSec, "Next").click();
 await sleep(120);
-check("B: the Load more re-requests", searchCalls.length, 2);
+check("B: the page change re-requests", searchCalls.length, 2);
 check("B: the raised param is conversations=20", searchCalls[1].indexOf("conversations=20") >= 0, true);
-check("B: no other leg is raised", /&(memories|profile|files)=\d+/.test(searchCalls[1]), false);
+check("B: the other legs stay at their page", searchCalls[1].indexOf("memories=10&profile=10&files=10") >= 0, true);
+check("B: the SAME section node is reused (no full re-render)", sectionByName("Conversations") === convSec, true);
 const convSec2 = sectionByName("Conversations");
-check("B: the refetch renders all 15 (a superset)", hitsIn(convSec2).length, 15);
-check("B: the partial page drops the button", !!moreBtn(convSec2), false);
-check("B: the other legs re-render as-is", [
-  sectionByName("Memories") ? hitsIn(sectionByName("Memories")).length : -1,
-  sectionByName("Profile") ? hitsIn(sectionByName("Profile")).length : -1
-], [3, 10]);
+check("B: the second page is the window 11–15 (5 hits, not a grown list)", hitsIn(convSec2).length, 5);
+check("B: the window reads 11–15", rangeText(convSec2), "Showing 11–15");
+check("B: the partial page: Prev enabled, Next disabled (has_more=false)", [pagerBtn(convSec2, "Prev").disabled, pagerBtn(convSec2, "Next").disabled], [false, true]);
+check("B: the other sections are the SAME nodes, untouched", [
+  sectionByName("Memories") === memSec,
+  sectionByName("Profile") === profSec,
+  sectionByName("Workspace files") === fileSec,
+  hitsIn(sectionByName("Memories")).length,
+  hitsIn(sectionByName("Profile")).length
+], [true, true, true, 3, 10]);
+
+pagerBtn(convSec2, "Prev").click();
+await sleep(120);
+const convSec3 = sectionByName("Conversations");
+check("B: Prev re-requests", searchCalls.length, 3);
+check("B: the param is back to conversations=10", searchCalls[2].indexOf("conversations=10") >= 0, true);
+check("B: the first page is back, window 1–10", [hitsIn(convSec3).length, rangeText(convSec3)], [10, "Showing 1–10"]);
+check("B: the pager state resets (Prev disabled, Next enabled)", [pagerBtn(convSec3, "Prev").disabled, pagerBtn(convSec3, "Next").disabled], [true, false]);
 
 // ---- C: the conversation hit deep link (the target row sits ABOVE the
 // initial page — seq 2 vs the newest-25 page — so the focus must page
 // backward)
-hitsIn(convSec2)[0].click();
+hitsIn(convSec3)[0].click();
 await sleep(200);
 check("C: the search page hid, the chat page shows", [pageVisible("searchPage"), pageVisible("chatCard")], [
   false,
@@ -336,6 +364,21 @@ await sleep(200);
 check("D: the workspace page shows", pageVisible("workspacePage"), true);
 check("D: the preview modal opens", document.getElementById("wsPreviewModal").hidden, false);
 check("D: the preview names the file", document.getElementById("wsPreviewName").textContent, "runbook.md");
+
+// ---- E: a new query resets the pagers (every category back to page one)
+document.getElementById("wsPreviewModal").hidden = true;
+window.showPage("search");
+await sleep(30);
+const callsBefore = searchCalls.length;
+document.getElementById("searchInput").value = "runbook deploy";
+window.runSearch();
+await sleep(120);
+check("E: the fresh search re-requests every leg at page one", searchCalls[callsBefore],
+  "/api/search?q=runbook%20deploy&workspace=ws1&conversations=10&memories=10&profile=10&files=10");
+check("E: the conversation pager is back on page one", [
+  hitsIn(sectionByName("Conversations")).length,
+  rangeText(sectionByName("Conversations"))
+], [10, "Showing 1–10"]);
 
 console.log("");
 if (jsdomErrors.length) {

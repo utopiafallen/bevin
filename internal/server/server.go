@@ -1396,9 +1396,13 @@ func (a *App) searchConversations(w http.ResponseWriter, r *http.Request) {
 // Each leg the page paginates may carry its OWN top-N — the conversations,
 // memories, profile, and files params (the workspace-file leg; "files"
 // because "workspace" is already the scope param). The page's per-category
-// "load more" raises one leg at a time (a top-N is a superset of a top-N',
-// so a refetch needs no offsets): the endpoint fetches with the largest
-// requested N and trims each leg to its own.
+// pagers raise one leg at a time (a top-N is a superset of a top-N', so a
+// refetch needs no offsets): the endpoint fetches each leg one row over its
+// requested N and stamps the leg with has_more from that extra row — the
+// page drives its pagers from the flag, never from row counts (a leg can
+// come back short of a full page when ranked scores fall off, and a short
+// page is only the end when the server says it is) — then trims each leg
+// to its own N.
 func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -1438,7 +1442,7 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 			fetchLimit = n
 		}
 	}
-	out, err := a.ag.SearchAll(r.Context(), u.Handle, q, r.URL.Query().Get("conversation"), r.URL.Query().Get("workspace"), fetchLimit)
+	out, err := a.ag.SearchAll(r.Context(), u.Handle, q, r.URL.Query().Get("conversation"), r.URL.Query().Get("workspace"), fetchLimit+1)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation or workspace not found"})
 		return
@@ -1447,19 +1451,29 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	trimAny(out, "conversations", legs["conversations"])
-	trimAny(out, "memories", legs["memories"])
-	trimAny(out, "profile", legs["profile"])
-	trimAny(out, "workspace", legs["files"])
+	setHasMore(out, "conversations", legs["conversations"])
+	setHasMore(out, "memories", legs["memories"])
+	setHasMore(out, "profile", legs["profile"])
+	setHasMore(out, "workspace", legs["files"])
 	writeJSON(w, http.StatusOK, out)
 }
 
-// trimAny cuts a SearchAll leg (a []any of its hits) to its top-N prefix in
-// place — a no-op when the leg is shorter (a partial page, nothing left).
-func trimAny(out map[string]any, key string, n int) {
-	if s, ok := out[key].([]any); ok && len(s) > n {
-		out[key] = s[:n]
+// setHasMore stamps a SearchAll leg's page flag and cuts it to its top-N
+// prefix. The leg was fetched one row over n: one that came back full
+// (len > n) has more — the extra row is dropped, has_more is true; a short
+// leg is a partial page — kept whole, has_more false. The page reads the
+// flag, not the row count, so a full-looking page is still the end when the
+// leg is exhausted.
+func setHasMore(out map[string]any, key string, n int) {
+	s, _ := out[key].([]any)
+	if len(s) > n {
+		out[key] = map[string]any{"has_more": true, "items": s[:n]}
+		return
 	}
+	if s == nil {
+		s = []any{}
+	}
+	out[key] = map[string]any{"has_more": false, "items": s}
 }
 
 // ── Jobs (the board) ─────────────────────────────

@@ -987,9 +987,12 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   margin-bottom: 0.45rem;
 }
 .search-hit { transition: background 0.15s; }
-/* The search page's per-category pagination: one ghost button under each
-   section that came back with a full page (a short page is the end). */
-.search-more { margin-top: 0.15rem; font-size: 0.8rem; padding: 0.35rem 0.8rem; }
+/* The search page's per-category paged pagers: each section carries its own
+   page window + Prev/Next under it (driven by the server's has_more flag —
+   one category's page change never touches the other sections). */
+.search-pager { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.35rem; }
+.search-pager-range { font-size: 0.78rem; color: var(--text-muted); }
+.search-pager .btn { font-size: 0.78rem; padding: 0.25rem 0.7rem; }
 /* The search deep link's landing flash: the row the conversation scrolled
    to (a brief accent glow that fades — the answer to "where was that?"). */
 @keyframes msg-focus-flash {

@@ -8602,13 +8602,17 @@ if (threadPaneEl) {
     // lexically, the selected workspace's files by name/path) and the
     // results render grouped by source, one section per source.
     //
-    // PAGINATION is per CATEGORY: each section shows SEARCH_PAGE_SIZE hits;
-    // a section whose page came back FULL (a full page may have more)
-    // offers "Load more", which raises that section's top-N by a page and
-    // re-requests the whole search with the raised param. A top-N is a
-    // superset of a top-N', so the refetch needs no offsets — every
-    // section re-renders from the fresh response (a superset of what was
-    // on screen); a SHORT page is the end (no button).
+    // PAGINATION is PER CATEGORY and PAGED, not appended: every category is
+    // a self-contained pager over its own page of SEARCH_PAGE_SIZE hits.
+    // Paging one category refetches the shared query (every leg at its own
+    // top-N — a top-N is a superset of a top-N', so no offsets) and
+    // re-renders ONLY that category's section — the other sections are not
+    // re-rendered, the page does not grow, and each section always shows
+    // exactly one page. The server stamps each leg with has_more (it
+    // fetches one row over the requested N), so the pager is driven by the
+    // flag, never by row counts — a leg can come back short of a full page
+    // when ranked scores fall off, and a short page is only the end when
+    // the server says it is.
     //
     // The workspace scope dropdown is populated from the SANCTIONED list
     // endpoint (GET /api/workspaces — the picker's `workspaces` global,
@@ -8617,7 +8621,13 @@ if (threadPaneEl) {
     // (the list + the thread layer — kept by refreshHistory).
     var SEARCH_PAGE_SIZE = 10;
     var searchLegs = ["conversations", "memories", "profile", "files"];
-    var searchState = null; // the active query: {q, ws, more: {leg: 0|page count}}
+    var searchCats = {
+      conversations: { key: "conversations", label: "Conversations", render: searchConvHit },
+      memories: { key: "memories", label: "Memories", render: searchMemHit },
+      profile: { key: "profile", label: "Profile", render: searchProfileHit },
+      files: { key: "workspace", label: "Workspace files", render: searchFileHit }
+    };
+    var searchState = null; // the active query: {q, ws, cats: {leg: {page, shown, more, busy}}}
     var convSummaries = [];
     function loadScopes() {
       // Populate the workspace scope selector (the picker's list).
@@ -8633,45 +8643,123 @@ if (threadPaneEl) {
       sel.value = (workspaces || []).some(function (w) { return w.id === keep; }) ? keep : "";
     }
 
-    // searchFetchUrl: the request for the CURRENT pagination state — the
-    // base page (SEARCH_PAGE_SIZE per leg) plus each leg's raised top-N
-    // (its "Load more" count). "files" is the workspace-file leg's param
-    // ("workspace" is already the scope param).
-    function searchFetchUrl(q, ws, more) {
-      var url = "/api/search?q=" + encodeURIComponent(q) + "&limit=" + SEARCH_PAGE_SIZE;
-      if (ws) url += "&workspace=" + encodeURIComponent(ws);
+    // searchFetchUrl: the request for the CURRENT pagination state — every
+    // leg at its own top-N (the page the category is showing). "files" is
+    // the workspace-file leg's param ("workspace" is already the scope
+    // param).
+    function searchFetchUrl() {
+      var st = searchState;
+      var url = "/api/search?q=" + encodeURIComponent(st.q);
+      if (st.ws) url += "&workspace=" + encodeURIComponent(st.ws);
       for (var i = 0; i < searchLegs.length; i++) {
-        var leg = searchLegs[i];
-        if (more[leg] > 0) url += "&" + leg + "=" + (SEARCH_PAGE_SIZE + more[leg]);
+        url += "&" + searchLegs[i] + "=" + st.cats[searchLegs[i]].page;
       }
       return url;
     }
 
-    // searchSection: one source's section — its hits + a "Load more"
-    // button when the page came back full (items.length === wanted).
-    function searchSection(label, items, wanted, render, onMore) {
-      if (!items || !items.length) return;
-      var sec = document.createElement("div");
-      sec.className = "search-sec";
-      var h = document.createElement("div");
-      h.className = "search-sec-head";
-      h.textContent = label;
-      sec.appendChild(h);
-      items.forEach(function (it) { sec.appendChild(render(it)); });
-      if (onMore && items.length === wanted) {
-        var more = document.createElement("button");
-        more.type = "button";
-        more.className = "btn btn-ghost search-more";
-        more.textContent = "Load more";
-        more.addEventListener("click", function () {
-          if (more.disabled) return;
-          more.disabled = true;
-          more.textContent = "loading…";
-          onMore();
-        });
-        sec.appendChild(more);
+    // buildSearchSections: the page skeleton — one section per source
+    // (header + hit list + its own pager), each addressed by id so a page
+    // change can touch exactly one.
+    function buildSearchSections() {
+      var box = $("searchResults");
+      box.hidden = false;
+      box.innerHTML = "";
+      searchLegs.forEach(function (leg) {
+        var sec = document.createElement("div");
+        sec.className = "search-sec";
+        sec.id = "search-sec-" + leg;
+        var h = document.createElement("div");
+        h.className = "search-sec-head";
+        h.textContent = searchCats[leg].label + (leg === "files" && searchState.ws ? " · this workspace" : "");
+        var list = document.createElement("div");
+        list.id = "search-list-" + leg;
+        var pager = document.createElement("div");
+        pager.className = "search-pager";
+        pager.id = "search-pager-" + leg;
+        sec.appendChild(h);
+        sec.appendChild(list);
+        sec.appendChild(pager);
+        box.appendChild(sec);
+      });
+    }
+
+    // searchApply: fold one leg of a response into its section ONLY — the
+    // leg's state + its hit list. The section shows the leg's page window:
+    // the last SEARCH_PAGE_SIZE of the returned top-cs.page prefix (a
+    // top-N is a superset of a top-N' — no offsets), so each page is a
+    // different window of the results and the list never grows. Returns the
+    // hits now shown.
+    function searchApply(leg, d) {
+      var cs = searchState.cats[leg];
+      var body = d[searchCats[leg].key] || {};
+      var items = body.items || [];
+      cs.shown = items.length;
+      cs.more = !!body.has_more;
+      var list = $("search-list-" + leg);
+      list.innerHTML = "";
+      var win = items.slice(Math.max(0, cs.page - SEARCH_PAGE_SIZE));
+      win.forEach(function (it) { list.appendChild(searchCats[leg].render(it)); });
+      $("search-sec-" + leg).style.display = win.length ? "" : "none";
+      return win.length;
+    }
+
+    // renderSearchPager: the category's pager — the current page window
+    // plus Prev/Next, driven by has_more (never by row counts). The window
+    // is what the section shows (its list's length); cs.shown is the total
+    // the leg returned — the last hit's rank position, the window's end.
+    function renderSearchPager(leg) {
+      var cs = searchState.cats[leg];
+      var el = $("search-pager-" + leg);
+      el.innerHTML = "";
+      var winLen = $("search-list-" + leg).children.length;
+      if (!winLen) return;
+      var range = document.createElement("span");
+      range.className = "search-pager-range";
+      if (cs.busy) {
+        range.textContent = "…";
+        el.appendChild(range);
+        return;
       }
-      $("searchResults").appendChild(sec);
+      var end = cs.shown;
+      var start = end - winLen + 1;
+      range.textContent = "Showing " + start + "–" + end;
+      el.appendChild(range);
+      var prev = document.createElement("button");
+      prev.type = "button";
+      prev.className = "btn btn-ghost search-pager-btn";
+      prev.textContent = "Prev";
+      prev.disabled = cs.page <= SEARCH_PAGE_SIZE;
+      prev.addEventListener("click", function () { searchGotoPage(leg, -1); });
+      var next = document.createElement("button");
+      next.type = "button";
+      next.className = "btn btn-ghost search-pager-btn";
+      next.textContent = "Next";
+      next.disabled = !cs.more;
+      next.addEventListener("click", function () { searchGotoPage(leg, 1); });
+      el.appendChild(prev);
+      el.appendChild(next);
+    }
+
+    // searchGotoPage: page ONE category forward/back. The fetch is the
+    // shared query (every leg at its own top-N), but only this category's
+    // state + section update — the other sections are left standing.
+    async function searchGotoPage(leg, dir) {
+      var cs = searchState.cats[leg];
+      if (cs.busy) return;
+      cs.page += dir * SEARCH_PAGE_SIZE;
+      if (cs.page < SEARCH_PAGE_SIZE) cs.page = SEARCH_PAGE_SIZE;
+      cs.busy = true;
+      renderSearchPager(leg);
+      try {
+        var r = await fetch(searchFetchUrl());
+        if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
+        searchApply(leg, await r.json());
+      } catch (err) {
+        cs.page -= dir * SEARCH_PAGE_SIZE; // the fetch failed — roll the window back
+        if (cs.page < SEARCH_PAGE_SIZE) cs.page = SEARCH_PAGE_SIZE;
+      }
+      cs.busy = false;
+      renderSearchPager(leg);
     }
 
     // searchHitItem: one result row (the shared card look; clickable =
@@ -8684,112 +8772,103 @@ if (threadPaneEl) {
       item.onmouseleave = function () { item.style.background = ""; };
       return item;
     }
-    // runSearch: a NEW query — reset the pagination state (every leg back
-    // to the base page) and render. searchRender draws the CURRENT state
-    // (the base page, or one leg raised by its "Load more").
+    // searchConvHit / searchMemHit / searchProfileHit / searchFileHit: one
+    // hit per source (the shared card look; conv + file are clickable deep
+    // links).
+    function searchConvHit(h) {
+      var item = searchHitItem(true);
+      var head = document.createElement("div");
+      head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
+      var when = "";
+      try { when = fmtWhen(new Date(h.created_at)); } catch (e) {}
+      head.textContent = (h.role === "user" ? "you" : "bevin") + (when ? " · " + when : "") + " · " + (Math.round(h.score * 100) + "%");
+      var body = document.createElement("div");
+      body.style.cssText = "font-size:.9rem;";
+      var text = h.content || "";
+      if (text.length > 160) text = text.slice(0, 160) + "…";
+      body.textContent = text;
+      item.appendChild(head);
+      item.appendChild(body);
+      // The deep link: open the conversation and scroll its history to the
+      // hit's row (the hit's seq — focusMessage flashes the landing).
+      item.addEventListener("click", function () { showPage("chat"); mainView.open(h.conversation_id, h.seq); });
+      return item;
+    }
+    function searchMemHit(m) {
+      var item = searchHitItem(false);
+      var head = document.createElement("div");
+      head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
+      head.textContent = "bevin's memory" + (m.facet ? " · " + m.facet : "");
+      var body = document.createElement("div");
+      body.style.cssText = "font-size:.9rem;";
+      body.textContent = m.statement || "";
+      item.appendChild(head);
+      item.appendChild(body);
+      return item;
+    }
+    function searchProfileHit(kv) {
+      var item = searchHitItem(false);
+      var body = document.createElement("div");
+      body.style.cssText = "font-size:.9rem;";
+      body.textContent = kv.key + ": " + kv.value;
+      item.appendChild(body);
+      return item;
+    }
+    function searchFileHit(f) {
+      var item = searchHitItem(true);
+      var head = document.createElement("div");
+      head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
+      head.textContent = "workspace file";
+      var body = document.createElement("div");
+      body.style.cssText = "font-size:.9rem;";
+      body.textContent = (f.name || f.relative_path) + (f.relative_path && f.name ? " · " + f.relative_path : "");
+      item.appendChild(head);
+      item.appendChild(body);
+      // The deep link: open the file's workspace and preview the file
+      // (the hit's relative_path is the browser's path field).
+      item.addEventListener("click", function () {
+        var title = "";
+        (workspaces || []).forEach(function (w) { if (w.id === f.workspace_id) title = w.title; });
+        showPage("workspace");
+        openWorkspace(f.workspace_id, title || "Workspace").then(function () {
+          openWsPreviewAt(f.workspace_id, { name: f.name, path: f.relative_path, size: f.size });
+        });
+      });
+      return item;
+    }
+
+    // runSearch: a NEW query — fresh pagination state (every category at
+    // its first page), the section skeletons, one fetch, every section
+    // filled from the same response.
     async function runSearch() {
       var q = $("searchInput").value.trim();
       if (!q) return;
-      searchState = {
-        q: q,
-        ws: $("scopeSelect").value,
-        more: { conversations: 0, memories: 0, profile: 0, files: 0 }
-      };
-      return searchRender();
-    }
-
-    async function searchRender() {
-      var box = $("searchResults");
-      var st = searchState;
-      box.hidden = false;
-      box.innerHTML = '<p class="muted" style="font-size:.85rem;">searching…</p>';
+      searchState = { q: q, ws: $("scopeSelect").value, cats: {} };
+      searchLegs.forEach(function (leg) {
+        searchState.cats[leg] = { page: SEARCH_PAGE_SIZE, shown: 0, more: false, busy: false };
+      });
+      buildSearchSections();
+      var d;
       try {
-        var r = await fetch(searchFetchUrl(st.q, st.ws, st.more));
+        var r = await fetch(searchFetchUrl());
         if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
-        var d = await r.json();
-        box.innerHTML = "";
-        var any = false;
-        var wsNote = st.ws ? " · this workspace" : "";
-
-        searchSection("Conversations", d.conversations, SEARCH_PAGE_SIZE + st.more.conversations, function (h) {
-          any = true;
-          var item = searchHitItem(true);
-          var head = document.createElement("div");
-          head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
-          var when = "";
-          try { when = fmtWhen(new Date(h.created_at)); } catch (e) {}
-          head.textContent = (h.role === "user" ? "you" : "bevin") + (when ? " · " + when : "") + " · " + (Math.round(h.score * 100) + "%");
-          var body = document.createElement("div");
-          body.style.cssText = "font-size:.9rem;";
-          var text = h.content || "";
-          if (text.length > 160) text = text.slice(0, 160) + "…";
-          body.textContent = text;
-          item.appendChild(head);
-          item.appendChild(body);
-          // The deep link: open the conversation and scroll its history to
-          // the hit's row (the hit's seq — focusMessage flashes the
-          // landing).
-          item.addEventListener("click", function () { showPage("chat"); mainView.open(h.conversation_id, h.seq); });
-          return item;
-        }, function () { st.more.conversations += SEARCH_PAGE_SIZE; return searchRender(); });
-
-        searchSection("Memories", d.memories, SEARCH_PAGE_SIZE + st.more.memories, function (m) {
-          any = true;
-          var item = searchHitItem(false);
-          var head = document.createElement("div");
-          head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
-          head.textContent = "bevin's memory" + (m.facet ? " · " + m.facet : "");
-          var body = document.createElement("div");
-          body.style.cssText = "font-size:.9rem;";
-          body.textContent = m.statement || "";
-          item.appendChild(head);
-          item.appendChild(body);
-          return item;
-        }, function () { st.more.memories += SEARCH_PAGE_SIZE; return searchRender(); });
-
-        searchSection("Profile", d.profile, SEARCH_PAGE_SIZE + st.more.profile, function (kv) {
-          any = true;
-          var item = searchHitItem(false);
-          var body = document.createElement("div");
-          body.style.cssText = "font-size:.9rem;";
-          body.textContent = kv.key + ": " + kv.value;
-          item.appendChild(body);
-          return item;
-        }, function () { st.more.profile += SEARCH_PAGE_SIZE; return searchRender(); });
-
-        searchSection("Workspace files" + wsNote, d.workspace, SEARCH_PAGE_SIZE + st.more.files, function (f) {
-          any = true;
-          var item = searchHitItem(true);
-          var head = document.createElement("div");
-          head.style.cssText = "font-size:.78rem; color:var(--text-muted); margin-bottom:.15rem;";
-          head.textContent = "workspace file";
-          var body = document.createElement("div");
-          body.style.cssText = "font-size:.9rem;";
-          body.textContent = (f.name || f.relative_path) + (f.relative_path && f.name ? " · " + f.relative_path : "");
-          item.appendChild(head);
-          item.appendChild(body);
-          // The deep link: open the file's workspace and preview the file
-          // (the hit's relative_path is the browser's path field).
-          item.addEventListener("click", function () {
-            var title = "";
-            (workspaces || []).forEach(function (w) { if (w.id === f.workspace_id) title = w.title; });
-            showPage("workspace");
-            openWorkspace(f.workspace_id, title || "Workspace").then(function () {
-              openWsPreviewAt(f.workspace_id, { name: f.name, path: f.relative_path, size: f.size });
-            });
-          });
-          return item;
-        }, function () { st.more.files += SEARCH_PAGE_SIZE; return searchRender(); });
-
-        if (!any) {
-          box.innerHTML = '<p class="muted" style="font-size:.85rem;">no matches in your data.</p>';
-        }
+        d = await r.json();
       } catch (err) {
+        var box = $("searchResults");
         box.innerHTML = "";
         var p = document.createElement("p");
         p.style.cssText = "font-size:.85rem; color:var(--danger);";
         p.textContent = "⚠ " + err.message;
         box.appendChild(p);
+        return;
+      }
+      var total = 0;
+      searchLegs.forEach(function (leg) {
+        total += searchApply(leg, d);
+        renderSearchPager(leg);
+      });
+      if (!total) {
+        $("searchResults").innerHTML = '<p class="muted" style="font-size:.85rem;">no matches in your data.</p>';
       }
     }
     $("searchForm").addEventListener("submit", function (e) { e.preventDefault(); runSearch(); });
