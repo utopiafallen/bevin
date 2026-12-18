@@ -19,7 +19,7 @@
  */
 "use strict";
 
-const VERSION = "shell-v4";
+const VERSION = "shell-v5";
 const CACHE = "bevin-" + VERSION;
 
 // The app shell, precached at install so first open after install works
@@ -36,6 +36,7 @@ const SHELL = [
   "/icon-192.png",
   "/icon-512.png",
   "/icon-maskable-512.png",
+  "/icon-monochrome-512.png",
   "/badge-96.png",
   "/apple-touch-icon.png",
   "/fonts/nunito-variable.woff2",
