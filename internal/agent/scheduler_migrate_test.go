@@ -25,7 +25,7 @@ func migrateSched(t *testing.T, m1Slots, m2Slots int, after time.Duration) *Sche
 		}
 		return 1
 	})
-	s.SetMigration(func(id string) []string {
+	s.SetMigration(func(id, _ string) []string {
 		switch id {
 		case "m1", "m2":
 			return []string{"m1", "m2"}
@@ -571,13 +571,13 @@ func TestAgentMigrationWiring(t *testing.T) {
 	defer a.Close()
 	// The satisfying relation: the same upstream model on any endpoint —
 	// m1 + m2 share a URL, m3 is the SAME model on another machine.
-	if got := a.modelSatisfyingPools("m1"); len(got) != 3 || got[0] != "m1" || got[1] != "m2" || got[2] != "m3" {
+	if got := a.modelSatisfyingPools("m1", ""); len(got) != 3 || got[0] != "m1" || got[1] != "m2" || got[2] != "m3" {
 		t.Fatalf("satisfying(m1) = %v, want [m1 m2 m3]", got)
 	}
-	if got := a.modelSatisfyingPools("m3"); len(got) != 3 || got[0] != "m1" || got[1] != "m2" || got[2] != "m3" {
+	if got := a.modelSatisfyingPools("m3", ""); len(got) != 3 || got[0] != "m1" || got[1] != "m2" || got[2] != "m3" {
 		t.Fatalf("satisfying(m3) = %v, want [m1 m2 m3] (the same model, symmetric)", got)
 	}
-	if got := a.modelSatisfyingPools("aux-x"); len(got) != 1 || got[0] != "aux-x" {
+	if got := a.modelSatisfyingPools("aux-x", ""); len(got) != 1 || got[0] != "aux-x" {
 		t.Fatalf("satisfying(aux-x) = %v, want [aux-x] (an aux-owned pool)", got)
 	}
 	// End to end: shorten the threshold (the mechanism is pinned in the

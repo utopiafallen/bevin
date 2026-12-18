@@ -50,26 +50,26 @@ func TestAgentSatisfyingPools(t *testing.T) {
 	// (the same model on another machine). fast is a different model — it
 	// never satisfies (nor is it satisfied by). down (known-down), autodis
 	// (auto-disabled), and disabled (admin-disabled) are not routable.
-	if got := a.modelSatisfyingPools("home"); !sameStringList(got, []string{"home", "sameurl", "otherend"}) {
+	if got := a.modelSatisfyingPools("home", ""); !sameStringList(got, []string{"home", "sameurl", "otherend"}) {
 		t.Fatalf("satisfying(home) = %v, want [home sameurl otherend]", got)
 	}
-	if got := a.modelSatisfyingPools("otherend"); !sameStringList(got, []string{"home", "sameurl", "otherend"}) {
+	if got := a.modelSatisfyingPools("otherend", ""); !sameStringList(got, []string{"home", "sameurl", "otherend"}) {
 		t.Fatalf("satisfying(otherend) = %v, want the same set (symmetric, catalog order)", got)
 	}
-	if got := a.modelSatisfyingPools("fast"); !sameStringList(got, []string{"fast"}) {
+	if got := a.modelSatisfyingPools("fast", ""); !sameStringList(got, []string{"fast"}) {
 		t.Fatalf("satisfying(fast) = %v, want [fast] (a different model is a different model)", got)
 	}
 	// A recovered endpoint rejoins.
 	a.setHealthState("down", &modelHealth{checked: true, healthy: true})
-	if got := a.modelSatisfyingPools("home"); !sameStringList(got, []string{"home", "sameurl", "otherend", "down"}) {
+	if got := a.modelSatisfyingPools("home", ""); !sameStringList(got, []string{"home", "sameurl", "otherend", "down"}) {
 		t.Fatalf("satisfying(home) after recovery = %v, want [home sameurl otherend down]", got)
 	}
 	// An aux-owned pool id (perception work) and a removed model satisfy
 	// only themselves.
-	if got := a.modelSatisfyingPools("aux-x"); !sameStringList(got, []string{"aux-x"}) {
+	if got := a.modelSatisfyingPools("aux-x", ""); !sameStringList(got, []string{"aux-x"}) {
 		t.Fatalf("satisfying(aux-x) = %v, want [aux-x]", got)
 	}
-	if got := a.modelSatisfyingPools("ghost"); !sameStringList(got, []string{"ghost"}) {
+	if got := a.modelSatisfyingPools("ghost", ""); !sameStringList(got, []string{"ghost"}) {
 		t.Fatalf("satisfying(ghost) = %v, want [ghost]", got)
 	}
 }

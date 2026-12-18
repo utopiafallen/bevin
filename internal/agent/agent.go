@@ -342,6 +342,11 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// model never changes (a conversation stays on its model — the only
 	// model switch is the provider-down failover, mid-turn).
 	a.sched.SetMigration(a.modelSatisfyingPools, QueueMigrateAfter)
+	// The pool route check (initial-schedule routing, scheduler package
+	// doc): a job submitted to a KNOWN-DOWN pool is routed at once — the
+	// failover's decision at t=0 instead of the 10-second wait + the first
+	// call dying on the dead endpoint.
+	a.sched.SetRouteInfo(a.routeInfo)
 	for _, m := range cfg.Models {
 		if !m.Enabled {
 			continue
@@ -1181,7 +1186,6 @@ func (a *Agent) isAutoDisabled(modelID string) bool {
 // state actually changes.
 func (a *Agent) SetModelAutoDisabled(modelID string, disabled bool) {
 	a.cfgMu.Lock()
-	defer a.cfgMu.Unlock()
 	changed := false
 	for i := range a.cfg.Models {
 		if a.cfg.Models[i].ID == modelID {
@@ -1192,11 +1196,18 @@ func (a *Agent) SetModelAutoDisabled(modelID string, disabled bool) {
 			break
 		}
 	}
+	a.cfgMu.Unlock()
 	if !changed {
 		return
 	}
 	if err := config.Save(a.dataDir, a.cfg); err != nil {
 		log.Printf("auto-disable: failed to persist config for model %s: %v", modelID, err)
+	}
+	if !disabled {
+		// Re-enabled: the pool is routable again for selection —
+		// re-dispatch it. AFTER the unlock (the scheduler's closures hold
+		// the scheduler lock, then the cfg lock — never the reverse).
+		a.sched.Poke(modelID)
 	}
 }
 
@@ -3457,13 +3468,18 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if endpoint == "" {
 				endpoint = g.model
 			}
-			if _, nerr := us.AppendMessage(convID, roleHarnessNotice,
-				fmt.Sprintf("The %s queue was full for %s; this reply ran on the %s endpoint.",
-					firstNonEmpty(name, conv.ActiveModelID), g.waited, endpoint),
-				"", "", nil); nerr != nil {
+			notice := fmt.Sprintf("The %s queue was full for %s; this reply ran on the %s endpoint.",
+				firstNonEmpty(name, conv.ActiveModelID), g.waited, endpoint)
+			if g.routed {
+				// The job's own pool was not routable (known-down): this is
+				// a re-route, not a queue-full migration.
+				notice = fmt.Sprintf("The %s endpoint is unavailable; this reply ran on the %s endpoint.",
+					firstNonEmpty(name, conv.ActiveModelID), endpoint)
+			}
+			if _, nerr := us.AppendMessage(convID, roleHarnessNotice, notice, "", "", nil); nerr != nil {
 				log.Printf("bevin: queue-migration notice %s: %v", convID, nerr)
 			}
-			log.Printf("bevin: turn %s queue-migrated %s → %s (queued %v)", convID, name, endpoint, g.waited)
+			log.Printf("bevin: turn %s queue-migrated %s → %s (queued %v, routed %v)", convID, name, endpoint, g.waited, g.routed)
 			usedModelID, p = g.model, p2
 		} else {
 			log.Printf("bevin: turn %s queue-migration target %s gone from the config — the turn runs on %s", convID, g.model, conv.ActiveModelID)
@@ -3681,30 +3697,58 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 			if !failoverRetried && a.isProviderDown(err, usedModelID) {
 				// PROVIDER HEALTH failover: the call died on a provider-level
-				// failure (the endpoint, not the payload) — mark the model
-				// down, persist a harness notice (display-only; the model
-				// never sees it), switch this turn's model to a healthy
-				// fallback (same upstream model on another endpoint, or
-				// another healthy main model — pickFallbackModel) and
-				// re-enter the loop: the request is rebuilt from the
+				// failure (the endpoint, not the payload). Mark the model
+				// down FIRST (the re-route's candidates are health-filtered,
+				// and the probe confirms or clears within its cycle), then
+				// the job gives up its slot and re-enters the queue for the
+				// scheduler to re-route (ReRoute): a slot in a satisfying
+				// pool (the same upstream model — other than the pool that
+				// failed, and, when the ENDPOINT is down, other than pools
+				// on the same base URL: a different key hits the same dead
+				// server), where the retry runs on THAT pool's model and
+				// the job is accounted in the pool it actually runs in (the
+				// dashboard cannot desync; the pool-exit save fires on the
+				// release). When no same-model pool exists at all — or the
+				// turn runs outside a scheduler job — the last resort
+				// stands: the inline pickFallbackModel (another healthy
+				// main model) takes over the turn. A harness notice
+				// (display-only; the model never sees it) is persisted and
+				// the loop re-enters: the request is rebuilt from the
 				// fallback's profile and the call goes out again. One
 				// failover per turn (failoverRetried) — a second failure
 				// falls through to the error paths below. A mid-stream
 				// death leaves its partial row behind (the notice below
 				// explains it; the retry's ReplyStart starts the fresh
 				// row — the UI's existing row-boundary signal).
-				if fb := a.pickFallbackModel(usedModelID, trigger, endpointDownError(err, a.endpointUnhealthy(usedModelID))); fb != "" {
-					if fp, okp := a.providerFor(fb); okp {
+				a.markModelUnhealthy(usedModelID, err)
+				exclURL := ""
+				if endpointDownError(err, a.endpointUnhealthy(usedModelID)) {
+					exclURL = a.modelBaseURL(usedModelID)
+				}
+				newModelID := ""
+				if reroute := ReRouteFromContext(ctx); reroute != nil {
+					if pool, rerr := reroute(exclURL); rerr == nil {
+						newModelID = pool
+					} else if !errors.Is(rerr, errNoReroute) {
+						// The turn was canceled (a user abort is not a
+						// provider failure — no failover): surface it.
+						return conv.ID, "", rerr
+					}
+				}
+				if newModelID == "" {
+					newModelID = a.pickFallbackModel(usedModelID, trigger, endpointDownError(err, a.endpointUnhealthy(usedModelID)))
+				}
+				if newModelID != "" {
+					if fp, okp := a.providerFor(newModelID); okp {
 						oldName := a.displayNameFor(usedModelID)
-						newName := a.displayNameFor(fb)
+						newName := a.displayNameFor(newModelID)
 						if _, nerr := us.AppendMessage(convID, roleHarnessNotice,
 							fmt.Sprintf("Provider %s is unavailable (%s); this reply was generated by %s.",
-								firstNonEmpty(oldName, usedModelID), oneLine(err.Error()), firstNonEmpty(newName, fb)),
+								firstNonEmpty(oldName, usedModelID), oneLine(err.Error()), firstNonEmpty(newName, newModelID)),
 							"", "", nil); nerr != nil {
 							log.Printf("bevin: failover notice %s: %v", convID, nerr)
 						}
-						a.markModelUnhealthy(usedModelID, err)
-						usedModelID, p, prof, apiName, modelID = fb, fp, a.profileFor(fb), a.modelAPIName(fb), fb
+						usedModelID, p, prof, apiName, modelID = newModelID, fp, a.profileFor(newModelID), a.modelAPIName(newModelID), newModelID
 						failoverRetried = true
 						log.Printf("bevin: turn %s failed over %s → %s: %v", convID, oldName, newName, err)
 						continue
@@ -4180,19 +4224,23 @@ func (a *Agent) modelSlots(modelID string) int {
 // slots. A satisfying candidate must be routable — admin-enabled, not
 // auto-disabled, and not known-down (modelHealthyNow; unknown health
 // counts as available — selection must not wait on the monitor): a job
-// migrated to a down endpoint would just fail. The home pool itself is
-// always included (in catalog order), even while it is disabled or
-// known-down (a conversation pinned to it keeps its own pool as its
-// home). A divergent MaxContext between entries of the same model is the
-// user's config (the same model carries the same real context) — the
-// turn's overflow backstop covers a misconfigured limit. A pool ID no
-// longer in the config (a removed model) satisfies only itself; an aux-OWNED
-// pool (aux-…) never matches a main model (an exact match would have reused
-// the main's pool), so it satisfies only itself too. The scheduler consults
-// it from its migration paths, under its own lock (the same lock order as
-// modelSlots: the scheduler lock, then the cfg lock; the health map under
-// its own, never nested).
-func (a *Agent) modelSatisfyingPools(modelID string) []string {
+// migrated to a down endpoint would just fail. excludeBaseURL ("" = no
+// narrowing) keeps candidates off a DEAD ENDPOINT — a different key hits
+// the same dead server (the re-route passes the failed endpoint's base
+// URL; the migration passes ""). The home pool itself is always included
+// (in catalog order), even while it is disabled, known-down, or on the
+// excluded URL (a conversation pinned to it keeps its own pool as its
+// home — the scheduler's own filter owns excluding it). A divergent
+// MaxContext between entries of the same model is the user's config (the
+// same model carries the same real context) — the turn's overflow backstop
+// covers a misconfigured limit. A pool ID no longer in the config (a
+// removed model) satisfies only itself; an aux-OWNED pool (aux-…) never
+// matches a main model (an exact match would have reused the main's
+// pool), so it satisfies only itself too. The scheduler consults it from
+// its migration and re-route paths, under its own lock (the same lock
+// order as modelSlots: the scheduler lock, then the cfg lock; the health
+// map under its own, never nested).
+func (a *Agent) modelSatisfyingPools(modelID, excludeBaseURL string) []string {
 	a.cfgMu.Lock()
 	models := make([]config.Model, len(a.cfg.Models))
 	copy(models, a.cfg.Models)
@@ -4209,11 +4257,49 @@ func (a *Agent) modelSatisfyingPools(modelID string) []string {
 	}
 	out := make([]string, 0, 1)
 	for _, m := range models {
+		if excludeBaseURL != "" && m.ID != modelID && m.BaseURL == excludeBaseURL {
+			continue // a different key hits the same dead server
+		}
 		if m.ID == modelID || (m.Provider == ref.Provider && m.ModelID == ref.ModelID && a.modelHealthyNow(m)) {
 			out = append(out, m.ID)
 		}
 	}
 	return out
+}
+
+// routeInfo is the scheduler's pool route check (SetRouteInfo, initial-
+// schedule routing): can the pool serve work right now? The health state
+// decides — unknown (never probed) counts as routable (selection must not
+// wait on the monitor), a healthy state is routable, and a KNOWN-DOWN state
+// is not: a job submitted to a known-down pool is routed at once (the
+// failover's decision at t=0 — instead of the 10-second wait + the first
+// call dying on the dead endpoint). When the pool's last failure was
+// endpoint-LEVEL (the server itself — endpointDownError on the health
+// state's last error), the whole base URL is down: the re-route candidates
+// must not sit on it (a different key hits the same dead server); an
+// entry-level failure (this entry's key or quota) leaves the URL's other
+// entries as candidates.
+func (a *Agent) routeInfo(modelID string) (bool, string) {
+	h := a.healthState(modelID)
+	if h == nil || !h.checked || h.healthy {
+		return true, ""
+	}
+	a.cfgMu.Lock()
+	var base string
+	for i := range a.cfg.Models {
+		if a.cfg.Models[i].ID == modelID {
+			base = a.cfg.Models[i].BaseURL
+			break
+		}
+	}
+	a.cfgMu.Unlock()
+	if base == "" {
+		return false, ""
+	}
+	if endpointDownError(errors.New(h.lastErr), true) {
+		return false, base
+	}
+	return false, ""
 }
 
 // executeToolCall dispatches one of the model's tool calls into the

@@ -24,6 +24,7 @@ type probeProvider struct {
 	streamPartial int     // emit this many text deltas before failing (0 = none)
 	streamErr     error   // the Stream failure (after the partial deltas)
 	streamText    string  // the successful stream's text
+	streamHook    func()  // called on Stream entry (test seam: e.g. a scheduler-load snapshot)
 	modelsOut     []provider.ModelInfo
 	modelsErr     error
 }
@@ -45,8 +46,11 @@ func (p *probeProvider) Chat(_ context.Context, _ string, _ provider.ChatRequest
 func (p *probeProvider) Stream(_ context.Context, _ string, _ provider.ChatRequest, emit func(provider.Chunk) error) (*provider.Result, error) {
 	p.mu.Lock()
 	p.streams++
-	partial, serr, text := p.streamPartial, p.streamErr, p.streamText
+	partial, serr, text, hook := p.streamPartial, p.streamErr, p.streamText, p.streamHook
 	p.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	for i := 0; i < partial; i++ {
 		if err := emit(provider.Chunk{TextDelta: "part "}); err != nil {
 			return nil, err

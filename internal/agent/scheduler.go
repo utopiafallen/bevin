@@ -49,10 +49,29 @@
 // slot normally pulls the job the moment it frees, the freeing-side
 // migration). The policy is installed by the host (SetMigration); without
 // it a job only ever runs in the pool it was submitted to.
+//
+// Re-route (initial-schedule routing + the turn-side provider-down
+// failover): a job whose pool is NOT routable (the host's route check —
+// SetRouteInfo: the pool is known-down and cannot serve) never takes a
+// slot in it. At submit it is marked routed: it skips its pool's own
+// immediate grant, queues in ITS pool's queue (the dashboard shows it
+// where the conversation's pin says — honest), and is offered a free slot
+// in a satisfying pool at once (the 10-second wait never applies: a
+// routed job is eligible immediately), then at every freeing event. A
+// turn whose model call dies on a provider-level failure re-enters the
+// queue the same way (jobYielder.ReRoute): the job gives up its slot (the
+// pool-exit hook fires — the conversation's KV save) and the scheduler
+// re-routes it to a satisfying pool with free capacity — the work then
+// runs on THAT pool's model, and the job is accounted in the pool it
+// actually runs in (the dashboard cannot desync from the conversation).
+// If a routed job's pool recovers while it waits, the pool's next
+// dispatch re-allows it (a routed job at the queue head is granted its
+// own pool the moment the pool is routable again).
 package agent
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -105,10 +124,20 @@ type Scheduler struct {
 	// pool's) model — the same upstream model (the agent resolves it from
 	// the live config: same provider + model ID, a different
 	// endpoint/machine is a valid target), so a job's work can run in any
-	// of their slots. Includes the pool itself. Nil = no cross-pool
-	// migration (the default: a job only ever runs in the pool it was
-	// submitted to).
-	satisfying func(modelID string) []string
+	// of their slots. Includes the pool itself. excludeBaseURL ("" = no
+	// narrowing) keeps candidates off a dead endpoint — a different key
+	// hits the same dead server. Nil = no cross-pool migration (the
+	// default: a job only ever runs in the pool it was submitted to).
+	satisfying func(modelID, excludeBaseURL string) []string
+	// routeInfo reports whether a pool can serve work right now (the
+	// initial-schedule routing): routable, and — when it cannot — the
+	// base URL the re-route candidates must not sit on (the pool's
+	// failure is the endpoint itself). Nil = every pool routable (the
+	// pre-routing behavior). Installed by the host alongside
+	// SetMigration; consulted at submit (a job whose pool is not
+	// routable is marked routed) and at dispatch (a routed job's head
+	// check — the pool re-allows it when it is routable again).
+	routeInfo func(modelID string) (routable bool, excludeBaseURL string)
 	// migrateAfter is the queue wait after which a job becomes eligible
 	// for the cross-pool migration (the 10-second rule — the timer is the
 	// queue-offer timer, package doc).
@@ -140,17 +169,21 @@ type pool struct {
 }
 
 type job struct {
-	info     JobInfo
-	run      func(context.Context) error
-	ctx      context.Context
-	cancel   context.CancelFunc
-	started  bool          // granted a slot, or canceled while queued — exactly one handling per queue epoch
-	waitCh   chan struct{} // closed when a slot is granted; fresh per queue epoch (a yielded job gets a new one)
-	held     bool          // currently holding a slot (granted and not yet released)
-	yielded  bool          // has yielded at least once (exempt from the frozen deferral — in-flight work, see the package doc)
-	pool     string        // the pool this job is CURRENTLY queued in or holding a slot in (a migrated job's pool changes mid-life — yield, release, and cancel all follow j.pool)
-	queuedAt time.Time
-	timer    *time.Timer // the queue-epoch offer timer (the migration), if armed
+	info            JobInfo
+	run             func(context.Context) error
+	ctx             context.Context
+	cancel          context.CancelFunc
+	started         bool          // granted a slot, or canceled while queued — exactly one handling per queue epoch
+	waitCh          chan struct{} // closed when a slot is granted; fresh per queue epoch (a yielded job gets a new one)
+	held            bool          // currently holding a slot (granted and not yet released)
+	yielded         bool          // has yielded at least once (exempt from the frozen deferral — in-flight work, see the package doc)
+	pool            string        // the pool this job is CURRENTLY queued in or holding a slot in (a migrated job's pool changes mid-life — yield, release, and cancel all follow j.pool)
+	routed          bool          // the job is routed: it never takes a slot in its own pool while that pool cannot serve it — a satisfying pool's free slot takes it (immediately eligible, package doc)
+	parkedWhileDown bool          // the job parked while its pool was NOT routable: when the pool recovers, its dispatch re-allows the job (grants it its own pool). A re-routed job (the pool's entry failed but the pool is still routable) NEVER returns to that pool
+	excludePool     string        // the pool the re-route must not grant (the pool that failed, or the pool the job was parked from)
+	excludeBaseURL  string        // the base URL re-route candidates must not sit on (the dead endpoint — a different key hits the same dead server)
+	queuedAt        time.Time
+	timer           *time.Timer // the queue-epoch offer timer (the migration), if armed
 }
 
 // NewScheduler builds a scheduler. slotsFor must be non-nil.
@@ -180,10 +213,14 @@ func (s *Scheduler) poolFor(modelID string) *pool {
 
 // Submit queues a job into the pool of info.ModelID and blocks until the job
 // completes (or ctx is canceled), returning the job's error. If a slot is free
-// the job runs immediately. While waiting in the queue, canceling ctx removes
-// the job from the queue; if a slot is granted at the same moment, the slot is
-// returned without running. The job's context carries its cooperative-yield
-// function (YieldFromContext) — see jobYielder.
+// the job runs immediately — unless the pool is not routable (the host's
+// route check: it is known-down): the job is marked routed (package doc),
+// queues in its pool's queue (the dashboard shows it where the pin says), and
+// is offered a free slot in a satisfying pool at once. While waiting in the
+// queue, canceling ctx removes the job from the queue; if a slot is granted at
+// the same moment, the slot is returned without running. The job's context
+// carries its cooperative-yield function (YieldFromContext) and its re-route
+// function (ReRouteFromContext) — see jobYielder.
 func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.Context) error) error {
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -191,7 +228,23 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 	runCtx := context.WithValue(jobCtx, yieldKey{}, &jobYielder{s: s, j: j})
 	s.mu.Lock()
 	q := s.poolFor(info.ModelID)
-	if q.busy < s.slotsFor(info.ModelID) && !s.isFrozen(info.Handle) {
+	if s.routeInfo != nil {
+		if routable, exclURL := s.routeInfo(info.ModelID); !routable {
+			// The pool cannot serve (known-down): the job is routed — it
+			// skips the pool's own grant and is offered a satisfying
+			// pool at once (the 10-second wait never applies to it).
+			// Only when a candidate can take it (rerouteCandidateLocked):
+			// with none, it runs in its pool as usual — the call will
+			// fail, and the turn's failover owns it.
+			if s.rerouteCandidateLocked(info.ModelID, exclURL) {
+				j.routed = true
+				j.parkedWhileDown = true
+				j.excludePool = info.ModelID
+				j.excludeBaseURL = exclURL
+			}
+		}
+	}
+	if !j.routed && q.busy < s.slotsFor(info.ModelID) && !s.isFrozen(info.Handle) {
 		// A slot is free AND the user is not frozen: take it now.
 		q.busy++
 		j.held = true
@@ -200,8 +253,13 @@ func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.C
 		return s.runJob(j, runCtx)
 	}
 	// The pool is full OR the user is frozen (over their disk cap — their
-	// work stays queued until they're back under it): wait in the FIFO queue.
+	// work stays queued until they're back under it) OR the pool is not
+	// routable (routed — a satisfying pool's free slot takes it): wait in
+	// the FIFO queue.
 	s.queueLocked(q, j)
+	if j.routed {
+		s.rerouteLocked(j) // a free satisfying slot takes it at once
+	}
 	s.mu.Unlock()
 	select {
 	case <-j.waitCh:
@@ -228,8 +286,9 @@ func (s *Scheduler) runJob(j *job, runCtx context.Context) error {
 	s.mu.Lock()
 	model := j.pool
 	waited := time.Since(j.queuedAt)
+	routed := j.routed
 	s.mu.Unlock()
-	runCtx = context.WithValue(runCtx, queueGrantKey{}, queueGrant{model: model, waited: waited})
+	runCtx = context.WithValue(runCtx, queueGrantKey{}, queueGrant{model: model, waited: waited, routed: routed})
 	err := j.run(runCtx)
 	s.releaseHeld(j)
 	return err
@@ -295,11 +354,15 @@ func (s *Scheduler) dropJob(j *job) error {
 }
 
 // startNextLocked starts queued jobs while slots are free. Callers hold s.mu.
-// A frozen user's job is DEFERRED (re-queued to the end) rather than granted a
-// slot — so their (rare) queued turn doesn't starve the pool's other users —
-// EXCEPT a yielded job: that is in-flight work (it already ran on the slot),
-// and freezing gates new work, never work in flight (the package doc). One
-// full pass of deferrals caps the loop so an all-frozen queue can't spin.
+// A job whose pool is not routable is marked routed (if it isn't already) and
+// DEFERRED (re-queued to the end) — it never takes a slot in a pool that
+// cannot serve; the pool re-allows it the moment it is routable again (a
+// routed job at the queue head is granted here). A frozen user's job is
+// DEFERRED the same way — so their (rare) queued turn doesn't starve the
+// pool's other users — EXCEPT a yielded job: that is in-flight work (it
+// already ran on the slot), and freezing gates new work, never work in
+// flight (the package doc). One full pass of deferrals caps the loop so an
+// all-deferred queue can't spin.
 func (s *Scheduler) startNextLocked(modelID string) {
 	q := s.pools[modelID]
 	initial := len(q.queue)
@@ -309,6 +372,35 @@ func (s *Scheduler) startNextLocked(modelID string) {
 		q.queue = q.queue[1:]
 		if j.started {
 			continue // canceled while waiting
+		}
+		if s.routeInfo != nil && !s.routableLocked(j.pool) && !j.routed {
+			// The pool cannot serve this job right now. Mark it routed —
+			// a satisfying pool's free slot takes it, and the pool
+			// re-allows it when it is routable again — ONLY when a
+			// candidate can take it: with none, it runs here as usual
+			// (its call will fail, and the turn's failover owns it — a
+			// park would hang the turn with nowhere to go).
+			_, exclURL := s.routeInfo(j.pool)
+			if s.rerouteCandidateLocked(j.pool, exclURL) {
+				j.routed = true
+				j.parkedWhileDown = true
+				j.excludePool = j.pool
+				j.excludeBaseURL = exclURL
+			}
+		}
+		if j.routed && !s.mayRunInOwnPoolLocked(j) {
+			// A routed job that may not run in this pool: defer it to the
+			// end so it doesn't block the pool's own FIFO (its slot would
+			// just be a dead one — or the pool that just failed). A job
+			// whose pool re-allows it falls through: it is granted its
+			// own pool (the recovery re-allow).
+			if deferred >= initial {
+				q.queue = append(q.queue, j) // all-deferred: put it back, stop
+				break
+			}
+			q.queue = append(q.queue, j)
+			deferred++
+			continue
 		}
 		if s.isFrozen(j.info.Handle) && !j.yielded {
 			// Defer the frozen job to the end (keep it queued until the user
@@ -400,9 +492,12 @@ func (s *Scheduler) migrateFromLocked(P string) {
 	// The job's work runs on its CURRENT pool's model (a migrated job's
 	// pool changed mid-life — it migrates within that pool's satisfying
 	// set, which for the same upstream model is the same set as the
-	// home's).
-	for _, pid := range s.satisfying(P) {
-		if pid == P {
+	// home's). A ROUTED job carries its dead endpoint's base URL
+	// (excludeBaseURL — the offer must not sit on the same dead server)
+	// and its failed pool (excludePool — never its destination); a plain
+	// migrator narrows nothing.
+	for _, pid := range s.satisfying(P, e.excludeBaseURL) {
+		if pid == P || pid == e.excludePool {
 			continue
 		}
 		if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
@@ -417,13 +512,18 @@ func (s *Scheduler) migrateFromLocked(P string) {
 // side (a slot that just freed in P is exactly what a long-waited job on a
 // satisfying pool has been waiting for). A no-op when P has no free slot or
 // no job is eligible. P may name a pool that has never seen work (no entry:
-// empty by definition — its whole capacity is free). Callers hold s.mu.
+// empty by definition — its whole capacity is free) — but a pool that is not
+// ROUTABLE absorbs nothing: the job would just fail on the dead endpoint (and
+// re-route) — pure waste. Callers hold s.mu.
 func (s *Scheduler) migrateIntoLocked(P string) {
+	if s.routeInfo != nil && !s.routableLocked(P) {
+		return
+	}
 	if p, ok := s.pools[P]; ok && p.busy >= s.slotsFor(P) {
 		return
 	}
 	var best *job
-	for _, pid := range s.satisfying(P) {
+	for _, pid := range s.satisfying(P, "") {
 		if pid == P {
 			continue
 		}
@@ -432,9 +532,46 @@ func (s *Scheduler) migrateIntoLocked(P string) {
 			continue // no work ever submitted to it: nothing waiting
 		}
 		for _, w := range q.queue {
-			if s.eligibleLocked(w) {
-				// The first eligible in a queue is that pool's oldest
-				// eligible wait (waits grow from the head).
+			if !s.eligibleLocked(w) {
+				continue
+			}
+			if w.excludePool == P {
+				continue // a re-routed job excludes the pool that just
+				// failed: it is not a candidate for it (the next
+				// grantable wait in the queue stands)
+			}
+			// The first grantable in a queue is that pool's oldest
+			// grantable wait (waits grow from the head).
+			if best == nil || w.queuedAt.Before(best.queuedAt) {
+				best = w
+			}
+			break
+		}
+	}
+	if s.routeInfo != nil {
+		// The inverse pass: a ROUTED job parked in a pool the direct scan
+		// cannot see (its pool is known-down — the health filter removed
+		// it from P's satisfying set, so the relation is asymmetric) is
+		// exactly what this free slot in P is for: P serves it when P is
+		// in the job's OWN candidate set.
+		ids := make([]string, 0, len(s.pools))
+		for qid := range s.pools {
+			if qid != P {
+				ids = append(ids, qid)
+			}
+		}
+		sort.Strings(ids)
+		for _, qid := range ids {
+			q := s.pools[qid]
+			for _, w := range q.queue {
+				if !w.routed || !s.eligibleLocked(w) || w.excludePool == P {
+					continue
+				}
+				if !s.servesCandidateLocked(w, P) {
+					continue
+				}
+				// The first grantable in a queue is that pool's oldest
+				// grantable wait (waits grow from the head).
 				if best == nil || w.queuedAt.Before(best.queuedAt) {
 					best = w
 				}
@@ -445,6 +582,21 @@ func (s *Scheduler) migrateIntoLocked(P string) {
 	if best != nil {
 		s.grantLocked(best, P)
 	}
+}
+
+// servesCandidateLocked reports whether P is in the routed job's candidate
+// set (a satisfying pool other than its own, narrowed by its dead
+// endpoint's base URL). Callers hold s.mu.
+func (s *Scheduler) servesCandidateLocked(j *job, P string) bool {
+	if s.satisfying == nil || P == j.pool {
+		return false
+	}
+	for _, pid := range s.satisfying(j.pool, j.excludeBaseURL) {
+		if pid == P {
+			return true
+		}
+	}
+	return false
 }
 
 // eligibleLocked reports whether a queued job is eligible for the
@@ -458,6 +610,11 @@ func (s *Scheduler) eligibleLocked(j *job) bool {
 	}
 	if s.isFrozen(j.info.Handle) && !j.yielded {
 		return false
+	}
+	if j.routed {
+		// A re-routed job is in flight: no wait threshold (its pool
+		// cannot serve it — it cannot wait its way into a slot there).
+		return true
 	}
 	return time.Since(j.queuedAt) > s.migrateAfter
 }
@@ -510,12 +667,93 @@ func (s *Scheduler) grantLocked(j *job, to string) {
 	close(j.waitCh)
 }
 
+// routableLocked consults the installed route check (every pool routable when
+// none is installed — the pre-routing behavior). Callers hold s.mu.
+func (s *Scheduler) routableLocked(modelID string) bool {
+	if s.routeInfo == nil {
+		return true
+	}
+	routable, _ := s.routeInfo(modelID)
+	return routable
+}
+
+// mayRunInOwnPoolLocked reports whether a routed job at the head of its
+// pool's queue may be granted its own pool: the pool must be routable, and
+// the job must have parked while the pool was NOT routable (the recovery
+// re-allow — its pool came back, so the pin's endpoint serves it again). A
+// re-routed job (parked while its pool was still routable — the pool's
+// entry failed, the endpoint is up) never returns to that pool. Callers
+// hold s.mu.
+func (s *Scheduler) mayRunInOwnPoolLocked(j *job) bool {
+	if s.routeInfo == nil || !j.parkedWhileDown {
+		return false
+	}
+	return s.routableLocked(j.pool)
+}
+
+// rerouteCandidateLocked reports whether a pool has a satisfying pool OTHER
+// than itself to route into (the migration closure's health-filtered list,
+// narrowed by excludeBaseURL) — no policy installed = no candidates (a job
+// only ever runs in the pool it was submitted to). The re-route decision
+// needs it: a job is routed away from a not-routable pool ONLY when
+// somewhere can take it — with no candidate, routing it away would leave it
+// parked with nowhere to go (a hung turn); running it instead, its call
+// fails and the turn's failover owns it. Callers hold s.mu.
+func (s *Scheduler) rerouteCandidateLocked(modelID, excludeBaseURL string) bool {
+	if s.satisfying == nil {
+		return false
+	}
+	for _, pid := range s.satisfying(modelID, excludeBaseURL) {
+		if pid != modelID {
+			return true
+		}
+	}
+	return false
+}
+
+// rerouteLocked tries to grant j an immediate slot where it can actually run:
+// first its OWN pool when that pool is routable again with a free slot (the
+// recovery re-allow — a job parked at a recovered home, or a job that failed
+// on a migrated pool, returns home when home is up), then a satisfying pool
+// with free capacity (the migration closure's catalog order — the failover's
+// free-slot preference), other than the job's own pool and the pool it
+// excludes (the one that failed / is down). Nothing grants when no satisfying
+// pool has capacity: the job stays queued, and because it is routed the next
+// freeing event in a satisfying pool pulls it at once (migrateInto), and its
+// pool re-allows it if the pool recovers (startNextLocked). Callers hold s.mu.
+func (s *Scheduler) rerouteLocked(j *job) bool {
+	// The own-pool grant only when the job's pool is NOT the excluded one
+	// (a re-routed job's excludePool is the pool that just failed —
+	// re-granting it would just put the job back on the dead endpoint).
+	if j.pool != j.excludePool {
+		if q, ok := s.pools[j.pool]; ok && q.busy < s.slotsFor(j.pool) && s.routableLocked(j.pool) {
+			s.grantLocked(j, j.pool)
+			return true
+		}
+	}
+	if s.satisfying != nil {
+		for _, pid := range s.satisfying(j.pool, j.excludeBaseURL) {
+			if pid == j.pool || pid == j.excludePool {
+				continue
+			}
+			if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
+				s.grantLocked(j, pid)
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Poke re-dispatches a model's pool after a config change (the admin raised
 // the slot count, so capacity may have freed up; a newly added duplicate
 // model's pool is empty — a valid migration target for another pool's
 // long-waited jobs): the pool's own queue runs first, and a still-free slot
 // goes to a satisfying pool's long-waited job (the cross-pool migration). A
-// no-op for an idle pool with nothing satisfying waiting.
+// no-op for an idle pool with nothing satisfying waiting. Health flips poke
+// too (recovery re-allows a pool's queued re-routed jobs; a down pool's
+// queued jobs get marked routed at the dispatch instead of being granted a
+// dead slot).
 func (s *Scheduler) Poke(modelID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -536,7 +774,7 @@ func (s *Scheduler) PokeAll() {
 	for id, q := range s.pools {
 		ids[id] = true
 		if len(q.queue) > 0 && s.satisfying != nil {
-			for _, pid := range s.satisfying(id) {
+			for _, pid := range s.satisfying(id, "") {
 				ids[pid] = true
 			}
 		}
@@ -557,19 +795,41 @@ func (s *Scheduler) isFrozen(handle string) bool {
 	return s.frozen != nil && s.frozen(handle)
 }
 
+// SetRouteInfo installs the pool route check (the initial-schedule routing,
+// package doc): routable reports whether a pool can serve work right now
+// (the host's health state — a known-down pool cannot), and excludeBaseURL
+// names the endpoint to keep off the re-route candidates when the pool's
+// failure is the endpoint itself. A job submitted to a not-routable pool is
+// marked routed (it skips the pool's own grant and is offered a satisfying
+// pool at once); a not-routable pool absorbs no neighbor's job. Nil = every
+// pool routable (the pre-routing behavior). Installed by the host alongside
+// SetMigration; safe to call any time (read under s.mu on each use).
+func (s *Scheduler) SetRouteInfo(f func(modelID string) (routable bool, excludeBaseURL string)) {
+	s.mu.Lock()
+	s.routeInfo = f
+	s.mu.Unlock()
+}
+
 // SetMigration installs the cross-pool migration policy (the 10-second rule,
 // package doc): a job that has waited more than after in its pool's queue
 // becomes eligible for a free slot in any OTHER pool whose model satisfies
 // its own — the same upstream model (same provider + model ID, a different
 // endpoint/machine). satisfyingPools returns those pool IDs for a model
-// (including the model's own pool; a nil callback disables the migration).
+// (including the model's own pool; a nil callback disables the migration);
+// its excludeBaseURL argument keeps candidates off a dead endpoint ("" = no
+// narrowing — the re-route passes the failed endpoint's base URL).
 // Installed by the host; safe to call any time (read under s.mu on each use).
-func (s *Scheduler) SetMigration(satisfyingPools func(modelID string) []string, after time.Duration) {
+func (s *Scheduler) SetMigration(satisfyingPools func(modelID, excludeBaseURL string) []string, after time.Duration) {
 	s.mu.Lock()
 	s.satisfying = satisfyingPools
 	s.migrateAfter = after
 	s.mu.Unlock()
 }
+
+// errNoReroute: no pool satisfies the job's model other than the one it
+// failed on — the scheduler cannot re-route the job, so it keeps its slot
+// and the caller's last resort (a different model) stands.
+var errNoReroute = errors.New("no satisfying pool to re-route into")
 
 // queueGrant is the scheduler's grant stamp (on the job's context — the
 // queue-migration contract): the pool the job's run executes in and the
@@ -577,10 +837,13 @@ func (s *Scheduler) SetMigration(satisfyingPools func(modelID string) []string, 
 // conversation's active model: equal = the common path; a mismatch = the
 // scheduler granted the slot in another endpoint's pool of the same
 // upstream model — the run executes the unit of work on that endpoint and
-// persists the harness notice (runTurn).
+// persists the harness notice (runTurn). routed marks a RE-ROUTE grant
+// (the job's own pool was not routable — the notice says the endpoint was
+// unavailable, not that the queue was full).
 type queueGrant struct {
 	model  string
 	waited time.Duration
+	routed bool
 }
 
 type queueGrantKey struct{}
@@ -714,6 +977,121 @@ func YieldFromContext(ctx context.Context) func() error {
 		return nil
 	}
 	return y.Yield
+}
+
+// ReRoute releases the job's slot and re-enters the scheduler's queue — the
+// turn-side provider-down failover (package doc): the job's model call died
+// on a provider-level failure, so the job gives up its slot (the pool-exit
+// hook fires — the conversation's KV save) and re-queues in ITS
+// CONVERSATION'S pool (the pool it was submitted to — a job that failed on a
+// migrated pool parks at home, not at the failed pool), marked routed: a
+// satisfying pool with free capacity takes it at once (other than the pool
+// that failed and, when the endpoint is down, other than pools sitting on the
+// same base URL — excludeBaseURL), and when none has capacity it parks —
+// immediately eligible, so the next freeing event in a satisfying pool pulls
+// it at once. The work then runs on the granted pool's model, and the job is
+// accounted in the pool it actually runs in (the dashboard cannot desync).
+//
+// Returns the pool the job is granted to; errNoReroute when no pool
+// satisfies the job's model at all (the job keeps its slot — the caller
+// falls back to its own last resort, a different model); the job's context
+// error when the job is canceled (a slot granted at the cancel moment is
+// returned without the job resuming).
+func (y *jobYielder) ReRoute(excludeBaseURL string) (string, error) {
+	s, j := y.s, y.j
+	s.mu.Lock()
+	if !j.held {
+		// Already dropped (a cancel at the same moment): nothing to
+		// re-route.
+		s.mu.Unlock()
+		return "", j.ctx.Err()
+	}
+	if !s.rerouteCandidateLocked(j.pool, excludeBaseURL) {
+		// No same-model pool can take it: the scheduler cannot re-route —
+		// the job keeps its slot (the caller's last resort stands).
+		s.mu.Unlock()
+		return "", errNoReroute
+	}
+	// Release the slot and re-queue in the conversation's pool, marked
+	// routed (immediately eligible; the failed pool is never its
+	// destination again). The freed slot is dispatched after the pool-exit
+	// hook, the release-save ordering (the hook's persistence completes
+	// before a neighbor can take the freed slot).
+	oldPool := j.pool
+	home := j.info.ModelID
+	q := s.pools[oldPool]
+	removeRunningLocked(q, j)
+	q.busy--
+	j.held = false
+	j.routed = true
+	// Parked while the pool was not routable (the endpoint is down): the
+	// pool's recovery re-allows the job. Parked while routable (an
+	// entry-level failure — the endpoint is up): the job never returns to
+	// the failed pool.
+	j.parkedWhileDown = !s.routableLocked(oldPool)
+	j.excludePool = oldPool
+	j.excludeBaseURL = excludeBaseURL
+	if home != oldPool {
+		j.pool = home
+	}
+	j.queuedAt = time.Now() // this wait starts now (dashboard wait time)
+	j.waitCh = make(chan struct{})
+	j.started = false // fresh queue epoch: startNextLocked skips started jobs
+	s.queueLocked(s.poolFor(home), j)
+	s.rerouteLocked(j)
+	onR := s.onRelease
+	s.mu.Unlock()
+	if onR != nil {
+		onR(j.info)
+	}
+	s.mu.Lock()
+	if home != oldPool {
+		s.dispatchLocked(oldPool)
+	}
+	s.dispatchLocked(home)
+	s.mu.Unlock()
+	select {
+	case <-j.waitCh:
+		s.mu.Lock()
+		pool := j.pool
+		s.mu.Unlock()
+		return pool, nil
+	case <-j.ctx.Done():
+		s.mu.Lock()
+		if j.held {
+			// Granted at the cancel moment: return the slot (the
+			// pool-exit hook fires for it) without resuming.
+			s.mu.Unlock()
+			s.releaseHeld(j)
+			return "", j.ctx.Err()
+		}
+		j.started = true
+		if j.timer != nil {
+			j.timer.Stop()
+			j.timer = nil
+		}
+		q := s.pools[j.pool]
+		for i, w := range q.queue {
+			if w == j {
+				q.queue = append(q.queue[:i], q.queue[i+1:]...)
+				break
+			}
+		}
+		s.mu.Unlock()
+		return "", j.ctx.Err()
+	}
+}
+
+// ReRouteFromContext returns the running job's re-route function (the
+// turn-side provider-down failover — the job releases its slot and the
+// scheduler re-routes it) — nil when the context is not a scheduler job
+// context (direct calls, tests).
+func ReRouteFromContext(ctx context.Context) func(excludeBaseURL string) (string, error) {
+	y, _ := ctx.Value(yieldKey{}).(*jobYielder)
+	if y == nil {
+		return nil
+	}
+	return y.ReRoute
 }
 
 // Load returns the live load of every pool that has seen work (busy slots +

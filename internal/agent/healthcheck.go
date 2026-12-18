@@ -132,13 +132,18 @@ func (a *Agent) recordProbe(m config.Model, list []provider.ModelInfo, err error
 		a.cancelInflightCalls(m.ID) // the probe proved the death: kill in-flight calls now
 	}
 	// Log TRANSITIONS only (the first probe establishes the baseline —
-	// quiet boot, no "is back" for a model nobody saw down).
+	// quiet boot, no "is back" for a model nobody saw down). A flip
+	// re-dispatches the pool either way: recovery re-allows its queued
+	// re-routed jobs; a down pool's queued jobs are marked routed at the
+	// dispatch (they skip the dead slot) and its free slot absorbs no
+	// neighbor's job (migrateInto's route guard).
 	if old.checked && old.healthy != h.healthy {
 		if h.healthy {
 			log.Printf("health: model %s is back (probe ok)", m.ID)
 		} else {
 			log.Printf("health: model %s is down: %v", m.ID, err)
 		}
+		a.sched.Poke(m.ID)
 	}
 	// The model-level coupling — only a probe that actually LISTED the
 	// backend's models says anything about the model's existence.
@@ -215,6 +220,10 @@ func (a *Agent) markModelHealthy(modelID string) {
 		return
 	}
 	log.Printf("health: model %s confirmed up by a live call", modelID)
+	// The pool is routable again: re-dispatch it — its queued re-routed
+	// jobs are re-allowed (startNextLocked) and a free slot is offered to
+	// a neighbor's longest-waited job (migrateInto).
+	a.sched.Poke(modelID)
 }
 
 // markModelUnhealthy is the passive half: a PROVIDER-LEVEL call failure
@@ -234,6 +243,11 @@ func (a *Agent) markModelUnhealthy(modelID string, err error) {
 	a.cancelInflightCalls(modelID) // a live call died on this model: kill its siblings now
 	if old.healthy {
 		log.Printf("health: model %s went down mid-call: %v", modelID, err)
+		// The pool is not routable: re-dispatch it — its queued jobs are
+		// marked routed at the dispatch (they skip the dead slot and are
+		// pulled to a satisfying pool the moment one frees) and its free
+		// slot absorbs no neighbor's job (migrateInto's route guard).
+		a.sched.Poke(modelID)
 	}
 }
 
