@@ -1378,7 +1378,7 @@ func (a *App) searchConversations(w http.ResponseWriter, r *http.Request) {
 	if limit > 25 {
 		limit = 25
 	}
-	hits, err := a.ag.SearchConversations(r.Context(), u.Handle, q, limit)
+	hits, _, err := a.ag.SearchConversations(r.Context(), u.Handle, q, limit)
 	if err != nil {
 		log.Printf("conversation search: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -1397,12 +1397,11 @@ func (a *App) searchConversations(w http.ResponseWriter, r *http.Request) {
 // memories, profile, and files params (the workspace-file leg; "files"
 // because "workspace" is already the scope param). The page's per-category
 // pagers raise one leg at a time (a top-N is a superset of a top-N', so a
-// refetch needs no offsets): the endpoint fetches each leg one row over its
-// requested N and stamps the leg with has_more from that extra row — the
-// page drives its pagers from the flag, never from row counts (a leg can
-// come back short of a full page when ranked scores fall off, and a short
-// page is only the end when the server says it is) — then trims each leg
-// to its own N.
+// refetch needs no offsets). Each leg is fetched at exactly its N and
+// wrapped for the page as {has_more, total, items}: total is the leg's
+// ranked universe (from SearchAll's "totals" map) — the pager's "of X" —
+// and has_more = total > n, so the page drives its pagers from the flag,
+// never from row counts.
 func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -1442,7 +1441,7 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 			fetchLimit = n
 		}
 	}
-	out, err := a.ag.SearchAll(r.Context(), u.Handle, q, r.URL.Query().Get("conversation"), r.URL.Query().Get("workspace"), fetchLimit+1)
+	out, err := a.ag.SearchAll(r.Context(), u.Handle, q, r.URL.Query().Get("conversation"), r.URL.Query().Get("workspace"), fetchLimit)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation or workspace not found"})
 		return
@@ -1451,29 +1450,32 @@ func (a *App) searchAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	setHasMore(out, "conversations", legs["conversations"])
-	setHasMore(out, "memories", legs["memories"])
-	setHasMore(out, "profile", legs["profile"])
-	setHasMore(out, "workspace", legs["files"])
+	totals, _ := out["totals"].(map[string]int)
+	delete(out, "totals")
+	legEnvelope(out, totals, "conversations", legs["conversations"])
+	legEnvelope(out, totals, "memories", legs["memories"])
+	legEnvelope(out, totals, "profile", legs["profile"])
+	legEnvelope(out, totals, "workspace", legs["files"])
 	writeJSON(w, http.StatusOK, out)
 }
 
-// setHasMore stamps a SearchAll leg's page flag and cuts it to its top-N
-// prefix. The leg was fetched one row over n: one that came back full
-// (len > n) has more — the extra row is dropped, has_more is true; a short
-// leg is a partial page — kept whole, has_more false. The page reads the
-// flag, not the row count, so a full-looking page is still the end when the
-// leg is exhausted.
-func setHasMore(out map[string]any, key string, n int) {
+// legEnvelope wraps a SearchAll leg for the page: {has_more, total, items}.
+// items is the top-N prefix; total is the leg's ranked universe (the pager's
+// "of X"); has_more = total > n — a page past the last window would be
+// empty, so the pager knows the end without a probe fetch.
+func legEnvelope(out map[string]any, totals map[string]int, key string, n int) {
 	s, _ := out[key].([]any)
 	if len(s) > n {
-		out[key] = map[string]any{"has_more": true, "items": s[:n]}
-		return
+		s = s[:n]
 	}
 	if s == nil {
 		s = []any{}
 	}
-	out[key] = map[string]any{"has_more": false, "items": s}
+	total := totals[key]
+	if total < len(s) {
+		total = len(s) // the count lagged — never show a total under the rows on hand
+	}
+	out[key] = map[string]any{"has_more": total > n, "total": total, "items": s}
 }
 
 // ── Jobs (the board) ─────────────────────────────

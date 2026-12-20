@@ -2033,36 +2033,49 @@ func isSidecarDown(err error) bool {
 // SearchConversations semantically searches the user's conversation history
 // (their Qdrant collection). An unconfigured index yields an empty result —
 // not an error — so the endpoint stays 200 either way.
-func (a *Agent) SearchConversations(ctx context.Context, handle, query string, limit int) ([]SearchHit, error) {
+func (a *Agent) SearchConversations(ctx context.Context, handle, query string, limit int) ([]SearchHit, int, error) {
 	vi := a.vectorIndex()
 	if vi == nil {
-		return []SearchHit{}, nil
+		return []SearchHit{}, 0, nil
 	}
 	hits, err := vi.Search(ctx, handle, query, limit)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	hits = a.discardOrphanHits(ctx, handle, hits)
 	a.rankConversationLeg(handle, query, hits)
-	return hits, nil
+	// The leg's total: the points it ranks (the whole corpus — the explicit
+	// search's floor is 0). Display-only: a sidecar blip on the count leaves
+	// the hits intact.
+	total, terr := vi.Count(ctx, handle, nil, nil)
+	if terr != nil {
+		total = 0
+	}
+	return hits, total, nil
 }
 
 // SearchConversationsInConversation is SearchConversations restricted to one
 // of the user's conversations (the search scope). The restriction happens in
 // Qdrant (payload filter on conversation_id). An unconfigured index yields an
 // empty result, like SearchConversations.
-func (a *Agent) SearchConversationsInConversation(ctx context.Context, handle, conversationID, query string, limit int) ([]SearchHit, error) {
+func (a *Agent) SearchConversationsInConversation(ctx context.Context, handle, conversationID, query string, limit int) ([]SearchHit, int, error) {
 	vi := a.vectorIndex()
 	if vi == nil {
-		return []SearchHit{}, nil
+		return []SearchHit{}, 0, nil
 	}
 	hits, err := vi.SearchInConversation(ctx, handle, conversationID, query, limit)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	hits = a.discardOrphanHits(ctx, handle, hits)
 	a.rankConversationLeg(handle, query, hits)
-	return hits, nil
+	// The total counts the same scoped universe (the conversation's points).
+	convMust := map[string]string{"conversation_id": conversationID}
+	total, terr := vi.Count(ctx, handle, convMust, nil)
+	if terr != nil {
+		total = 0
+	}
+	return hits, total, nil
 }
 
 // rankConversationLeg runs the conversation leg's hits through the
@@ -2203,7 +2216,9 @@ type profileHit struct {
 // file_content leg). limit caps EVERY source (default 10 when <= 0): the
 // page's per-category pagination re-requests a leg with a larger top-N and
 // the endpoint slices the response (a ranked leg's top-N is a superset of
-// its top-N' — no offset).
+// its top-N' — no offset). The output map also carries "totals" — each
+// leg's ranked universe (the page's "of X") — which the endpoint consumes
+// and strips before the JSON.
 //
 // Two independent, optional scopes: conversationID restricts the
 // CONVERSATION leg to that conversation (a Qdrant payload filter) and the
@@ -2229,12 +2244,15 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 		"workspaces":    []any{},
 		"vault":         []any{},
 	}
+	totals := map[string]int{}
 	if conversationID != "" {
-		if hits, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
+		if hits, total, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
 			out["conversations"] = toAnySection(hits)
+			totals["conversations"] = total
 		}
-	} else if hits, err := a.SearchConversations(ctx, handle, query, limit); err == nil {
+	} else if hits, total, err := a.SearchConversations(ctx, handle, query, limit); err == nil {
 		out["conversations"] = toAnySection(hits)
+		totals["conversations"] = total
 	}
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -2252,8 +2270,9 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	//, so SearchAll is the one memory-retrieval surface.
 	// Best-effort like the conversation leg: a store failure here leaves
 	// the other sources intact.
-	if mems, merr := a.rankMemories(ctx, us, query, conversationID, limit); merr == nil && mems != nil {
+	if mems, memTotal, merr := a.rankMemories(ctx, us, query, conversationID, limit); merr == nil && mems != nil {
 		out["memories"] = toAnySection(mems)
+		totals["memories"] = memTotal
 	}
 	kv, err := us.GetProfile()
 	if err != nil {
@@ -2268,6 +2287,7 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// The profile has no ranking: sort by key so the section is
 	// DETERMINISTIC (the search page paginates it like every leg — a page
 	// must not reshuffle between requests), then cap like the rest.
+	totals["profile"] = len(profileHits)
 	sort.Slice(profileHits, func(i, j int) bool { return profileHits[i].Key < profileHits[j].Key })
 	if len(profileHits) > limit {
 		profileHits = profileHits[:limit]
@@ -2282,6 +2302,9 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 			return nil, err
 		}
 		out["workspace"] = toAnySection(files)
+		if n, cerr := us.CountWorkspaceFiles(workspaceID, query); cerr == nil {
+			totals["workspace"] = n
+		}
 	}
 	// THE FILE CONTENT leg:
 	// ingested doc chunks, semantic — the domain-knowledge corpus (the
@@ -2314,6 +2337,11 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	if vHits := a.searchVault(ctx, handle, query, limit); len(vHits) > 0 {
 		out["vault"] = toAnySection(vHits)
 	}
+	// totals: each leg's ranked universe (the pre-cap candidate count) —
+	// the search page's pager "of X". Conversations = the collection's
+	// points (the leg ranks the whole corpus, floor 0); memories = the
+	// ranker's candidates; profile + workspace = the matching rows.
+	out["totals"] = totals
 	return out, nil
 }
 

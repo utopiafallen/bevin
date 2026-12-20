@@ -339,7 +339,7 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// embedded RAW by the ranker (memories are stored raw — the same
 	// apples-to-apples rule).
 	if hasMem && qvec != nil {
-		if scored, err := a.rankMemoriesScored(ctx, us, query, "", nudgeMemCandidatePool, qvec); err == nil {
+		if scored, _, err := a.rankMemoriesScored(ctx, us, query, "", nudgeMemCandidatePool, qvec); err == nil {
 			for _, s := range scored {
 				if s.cosine < threshold {
 					continue

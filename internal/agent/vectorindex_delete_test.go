@@ -71,7 +71,7 @@ func TestDeleteConversationSweepsVectors(t *testing.T) {
 	}
 	// A search BEFORE the delete finds the conversation (the points are
 	// live and queryable).
-	if hits, err := a.SearchConversations(ctx, "alice", "deployment procedure payment service", 10); err != nil {
+	if hits, _, err := a.SearchConversations(ctx, "alice", "deployment procedure payment service", 10); err != nil {
 		t.Fatalf("SearchConversations (pre-delete): %v", err)
 	} else if len(hits) != 3 {
 		t.Fatalf("pre-delete search hits = %d, want 3", len(hits))
@@ -83,7 +83,7 @@ func TestDeleteConversationSweepsVectors(t *testing.T) {
 
 	// THE contract: a search afterwards finds nothing of the deleted
 	// conversation — parent or thread.
-	if hits, err := a.SearchConversations(ctx, "alice", "deployment procedure payment service", 10); err != nil {
+	if hits, _, err := a.SearchConversations(ctx, "alice", "deployment procedure payment service", 10); err != nil {
 		t.Fatalf("SearchConversations (post-delete): %v", err)
 	} else if len(hits) != 0 {
 		t.Fatalf("post-delete search found %d hit(s) for the deleted conversation — its vectors were not swept", len(hits))
@@ -171,7 +171,7 @@ func TestSearchSweepsOrphanVectors(t *testing.T) {
 	}
 
 	// A search SURFACES the orphan — and discards it.
-	hits, err := a.SearchConversations(ctx, "alice", "canary pipeline", 10)
+	hits, _, err := a.SearchConversations(ctx, "alice", "canary pipeline", 10)
 	if err != nil {
 		t.Fatalf("SearchConversations: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestSearchSweepsOrphanVectors(t *testing.T) {
 		t.Errorf("the sweep removed the CURRENT conversation's point %d — the payload match must be per-conversation", mCur.ID)
 	}
 	// A second search is clean with nothing left to sweep.
-	if hits, err := a.SearchConversations(ctx, "alice", "canary pipeline", 10); err != nil {
+	if hits, _, err := a.SearchConversations(ctx, "alice", "canary pipeline", 10); err != nil {
 		t.Fatalf("SearchConversations (second): %v", err)
 	} else if len(hits) != 1 || hits[0].ConversationID != curConv.ID {
 		t.Fatalf("second search hits = %+v, want the current conversation only", hits)

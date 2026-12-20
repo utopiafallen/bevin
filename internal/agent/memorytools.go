@@ -116,22 +116,22 @@ type rankedMemory struct {
 // rankMemoriesScored (the one memory ranker — the relevance nudge's
 // memory leg runs it too, gating its unsolicited-hint floor on the
 // cosine part).
-func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, conversationID string, limit int) ([]store.Memory, error) {
+func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, conversationID string, limit int) ([]store.Memory, int, error) {
 	var qvec []float32
 	if a.vec != nil {
 		if v, err := a.vec.embedInputs(ctx, []string{query}); err == nil {
 			qvec = v
 		}
 	}
-	scored, err := a.rankMemoriesScored(ctx, us, query, conversationID, limit, qvec)
+	scored, total, err := a.rankMemoriesScored(ctx, us, query, conversationID, limit, qvec)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]store.Memory, 0, len(scored))
 	for _, s := range scored {
 		out = append(out, s.mem)
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // rankMemoriesScored is the memory ranker with its score parts exposed
@@ -151,7 +151,7 @@ func (a *Agent) rankMemories(ctx context.Context, us *store.UserStore, query, co
 // provenance touches that conversation (the search scope) — before
 // scoring, so a scoped search never surfaces another conversation's
 // memories. The result is sorted best-first and capped at limit.
-func (a *Agent) rankMemoriesScored(ctx context.Context, us *store.UserStore, query, conversationID string, limit int, qvec []float32) ([]rankedMemory, error) {
+func (a *Agent) rankMemoriesScored(ctx context.Context, us *store.UserStore, query, conversationID string, limit int, qvec []float32) ([]rankedMemory, int, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -171,7 +171,7 @@ func (a *Agent) rankMemoriesScored(ctx context.Context, us *store.UserStore, que
 			lexicalHits, err = us.SearchMemories(fq, memFTSCap)
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for _, h := range lexicalHits {
 			ftsSet[h.ID] = true
@@ -189,7 +189,7 @@ func (a *Agent) rankMemoriesScored(ctx context.Context, us *store.UserStore, que
 			candidates, err = us.ListActiveMemories()
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	} else {
 		candidates = lexicalHits
@@ -226,10 +226,11 @@ func (a *Agent) rankMemoriesScored(ctx context.Context, us *store.UserStore, que
 		}
 		return scored[i].mem.ID < scored[j].mem.ID
 	})
+	total := len(scored) // the ranked universe before the cap — the leg's total
 	if len(scored) > limit {
 		scored = scored[:limit]
 	}
-	return scored, nil
+	return scored, total, nil
 }
 
 // memoryAge renders an age for the result text.

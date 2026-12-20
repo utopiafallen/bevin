@@ -981,11 +981,27 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   margin: 0 auto;
 }
 .search-results { margin-top: 0.9rem; display: flex; flex-direction: column; gap: 1rem; }
+/* The section header is the collapse toggle: a full-width ghost button;
+   the chevron (::before) points right when collapsed, down when open. */
 .search-sec-head {
+  display: flex; align-items: center; gap: 0.4rem; width: 100%;
   font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
   font-size: 0.72rem; color: var(--text-muted);
   margin-bottom: 0.45rem;
+  background: none; border: none; padding: 0.1rem 0;
+  cursor: pointer; text-align: left; font-family: inherit;
 }
+.search-sec-head::before {
+  content: "▸";
+  font-size: 0.9em;
+  display: inline-block;
+  transition: transform 0.15s;
+  transform: rotate(90deg);
+}
+.search-sec-head:hover { color: var(--text); }
+.search-sec.collapsed .search-sec-head::before { transform: rotate(0deg); }
+.search-sec.collapsed .search-sec-head { margin-bottom: 0; }
+.search-pager[hidden] { display: none; }
 .search-hit { transition: background 0.15s; }
 /* The search page's per-category paged pagers: each section carries its own
    page window + Prev/Next under it (driven by the server's has_more flag —

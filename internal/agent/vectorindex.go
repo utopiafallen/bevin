@@ -244,6 +244,15 @@ func (v *vectorIndex) SearchFilterEx(ctx context.Context, handle, query string, 
 	return out, nil
 }
 
+// Count is the number of points in the user's collection (must/mustNot
+// follow SearchFilterEx). A nil client (no sidecar) is zero, not an error.
+func (v *vectorIndex) Count(ctx context.Context, handle string, must, mustNot map[string]string) (int, error) {
+	if v.qd == nil {
+		return 0, nil
+	}
+	return v.qd.Count(ctx, v.collection(handle), must, mustNot)
+}
+
 // filePointID is a file chunk's deterministic point id: the FNV-1a 64 of
 // "<rowID>:<chunk>" with the top bit cleared. A Qdrant point id is an
 // UNSIGNED 64-bit integer (or a UUID) — a negative id (the raw FNV-1a

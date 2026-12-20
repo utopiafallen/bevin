@@ -229,6 +229,48 @@ func (f *qdrantFileFake) Server() *httptest.Server {
 			f.points = kept
 			f.mu.Unlock()
 			ioJSON(w, map[string]any{"result": map[string]any{"status": "completed"}})
+		case r.Method == http.MethodPost && r.URL.Path == root+"/points/count":
+			var body struct {
+				CountOnly bool `json:"count_only"`
+				Filter    struct {
+					Must    []matchEntry `json:"must"`
+					MustNot []matchEntry `json:"must_not"`
+				} `json:"filter"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				f.t.Errorf("bad count body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			cond := filterCond{must: map[string]string{}, mustNot: map[string]string{}}
+			for _, m := range body.Filter.Must {
+				cond.must[m.Key] = str(m.Match["value"])
+			}
+			for _, m := range body.Filter.MustNot {
+				cond.mustNot[m.Key] = str(m.Match["value"])
+			}
+			f.mu.Lock()
+			n := 0
+			for _, p := range f.points {
+				ok := true
+				for k, v := range cond.must {
+					if str(p.Payload[k]) != v {
+						ok = false
+						break
+					}
+				}
+				for k, v := range cond.mustNot {
+					if str(p.Payload[k]) == v {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					n++
+				}
+			}
+			f.mu.Unlock()
+			ioJSON(w, map[string]any{"result": map[string]any{"count": n}})
 		default:
 			f.t.Errorf("unexpected qdrant request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusInternalServerError)

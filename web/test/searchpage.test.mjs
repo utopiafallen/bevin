@@ -7,8 +7,9 @@
 //      just no longer exposes it). The request names every leg's top-N
 //      (the page it is showing).
 //   B. PAGINATION is PER CATEGORY and PAGED (not appended): every section
-//      is a pager over its own page of 10 (the page window + Prev/Next),
-//      driven by the server's has_more flag — never by row counts (a
+//      is a pager over its own page of 10 (the page window — "Showing
+//      a–b of X", X = the leg's total from the server — plus Prev/Next),
+//      driven by the server's has_more flag, never by row counts (a
 //      full-looking page that came back with no more is the end). Paging
 //      one section re-requests the shared search (that leg's top-N raised
 //      by a page — a top-N is a superset of a top-N', no offsets) and
@@ -23,6 +24,9 @@
 //      previews the file (the hit's relative_path is the browser's path
 //      field).
 //   E. A new query RESETS the pagers (every category back to page one).
+//   F. The sections COLLAPSE: the header is the toggle (a button); a
+//      collapsed section hides its hit list + pager and keeps its header
+//      (the other sections are untouched).
 //
 // Run: cd web/test && node searchpage.test.mjs
 
@@ -111,12 +115,12 @@ function parseQuery(u) {
 function searchResponse(u) {
   const q = parseQuery(u);
   const leg = (name) => (q[name] ? parseInt(q[name], 10) : 10);
-  const wrap = (src, n) => ({ has_more: src.length > n, items: src.slice(0, Math.min(src.length, n)) });
+  const wrap = (src, n) => ({ has_more: src.length > n, total: src.length, items: src.slice(0, Math.min(src.length, n)) });
   return {
     conversations: wrap(convHits, leg("conversations")),
     memories: wrap(mems, leg("memories")),
     profile: wrap(profs, leg("profile")),
-    workspace: q.workspace ? wrap(fileHits, leg("files")) : { has_more: false, items: [] },
+    workspace: q.workspace ? wrap(fileHits, leg("files")) : { has_more: false, total: 0, items: [] },
     file_content: [],
     workspaces: [],
     vault: []
@@ -305,11 +309,11 @@ check("B: four sections render", [!!convSec, !!memSec, !!profSec, !!fileSec], [t
 check("B: the first page is 10 conversation hits", hitsIn(convSec).length, 10);
 check("B: the pager offers Prev/Next", Array.prototype.slice.call(convSec.querySelectorAll(".search-pager button")).map((b) => b.textContent), ["Prev", "Next"]);
 check("B: page one: Prev disabled, Next enabled (has_more)", [pagerBtn(convSec, "Prev").disabled, pagerBtn(convSec, "Next").disabled], [true, false]);
-check("B: the page window reads 1–10", rangeText(convSec), "Showing 1–10");
+check("B: the page window reads 1–10 of 15", rangeText(convSec), "Showing 1–10 of 15");
 check("B: the short memories page renders its 3", hitsIn(memSec).length, 3);
-check("B: a short page's pager is all-disabled", [pagerBtn(memSec, "Prev").disabled, pagerBtn(memSec, "Next").disabled], [true, true]);
+check("B: a short page's pager is all-disabled, window 1–3 of 3", [pagerBtn(memSec, "Prev").disabled, pagerBtn(memSec, "Next").disabled, rangeText(memSec)], [true, true, "Showing 1–3 of 3"]);
 check("B: the full-looking profile page (exactly 10) has has_more=false → Next disabled", [hitsIn(profSec).length, pagerBtn(profSec, "Next").disabled], [10, true]);
-check("B: the single file hit, pager all-disabled", [hitsIn(fileSec).length, pagerBtn(fileSec, "Prev").disabled, pagerBtn(fileSec, "Next").disabled], [1, true, true]);
+check("B: the single file hit, pager all-disabled, window 1–1 of 1", [hitsIn(fileSec).length, pagerBtn(fileSec, "Prev").disabled, pagerBtn(fileSec, "Next").disabled, rangeText(fileSec)], [1, true, true, "Showing 1–1 of 1"]);
 
 pagerBtn(convSec, "Next").click();
 await sleep(120);
@@ -319,7 +323,7 @@ check("B: the other legs stay at their page", searchCalls[1].indexOf("memories=1
 check("B: the SAME section node is reused (no full re-render)", sectionByName("Conversations") === convSec, true);
 const convSec2 = sectionByName("Conversations");
 check("B: the second page is the window 11–15 (5 hits, not a grown list)", hitsIn(convSec2).length, 5);
-check("B: the window reads 11–15", rangeText(convSec2), "Showing 11–15");
+check("B: the window reads 11–15 of 15", rangeText(convSec2), "Showing 11–15 of 15");
 check("B: the partial page: Prev enabled, Next disabled (has_more=false)", [pagerBtn(convSec2, "Prev").disabled, pagerBtn(convSec2, "Next").disabled], [false, true]);
 check("B: the other sections are the SAME nodes, untouched", [
   sectionByName("Memories") === memSec,
@@ -334,7 +338,7 @@ await sleep(120);
 const convSec3 = sectionByName("Conversations");
 check("B: Prev re-requests", searchCalls.length, 3);
 check("B: the param is back to conversations=10", searchCalls[2].indexOf("conversations=10") >= 0, true);
-check("B: the first page is back, window 1–10", [hitsIn(convSec3).length, rangeText(convSec3)], [10, "Showing 1–10"]);
+check("B: the first page is back, window 1–10 of 15", [hitsIn(convSec3).length, rangeText(convSec3)], [10, "Showing 1–10 of 15"]);
 check("B: the pager state resets (Prev disabled, Next enabled)", [pagerBtn(convSec3, "Prev").disabled, pagerBtn(convSec3, "Next").disabled], [true, false]);
 
 // ---- C: the conversation hit deep link (the target row sits ABOVE the
@@ -378,7 +382,27 @@ check("E: the fresh search re-requests every leg at page one", searchCalls[calls
 check("E: the conversation pager is back on page one", [
   hitsIn(sectionByName("Conversations")).length,
   rangeText(sectionByName("Conversations"))
-], [10, "Showing 1–10"]);
+], [10, "Showing 1–10 of 15"]);
+
+// ---- F: the sections collapse (the header is the toggle)
+check("F: all sections start expanded", sections().filter((s) => s.classList.contains("collapsed")).length, 0);
+check("F: the section headers are buttons", sections().every((s) => s.querySelector(".search-sec-head").tagName === "BUTTON"), true);
+sectionByName("Memories").querySelector(".search-sec-head").click();
+await sleep(30);
+const memSecF = sectionByName("Memories");
+check("F: the click collapses the section", memSecF.classList.contains("collapsed"), true);
+check("F: the collapsed section hides its list + pager", [
+  memSecF.querySelector("#search-list-memories").hidden,
+  memSecF.querySelector("#search-pager-memories").hidden
+], [true, true]);
+check("F: only that section collapsed", sections().filter((s) => s.classList.contains("collapsed")).length, 1);
+memSecF.querySelector(".search-sec-head").click();
+await sleep(30);
+check("F: the second click re-expands (hits intact)", [
+  memSecF.classList.contains("collapsed"),
+  memSecF.querySelector("#search-list-memories").hidden,
+  hitsIn(memSecF).length
+], [false, false, 3]);
 
 console.log("");
 if (jsdomErrors.length) {

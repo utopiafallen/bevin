@@ -665,6 +665,17 @@ func (s *UserStore) SearchWorkspaceFiles(wsid, query string, limit int) ([]Works
 	return out, rows.Err()
 }
 
+// CountWorkspaceFiles is SearchWorkspaceFiles' total: the workspace files
+// whose name or relative path matches the query (the same predicate, minus
+// the LIMIT) — the search page's file section "of X".
+func (s *UserStore) CountWorkspaceFiles(wsid, query string) (int, error) {
+	like := "%" + strings.ToLower(strings.TrimSpace(query)) + "%"
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM workspace_files WHERE workspace_id = ? AND (lower(name) LIKE ? OR lower(relative_path) LIKE ?)`,
+		wsid, like, like).Scan(&n)
+	return n, err
+}
+
 func (s *UserStore) SetWorkspaceFileIngested(id int64, ingested bool) error {
 	_, err := s.db.Exec(`UPDATE workspace_files SET ingested = ? WHERE id = ?`, boolInt(ingested), id)
 	return err

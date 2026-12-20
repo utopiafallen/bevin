@@ -202,7 +202,7 @@ func TestSearchAllRankWiring(t *testing.T) {
 		{ID: 1, Score: 0.8, Payload: map[string]any{"conversation_id": convID, "seq": 1, "role": "user", "content": "the zephyr plan", "created_at": "2026-12-10T00:00:00Z"}},
 		{ID: 2, Score: 0.65, Payload: map[string]any{"conversation_id": convID, "seq": 2, "role": "assistant", "content": "a zephyr follow-up", "created_at": "2026-12-10T00:01:00Z"}},
 	}
-	hits, err := a.SearchConversations(ctx, "u1", "the zephyr plan", 10)
+	hits, _, err := a.SearchConversations(ctx, "u1", "the zephyr plan", 10)
 	if err != nil {
 		t.Fatalf("SearchConversations: %v", err)
 	}

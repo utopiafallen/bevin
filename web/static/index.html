@@ -8720,15 +8720,24 @@ if (threadPaneEl) {
         var sec = document.createElement("div");
         sec.className = "search-sec";
         sec.id = "search-sec-" + leg;
-        var h = document.createElement("div");
-        h.className = "search-sec-head";
-        h.textContent = searchCats[leg].label + (leg === "files" && searchState.ws ? " · this workspace" : "");
+        // The section header is the collapse toggle (a real button: focus +
+        // Enter/Space for free). The chevron is CSS (::before), so the
+        // header's text is the label alone.
+        var head = document.createElement("button");
+        head.type = "button";
+        head.className = "search-sec-head";
+        head.textContent = searchCats[leg].label + (leg === "files" && searchState.ws ? " · this workspace" : "");
         var list = document.createElement("div");
         list.id = "search-list-" + leg;
         var pager = document.createElement("div");
         pager.className = "search-pager";
         pager.id = "search-pager-" + leg;
-        sec.appendChild(h);
+        head.addEventListener("click", function () {
+          var collapsed = sec.classList.toggle("collapsed");
+          list.hidden = collapsed;
+          pager.hidden = collapsed;
+        });
+        sec.appendChild(head);
         sec.appendChild(list);
         sec.appendChild(pager);
         box.appendChild(sec);
@@ -8747,6 +8756,8 @@ if (threadPaneEl) {
       var items = body.items || [];
       cs.shown = items.length;
       cs.more = !!body.has_more;
+      cs.total = Number(body.total) || 0;
+      if (cs.total < cs.shown) cs.total = cs.shown;
       var list = $("search-list-" + leg);
       list.innerHTML = "";
       var win = items.slice(Math.max(0, cs.page - SEARCH_PAGE_SIZE));
@@ -8774,7 +8785,7 @@ if (threadPaneEl) {
       }
       var end = cs.shown;
       var start = end - winLen + 1;
-      range.textContent = "Showing " + start + "–" + end;
+      range.textContent = "Showing " + start + "–" + end + " of " + cs.total;
       el.appendChild(range);
       var prev = document.createElement("button");
       prev.type = "button";
@@ -8897,7 +8908,7 @@ if (threadPaneEl) {
       if (!q) return;
       searchState = { q: q, ws: $("scopeSelect").value, cats: {} };
       searchLegs.forEach(function (leg) {
-        searchState.cats[leg] = { page: SEARCH_PAGE_SIZE, shown: 0, more: false, busy: false };
+        searchState.cats[leg] = { page: SEARCH_PAGE_SIZE, shown: 0, total: 0, more: false, busy: false };
       });
       buildSearchSections();
       var d;

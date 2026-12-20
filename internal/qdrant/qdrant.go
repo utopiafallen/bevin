@@ -215,6 +215,51 @@ func (c *Client) SearchFilterEx(ctx context.Context, name string, vector []float
 	return sr.Result, nil
 }
 
+// Count returns the number of points in the collection, optionally
+// restricted by the same must/mustNot payload filters as SearchFilterEx.
+// The conversation leg's total: that leg ranks the whole corpus (floor 0),
+// so "how many results" is the number of points it ranks. A missing
+// collection is zero, not an error (nothing indexed yet).
+func (c *Client) Count(ctx context.Context, name string, must, mustNot map[string]string) (int, error) {
+	req := map[string]any{"count_only": true}
+	if len(must) > 0 || len(mustNot) > 0 {
+		cond := map[string]any{}
+		if len(must) > 0 {
+			cond["must"] = matchEntries(must)
+		}
+		if len(mustNot) > 0 {
+			cond["must_not"] = matchEntries(mustNot)
+		}
+		req["filter"] = cond
+	}
+	body, _ := json.Marshal(req)
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/collections/"+name+"/points/count", bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(r)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return 0, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("qdrant: count %s: %s", name, errorBody(resp))
+	}
+	var cr struct {
+		Result struct {
+			Count int `json:"count"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
+		return 0, err
+	}
+	return cr.Result.Count, nil
+}
+
 // DeleteByFilter removes the points whose payload matches every key in
 // must (exact-match equality — the file ingestion's delete paths: a
 // re-ingested file's stale chunk points, a deleted file's, a deleted
