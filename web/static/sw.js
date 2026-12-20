@@ -19,8 +19,14 @@
  */
 "use strict";
 
-const VERSION = "shell-v6";
+const VERSION = "shell-v7";
 const CACHE = "bevin-" + VERSION;
+
+// The notification badge, inlined as a data URI: on Android it is the
+// ONLY source of the status-bar (tray) icon - a null badge bitmap
+// renders as the system's hollow-square placeholder - so it must never
+// depend on a network fetch at push time.
+const BADGE = "data:image/png;base64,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";
 
 // The app shell, precached at install so first open after install works
 // offline. (The font is big — everything else is small.)
@@ -52,11 +58,28 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys()
-      .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-      )
-      .then(() => self.clients.claim())
+    (async () => {
+      await caches.keys()
+        .then((keys) =>
+          Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+        )
+        .then(() => self.clients.claim());
+      // One-shot self-identification: a NEW shell just activated on THIS
+      // device. Proves which version is running here and self-tests the
+      // tray chain - its own status-bar icon is the badge; if THIS
+      // notification shows a hollow square, Chrome drops the badge option
+      // (a Chrome bug), not a stale SW. Doubles as the permanent
+      // "background worker updated" indicator for the push-based PWA.
+      await self.registration
+        .showNotification("bevin background worker", {
+          body: "Updated to " + VERSION + ". Its status-bar icon is the bevin glyph.",
+          icon: "/icon-192.png",
+          badge: BADGE,
+          tag: "sw-update-" + VERSION,
+          data: { url: "/" },
+        })
+        .catch(() => {});
+    })()
   );
 });
 
@@ -131,16 +154,9 @@ self.addEventListener("push", (e) => {
       if (await anyClientVisible()) return; // the app is looking at it
       await self.registration.showNotification(payload.title || "bevin", {
         body: payload.body || undefined,
-        // icon = the notification's large artwork. badge = the small
-        // status-bar / stack glyph: Android reads ONLY its alpha channel
-        // and tints it with the system theme, so it is a dedicated 96px
-        // monochrome silhouette — the colour icon would render as a blob.
-        // The badge is inlined (not fetched): on Android it is the ONLY
-        // source of the status-bar (tray) icon - a null badge bitmap
-        // renders as the system's hollow-square placeholder - so the push
-        // path must not depend on a network fetch at push time.
+        // icon = the large artwork; badge = the tray glyph (see BADGE).
         icon: "/icon-192.png",
-        badge: "data:image/png;base64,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",
+        badge: BADGE,
         // Same tag = the newest turn replaces the previous one (no
         // stack of "turn complete" notifications per tool loop).
         tag: "bevin-" + (payload.conv_id || payload.kind || "system"),
