@@ -574,6 +574,15 @@ func (a *App) routes() {
 	if sub, err := fs.Sub(web.FS, "static"); err == nil {
 		mux.Handle("GET /", a.rootHandler(sub))
 	}
+	// Digital Asset Links for the Bubblewrap-built TWA
+	// (com.utopiafallen.bevin): proves the signing certificate owns this
+	// domain so Chrome opens the app as a trusted full-screen TWA. The
+	// file is embedded separately (web.WellKnownFS) because //go:embed
+	// static skips dot-directories.
+	if sub, err := fs.Sub(web.WellKnownFS, "static/.well-known"); err == nil {
+		mux.Handle("GET /.well-known/assetlinks.json",
+			http.FileServerFS(sub))
+	}
 	a.mux = mux
 }
 

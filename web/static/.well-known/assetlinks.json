@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "com.utopiafallen.bevin",
+        "sha256_cert_fingerprints": ["63:83:ED:BA:06:39:34:6B:1C:22:19:0B:59:F3:7F:0C:AE:65:C5:28:19:84:2D:65:25:15:4A:2B:46:FF:F0:5B"]
+      }
+    }]
