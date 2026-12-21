@@ -1202,13 +1202,15 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   /* Model picker rows on mobile: the score value renders INSIDE the bar (a
      small chip at the right end) instead of beside it, so the three R/K/S
      bars fit on one row — the speed score no longer wraps to a new line and
-     wastes vertical space. */
+     wastes vertical space. Scoped to .mscore: the .m-ctx column's value
+     (the context-window size) must stay in flow under its label — the
+     unscoped selector pulled it out to the viewport's right edge. */
   .model-row { gap: 0.4rem; }
   .model-row .metric { width: 3.1rem; flex: none; }
   .model-row .mk { font-size: 0.62rem; }
   .model-row .mscore { position: relative; }
   .model-row .mbar { width: 100%; flex: none; height: 0.68rem; }
-  .model-row .mval {
+  .model-row .mscore .mval {
     position: absolute; right: 2px; top: 50%; transform: translateY(-50%);
     font-size: 0.58rem; font-weight: 700; color: var(--text);
     background: var(--surface); border-radius: 3px; padding: 0 1.5px; line-height: 1.1;

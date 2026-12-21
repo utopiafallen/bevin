@@ -1802,6 +1802,10 @@ func TestComposerMobileContextWiring(t *testing.T) {
 		// The skills info popover anchors to the button's right edge
 		// (the button sits at the row's right end — left:0 ran off-screen).
 		`.skills-popover { left: auto; right: 0; }`,
+		// The in-bar score value is scoped to .mscore: the unscoped
+		// .model-row .mval also matched .m-ctx .mval and floated the
+		// context-window size off to the viewport's right edge.
+		`.model-row .mscore .mval {`,
 	} {
 		if !bytes.Contains(css, []byte(want)) {
 			t.Errorf("app.css missing the mobile composer rule: %s", want)
