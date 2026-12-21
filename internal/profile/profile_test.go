@@ -118,6 +118,65 @@ func TestQwen38Profile(t *testing.T) {
 	}
 }
 
+// TestMistral5NanoAndGlimmer15Profiles pins the two model-specific effort
+// sets from the models' published cards. Like qwen3.8, both add only the
+// reasoning-effort control; their context and transcript behavior stays
+// identical to general.
+func TestMistral5NanoAndGlimmer15Profiles(t *testing.T) {
+	g := Default()
+	tests := []struct {
+		name    string
+		efforts []string
+	}{
+		{name: "mistral-5-nano", efforts: []string{"low", "high", "max"}},
+		{name: "glimmer-1.5", efforts: []string{"low", "medium", "high", "xhigh"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := Get(tt.name)
+			if err != nil {
+				t.Fatalf("Get(%q): %v", tt.name, err)
+			}
+			if p.ReasoningInTranscript != g.ReasoningInTranscript ||
+				p.KeepLastMessages != g.KeepLastMessages ||
+				p.CompactionTriggerFraction != g.CompactionTriggerFraction ||
+				p.CharsPerToken != g.CharsPerToken {
+				t.Fatalf("%s deviates from general's harness behavior: %+v", tt.name, p)
+			}
+			if len(p.ReasoningEfforts) != len(tt.efforts) {
+				t.Fatalf("ReasoningEfforts = %v, want %v", p.ReasoningEfforts, tt.efforts)
+			}
+			for i := range tt.efforts {
+				if p.ReasoningEfforts[i] != tt.efforts[i] {
+					t.Fatalf("ReasoningEfforts = %v, want %v", p.ReasoningEfforts, tt.efforts)
+				}
+				if got := p.ReasoningEffortFor(tt.efforts[i]); got != tt.efforts[i] {
+					t.Fatalf("ReasoningEffortFor(%q) = %q, want it back", tt.efforts[i], got)
+				}
+			}
+		})
+	}
+
+	// Effort names are profile-specific: a stale choice from another model
+	// must resolve to the provider default, never leak onto the wire.
+	m, err := Get("mistral-5-nano")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []string{"medium", "xhigh"} {
+		if got := m.ReasoningEffortFor(stale); got != "" {
+			t.Fatalf("mistral-5-nano ReasoningEffortFor(%q) = %q, want empty", stale, got)
+		}
+	}
+	gl, err := Get("glimmer-1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gl.ReasoningEffortFor("max"); got != "" {
+		t.Fatalf("glimmer-1.5 ReasoningEffortFor(max) = %q, want empty", got)
+	}
+}
+
 // TestReasoningEffortFor pins the request builder's gate: a conversation's
 // stored choice is sent only when the profile supports it. Everything else —
 // a profile with no efforts, an empty choice, a level the profile doesn't

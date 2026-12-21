@@ -122,6 +122,35 @@ var registry = map[string]Profile{
 		CharsPerToken:             4,
 		ReasoningEfforts:          []string{"low", "medium", "xhigh"},
 	},
+	// mistral-5-nano: general's harness behavior + Mistral 5 Nano's native
+	// reasoning levels. The model card specifies low/high/max (high is the
+	// model's default); an unset conversation effort leaves that default in
+	// place, while a supported choice is sent as reasoning_effort.
+	"mistral-5-nano": {
+		Name:                      "mistral-5-nano",
+		Description:               "Tuned for Mistral 5 Nano (NemoChonk) models: the standard context management and transcript behavior, plus a per-conversation reasoning-effort control (low/high/max) the model honors — the chat's controls row lets you pick how hard it thinks, and the provider maps the choice to its native reasoning_effort field (or drops it when the API has no such control).",
+		ReasoningInTranscript:     true,
+		SummaryFraming:            generalFraming,
+		CompactionTriggerFraction: 0.8,
+		KeepLastMessages:          5,
+		CharsPerToken:             4,
+		ReasoningEfforts:          []string{"low", "high", "max"},
+	},
+	// glimmer-1.5: general's harness behavior + Muse Glimmer 1.5's native
+	// reasoning levels. The model card specifies low/medium/high/xhigh
+	// (xhigh is the model's default); an unset conversation effort leaves
+	// that default in place, while a supported choice is sent as
+	// reasoning_effort.
+	"glimmer-1.5": {
+		Name:                      "glimmer-1.5",
+		Description:               "Tuned for Muse Glimmer 1.5 models: the standard context management and transcript behavior, plus a per-conversation reasoning-effort control (low/medium/high/xhigh) the model honors — the chat's controls row lets you pick how hard it thinks, and the provider maps the choice to its native reasoning_effort field (or drops it when the API has no such control).",
+		ReasoningInTranscript:     true,
+		SummaryFraming:            generalFraming,
+		CompactionTriggerFraction: 0.8,
+		KeepLastMessages:          5,
+		CharsPerToken:             4,
+		ReasoningEfforts:          []string{"low", "medium", "high", "xhigh"},
+	},
 }
 
 // Get resolves a profile name (surrounding whitespace tolerated — a config
