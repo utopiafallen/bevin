@@ -174,6 +174,35 @@ func TestPwaShellWiring(t *testing.T) {
 	}
 }
 
+// TestProfileDefaultModelWiring pins the profile page's default-model
+// setting (Your settings): the same per-user default onboarding writes,
+// changeable after sign-up. The select populates from /api/models,
+// preselects me.default_model_id, and saves via PUT /api/default-model.
+func TestProfileDefaultModelWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		`id="defaultModelSelect"`,
+		`id="defaultModelSaveBtn"`,
+		`$("defaultModelSaveBtn").addEventListener("click"`,
+		`fetch("/api/default-model"`,
+		`method: "PUT"`,
+		`me.default_model_id = modelID`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the profile default-model wiring: %s", want)
+		}
+	}
+}
+
 // TestIndexInlineJSValid syntax-checks every inline <script> block in the
 // main user page with `node --check` (the page is the only UI with
 // hand-maintained shell logic — the sidebar/drawer wiring — so a typo there

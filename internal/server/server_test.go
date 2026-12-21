@@ -1527,6 +1527,73 @@ func TestMeDefaultModel(t *testing.T) {
 	}
 }
 
+// TestSetDefaultModel — PUT /api/default-model writes the user's per-user
+// default model to agent.toml (the same setting onboarding writes, now
+// changeable from the profile page), preserving the onboarding flags.
+// Unknown model ids 400 and leave the stored value untouched; blank clears
+// the per-user default back to the server default.
+func TestSetDefaultModel(t *testing.T) {
+	a, cfg := configApp(t)
+	if _, err := a.srv.CreateUser("bob", "Bob", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.srv.CreateSession("tok-bob", "bob", time.Hour, "test"); err != nil {
+		t.Fatal(err)
+	}
+	userDir := filepath.Join(cfg.DataDir, "users", "bob")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := &config.AgentConfig{OnboardingComplete: true, OnboardingAt: "2026-01-01T00:00:00Z"}
+	if err := config.SaveAgent(userDir, seed); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *config.AgentConfig {
+		ac, err := config.LoadAgent(userDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ac
+	}
+	// Unknown model id → 400, stored value untouched.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPut, "/api/default-model", "tok-bob", map[string]string{"model_id": "nope"}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad model_id = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	if ac := load(); ac.DefaultModelID != "" {
+		t.Fatalf("agent.toml after bad request = %+v, want DefaultModelID empty", ac)
+	}
+	// A valid change writes agent.toml (flags preserved) and /api/me reflects it.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPut, "/api/default-model", "tok-bob", map[string]string{"model_id": "m1"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /api/default-model = %d: %s", w.Code, w.Body.String())
+	}
+	ac := load()
+	if ac.DefaultModelID != "m1" || !ac.OnboardingComplete || ac.OnboardingAt != "2026-01-01T00:00:00Z" {
+		t.Fatalf("agent.toml after change = %+v, want m1 with onboarding flags preserved", ac)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/me", "tok-bob", nil))
+	var meBody map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &meBody); err != nil {
+		t.Fatal(err)
+	}
+	if meBody["default_model_id"] != "m1" {
+		t.Fatalf("/api/me default_model_id = %v, want m1", meBody["default_model_id"])
+	}
+	// Blank clears the per-user default (new conversations use the server default).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPut, "/api/default-model", "tok-bob", map[string]string{"model_id": ""}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT blank = %d: %s", w.Code, w.Body.String())
+	}
+	if ac := load(); ac.DefaultModelID != "" || !ac.OnboardingComplete {
+		t.Fatalf("agent.toml after clear = %+v, want empty default with flags preserved", ac)
+	}
+}
+
 // TestSendMessageStream verifies the SSE chat endpoint: it emits "message"
 // events for the deltas + a "done" event carrying the conversation id, the full
 // reply, and the API-reported usage (from the final chunk).

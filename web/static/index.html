@@ -943,6 +943,12 @@
                 <button class="btn" id="emailSaveBtn" type="button">Save</button>
               </div>
               <span id="emailMsg" class="muted" style="font-size:.85rem;"></span>
+              <label for="defaultModelSelect" style="display:block; margin-top:.8rem;">Default model <span class="muted">(for new conversations)</span></label>
+              <div style="display:flex; gap:.5rem; flex-wrap:wrap;">
+                <select id="defaultModelSelect" style="flex:1; min-width:12rem;"></select>
+                <button class="btn" id="defaultModelSaveBtn" type="button">Save</button>
+              </div>
+              <span id="defaultModelMsg" class="muted" style="font-size:.85rem;"></span>
               <div style="margin-top:.8rem; font-weight:700; font-size:.85rem;">Web push</div>
               <div style="display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; margin-top:.3rem;">
                 <span id="pushStatus" class="muted" style="font-size:.85rem; flex:1; min-width:11rem;">…</span>
@@ -8938,8 +8944,8 @@ if (threadPaneEl) {
 
     // ---- the profile page: the profile bevin has of the user (the durable
     // KVs injected into its system prompt — literally what it knows), the
-    // user's own settings (email), and the persona list (stubbed: the editor
-    // ships later, the section renders its empty state).
+    // user's own settings (email + default model), and the persona list
+    // (stubbed: the editor ships later, the section renders its empty state).
     async function loadProfilePage() {
       try {
         // An honest wait: the facts render only after the fetch resolves.
@@ -9005,6 +9011,28 @@ if (threadPaneEl) {
           if (!ej.configured) $("emailMsg").textContent = "Email notifications are not configured on this server yet.";
           else $("emailMsg").textContent = "";
         }
+        // Default model: the same per-user setting onboarding writes, now
+        // changeable here. Options from /api/models (as on the onboard
+        // card), preselected to the user's stored default; the "" option
+        // clears it back to the server default.
+        var mr = await fetch("/api/models");
+        if (mr.ok) {
+          var mj = await mr.json();
+          var dmSel = $("defaultModelSelect");
+          dmSel.innerHTML = "";
+          var serverOpt = document.createElement("option");
+          serverOpt.value = "";
+          serverOpt.textContent = "Server default";
+          dmSel.appendChild(serverOpt);
+          (mj.models || []).forEach(function (m) {
+            var o = document.createElement("option");
+            o.value = m.id;
+            o.textContent = m.display_name || m.id;
+            dmSel.appendChild(o);
+          });
+          var stored = me && me.default_model_id;
+          dmSel.value = stored || "";
+        }
         await refreshPushRow();
       } catch (e) { /* the page renders its empty states */ }
     }
@@ -9022,6 +9050,25 @@ if (threadPaneEl) {
         setTimeout(function () { if ($("emailMsg").textContent === "saved.") $("emailMsg").textContent = ""; }, 2500);
       } catch (err) {
         $("emailMsg").textContent = "⚠ " + err.message;
+      }
+    });
+    $("defaultModelSaveBtn").addEventListener("click", async function () {
+      var modelID = $("defaultModelSelect").value;
+      $("defaultModelMsg").textContent = "saving…";
+      try {
+        var r = await fetch("/api/default-model", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_id: modelID })
+        });
+        if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
+        // Keep the boot identity in step with the server so the
+        // new-conversation preview (newChatModelID) preselects this model.
+        if (me) me.default_model_id = modelID;
+        $("defaultModelMsg").textContent = "saved.";
+        setTimeout(function () { if ($("defaultModelMsg").textContent === "saved.") $("defaultModelMsg").textContent = ""; }, 2500);
+      } catch (err) {
+        $("defaultModelMsg").textContent = "⚠ " + err.message;
       }
     });
 

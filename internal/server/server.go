@@ -385,6 +385,9 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/push/subscribe", a.requireAuth(a.pushSubscribe))
 	mux.HandleFunc("DELETE /api/push/subscribe", a.requireAuth(a.pushSubscribe))
 	mux.HandleFunc("GET /api/models", a.requireAuth(a.models))
+	// The per-user default model (agent.toml) — the same setting onboarding
+	// writes, changeable later from the profile page.
+	mux.HandleFunc("PUT /api/default-model", a.requireAuth(a.setDefaultModel))
 	// The chat API is the user interaction surface: the admin is not a
 	// regular user, so it rejects admin sessions (GET / sends them to the
 	// dashboard instead; this also stops a stale user tab from chatting as
@@ -781,6 +784,40 @@ func (a *App) models(w http.ResponseWriter, _ *http.Request) {
 		// only useful while image_analyze is on the wire).
 		"vision": a.ag.HasVisionAux(),
 	})
+}
+
+// setDefaultModel sets the current user's per-user default model
+// (agent.toml's default_model_id — the same setting onboarding writes, so a
+// change here takes effect for new conversations exactly as the onboarding
+// choice did). Blank clears it back to the server default; otherwise the id
+// must be a configured + enabled model (ModelAvailable — the onboarding
+// check). Only DefaultModelID is touched: the onboarding flags in the same
+// file are preserved.
+func (a *App) setDefaultModel(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	var req struct {
+		ModelID string `json:"model_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	req.ModelID = strings.TrimSpace(req.ModelID)
+	if req.ModelID != "" && !a.ag.ModelAvailable(req.ModelID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or unavailable model"})
+		return
+	}
+	userDir := filepath.Join(a.dataDir, "users", u.Handle)
+	ac, err := config.LoadAgent(userDir)
+	if err != nil {
+		ac = config.DefaultAgent()
+	}
+	ac.DefaultModelID = req.ModelID
+	if err := config.SaveAgent(userDir, ac); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "default_model_id": req.ModelID})
 }
 
 // chatImage is one image attachment in a chat message body. The PATH form
