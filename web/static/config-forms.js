@@ -269,7 +269,7 @@ function renderModelForm(){
         slotsInp),
       profileField("mf_profile", m, locked, ()=>{ S.formError=null; }))
   );
-  if(m.auto_disabled){ halfB.append(el("p",{class:"form-notice"},"This model is currently <strong>unavailable</strong> — the provider reported it missing, so it was auto-disabled and hidden from users. It re-enables automatically once a later attempt succeeds; you do not need to change anything.")); }
+  if(m.auto_disabled){ halfB.append(el("p",{class:"form-notice"},"This model is currently ", el("strong",{},"unavailable"), " — the provider reported it missing, so it was auto-disabled and hidden from users. It re-enables automatically once a later attempt succeeds; you do not need to change anything.")); }
   halfB.append(
     el("h5",{class:"scores-header"},"Scores (1-10)"),
     el("p",{class:"field-help"},"Help the user gauge a model's strengths when picking one for a conversation — informational only; it does not change how the agent runs."),

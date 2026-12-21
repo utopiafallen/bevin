@@ -104,6 +104,29 @@ func TestModelProfileUISurface(t *testing.T) {
 	}
 }
 
+// TestAutoDisabledNoticeStylesUnavailable pins the auto-disabled notice in
+// the model form: el() appends string kids as text nodes, so emphasis must
+// be a real <strong> element kid, not markup inside a string (which renders
+// as the literal characters "<strong>unavailable</strong>").
+func TestAutoDisabledNoticeStylesUnavailable(t *testing.T) {
+	f, err := FS.Open("static/config-forms.js")
+	if err != nil {
+		t.Fatalf("open config-forms.js: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read config-forms.js: %v", err)
+	}
+	forms := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	if !bytes.Contains(forms, []byte(`el("strong",{},"unavailable")`)) {
+		t.Errorf("config-forms.js: auto-disabled notice does not style %q with a real strong element", "unavailable")
+	}
+	if bytes.Contains(forms, []byte("<strong>")) {
+		t.Errorf("config-forms.js: literal <strong> markup in a string kid renders as text, not emphasis")
+	}
+}
+
 // TestPwaShellWiring pins the PWA stage-1 wiring in the user page: the
 // manifest link + iOS meta tags, the secure-context service-worker
 // registration, and the install-prompt hook in the signed-in funnel
