@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -379,4 +380,115 @@ func TestRoutedJobSkipsOwnQueueFIFO(t *testing.T) {
 		t.Fatal("J2 was not pulled to c")
 	}
 	<-doneC
+}
+
+// TestLoadQueuedJobDecisionReasons pins the admin dashboard's "why
+// waiting" context: Load's QueuedJob records name the decision that
+// keeps each job queued — under the migration threshold, frozen, a
+// migration-ready job with nowhere free, or a routed job parked on a
+// dead home pool.
+func TestLoadQueuedJobDecisionReasons(t *testing.T) {
+	// Under the threshold (long one, so the job stays ineligible): a free
+	// sibling does not help until the wait matures.
+	s := migrateSched(t, 1, 1, 30*time.Second)
+	holderStarted := make(chan struct{})
+	releaseHolder := make(chan struct{})
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "c0", ModelID: "m1"}, func(context.Context) error {
+			close(holderStarted)
+			<-releaseHolder
+			return nil
+		})
+	}()
+	<-holderStarted
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: "c1", ModelID: "m1"}, func(context.Context) error { return nil })
+	}()
+	waitLoad(t, s, "the job to queue in m1", func(l map[string]PoolLoad) bool {
+		return len(l["m1"].Waiting) == 1
+	})
+	w := s.Load()["m1"].Waiting[0]
+	if w.Eligible || w.Routed || w.Frozen || w.FreeSatisfying != 1 {
+		t.Fatalf("threshold job decision = %+v, want ineligible, not routed/frozen, 1 free satisfying pool", w)
+	}
+	if !strings.Contains(w.Reason, "migration threshold") {
+		t.Fatalf("threshold reason = %q, want the migration-threshold wait", w.Reason)
+	}
+
+	// Frozen: a disk-capped user's new work is deferred and ineligible
+	// even past the threshold.
+	s.SetFrozen(func(h string) bool { return h == "alice" })
+	go func() {
+		_ = s.Submit(context.Background(), JobInfo{Handle: "alice", ConvID: "ca", ModelID: "m1"}, func(context.Context) error { return nil })
+	}()
+	waitLoad(t, s, "alice's job to queue in m1", func(l map[string]PoolLoad) bool {
+		return len(l["m1"].Waiting) == 2
+	})
+	w = s.Load()["m1"].Waiting[1]
+	if !w.Frozen || w.Eligible {
+		t.Fatalf("frozen job decision = %+v, want frozen and ineligible", w)
+	}
+	if !strings.Contains(w.Reason, "frozen") {
+		t.Fatalf("frozen reason = %q, want the disk-cap freeze", w.Reason)
+	}
+	close(releaseHolder)
+
+	// Migration-ready with nowhere free: both pools full, threshold past.
+	s2 := migrateSched(t, 1, 1, 10*time.Millisecond)
+	for _, mid := range []string{"m1", "m2"} {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mid := mid
+		go func() {
+			_ = s2.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "h-" + mid, ModelID: mid}, func(context.Context) error {
+				close(started)
+				<-release
+				return nil
+			})
+		}()
+		<-started
+		defer close(release)
+	}
+	go func() {
+		_ = s2.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: "c1", ModelID: "m1"}, func(context.Context) error { return nil })
+	}()
+	waitLoad(t, s2, "the job to be migration-ready in m1", func(l map[string]PoolLoad) bool {
+		return len(l["m1"].Waiting) == 1 && l["m1"].Waiting[0].Eligible
+	})
+	w = s2.Load()["m1"].Waiting[0]
+	if !w.Eligible || w.FreeSatisfying != 0 {
+		t.Fatalf("migration-ready decision = %+v, want eligible with 0 free satisfying pools", w)
+	}
+	if !strings.Contains(w.Reason, "no satisfying pool with a free slot") {
+		t.Fatalf("migration-ready reason = %q", w.Reason)
+	}
+
+	// Routed and parked: home down (endpoint u1 dead — b excluded with
+	// it), the only live sibling c held.
+	h := newRerouteHarness(t)
+	holderC := make(chan struct{})
+	releaseC := make(chan struct{})
+	go func() {
+		_ = h.s.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "ch", ModelID: "c"}, func(context.Context) error {
+			close(holderC)
+			<-releaseC
+			return nil
+		})
+	}()
+	<-holderC
+	h.setDown("a", "u1")
+	go func() {
+		_ = h.s.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: "ca", ModelID: "a"}, func(context.Context) error { return nil })
+	}()
+	waitRerouteLoad(t, h.s, "the job to park in a", func(l map[string]PoolLoad) bool {
+		return len(l["a"].Waiting) == 1
+	})
+	w = h.s.Load()["a"].Waiting[0]
+	if !w.Routed || w.FreeSatisfying != 0 {
+		t.Fatalf("parked decision = %+v, want routed with 0 free satisfying pools", w)
+	}
+	if !strings.Contains(w.Reason, "parked until a satisfying pool frees") {
+		t.Fatalf("parked reason = %q", w.Reason)
+	}
+	close(releaseC)
 }

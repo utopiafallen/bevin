@@ -44,6 +44,7 @@
   .util i.danger { background: var(--danger); }
   .badge.na { background:var(--surface-2); color:var(--text-muted); }
   .pool-url { color:var(--text-muted); margin-bottom:.45rem; }
+  .pool-sat { color:var(--text-muted); font-size:.85rem; margin-bottom:.45rem; }
   .pool-running { margin-top:.5rem; display:flex; flex-direction:column; gap:.2rem; }
   .run-row { font-size:.85rem; color:var(--text-muted); }
   .run-row .run-title { font-weight:700; color:var(--text); margin:0 .4rem; }
@@ -358,10 +359,10 @@ function renderOverview() {
   else {
     const t = document.createElement("table");
     t.className = "q";
-    t.innerHTML = "<tr><th>User</th><th>Model pool</th><th>Conversation</th><th>Waiting</th></tr>";
+    t.innerHTML = "<tr><th>User</th><th>Model pool</th><th>Conversation</th><th>Waiting</th><th>Why waiting</th></tr>";
     waiting.forEach(w => {
       const tr = document.createElement("tr");
-      tr.innerHTML = "<td>" + esc(w.handle) + "</td><td>" + esc(w.pool) + "</td><td class='kv'>" + esc(w.conversation_id) + "</td><td>" + w.wait_secs + "s</td>";
+      tr.innerHTML = "<td>" + esc(w.handle) + "</td><td>" + esc(w.pool) + "</td><td class='kv'>" + esc(w.conversation_id) + "</td><td>" + w.wait_secs + "s</td><td>" + esc(w.reason || "") + "</td>";
       t.append(tr);
     });
     q.append(t);
@@ -392,6 +393,14 @@ function poolRow(p) {
     health = "<span class='badge " + cls + "' title='" + attr(tip) + "'>" + esc(p.health) + "</span>";
   }
   const url = p.base_url ? "<div class='pool-url kv'>" + esc(p.base_url) + "</div>" : "";
+  // Routing context: the other pools serving this model (display name) —
+  // where a queued or re-routed job here can go. Resolved to display
+  // names + live slot counts from the same pool list.
+  const sat = (p.satisfying || []).map(id => {
+    const sp = STATUS.pools.find(x => x.id === id);
+    return sp ? esc(sp.display_name || sp.id) + " (" + sp.busy + "/" + sp.slots + ")" : esc(id);
+  });
+  const satLine = sat.length ? "<div class='pool-sat'>also satisfies: " + sat.join(", ") + "</div>" : "";
   // Running conversations (the busy slots): handle + the rolling purpose
   // (title fallback — the conversation-list convention) + the raw id.
   const running = (p.running || []).map(r =>
@@ -405,6 +414,7 @@ function poolRow(p) {
     health +
     "<span class='pool-state'>" + esc(state) + "</span></div>" +
     url +
+    satLine +
     "<div class='slots'>" + blocks.join("") + "</div>" +
     "<div class='util'><i style='width:" + pct + "%'></i></div>" +
     (running ? "<div class='pool-running'>" + running + "</div>" : "");

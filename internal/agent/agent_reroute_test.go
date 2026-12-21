@@ -16,13 +16,14 @@ import (
 // (no HTTP status — the server never answered: endpoint-level).
 var connRefusedErr = errors.New("openai: GET http://u1/v1/models: dial tcp: connection refused")
 
-// sameUpstreamCfg makes m2 the SAME upstream model as m1 (same provider +
-// model ID) on a different endpoint — the user's other machine running it.
+// sameUpstreamCfg makes m2 the SAME model as m1 (the same display name —
+// the routing identity — on a different endpoint, the user's other
+// machine running it).
 func sameUpstreamCfg(t *testing.T, cfg *config.ServerConfig) {
 	t.Helper()
 	for i := range cfg.Models {
 		if cfg.Models[i].ID == "m2" {
-			cfg.Models[i].ModelID = cfg.Models[0].ModelID
+			cfg.Models[i].DisplayName = cfg.Models[0].DisplayName
 		}
 	}
 }

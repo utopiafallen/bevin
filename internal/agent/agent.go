@@ -4244,30 +4244,46 @@ func (a *Agent) modelSlots(modelID string) int {
 	return 1
 }
 
+// sameModelIdentity reports whether m is the same model as ref for routing
+// purposes: the DISPLAY NAME is the identity. The same model served by
+// different machines and quantizations carries different wire model IDs
+// (and possibly different providers), and the user names them all the
+// same — routing keys off that name, not the wire identity. An entry
+// with no display name falls back to provider + wire model ID (the
+// pre-display-name rule), so a catalog that never sets display names
+// keeps its old behavior.
+func sameModelIdentity(ref, m config.Model) bool {
+	if ref.DisplayName != "" {
+		return m.DisplayName == ref.DisplayName
+	}
+	return ref.Provider == m.Provider && ref.ModelID == m.ModelID
+}
+
 // modelSatisfyingPools returns the pool IDs whose model satisfies the given
-// model's (pool's) model — the SAME upstream model: same provider + model
-// ID, regardless of base URL (the same model served by a different
-// endpoint/machine — the user's other machines running it; the API key is
-// an auth detail, not identity), so a job's work can run in any of their
-// slots. A satisfying candidate must be routable — admin-enabled, not
-// auto-disabled, and not known-down (modelHealthyNow; unknown health
-// counts as available — selection must not wait on the monitor): a job
-// migrated to a down endpoint would just fail. excludeBaseURL ("" = no
-// narrowing) keeps candidates off a DEAD ENDPOINT — a different key hits
-// the same dead server (the re-route passes the failed endpoint's base
-// URL; the migration passes ""). The home pool itself is always included
-// (in catalog order), even while it is disabled, known-down, or on the
+// model's (pool's) model — the SAME model by display name (sameModelIdentity),
+// regardless of base URL or wire model ID (the same model served by a
+// different endpoint/machine, in a different quantization — the user's
+// other machines running it; the API key is an auth detail, not
+// identity), so a job's work can run in any of their slots. A satisfying
+// candidate must be routable — admin-enabled, not auto-disabled, and not
+// known-down (modelHealthyNow; unknown health counts as available —
+// selection must not wait on the monitor): a job migrated to a down
+// endpoint would just fail. excludeBaseURL ("" = no narrowing) keeps
+// candidates off a DEAD ENDPOINT — a different key hits the same dead
+// server (the re-route passes the failed endpoint's base URL; the
+// migration passes ""). The home pool itself is always included (in
+// catalog order), even while it is disabled, known-down, or on the
 // excluded URL (a conversation pinned to it keeps its own pool as its
 // home — the scheduler's own filter owns excluding it). A divergent
 // MaxContext between entries of the same model is the user's config (the
-// same model carries the same real context) — the turn's overflow backstop
-// covers a misconfigured limit. A pool ID no longer in the config (a
-// removed model) satisfies only itself; an aux-OWNED pool (aux-…) never
-// matches a main model (an exact match would have reused the main's
-// pool), so it satisfies only itself too. The scheduler consults it from
-// its migration and re-route paths, under its own lock (the same lock
-// order as modelSlots: the scheduler lock, then the cfg lock; the health
-// map under its own, never nested).
+// same model carries the same real context) — the turn's overflow
+// backstop covers a misconfigured limit. A pool ID no longer in the
+// config (a removed model) satisfies only itself; an aux-OWNED pool
+// (aux-…) never matches a main model (an exact match would have reused
+// the main's pool), so it satisfies only itself too. The scheduler
+// consults it from its migration and re-route paths, under its own lock
+// (the same lock order as modelSlots: the scheduler lock, then the cfg
+// lock; the health map under its own, never nested).
 func (a *Agent) modelSatisfyingPools(modelID, excludeBaseURL string) []string {
 	a.cfgMu.Lock()
 	models := make([]config.Model, len(a.cfg.Models))
@@ -4288,7 +4304,7 @@ func (a *Agent) modelSatisfyingPools(modelID, excludeBaseURL string) []string {
 		if excludeBaseURL != "" && m.ID != modelID && m.BaseURL == excludeBaseURL {
 			continue // a different key hits the same dead server
 		}
-		if m.ID == modelID || (m.Provider == ref.Provider && m.ModelID == ref.ModelID && a.modelHealthyNow(m)) {
+		if m.ID == modelID || (sameModelIdentity(*ref, m) && a.modelHealthyNow(m)) {
 			out = append(out, m.ID)
 		}
 	}
@@ -4436,6 +4452,11 @@ type PoolStatus struct {
 	Auxes        []string      `json:"auxes,omitempty"` // main pool: the aux models sharing it (exact match)
 	Running      []RunningConv `json:"running"`         // the conversations holding the pool's busy slots
 	Waiting      []QueuedJob   `json:"waiting"`
+	// Satisfying is the pool's other migration / re-route targets: the
+	// other pool IDs serving the same model (display name, health
+	// filtered) — where a queued or re-routed job can go. Empty for a
+	// pool with no siblings (aux-owned pools satisfy only themselves).
+	Satisfying []string `json:"satisfying"`
 	// Provider health (PROVIDER HEALTH — the periodic probe pass + the
 	// passive live-call marks): "unknown" (never probed) | "healthy" |
 	// "unavailable". The main models carry it; aux rows stay "unknown"
@@ -4494,7 +4515,7 @@ func (a *Agent) Pools() []PoolStatus {
 			running = a.runningConvsFor(l.Running)
 		}
 		hs := a.healthSummaryFor(m.ID)
-		out = append(out, PoolStatus{ID: m.ID, DisplayName: m.DisplayName, Provider: m.Provider, BaseURL: m.BaseURL, Slots: slots, Busy: busy, Enabled: m.Enabled, AutoDisabled: m.AutoDisabled, Auxes: sharedBy[m.ID], Running: running, Waiting: wait, Health: hs.Health, Note: hs.Note, LastCheck: hs.LastCheck})
+		out = append(out, PoolStatus{ID: m.ID, DisplayName: m.DisplayName, Provider: m.Provider, BaseURL: m.BaseURL, Slots: slots, Busy: busy, Enabled: m.Enabled, AutoDisabled: m.AutoDisabled, Auxes: sharedBy[m.ID], Running: running, Waiting: wait, Health: hs.Health, Note: hs.Note, LastCheck: hs.LastCheck, Satisfying: a.satisfyingOthers(m.ID)})
 	}
 	for _, x := range own {
 		slots := x.Slots
@@ -4512,9 +4533,22 @@ func (a *Agent) Pools() []PoolStatus {
 			busy = l.Busy
 			running = a.runningConvsFor(l.Running)
 		}
-		out = append(out, PoolStatus{ID: x.PoolID, DisplayName: x.ModelID, Provider: x.Provider, BaseURL: x.BaseURL, Slots: slots, Busy: busy, Enabled: true, Aux: true, Running: running, Waiting: wait})
+		out = append(out, PoolStatus{ID: x.PoolID, DisplayName: x.ModelID, Provider: x.Provider, BaseURL: x.BaseURL, Slots: slots, Busy: busy, Enabled: true, Aux: true, Running: running, Waiting: wait, Satisfying: a.satisfyingOthers(x.PoolID)})
 	}
 	return out
+}
+
+// satisfyingOthers returns the OTHER pool IDs in modelID's satisfying set
+// (catalog order) — the migration / re-route targets shown on the admin
+// dashboard. Empty when the pool has no siblings.
+func (a *Agent) satisfyingOthers(modelID string) []string {
+	var others []string
+	for _, pid := range a.modelSatisfyingPools(modelID, "") {
+		if pid != modelID {
+			others = append(others, pid)
+		}
+	}
+	return others
 }
 
 // Turn runs one chat turn (non-streaming) through the per-model slot pool:

@@ -548,20 +548,23 @@ func TestSchedulerMigratesYieldedJob(t *testing.T) {
 }
 
 // TestAgentMigrationWiring — the host wiring: catalog entries for the SAME
-// upstream model (same provider + model ID — including a DIFFERENT
-// endpoint/machine, the user's other machines running that model) satisfy
-// each other's pools, and a long-waiting job queued on one actually runs in
-// another's free slot (the run's grant stamp names the granted pool). The
-// threshold is shortened for the test — the production default is
-// QueueMigrateAfter, installed by New.
+// model by display name (including a DIFFERENT endpoint/machine and
+// different wire model IDs — the user's other machines running that model)
+// satisfy each other's pools, and a long-waiting job queued on one actually
+// runs in another's free slot (the run's grant stamp names the granted
+// pool). The threshold is shortened for the test — the production default
+// is QueueMigrateAfter, installed by New.
 func TestAgentMigrationWiring(t *testing.T) {
 	cfg := &config.ServerConfig{
 		Version: config.ConfigVersion,
 		Auth:    config.Auth{Mode: "internal", SessionSecret: "test-secret"},
 		Models: []config.Model{
-			{ID: "m1", Provider: "llama", BaseURL: "http://llama:8081/v1", ModelID: "vision-27b", DisplayName: "Vision A", MaxContext: 1000, Slots: 1, Enabled: true},
-			{ID: "m2", Provider: "llama", BaseURL: "http://llama:8081/v1", ModelID: "vision-27b", DisplayName: "Vision B", MaxContext: 1000, Slots: 1, Enabled: true},
-			{ID: "m3", Provider: "llama", BaseURL: "http://llama:8082/v1", ModelID: "vision-27b", DisplayName: "Vision C", MaxContext: 1000, Slots: 1, Enabled: true},
+			// The same display name is the routing identity: different
+			// wire model IDs (quantizations) on different machines
+			// satisfy each other.
+			{ID: "m1", Provider: "llama", BaseURL: "http://llama:8081/v1", ModelID: "vision-27b-q4", DisplayName: "Vision", MaxContext: 1000, Slots: 1, Enabled: true},
+			{ID: "m2", Provider: "llama", BaseURL: "http://llama:8081/v1", ModelID: "vision-27b-q8", DisplayName: "Vision", MaxContext: 1000, Slots: 1, Enabled: true},
+			{ID: "m3", Provider: "llama", BaseURL: "http://llama:8082/v1", ModelID: "vision-27b", DisplayName: "Vision", MaxContext: 1000, Slots: 1, Enabled: true},
 		},
 	}
 	a, err := New(cfg, t.TempDir())

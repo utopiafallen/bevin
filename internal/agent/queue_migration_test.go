@@ -24,32 +24,39 @@ func sameStringList(got, want []string) bool {
 }
 
 // TestAgentSatisfyingPools pins the migration policy: a model's satisfying
-// pools are the OTHER catalog entries of the same upstream model (same
-// provider + model ID — including a different endpoint/machine, the user's
-// other machines running that model) that are routable (admin-enabled, not
-// auto-disabled) and not known-down (unknown health counts as available);
-// a DIFFERENT model never satisfies — a conversation pinned to it must not
-// run on another model's pools (the only model switch is the provider-down
-// failover, mid-turn).
+// pools are the OTHER catalog entries of the same model BY DISPLAY NAME —
+// the same model served by different machines and quantizations carries
+// different wire model IDs, and the user names them all the same — that
+// are routable (admin-enabled, not auto-disabled) and not known-down
+// (unknown health counts as available). A different display name never
+// satisfies, even on the same wire model ID — a conversation pinned to a
+// model must not run on another model's pools (the only model switch is
+// the provider-down failover, mid-turn). An entry with no display name
+// falls back to provider + wire model ID.
 func TestAgentSatisfyingPools(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	cfg.Models = []config.Model{
-		{ID: "home", Provider: "openai", BaseURL: "http://u1", ModelID: "x", DisplayName: "Home", MaxContext: 1000, Slots: 1, Enabled: true},
-		{ID: "sameurl", Provider: "openai", BaseURL: "http://u1", APIKey: "k2", ModelID: "x", DisplayName: "SameURL", MaxContext: 1000, Slots: 1, Enabled: true},
-		{ID: "otherend", Provider: "openai", BaseURL: "http://u2", ModelID: "x", DisplayName: "OtherEnd", MaxContext: 1000, Slots: 1, Enabled: true},
-		{ID: "fast", Provider: "openai", BaseURL: "http://u3", ModelID: "y", DisplayName: "Fast", MaxContext: 1000, Slots: 1, Enabled: true},
-		{ID: "down", Provider: "openai", BaseURL: "http://u4", ModelID: "x", DisplayName: "Down", MaxContext: 1000, Slots: 1, Enabled: true},
-		{ID: "autodis", Provider: "openai", BaseURL: "http://u5", ModelID: "x", DisplayName: "AutoDis", MaxContext: 1000, Slots: 1, Enabled: true, AutoDisabled: true},
-		{ID: "disabled", Provider: "openai", BaseURL: "http://u6", ModelID: "x", DisplayName: "Disabled", MaxContext: 1000, Slots: 1, Enabled: false},
+		{ID: "home", Provider: "openai", BaseURL: "http://u1", ModelID: "glimmer-q4", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "sameurl", Provider: "openai", BaseURL: "http://u1", APIKey: "k2", ModelID: "glimmer-q8", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "otherend", Provider: "openai", BaseURL: "http://u2", ModelID: "glimmer-q4", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "fast", Provider: "openai", BaseURL: "http://u3", ModelID: "glimmer-q4", DisplayName: "Fast", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "down", Provider: "openai", BaseURL: "http://u4", ModelID: "glimmer-q8", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "autodis", Provider: "openai", BaseURL: "http://u5", ModelID: "glimmer-q4", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true, AutoDisabled: true},
+		{ID: "disabled", Provider: "openai", BaseURL: "http://u6", ModelID: "glimmer-q4", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: false},
+		{ID: "plain1", Provider: "openai", BaseURL: "http://u7", ModelID: "plain", DisplayName: "", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "plain2", Provider: "openai", BaseURL: "http://u8", ModelID: "plain", DisplayName: "", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "plain3", Provider: "openai", BaseURL: "http://u9", ModelID: "other", DisplayName: "", MaxContext: 1000, Slots: 1, Enabled: true},
 	}
 	a.setHealthState("down", &modelHealth{checked: true, healthy: false, lastErr: "down"})
 
-	// The same upstream model satisfies on ANY endpoint: sameurl (the same
-	// endpoint, a different key — the API key is not identity) and otherend
-	// (the same model on another machine). fast is a different model — it
-	// never satisfies (nor is it satisfied by). down (known-down), autodis
-	// (auto-disabled), and disabled (admin-disabled) are not routable.
+	// The same display name satisfies on ANY endpoint and ANY wire model
+	// ID: sameurl (the same endpoint, a different key and quantization —
+	// the API key and wire ID are not identity) and otherend (the same
+	// model on another machine). fast shares home's wire model ID but is
+	// a different display name — it never satisfies (nor is it satisfied
+	// by). down (known-down), autodis (auto-disabled), and disabled
+	// (admin-disabled) are not routable.
 	if got := a.modelSatisfyingPools("home", ""); !sameStringList(got, []string{"home", "sameurl", "otherend"}) {
 		t.Fatalf("satisfying(home) = %v, want [home sameurl otherend]", got)
 	}
@@ -57,7 +64,14 @@ func TestAgentSatisfyingPools(t *testing.T) {
 		t.Fatalf("satisfying(otherend) = %v, want the same set (symmetric, catalog order)", got)
 	}
 	if got := a.modelSatisfyingPools("fast", ""); !sameStringList(got, []string{"fast"}) {
-		t.Fatalf("satisfying(fast) = %v, want [fast] (a different model is a different model)", got)
+		t.Fatalf("satisfying(fast) = %v, want [fast] (a different display name is a different model)", got)
+	}
+	// No display name: the provider + wire model ID fallback.
+	if got := a.modelSatisfyingPools("plain1", ""); !sameStringList(got, []string{"plain1", "plain2"}) {
+		t.Fatalf("satisfying(plain1) = %v, want [plain1 plain2] (no-display-name fallback)", got)
+	}
+	if got := a.modelSatisfyingPools("plain3", ""); !sameStringList(got, []string{"plain3"}) {
+		t.Fatalf("satisfying(plain3) = %v, want [plain3]", got)
 	}
 	// A recovered endpoint rejoins.
 	a.setHealthState("down", &modelHealth{checked: true, healthy: true})
@@ -85,11 +99,12 @@ func TestTurnQueueMigratesEndpoint(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	splitEndpoints(cfg)
-	// m2 is the SAME upstream model as m1 (same provider + model ID) on a
-	// different endpoint — the user's other machine running it.
+	// m2 is the SAME model as m1 (the same display name — the routing
+	// identity) on a different endpoint — the user's other machine
+	// running it.
 	for i := range cfg.Models {
 		if cfg.Models[i].ID == "m2" {
-			cfg.Models[i].ModelID = cfg.Models[0].ModelID
+			cfg.Models[i].DisplayName = cfg.Models[0].DisplayName
 		}
 	}
 	home := &probeProvider{}
@@ -116,6 +131,15 @@ func TestTurnQueueMigratesEndpoint(t *testing.T) {
 	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
+	}
+	// Pin the conversation to m1 explicitly: with m1 and m2 sharing a
+	// display name, default resolution picks the least-loaded provider
+	// (m2, while the holder has m1 busy) — the test's premise is a pin
+	// on the BUSY home endpoint.
+	if us, err := a.userStore("u1"); err != nil {
+		t.Fatal(err)
+	} else if err := us.SetConversationModel(convID, "m1"); err != nil {
+		t.Fatalf("pin to m1: %v", err)
 	}
 	gotID, reply, err := a.Turn(context.Background(), "u1", convID, "hi", nil, nil, 0)
 	if err != nil {
@@ -192,5 +216,43 @@ func TestTurnQueueMigratesEndpoint(t *testing.T) {
 	}
 	if !secondOnM1 {
 		t.Fatalf("the second turn did not run on m1 (the home endpoint):\n%+v", msgs)
+	}
+}
+
+// TestPoolsSatisfyingLists pins the admin dashboard's routing context:
+// PoolStatus.Satisfying names each pool's other migration / re-route
+// targets (display-name siblings, health filtered), empty for a pool
+// with no siblings and for aux-owned pools.
+func TestPoolsSatisfyingLists(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	cfg.Models = []config.Model{
+		{ID: "home", Provider: "openai", BaseURL: "http://u1", ModelID: "glimmer-q4", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "sameurl", Provider: "openai", BaseURL: "http://u1", APIKey: "k2", ModelID: "glimmer-q8", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "otherend", Provider: "openai", BaseURL: "http://u2", ModelID: "glimmer-q4", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "down", Provider: "openai", BaseURL: "http://u4", ModelID: "glimmer-q8", DisplayName: "Glimmer 1.5", MaxContext: 1000, Slots: 1, Enabled: true},
+		{ID: "fast", Provider: "openai", BaseURL: "http://u3", ModelID: "glimmer-q4", DisplayName: "Fast", MaxContext: 1000, Slots: 1, Enabled: true},
+	}
+	cfg.Aux = []config.AuxModel{
+		{Kinds: []string{"audio"}, Provider: "llama", BaseURL: "http://u9", ModelID: "audio-9b", Slots: 2},
+	}
+	config.AssignAuxPoolIDs(cfg)
+	a.setHealthState("down", &modelHealth{checked: true, healthy: false, lastErr: "down"})
+
+	byID := map[string]PoolStatus{}
+	for _, p := range a.Pools() {
+		byID[p.ID] = p
+	}
+	if got := byID["home"].Satisfying; !sameStringList(got, []string{"sameurl", "otherend"}) {
+		t.Fatalf("home satisfying = %v, want [sameurl otherend] (down is known-down)", got)
+	}
+	if got := byID["otherend"].Satisfying; !sameStringList(got, []string{"home", "sameurl"}) {
+		t.Fatalf("otherend satisfying = %v, want [home sameurl]", got)
+	}
+	if got := byID["fast"].Satisfying; len(got) != 0 {
+		t.Fatalf("fast satisfying = %v, want none (different display name)", got)
+	}
+	if got := byID["aux-audio-9b"].Satisfying; len(got) != 0 {
+		t.Fatalf("aux satisfying = %v, want none (aux pools satisfy only themselves)", got)
 	}
 }

@@ -72,6 +72,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -90,6 +92,18 @@ type QueuedJob struct {
 	ConvID   string `json:"conversation_id"`
 	ModelID  string `json:"model_id"`
 	WaitSecs int    `json:"wait_secs"`
+	// Routing decision context (the admin dashboard's "why waiting"):
+	// Routed = marked for re-route (its pool is known-down, or it failed
+	// over mid-turn); Frozen = its user is over the disk cap (new work
+	// deferred); Eligible = past the migration threshold and not frozen
+	// (eligibleLocked); FreeSatisfying = satisfying pools with a free
+	// slot right now, excluding its own pool; Reason is the one-line
+	// decision summary for the queue table.
+	Routed         bool   `json:"routed"`
+	Frozen         bool   `json:"frozen"`
+	Eligible       bool   `json:"eligible"`
+	FreeSatisfying int    `json:"free_satisfying"`
+	Reason         string `json:"reason"`
 }
 
 // RunningJob is one job currently holding a slot in a pool (admin
@@ -1113,9 +1127,59 @@ func (s *Scheduler) Load() map[string]PoolLoad {
 			if j.started {
 				continue
 			}
-			wait = append(wait, QueuedJob{j.info.Handle, j.info.ConvID, j.info.ModelID, int(now.Sub(j.queuedAt).Seconds())})
+			wait = append(wait, s.queuedJobDecision(j, now))
 		}
 		out[id] = PoolLoad{Busy: q.busy, Running: run, Waiting: wait}
+	}
+	return out
+}
+
+// queuedJobDecision builds a queued job's admin-dashboard record with its
+// routing decision context: why it has not been granted a slot yet. Callers
+// hold s.mu.
+func (s *Scheduler) queuedJobDecision(j *job, now time.Time) QueuedJob {
+	out := QueuedJob{
+		Handle:   j.info.Handle,
+		ConvID:   j.info.ConvID,
+		ModelID:  j.info.ModelID,
+		WaitSecs: int(now.Sub(j.queuedAt).Seconds()),
+		Routed:   j.routed,
+		Frozen:   s.isFrozen(j.info.Handle) && !j.yielded,
+		Eligible: s.eligibleLocked(j),
+	}
+	if s.satisfying != nil {
+		for _, pid := range s.satisfying(j.pool, j.excludeBaseURL) {
+			if pid == j.pool {
+				continue
+			}
+			if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
+				out.FreeSatisfying++
+			}
+		}
+	}
+	switch {
+	case j.routed && s.mayRunInOwnPoolLocked(j):
+		out.Reason = "routed — home pool recovered, waiting for a slot there"
+	case j.routed:
+		if out.FreeSatisfying > 0 {
+			out.Reason = "routed — a satisfying pool has a free slot (dispatch pending)"
+		} else {
+			out.Reason = "routed — parked until a satisfying pool frees"
+		}
+	case out.Frozen:
+		out.Reason = "frozen — user over disk cap, new work deferred"
+	case !out.Eligible:
+		left := int(math.Ceil(s.migrateAfter.Seconds() - now.Sub(j.queuedAt).Seconds()))
+		if left < 0 {
+			left = 0
+		}
+		out.Reason = fmt.Sprintf("waiting for migration threshold — %ds left", left)
+	case s.satisfying == nil:
+		out.Reason = "migration disabled — no satisfying-pool policy installed"
+	case out.FreeSatisfying > 0:
+		out.Reason = "migration-ready — a satisfying pool has a free slot (dispatch pending)"
+	default:
+		out.Reason = "migration-ready — no satisfying pool with a free slot"
 	}
 	return out
 }
