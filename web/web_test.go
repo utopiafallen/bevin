@@ -1757,6 +1757,11 @@ func TestComposerMobileContextWiring(t *testing.T) {
 		`var list = isMobileNav() ? modelWsListEl : workspaceListEl;`,
 		`modelWsToggleEl.addEventListener("click", function () {`,
 		`modelWsListCollapse();`,
+		// No auto-focus on mobile open (the keyboard covers the log):
+		// the open path keeps only closeNav, and a new chat focuses
+		// only off the breakpoint.
+		`// No composer focus on mobile: it raises the system keyboard`,
+		`if (!isMobileNav()) messageEl.focus();`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the mobile context wiring: %s", want)
@@ -1794,6 +1799,9 @@ func TestComposerMobileContextWiring(t *testing.T) {
 		`.model-chip-btn .metric { display: none; }`,
 		`.model-card-x { display: block; }`,
 		`.chat-input { flex-direction: row; align-items: flex-end; }`,
+		// The skills info popover anchors to the button's right edge
+		// (the button sits at the row's right end — left:0 ran off-screen).
+		`.skills-popover { left: auto; right: 0; }`,
 	} {
 		if !bytes.Contains(css, []byte(want)) {
 			t.Errorf("app.css missing the mobile composer rule: %s", want)

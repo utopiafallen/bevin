@@ -6090,7 +6090,7 @@
       showPage("chat");
       refreshHistory();
       closeNav();
-      messageEl.focus();
+      if (!isMobileNav()) messageEl.focus(); // mobile: no keyboard pop
     }
     // The shell's New-chat button binds to the FIRST instance (the main
     // view — the pane, view #2, is built lazily later). startNewChat is
@@ -6180,8 +6180,9 @@
       if (transcriptMode) {
         messageEl.focus();
       } else if (isMobileNav()) {
+        // No composer focus on mobile: it raises the system keyboard
+        // over the chat log. The user taps the field when ready.
         closeNav();
-        messageEl.focus();
       }
       // The thread restore (the design log's CHAT THREADS): opening a
       // conversation in the MAIN view re-opens its last-opened thread in

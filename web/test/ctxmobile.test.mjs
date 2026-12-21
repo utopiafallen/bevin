@@ -167,6 +167,8 @@ if (typeof mw.mainView !== "object" || typeof mw.mainView.open !== "function") {
 await sleep(80);
 mw.mainView.open("c");
 await sleep(150);
+check("opening a conversation does not focus the composer on mobile (no keyboard pop over the log)",
+  doc.activeElement !== doc.getElementById("message"), true);
 
 console.log("mobile: the context row collapses onto the model chip (the context menu)");
 const mCard = doc.getElementById("modelCard");
@@ -219,6 +221,12 @@ check("the input row carries the textarea + the actions",
   [mInput.children[0].tagName, mInput.children[1].className],
   ["TEXTAREA", "chat-actions"]);
 
+// A new chat on mobile does not raise the keyboard either.
+mw.mainView.newChat();
+await sleep(50);
+check("starting a new chat does not focus the composer on mobile",
+  doc.activeElement !== doc.getElementById("message"), true);
+
 // ---- the desktop instance: the old layout stands ----
 const dPatches = [];
 const { window: dw, errs: dErrs } = boot(false, dPatches);
@@ -231,6 +239,12 @@ const dEffort = ddoc.getElementById("effortSelect");
 check("the effort select stays in the ctx row", dEffort && dEffort.parentElement.className, "chat-ctx");
 check("the in-card list is never rendered on desktop", ddoc.querySelector(".model-ws-list").children.length, 0);
 check("the desktop workspace chip is untouched", ddoc.getElementById("workspaceChip").textContent, "Alpha");
+
+// Desktop keeps the new-chat focus (the type-immediately flow).
+dw.mainView.newChat();
+await sleep(50);
+check("starting a new chat still focuses the composer on desktop",
+  ddoc.activeElement === ddoc.getElementById("message"), true);
 
 // An uncaught page error in either instance is a failure.
 for (const e of mErrs.concat(dErrs)) {

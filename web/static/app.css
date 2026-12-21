@@ -1175,6 +1175,10 @@ body:not(.page-chat) .thread-pane { display: none !important; }
     flex: 0 1 auto; min-width: 0;
     overflow: hidden; text-overflow: ellipsis;
   }
+  /* The skills info popover anchors to its button's left edge; with the
+     button at the row's right edge (the one-line ctx row) it ran past
+     the screen's right edge — anchor to the right edge on mobile. */
+  .skills-popover { left: auto; right: 0; }
   .model-chip-btn { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; }
   .model-chip-btn .m-name {
     flex: 0 1 auto; min-width: 0;
