@@ -599,7 +599,8 @@
                the agent's cron tools (the user says what they want in
                chat). Two groups: ACTIVE (jobs that can still fire —
                including paused ones) and FINISHED (fired one-shots, kept
-               for their outcome; deleting clears them). A row opens the
+               for their outcome; deleting clears them — hidden by default,
+               behind the Show finished toggle). A row opens the
                detail MODAL (definition + hook source + run history); a
                run's transcript opens in the modal conversation view above
                it. -->
@@ -612,6 +613,9 @@
               sets it up; watch its progress here and pause, stop, or
               delete anything you don't want anymore.
             </p>
+            <div style="margin-bottom:.8rem;">
+              <button class="btn btn-ghost" id="jobsShowFinishedBtn" type="button" aria-pressed="false">Show finished</button>
+            </div>
             <div class="profile-section">
               <h4>Active</h4>
               <div id="jobsActiveList" class="jobs-list"></div>
@@ -9593,6 +9597,10 @@ if (threadPaneEl) {
     var jobsDetailRendered = null; // the id whose detail content is in the modal (null = empty)
     var jobsLoading = false;       // re-entrancy guard (SSE job nudge bursts)
     var jobsCache = [];            // the last list fetch (row re-highlight)
+    // Finished one-shots are hidden by default (the audit rows stay
+    // server-side regardless); the Show finished toggle reveals them.
+    var jobsShowFinished = false;
+    try { jobsShowFinished = localStorage.getItem("bevin-jobs-show-finished") === "1"; } catch (e) {}
     var transcriptConv = null;     // the run conversation in the modal (null = closed)
     var transcriptPrevConv = null; // the open conversation before the modal
     var chatCardHome = null;       // #chatCard's parent while the modal is closed
@@ -9783,7 +9791,12 @@ if (threadPaneEl) {
         });
 
         var fl = $("jobsFinishedList");
-        $("jobsFinishedSection").hidden = finished.length === 0;
+        var showFinBtn = $("jobsShowFinishedBtn");
+        if (showFinBtn) {
+          showFinBtn.textContent = jobsShowFinished ? "Hide finished" : "Show finished";
+          showFinBtn.setAttribute("aria-pressed", jobsShowFinished ? "true" : "false");
+        }
+        $("jobsFinishedSection").hidden = finished.length === 0 || !jobsShowFinished;
         fl.innerHTML = "";
         finished.forEach(function (j) {
           var row = jobRowEl(j);
@@ -9797,6 +9810,11 @@ if (threadPaneEl) {
       }
       jobsLoading = false;
     }
+    $("jobsShowFinishedBtn").addEventListener("click", function () {
+      jobsShowFinished = !jobsShowFinished;
+      try { localStorage.setItem("bevin-jobs-show-finished", jobsShowFinished ? "1" : ""); } catch (e) {}
+      loadJobs();
+    });
 
     // openJobDetail: the detail MODAL (definition + hook + runs). It
     // refetches under loadJobs' list pass (the list has no run history)

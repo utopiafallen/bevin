@@ -203,6 +203,33 @@ func TestProfileDefaultModelWiring(t *testing.T) {
 	}
 }
 
+// TestJobsFinishedFilterWiring pins the jobs board's finished-one-shots
+// filter: completed one-shots are hidden by default behind the Show
+// finished toggle (a view filter only — the audit rows stay server-side).
+func TestJobsFinishedFilterWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		`id="jobsShowFinishedBtn"`,
+		`$("jobsShowFinishedBtn").addEventListener("click"`,
+		`$("jobsFinishedSection").hidden = finished.length === 0 || !jobsShowFinished`,
+		`localStorage.getItem("bevin-jobs-show-finished")`,
+		`localStorage.setItem("bevin-jobs-show-finished"`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the finished-one-shots filter wiring: %s", want)
+		}
+	}
+}
+
 // TestIndexInlineJSValid syntax-checks every inline <script> block in the
 // main user page with `node --check` (the page is the only UI with
 // hand-maintained shell logic — the sidebar/drawer wiring — so a typo there
