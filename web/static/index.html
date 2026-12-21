@@ -7585,6 +7585,10 @@ if (threadPaneEl) {
         (ua.indexOf("Macintosh") >= 0 && "ontouchstart" in window); // iPadOS 13+
     }
 
+    function pwaAndroid() {
+      return /android/i.test(navigator.userAgent || "");
+    }
+
     function pwaState() { // null | "dismissed"
       try { return localStorage.getItem("bevin-pwa-prompt"); } catch (e) { return null; }
     }
@@ -7606,12 +7610,18 @@ if (threadPaneEl) {
         return;
       }
       var copy = $("pwaCopy"), btn = $("pwaInstall");
-      if (pwaInstallEvt) {
-        copy.textContent = "Get the home-screen icon: bevin opens instantly and runs full-screen.";
-        btn.textContent = "Install bevin";
+      if (pwaAndroid()) {
+        // Android: install the real TWA APK (the WebAPK Chrome's own
+        // prompt installs has no monochrome adaptive icon, so stacked
+        // notifications fall back to the generic stack glyph).
+        copy.textContent = "Get the bevin app: a real Android app — full-screen, with the right notification icon.";
+        btn.textContent = "Download bevin app";
       } else if (pwaIOS()) {
         copy.textContent = "Tap the Share button in Safari's toolbar, then 'Add to Home Screen'.";
         btn.textContent = "Got it";
+      } else if (pwaInstallEvt) {
+        copy.textContent = "Get the home-screen icon: bevin opens instantly and runs full-screen.";
+        btn.textContent = "Install bevin";
       } else {
         copy.textContent = "Get the home-screen icon: bevin opens instantly and runs full-screen.";
         btn.textContent = "Got it";
@@ -7626,6 +7636,11 @@ if (threadPaneEl) {
 
     $("pwaDismiss").addEventListener("click", pwaHidePrompt);
     $("pwaInstall").addEventListener("click", function () {
+      if (pwaAndroid()) {
+        // The TWA APK: Chrome downloads it and offers to install it.
+        window.location.href = "/downloads/bevin.apk";
+        return;
+      }
       if (pwaInstallEvt) {
         var evt = pwaInstallEvt;
         pwaInstallEvt = null;
