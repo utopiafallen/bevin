@@ -340,3 +340,4 @@ await scenarioF();
 if (jsdomErrors.length) check("no jsdom errors", jsdomErrors.slice(0, 5), []);
 if (failed) { console.log(failed + " CHECK(S) FAILED"); process.exit(1); }
 console.log("all checks passed");
+process.exit(0); // the open event channels leave a watchdog interval — exit explicitly, like the other suites
