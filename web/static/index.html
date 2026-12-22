@@ -7589,14 +7589,18 @@ if (threadPaneEl) {
       return /android/i.test(navigator.userAgent || "");
     }
 
+    // Versioned dismissal key: bumping the suffix re-shows the card once
+    // for users who dismissed an earlier version (e.g. the Android card
+    // now links to the TWA APK instead of the WebAPK).
+    var PWA_PROMPT_KEY = "bevin-pwa-prompt-v2";
     function pwaState() { // null | "dismissed"
-      try { return localStorage.getItem("bevin-pwa-prompt"); } catch (e) { return null; }
+      try { return localStorage.getItem(PWA_PROMPT_KEY); } catch (e) { return null; }
     }
 
     function pwaSetState(v) {
       try {
-        if (v === null) localStorage.removeItem("bevin-pwa-prompt");
-        else localStorage.setItem("bevin-pwa-prompt", v);
+        if (v === null) localStorage.removeItem(PWA_PROMPT_KEY);
+        else localStorage.setItem(PWA_PROMPT_KEY, v);
       } catch (e) { /* private browsing */ }
     }
 
