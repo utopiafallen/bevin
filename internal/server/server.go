@@ -579,9 +579,18 @@ func (a *App) routes() {
 	// domain so Chrome opens the app as a trusted full-screen TWA. The
 	// file is embedded separately (web.WellKnownFS) because //go:embed
 	// static skips dot-directories.
+	// Serve the file by name, not via FileServerFS(sub): the sub-FS root
+	// IS .well-known, so a FileServer would resolve the request path
+	// /.well-known/assetlinks.json inside it (.well-known/.well-known/…)
+	// and 404 — which left Chrome unverified and falling back to a
+	// Custom Tab with the URL bar visible.
 	if sub, err := fs.Sub(web.WellKnownFS, "static/.well-known"); err == nil {
-		mux.Handle("GET /.well-known/assetlinks.json",
-			http.FileServerFS(sub))
+		if assetlinks, err := fs.ReadFile(sub, "assetlinks.json"); err == nil {
+			mux.HandleFunc("GET /.well-known/assetlinks.json", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(assetlinks)
+			})
+		}
 	}
 	a.mux = mux
 }

@@ -507,6 +507,42 @@ func TestAdminModelsPageRedirect(t *testing.T) {
 	}
 }
 
+// TestAssetLinksServed pins the Digital Asset Links route: the TWA's
+// verification fetches /.well-known/assetlinks.json unauthenticated, and a
+// 404 (the FileServerFS-over-sub-FS double-prefix bug) silently degrades
+// the app to a Custom Tab with a URL bar. The embed alone is not enough —
+// this hits the route over the real mux.
+func TestAssetLinksServed(t *testing.T) {
+	a, _ := testApp(t, config.Email{})
+	r := httptest.NewRequest(http.MethodGet, "/.well-known/assetlinks.json", nil)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /.well-known/assetlinks.json code = %d, want 200", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var links []struct {
+		Relation []string `json:"relation"`
+		Target   struct {
+			Namespace              string   `json:"namespace"`
+			PackageName            string   `json:"package_name"`
+			SHA256CertFingerprints []string `json:"sha256_cert_fingerprints"`
+		} `json:"target"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &links); err != nil {
+		t.Fatalf("assetlinks body is not JSON: %v", err)
+	}
+	if len(links) == 0 || links[0].Target.PackageName != "com.utopiafallen.bevin" {
+		t.Fatalf("assetlinks = %+v, want package com.utopiafallen.bevin", links)
+	}
+	want := "63:83:ED:BA:06:39:34:6B:1C:22:19:0B:59:F3:7F:0C:AE:65:C5:28:19:84:2D:65:25:15:4A:2B:46:FF:F0:5B"
+	if len(links[0].Target.SHA256CertFingerprints) == 0 || links[0].Target.SHA256CertFingerprints[0] != want {
+		t.Fatalf("fingerprint = %+v, want %s", links[0].Target.SHA256CertFingerprints, want)
+	}
+}
+
 // TestAdminUsersPageRedirect pins the users-panel inlining: the dedicated
 // /admin/users page is gone (the panel lives on the dashboard's Users page),
 // so the old URL 303s to /admin#users — and a non-admin is rejected rather
