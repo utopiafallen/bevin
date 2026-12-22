@@ -59,6 +59,10 @@ html = html.replace(
   "    async function refreshHistory() {",
   "    window.__refreshHistory = refreshHistory;\n    async function refreshHistory() {"
 );
+html = html.replace(
+  "    function handleStreamEvent(evt, p) {",
+  "    window.__handleStreamEvent = handleStreamEvent;\n    function handleStreamEvent(evt, p) {"
+);
 
 const jsdomErrors = [];
 const vc = new VirtualConsole();
@@ -72,7 +76,7 @@ vc.on("error", (...a) => jsdomErrors.push(a.join(" ")));
 // is a server-side pointer change the client only sees by re-fetching).
 // state.list: the /api/conversations list rows (the history panel).
 // state.streamEvents: the SSE events of the turn stream.
-const state = { createBody: null, metaWorkspace: "", list: [], streamEvents: [] };
+const state = { createBody: null, metaWorkspace: "", list: [], streamEvents: [], workspaces: [] };
 const enc = new TextEncoder();
 const sseResponse = () => {
   const chunks = state.streamEvents.map(
@@ -128,6 +132,9 @@ const fetchImpl = async (url, opts) => {
   if (method === "GET" && u === "/api/conversations") {
     return { ok: true, status: 200, json: async () => ({ conversations: state.list }) };
   }
+  if (method === "GET" && u === "/api/workspaces") {
+    return { ok: true, status: 200, json: async () => ({ workspaces: state.workspaces }) };
+  }
   if (u.indexOf("/messages?") >= 0) {
     return { ok: true, status: 200, json: async () => ({ messages: [], pending_agent_messages: [] }) };
   }
@@ -160,7 +167,7 @@ const { window } = dom;
 const { document } = window;
 window.fetch = fetchImpl;
 
-const missing = ["__sendChat", "__pickWorkspace", "__wsState", "__refreshHistory"].filter(
+const missing = ["__sendChat", "__pickWorkspace", "__wsState", "__refreshHistory", "__handleStreamEvent"].filter(
   (k) => typeof window[k] !== "function"
 );
 if (missing.length) {
@@ -236,6 +243,31 @@ await sleep(30); // the turn-end meta re-pull (the fix) is fire-and-forget
 check("post-turn: the chip shows the workspace the assistant loaded", wsState().chipText, "ws-b");
 check("post-turn: the Send button is free again", sendBtnEl().disabled, false);
 state.streamEvents = [];
+
+// ---- scenario 6 (bug 4): a workspace the model CREATES + loads
+// mid-turn shows its friendly title, not its uuid. The pointer moves
+// server-side, but the title only exists in a fresh /api/workspaces —
+// the chip must not keep the id cached from before the create.
+console.log("scenario 6: a newly created + loaded workspace shows its title");
+window.mainView.setConvId("c-1");
+state.workspaces = [];
+state.metaWorkspace = "";
+await window.mainView.loadConvMeta();
+check("pre-turn: no workspace", wsState().chipText, "no workspace");
+state.workspaces = [{ id: "ws-new", title: "Brand New" }];
+state.metaWorkspace = "ws-new";
+await window.mainView.loadConvMeta(); // the turn-end meta re-pull
+check("meta re-pull: the chip shows the friendly title, not the id", wsState().chipText, "Brand New");
+
+// The live path: a "usage" event mid-turn already carries the new
+// pointer (the server resolves it per model call, like the skills set).
+// A workspace the cache has never seen must resolve its title too.
+state.workspaces = [{ id: "ws-new-2", title: "Second New" }];
+state.metaWorkspace = "ws-new-2";
+window.__handleStreamEvent("usage", { total_tokens: 42, skills: [], workspace_id: "ws-new-2" });
+await sleep(30); // the title refresh is a fetch — let it land
+check("usage event: the chip follows the pointer live", wsState().current, "ws-new-2");
+check("usage event: the chip shows the friendly title, not the id", wsState().chipText, "Second New");
 
 // ---- scenario 3 (bug 3): threads always stay with their parent ----
 // The repro: the thread has NEWER activity than its parent — the updated

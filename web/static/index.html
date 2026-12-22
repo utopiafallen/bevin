@@ -2992,7 +2992,12 @@
         buildModelSelect(c.display_name || null, c.reasoning_effort || "");
         // The conversation's loaded workspace (the WORKSPACE LOADING
         // section) — the chip shows it; switching here is the user's
-        // surface for the pointer (the agent's is set_workspace).
+        // surface for the pointer (the agent's is set_workspace). The
+        // meta row carries only the id: refresh the title cache first,
+        // so a workspace created + loaded mid-turn (not yet in
+        // wsTitles) shows its friendly title, not the uuid.
+        await loadWorkspaces();
+        if (cid !== convID) return; // a loadWorkspaces await can race a switch
         currentWorkspaceID = c.workspace_id || "";
         buildWorkspaceChip();
         // The rolling purpose is the conversation's label (it replaces the
@@ -3292,6 +3297,9 @@
       workspaceCardOpen = true;
       workspaceChipEl.setAttribute("aria-expanded", "true");
       buildWorkspaceRows();
+      // The set may have changed since the last load (a workspace
+      // created mid-turn): re-pull and rebuild while still open.
+      loadWorkspaces().then(function () { if (workspaceCardOpen) buildWorkspaceRows(); });
       var s = chatScroll;
       if (s.scrollHeight - s.scrollTop - s.clientHeight < 60) {
         s.scrollTop = s.scrollHeight;
@@ -3322,7 +3330,10 @@
         var open = modelWsListEl.hidden;
         modelWsListEl.hidden = !open;
         modelWsToggleEl.setAttribute("aria-expanded", open ? "true" : "false");
-        if (open) buildWorkspaceRows();
+        if (open) {
+          buildWorkspaceRows();
+          loadWorkspaces().then(function () { if (!modelWsListEl.hidden) buildWorkspaceRows(); });
+        }
       });
     }
     async function pickWorkspace(id) {
@@ -3820,6 +3831,21 @@
         // the next call's event. A missing field (an older server, or
         // a resolve failure) keeps the last good rows.
         if (Array.isArray(p.skills)) renderSkillsPop(p.skills);
+        // The loaded workspace rides the same event (the server resolves
+        // the pointer per model call, like the skills set): a mid-turn
+        // set_workspace moves the chip on the next call, not at turn
+        // end. A title the cache has not seen yet (a workspace created
+        // in this turn) refreshes first, so the chip shows the name.
+        if (typeof p.workspace_id === "string" && p.workspace_id !== currentWorkspaceID) {
+          currentWorkspaceID = p.workspace_id;
+          if (!p.workspace_id || wsTitles[p.workspace_id]) {
+            buildWorkspaceChip();
+          } else {
+            loadWorkspaces().then(function () {
+              if (currentWorkspaceID === p.workspace_id) buildWorkspaceChip();
+            });
+          }
+        }
       } else if (evt === "compaction") {
         // Context-compaction indicator: an animated "Compacting
         // context…" row while the summarizer runs (its reasoning

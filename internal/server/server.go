@@ -1961,6 +1961,14 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 				"total_tokens":      c.Usage.TotalTokens,
 			}
 			ev["skills"] = a.ag.LoadedSkills(u.Handle, id)
+			// The conversation's loaded workspace rides the same event
+			// (best-effort — a resolve failure omits the field and the
+			// client keeps its last good chip): a mid-turn set_workspace
+			// shows on the next call instead of waiting for the turn's
+			// final meta re-pull.
+			if conv, err := us.GetConversation(id); err == nil {
+				ev["workspace_id"] = conv.WorkspaceID
+			}
 			emitEvent("usage", ev)
 		}
 		// Context compaction: the harness emits a "start" indicator while

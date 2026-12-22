@@ -1729,7 +1729,9 @@ func TestSendMessageStream(t *testing.T) {
 // context block — unresolvable keys pruned) and rides it on every
 // usage event. A mid-turn skill_load / skill_unload / set_workspace
 // therefore lands on the next model call's event instead of waiting
-// for the turn's final meta re-pull.
+// for the turn's final meta re-pull. The event also rides the
+// conversation's loaded workspace_id (the composer's workspace chip
+// follows a mid-turn set_workspace the same way).
 func TestSendMessageStreamUsageCarriesLoadedSkills(t *testing.T) {
 	dir := t.TempDir()
 	srv, err := store.OpenServer(dir)
@@ -1788,6 +1790,16 @@ func TestSendMessageStreamUsageCarriesLoadedSkills(t *testing.T) {
 	if err := us.SetConversationSkillSet(convID, []string{"global:deploy-cli", "global:gone"}); err != nil {
 		t.Fatal(err)
 	}
+	// The conversation's loaded workspace (the pointer a mid-turn
+	// set_workspace moves — the usage event must ride it live, like
+	// the skills set above).
+	ws, err := us.CreateWorkspace("Brand New", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.SetConversationWorkspace(convID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	// Stream a message (one model call — fakeOAIStream's final chunk
 	// carries the usage, so exactly one "usage" event fires).
@@ -1809,6 +1821,11 @@ func TestSendMessageStreamUsageCarriesLoadedSkills(t *testing.T) {
 	// closes right after the one row).
 	if !strings.Contains(body, `"skills":[{"name":"deploy-cli","description":"deploys the app","scope":"global"}]`) {
 		t.Fatalf("usage event missing the resolved loaded-skills set: %.400s", body)
+	}
+	// ...and the conversation's loaded workspace (the chip's live
+	// pointer — a mid-turn set_workspace lands on the next call).
+	if !strings.Contains(body, `"workspace_id":"`+ws.ID+`"`) {
+		t.Fatalf("usage event missing the conversation's workspace_id: %.400s", body)
 	}
 }
 
