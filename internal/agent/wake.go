@@ -20,13 +20,14 @@ import (
 // agentmsg rows (announceTurnStart) — exactly the delivery a natural
 // turn gets.
 //
-// Event-driven ONLY — the two trigger points (a send to an idle target;
-// a conversation's turn just ending) funnel into maybeWake. No timers:
-// every deferral (in-flight, run queued, within spacing, at the cap)
-// leaves the messages PENDING for the next natural trigger. The loop
-// guard is the 5-minute spacing per conversation (no cap — a cap is
-// the designed extension if spam is ever observed: per-task/per-day +
-// a wake_budget bounce reason).
+// Event-driven, plus a delayed retry for the two deferrals with no
+// natural trigger: the send and the turn-end funnel into maybeWake,
+// and a spacing/cap deferral re-arms itself for when the guard
+// lapses (scheduleWakeRetry) — a deferral is a delay, not a drop.
+// In-flight and run-queued deferrals still rely on the turn-end hook.
+// The loop guard is the 5-minute spacing per conversation (no cap — a
+// cap is the designed extension if spam is ever observed: per-task/
+// per-day + a wake_budget bounce reason).
 
 // wakeSpacing is the loop guard: a wake scheduled within this window of
 // the conversation's last wake stays pending and fires at the next
@@ -91,10 +92,19 @@ type wakeState struct {
 	// history includes the row — it acts); the wake's own completion
 	// clears it too.
 	owed map[string]bool
+	// retrying: convID -> a delayed retry is already scheduled for a
+	// deferred wake (single-flight for the retry itself: one timer
+	// per conversation, re-armed only after it fires).
+	retrying map[string]bool
 }
 
+// wakeRetryDelay is the re-check interval for deferrals that have no
+// natural trigger of their own (the concurrent-wake cap). Spacing
+// deferrals use the remaining window instead.
+var wakeRetryDelay = 30 * time.Second
+
 func newWakeState() *wakeState {
-	return &wakeState{inFlight: map[string]int{}, woken: map[string]bool{}, owed: map[string]bool{}}
+	return &wakeState{inFlight: map[string]int{}, woken: map[string]bool{}, owed: map[string]bool{}, retrying: map[string]bool{}}
 }
 
 // taskSystem gains the wake accounting (see newTaskSystem).
@@ -174,7 +184,15 @@ func (ts *taskSystem) maybeWake(handle, convID string) {
 		return
 	}
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	// retryDelay is set by a deferral that needs a timer (spacing/cap);
+	// the lock is released before scheduleWakeRetry (it takes ts.mu).
+	var retryDelay time.Duration
+	defer func() {
+		ts.mu.Unlock()
+		if retryDelay > 0 {
+			ts.scheduleWakeRetry(handle, convID, retryDelay)
+		}
+	}()
 	// (3) single-flight: a wake already scheduled/running, or a turn
 	// in flight, owns this conversation.
 	if ts.wakes.woken[convID] {
@@ -206,11 +224,17 @@ func (ts *taskSystem) maybeWake(handle, convID string) {
 	}
 	if lastWake != "" {
 		if t, perr := time.Parse(time.RFC3339, lastWake); perr == nil && time.Since(t) < wakeSpacing {
+			// Deferral is a delay, not a drop: no natural trigger is
+			// guaranteed (an idle origin has no turn end), so re-arm
+			// for the remainder of the window (deferred to after
+			// ts.mu is released).
+			retryDelay = wakeSpacing - time.Since(t)
 			return
 		}
 	}
 	// (5) the per-user concurrent-wake cap.
 	if ts.wakes.inFlight[handle] >= wakeConcurrentCap {
+		retryDelay = wakeRetryDelay
 		return
 	}
 	// Commit: stamp the spacing clock + the single-flight mark + the
@@ -296,6 +320,30 @@ func (ts *taskSystem) noteDeliveredWakeable(handle, convID string) {
 	ts.wakes.owed[convID] = true
 	ts.mu.Unlock()
 	ts.maybeWake(handle, convID)
+}
+
+// scheduleWakeRetry re-checks maybeWake after delay for a deferred
+// wake, so a deferral with no natural trigger (spacing, cap) fires
+// when the guard lapses instead of waiting for the user to type.
+// Single-flight per conversation: at most one timer outstanding.
+func (ts *taskSystem) scheduleWakeRetry(handle, convID string, delay time.Duration) {
+	if delay < time.Second {
+		delay = time.Second
+	}
+	ts.mu.Lock()
+	if ts.wakes.retrying[convID] {
+		ts.mu.Unlock()
+		return
+	}
+	ts.wakes.retrying[convID] = true
+	ts.mu.Unlock()
+	go func() {
+		time.Sleep(delay)
+		ts.mu.Lock()
+		delete(ts.wakes.retrying, convID)
+		ts.mu.Unlock()
+		ts.maybeWake(handle, convID)
+	}()
 }
 
 // clearOwedWake drops the owed mark when a turn on the conversation

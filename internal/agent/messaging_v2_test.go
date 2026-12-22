@@ -763,6 +763,52 @@ func TestAgentMsgWakeSpacingDefers(t *testing.T) {
 	}
 }
 
+// TestAgentMsgWakeSpacingDefersThenRetries: a wake deferred by the
+// spacing guard must FIRE ON ITS OWN once the window lapses — the
+// deferral is a delay, not a drop. Without a retry, an idle origin
+// (no user turn, no other send) never wakes: the result sits pending
+// until the user happens to type.
+func TestAgentMsgWakeSpacingDefersThenRetries(t *testing.T) {
+	oldSpacing := wakeSpacing
+	// 2 s, not sub-second: LastWake is stored at RFC3339 (whole-second)
+	// resolution, so a shorter window could already have lapsed.
+	wakeSpacing = 2 * time.Second
+	defer func() { wakeSpacing = oldSpacing }()
+
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	fp := &fakeProvider{replies: []string{"ok", "ok"}}
+	a.providers["m1"] = fp
+	sender, err := a.CreateConversation(context.Background(), "u1", "coordinator", "m1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := a.CreateConversation(context.Background(), "u1", "target", "m1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.SetConversationLastWake(target, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if got := sendAgentMsg(t, a, sender, target, "the retry question", store.AgentMsgQuestion, nil); !contains(got, "will be woken") {
+		t.Fatalf("send confirmation = %q, want the wake notice", got)
+	}
+	// Deferred at send (spacing): no wake yet.
+	time.Sleep(100 * time.Millisecond)
+	if n := fp.callCount(); n != 0 {
+		t.Fatalf("provider calls = %d, want 0 (spacing deferral)", n)
+	}
+	// No other trigger: the retry must fire after the window lapses.
+	waitFor(t, func() bool { return fp.callCount() >= 1 }, "the deferred wake to retry on its own")
+	if row := findAgentMsgRow(t, us, target, "the retry question"); row == nil {
+		t.Fatal("the retried wake did not deliver the deferred question")
+	}
+}
+
 // TestAgentMsgHeartbeatNeverWakes is the spec test F (the wake half —
 // the sweep half is the store test): a heartbeat to an idle R2 queues
 // but NEVER wakes (a status ping buys nothing a wake turn could do);
