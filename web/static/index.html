@@ -3,6 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    // Pin the shell to the REAL visible viewport. A TWA reopen can leave
+    // dvh stale (the window is measured before Android finishes sizing it,
+    // and no resize fires) - the composer then renders below the fold.
+    // visualViewport tracks the visible area directly and shrinks for the
+    // keyboard, so the composer stays above it either way.
+    (function () {
+      function syncAppHeight() {
+        var vv = window.visualViewport;
+        var h = vv ? vv.height : window.innerHeight;
+        if (h > 0) {
+          document.documentElement.style.setProperty("--app-h", h + "px");
+        }
+      }
+      window.addEventListener("resize", syncAppHeight);
+      window.addEventListener("orientationchange", syncAppHeight);
+      window.addEventListener("pageshow", syncAppHeight); // bfcache restore
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", syncAppHeight);
+      }
+      syncAppHeight();
+      // The TWA's first size can land a tick after load; re-pin once more.
+      setTimeout(syncAppHeight, 400);
+    })();
+  </script>
   <title>bevin</title>
   <!-- PWA (stage 1): installability + offline shell. Web push is paused
        until the SSE event API lands (see the design log). -->

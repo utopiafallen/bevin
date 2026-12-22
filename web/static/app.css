@@ -33,7 +33,10 @@
 html, body { height: 100%; }
 body { margin: 0; min-height: 0; overflow: hidden; }
 
-.app { display: flex; height: 100vh; height: 100dvh; }
+/* The shell's height is driven by --app-h (the head script pins it to the
+   visible viewport; a TWA reopen can leave dvh stale and push the composer
+   below the fold). The var's fallback keeps the pre-script behavior. */
+.app { display: flex; height: var(--app-h, 100dvh); }
 
 /* ---- the icon rail (always visible on desktop) ---- */
 .rail {

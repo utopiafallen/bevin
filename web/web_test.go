@@ -1812,3 +1812,39 @@ func TestComposerMobileContextWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestAppViewportHeightWiring pins the shell's visible-viewport height
+// pin: the head script sets --app-h from visualViewport (fallback
+// innerHeight) and re-pins on resize / pageshow, and .app reads the
+// variable (a TWA reopen can leave dvh stale and push the composer below
+// the fold).
+func TestAppViewportHeightWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("index.html")
+	css := read("app.css")
+	for _, want := range []string{
+		`function syncAppHeight() {`,
+		`document.documentElement.style.setProperty("--app-h", h + "px");`,
+		`window.visualViewport.addEventListener("resize", syncAppHeight);`,
+		`window.addEventListener("pageshow", syncAppHeight);`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the viewport height pin: %s", want)
+		}
+	}
+	if !bytes.Contains(css, []byte(`.app { display: flex; height: var(--app-h, 100dvh); }`)) {
+		t.Errorf("app.css missing the --app-h shell height rule")
+	}
+}
