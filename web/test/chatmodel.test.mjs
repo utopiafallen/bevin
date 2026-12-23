@@ -15,7 +15,7 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 // Seam: expose the new model functions/state for the test.
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; } };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; } };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -100,6 +100,34 @@ check("non-numeric version is rejected", model.applyChatSnapshot("x", []), false
 check("null messages yields empty base", model.applyChatSnapshot(7, null), true);
 check("base empty after null snapshot", model.base(), {});
 check("version advances to 7", model.version(), 7);
+
+// ---- diff engine: insert missing base rows, remove deleted ones, preserve overlay ----
+const log = window.document.getElementById("chatLog");
+log.innerHTML = "";
+const chip = window.document.createElement("div");
+chip.className = "msg msg-user msg-queued";
+chip.setAttribute("data-qid", "99");
+log.appendChild(chip);
+const live = window.document.createElement("div");
+live.className = "msg msg-assistant";
+log.appendChild(live);
+
+model.applyChatSnapshot(8, [
+  { seq: 1, role: "user", content: "base one" },
+  { seq: 2, role: "assistant", content: "base two" }
+]);
+model.diffChatLog();
+check("diff inserts missing base row seq 1", !!log.querySelector('[data-seq="1"]'), true);
+check("diff inserts missing base row seq 2", !!log.querySelector('[data-seq="2"]'), true);
+check("diff preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
+check("diff preserves the untagged live bubble", !!log.querySelector(".msg.msg-assistant:not([data-seq])"), true);
+
+model.applyChatSnapshot(9, [{ seq: 2, role: "assistant", content: "base two" }]);
+model.diffChatLog();
+check("diff removes the deleted base row seq 1", !!log.querySelector('[data-seq="1"]'), false);
+check("diff keeps base row seq 2", !!log.querySelector('[data-seq="2"]'), true);
+check("diff still preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
+check("diff still preserves the live bubble", !!log.querySelector(".msg.msg-assistant:not([data-seq])"), true);
 
 if (failures) {
   console.error(failures + " check(s) FAILED");

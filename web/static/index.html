@@ -5865,6 +5865,34 @@
       return true;
     }
 
+    // Reconcile the DOM with the base model: remove base rows deleted from
+    // the snapshot, insert missing rows at their seq position. Overlay
+    // elements (no data-seq: chips, live bubble, optimistic rows) are never
+    // touched here. Content updates are the next increment.
+    function diffChatLog() {
+      var log = chatLog;
+      Array.prototype.slice.call(log.children).forEach(function (el) {
+        var seq = el.getAttribute("data-seq");
+        if (seq === null) return; // overlay/untagged: not base-owned
+        if (!chatBaseRows[seq]) el.remove();
+      });
+      Object.keys(chatBaseRows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (seq) {
+        if (log.querySelector('[data-seq="' + seq + '"]')) return; // already present
+        var m = chatBaseRows[seq];
+        var before = log.children.length;
+        renderHistoryMessage(m);
+        var kq = 0;
+        while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
+        var group = [];
+        for (var t = before - kq; t < log.children.length - kq; t++) {
+          if (String(log.children[t].className).indexOf("msg-queued") !== -1) continue;
+          log.children[t].setAttribute("data-seq", String(seq));
+          group.push(log.children[t]);
+        }
+        if (group.length) placeRowGroup(seq, group);
+      });
+    }
+
     async function doSync() {
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
       if (!syncReady()) { syncPending = true; return; }
