@@ -668,13 +668,13 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "skill_create",
-		Description: "Create a skill (only you author skills — the user can view and delete, never write). Global = all of the user's conversations; workspace = one workspace's .SKILLS folder (available while it is loaded). Records environment capabilities, workflows, conventions.",
+		Description: "Create a skill (only you author skills — the user can view and delete, never write). Global = all of the user's conversations; workspace = one workspace's .SKILLS folder (available while it is loaded). Records environment capabilities, workflows, conventions. Load the skill-authoring skill first; content is procedure only (steps/commands), never history, dates, or incident narratives — facts go to workspace docs, user facts to memory.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"name":        map[string]any{"type": "string", "description": "a short unique name (<=120 chars)"},
 				"description": map[string]any{"type": "string", "description": "one line: what it is + when to use it (<=500 chars)"},
-				"content":     map[string]any{"type": "string", "description": "the full skill body"},
+				"content":     map[string]any{"type": "string", "description": "the full skill body (procedure only: steps/commands; no history, dates, or incident narratives)"},
 				"tier":        map[string]any{"type": "string", "enum": []string{"global", "workspace"}, "description": "omit for the default: workspace-local while a workspace is loaded, else global"},
 				"workspace":   map[string]any{"type": "string", "description": "the workspace id, for tier=workspace with none loaded (else the loaded workspace)"},
 			},
