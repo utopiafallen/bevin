@@ -5842,6 +5842,29 @@
       return false;
     }
 
+    // ---- Chat base model + versioned snapshots (base+overlay architecture) ----
+    // The base is the authoritative conversation state, keyed by seq. The
+    // overlay (live stream bubble, queued chips, optimistic rows) is tracked
+    // separately and is never touched by base snapshot application.
+    // Server migration v33 bumps state_version on EVERY messages/queue row
+    // mutation; the client discards stale snapshots and applies newer ones as
+    // whole replacements of the base map.
+    var chatBaseRows = {};       // seq -> authoritative message
+    var chatAppliedVersion = -1; // last applied server state_version
+
+    // Apply a versioned /messages snapshot to the base model. Returns true if
+    // applied, false if stale (version <= applied) or invalid. DOM
+    // reconciliation is a separate step (diffChatLog, next increment).
+    function applyChatSnapshot(version, messages) {
+      if (typeof version !== "number" || version <= chatAppliedVersion) return false;
+      chatAppliedVersion = version;
+      chatBaseRows = {};
+      (messages || []).forEach(function (m) {
+        if (m && typeof m.seq === "number") chatBaseRows[m.seq] = m;
+      });
+      return true;
+    }
+
     async function doSync() {
       if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
       if (!syncReady()) { syncPending = true; return; }
