@@ -303,7 +303,11 @@ func (d *Daemon) capApp(ctx context.Context, args json.RawMessage) (json.RawMess
 
 // capFile is the allowlisted file surface (read/write/list). Every path is
 // containment-checked against the allowlist (the device_file tool's whole
-// trust story).
+// trust story). Writes are chunk-addressed: offset 0 truncates/creates
+// (the whole-file write); a positive offset writes a chunk at that byte
+// position without truncating, so a large file arrives as a sequence of
+// offset writes (the push path — each chunk stays under the per-write
+// cap, the file is built up on the device).
 func (d *Daemon) capFile(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
 	var a struct {
 		Op      string `json:"op"`
@@ -377,13 +381,37 @@ func (d *Daemon) capFile(ctx context.Context, args json.RawMessage) (json.RawMes
 		if err != nil {
 			return nil, fmt.Errorf("bad content: %v", err)
 		}
+		if a.Offset < 0 {
+			return nil, errors.New("offset must be >= 0")
+		}
 		if len(data) > maxWriteBytes {
 			return nil, fmt.Errorf("content exceeds the %d byte write cap", maxWriteBytes)
 		}
-		if err := os.WriteFile(p, data, 0o600); err != nil {
+		if a.Offset == 0 {
+			if err := os.WriteFile(p, data, 0o600); err != nil {
+				return nil, err
+			}
+			return json.Marshal(map[string]any{"bytes": len(data), "offset": int64(0), "total": int64(len(data))})
+		}
+		// Chunk write: seek + write, no truncate — the caller streams
+		// chunks in offset order and the file accumulates. A gap past
+		// EOF zero-fills (the pusher writes sequentially, so none).
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(map[string]any{"bytes": len(data)})
+		defer f.Close()
+		if _, err := f.Seek(a.Offset, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if _, err := f.Write(data); err != nil {
+			return nil, err
+		}
+		st, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"bytes": len(data), "offset": a.Offset, "total": st.Size()})
 	case "list":
 		entries, err := os.ReadDir(p)
 		if err != nil {

@@ -252,6 +252,58 @@ func TestFileContainment(t *testing.T) {
 	}
 }
 
+// TestFileWriteOffset: chunked writes build a file in offset order —
+// offset 0 truncates/creates, a positive offset appends at that byte
+// position without truncating. The push path streams a large file as
+// offset chunks, each under the per-write cap.
+func TestFileWriteOffset(t *testing.T) {
+	dir := mustStateDir(t)
+	d := pairDaemon(t, dir, nil)
+	allowed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "files.json"), []byte(`{"dirs":[`+jsonQuote(allowed)+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(allowed, "chunked.bin")
+	// First chunk at offset 0 (creates + truncates).
+	res := dispatch(d, nodeproto.CapFile, map[string]any{"op": "write", "path": p, "content": "hello"})
+	if !res.OK {
+		t.Fatalf("write offset 0: %+v", res)
+	}
+	var wr struct {
+		Bytes  int   `json:"bytes"`
+		Offset int64 `json:"offset"`
+		Total  int64 `json:"total"`
+	}
+	if err := json.Unmarshal(res.Result, &wr); err != nil || wr.Bytes != 5 || wr.Offset != 0 || wr.Total != 5 {
+		t.Fatalf("offset-0 result = %s (%v), want bytes=5 offset=0 total=5", res.Result, err)
+	}
+	// Second chunk at offset 5 (base64, as the push path sends it).
+	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "write", "path": p, "offset": 5, "b64": true, "content": base64.StdEncoding.EncodeToString([]byte(" world"))})
+	if !res.OK {
+		t.Fatalf("write offset 5: %+v", res)
+	}
+	if err := json.Unmarshal(res.Result, &wr); err != nil || wr.Total != 11 {
+		t.Fatalf("offset-5 result = %s (%v), want total=11", res.Result, err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != "hello world" {
+		t.Fatalf("chunked file = %q (%v), want %q", got, err, "hello world")
+	}
+	// A fresh offset-0 write truncates the accumulated file.
+	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "write", "path": p, "content": "yz"})
+	if !res.OK {
+		t.Fatalf("re-write offset 0: %+v", res)
+	}
+	if got, _ := os.ReadFile(p); string(got) != "yz" {
+		t.Fatalf("after offset-0 rewrite = %q, want %q", got, "yz")
+	}
+	// A negative offset is refused.
+	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "write", "path": p, "offset": -1, "content": "x"})
+	if res.OK {
+		t.Fatal("negative offset accepted")
+	}
+}
+
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
