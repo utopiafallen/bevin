@@ -5877,8 +5877,27 @@
         if (!chatBaseRows[seq]) el.remove();
       });
       Object.keys(chatBaseRows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (seq) {
-        if (log.querySelector('[data-seq="' + seq + '"]')) return; // already present
         var m = chatBaseRows[seq];
+        var el = log.querySelector('[data-seq="' + seq + '"]');
+        if (el) {
+          var prev = el._chatMsg;
+          if (prev && (prev.content !== m.content || prev.reasoning !== m.reasoning)) {
+            // Content changed: capture user-input UI state, re-render in place.
+            var openIdx = [];
+            Array.prototype.forEach.call(el.querySelectorAll("details"), function (d, i) { if (d.open) openIdx.push(i); });
+            var hadFocus = el.contains(document.activeElement);
+            el.remove();
+            renderAndPlace(seq, m, log);
+            var fresh = log.querySelector('[data-seq="' + seq + '"]');
+            if (fresh) {
+              Array.prototype.forEach.call(fresh.querySelectorAll("details"), function (d, i) { if (openIdx.indexOf(i) !== -1) d.open = true; });
+              if (hadFocus) { var f = fresh.querySelector("textarea, input, button, [tabindex]"); if (f) f.focus(); }
+            }
+          } else if (!prev) {
+            el._chatMsg = m;
+          }
+          return;
+        }
         // Promote an overlay row that carries this send's client_token: a
         // queued chip or optimistic row becomes the base row in place (reuse
         // the element) instead of inserting a duplicate.
@@ -5887,22 +5906,30 @@
           if (pidEl && !pidEl.getAttribute("data-seq")) {
             if (pidEl.classList.contains("msg-queued")) solidifyQueuedRow(pidEl, m);
             else { pidEl.setAttribute("data-seq", String(seq)); clearUnconfirmed(pidEl); }
+            pidEl._chatMsg = m;
             placePulledUserRow(seq, [pidEl]);
             return;
           }
         }
-        var before = log.children.length;
-        renderHistoryMessage(m);
-        var kq = 0;
-        while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
-        var group = [];
-        for (var t = before - kq; t < log.children.length - kq; t++) {
-          if (String(log.children[t].className).indexOf("msg-queued") !== -1) continue;
-          log.children[t].setAttribute("data-seq", String(seq));
-          group.push(log.children[t]);
-        }
-        if (group.length) placeRowGroup(seq, group);
+        renderAndPlace(seq, m, log);
       });
+    }
+
+    // Render a base row fresh, tag its elements with seq, and place the group
+    // by seq. Shared by the insert path and the update path's re-render.
+    function renderAndPlace(seq, m, log) {
+      var before = log.children.length;
+      renderHistoryMessage(m);
+      var kq = 0;
+      while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
+      var group = [];
+      for (var t = before - kq; t < log.children.length - kq; t++) {
+        if (String(log.children[t].className).indexOf("msg-queued") !== -1) continue;
+        log.children[t].setAttribute("data-seq", String(seq));
+        log.children[t]._chatMsg = m;
+        group.push(log.children[t]);
+      }
+      if (group.length) placeRowGroup(seq, group);
     }
 
     async function doSync() {

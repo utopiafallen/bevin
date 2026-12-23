@@ -152,6 +152,31 @@ model.diffChatLog();
 check("promotion tags the optimistic row with the base seq", opt.getAttribute("data-seq"), "6");
 check("promotion does not duplicate the optimistic base row", log.querySelectorAll('[data-seq="6"]').length, 1);
 
+// ---- update: content change re-renders the row; open details preserved ----
+log.innerHTML = "";
+model.applyChatSnapshot(12, [{ seq: 1, role: "user", content: "v1" }]);
+model.diffChatLog();
+var row1 = log.querySelector('[data-seq="1"]');
+check("update setup renders seq 1", !!row1, true);
+check("update setup content v1", row1.textContent.indexOf("v1") >= 0, true);
+
+model.applyChatSnapshot(13, [{ seq: 1, role: "user", content: "v2" }]);
+model.diffChatLog();
+var row1b = log.querySelector('[data-seq="1"]');
+check("update re-renders changed content", row1b.textContent.indexOf("v2") >= 0, true);
+check("update keeps a single row for the seq", log.querySelectorAll('[data-seq="1"]').length, 1);
+
+log.innerHTML = "";
+model.applyChatSnapshot(14, [{ seq: 1, role: "assistant", content: "reply", reasoning: "think" }]);
+model.diffChatLog();
+var det = log.querySelector('[data-seq="1"] details');
+check("update setup renders a details element", !!det, true);
+if (det) det.open = true;
+model.applyChatSnapshot(15, [{ seq: 1, role: "assistant", content: "reply2", reasoning: "think" }]);
+model.diffChatLog();
+var det2 = log.querySelector('[data-seq="1"] details');
+check("update preserves open details", !!det2 && det2.open, true);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);
