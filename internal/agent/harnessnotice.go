@@ -35,6 +35,26 @@ const brokenMessageNotice = "Bevin note: the model kept emitting malformed resul
 // is display-only and never in the wire).
 const emptyResponseNotice = "Bevin note: the model returned empty responses in a row (no text, no tool call), so this turn ended without a reply. The conversation is clean — send a new message to continue."
 
+// lengthOverflowNotice is the replacement notice's text: the model hit the
+// output-token budget (the request builder's cap) twice in a row — a
+// completion cut off by its own length. The harness re-issued the
+// conversation once (the truncated completion was never persisted —
+// nothing to drop); the model hit the cap again, so this row replaces it
+// instead of looping (the user's next message starts a clean request —
+// the row itself is display-only and never in the wire). The cap is a
+// budget, not a failure: the request asked for more than the model can
+// produce in one completion, so the user may need to narrow it.
+const lengthOverflowNotice = "Bevin note: the model hit the output length limit twice in a row, so this turn ended without a complete reply. The conversation is clean — you may need to narrow your request (or lower the reasoning effort) and send it again."
+
+// exceededOutputBudget reports whether a completion's stop reason means
+// the model was cut off by the output-token budget: "length" (the
+// OpenAI-wire finish_reason, incl. llama.cpp) and "max_tokens" (the
+// Anthropic stop_reason). Other stops — "stop", "tool_calls", "end_turn",
+// "tool_use" — are completions, not overflows.
+func exceededOutputBudget(stopReason string) bool {
+	return stopReason == "length" || stopReason == "max_tokens"
+}
+
 // latestAssistantCarrier returns the newest assistant row in hist that
 // carries P7 tool-call rows (a "carrier" — the only row shape that can
 // break the provider's request encoding: a tool_calls payload the

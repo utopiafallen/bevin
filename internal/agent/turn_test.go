@@ -55,6 +55,11 @@ type fakeProvider struct {
 	// completion's pin (the dud gate's boundary: a completion with a trace
 	// is not a dud). Test-only.
 	reasoning string
+	// stopReasons, when set, is the per-call StopReason queue: call i
+	// (1-based) carries stopReasons[i-1] when in range (the length-overflow
+	// tests: a length cut on the first call, a clean stop on the retry).
+	// Test-only.
+	stopReasons []string
 	// alwaysToolCalls, when set, rides the toolCalls on EVERY chat call
 	// (not just the first) — the stuck-model scenario (the no-progress
 	// tests). Test-only.
@@ -85,6 +90,15 @@ func (f *fakeProvider) ridesToolCalls(req provider.ChatRequest) bool {
 		return true
 	}
 	return false
+}
+
+// stopReasonFor returns the queued StopReason for the call numbered n
+// (1-based), or "" when the queue has no entry for it.
+func (f *fakeProvider) stopReasonFor(n int) string {
+	if n >= 1 && n <= len(f.stopReasons) {
+		return f.stopReasons[n-1]
+	}
+	return ""
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -133,6 +147,7 @@ func (f *fakeProvider) Chat(_ context.Context, model string, req provider.ChatRe
 		f.replyIdx++
 	}
 	res := &provider.Result{Text: reply}
+	res.StopReason = f.stopReasonFor(len(f.calls))
 	if f.usage != nil {
 		res.Usage = f.usage
 	}
@@ -192,6 +207,7 @@ func (f *fakeProvider) Stream(_ context.Context, model string, req provider.Chat
 		f.replyIdx++
 	}
 	usage := f.usage
+	callN := len(f.calls)
 	f.mu.Unlock()
 	// Simulate a stream: emit the reply as text deltas + a final chunk that
 	// carries the usage (mirrors the real providers, where usage arrives in the
@@ -211,6 +227,7 @@ func (f *fakeProvider) Stream(_ context.Context, model string, req provider.Chat
 		}
 	}
 	res := &provider.Result{Text: reply}
+	res.StopReason = f.stopReasonFor(callN)
 	if usage != nil {
 		res.Usage = usage
 	}

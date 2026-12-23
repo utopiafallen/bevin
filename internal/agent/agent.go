@@ -3576,6 +3576,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// drop — and the request goes out again unchanged); a SECOND dud in the
 	// same turn ends it with the UI-only notice. No retry loops.
 	dudRetried := false
+	// lengthRetried: the length-overflow recovery (the model hit the
+	// request builder's output-token cap — the completion came back cut
+	// off with a length stop reason). The FIRST overflow re-issues the
+	// conversation (the truncated completion was never persisted —
+	// nothing to drop — and the request goes out again unchanged); a
+	// SECOND overflow in the same turn ends it with the UI-only notice.
+	// No retry loops.
+	lengthRetried := false
 	// lastAcceptedSeq: the newest row in the last SUCCESSFUL model call's
 	// request (-1 = no successful call yet this turn) — the 5xx suspect
 	// boundary: a carrier persisted after it is the row the provider
@@ -3880,6 +3888,35 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
 				log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
 			}
+		}
+		// The length-overflow recovery: the call succeeded, but the model
+		// was cut off by the output-token budget (a length stop reason —
+		// the completion is truncated, not final). Re-issue the
+		// conversation — the truncated completion was never persisted
+		// (the reply row lands post-loop, or on the queue-extended branch
+		// below, both after this gate), so there is nothing to drop; the
+		// UI's empty untagged reply row is reused for the retry's reply
+		// (the reply_start rule). This gate runs BEFORE the empty-response
+		// gate: a length-cut completion may also be empty, and it is an
+		// overflow, not a dud (the two recoveries share the one-retry
+		// discipline, but a dud must not mask an overflow). The forced
+		// text-only call (the no-progress stop) is exempt: its answer is
+		// final by design and the stopped notice is what the user needs
+		// to see. One retry per turn: a second overflow ends the turn
+		// with the harness's UI-only notice (the user's next message
+		// starts a clean request).
+		if exceededOutputBudget(res.StopReason) && !np.stopped() {
+			if !lengthRetried {
+				lengthRetried = true
+				log.Printf("bevin: output length overflow on %s (stop=%s) — re-issuing the conversation (one retry)", convID, res.StopReason)
+				continue
+			}
+			if conv.OwnerTaskID == nil || *conv.OwnerTaskID == "" {
+				if _, nerr := us.AppendMessage(convID, roleHarnessNotice, lengthOverflowNotice, "", "", nil); nerr != nil {
+					log.Printf("bevin: length-overflow notice %s: %v", convID, nerr)
+				}
+			}
+			return conv.ID, "", errors.New("the model hit the output length limit twice in a row — narrow the request (or lower the reasoning effort) and send a new message to continue")
 		}
 		// The empty-response recovery: the call succeeded, but the model
 		// emitted NOTHING — no text, no reasoning, no tool call. Left alone
