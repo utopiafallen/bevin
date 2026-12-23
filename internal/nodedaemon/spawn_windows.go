@@ -5,6 +5,7 @@ package nodedaemon
 import (
 	"context"
 	"fmt"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -19,6 +20,10 @@ func spawnDetached(ctx context.Context, cmdline string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("bad command line: %w", err)
 	}
+	// CreateProcess requires a valid STARTUPINFO (a NULL pointer fails
+	// with ERROR_INVALID_PARAMETER) — build one with its size field set.
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
 	var pi windows.ProcessInformation
 	err = windows.CreateProcess(
 		nil, // application name = the command line itself
@@ -29,7 +34,7 @@ func spawnDetached(ctx context.Context, cmdline string) (int, error) {
 		windows.DETACHED_PROCESS|windows.CREATE_NO_WINDOW,
 		nil, // inherit the environment
 		nil, // inherit the current directory
-		nil, // default startup info
+		&si,
 		&pi,
 	)
 	if err != nil {
