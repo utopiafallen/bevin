@@ -331,6 +331,7 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 		Call:        a.nodeDeviceCall,
 		RegisterJob: a.nodeRegisterJob,
 		PushFile:    a.nodePushFile,
+		PullFile:    a.nodePullFile,
 	}
 	// Start the base-image re-provisioner: the normal-mode counterpart of
 	// the setup's base provisioning. It keeps the base container image

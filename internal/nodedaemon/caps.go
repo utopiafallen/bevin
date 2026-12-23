@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/utopiafallen/bevin/internal/nodeproto"
 )
@@ -355,7 +356,10 @@ func (d *Daemon) capFile(ctx context.Context, args json.RawMessage) (json.RawMes
 		if err != nil {
 			return nil, err
 		}
-		if a.Offset == 0 && st.Size() > maxReadBytes {
+		if a.Limit <= 0 && st.Size() > maxReadBytes {
+			// A whole-file read (no limit given) is capped; an explicit
+			// limit within the cap is a chunk read — the pull path
+			// reads large files chunk by chunk starting at offset 0.
 			return nil, fmt.Errorf("file is %d bytes — exceeds the %d byte read cap; narrow with offset/limit", st.Size(), maxReadBytes)
 		}
 		if _, err := f.Seek(a.Offset, io.SeekStart); err != nil {
@@ -584,7 +588,12 @@ func trimForError(b []byte) string {
 }
 
 func isUTF8(b []byte) bool {
-	return len(b) == len([]rune(string(b)))
+	// A rune-count comparison misclassifies binary: a valid multi-byte
+	// sequence merges two bytes into one rune (count < bytes) while an
+	// invalid byte becomes one U+FFFD (count == bytes), so arbitrary
+	// binary can pass as text — and JSON then corrupts it. Validate
+	// properly: a read is text only when the bytes are valid UTF-8.
+	return utf8.Valid(b)
 }
 
 func trimShortcutName(name string) string {

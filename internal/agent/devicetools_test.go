@@ -343,3 +343,41 @@ func TestDevicePush(t *testing.T) {
 		t.Fatal("device_push without PushFile wired must be a structured failure")
 	}
 }
+
+// TestDevicePull mirrors TestDevicePush for the reverse direction.
+func TestDevicePull(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	ctx := context.Background()
+
+	var got struct {
+		handle, device, src, dst string
+	}
+	a.Node = deviceBridge(true, nil)
+	a.Node.PullFile = func(_ context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+		if device != "studio" {
+			return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
+		}
+		got = struct {
+			handle, device, src, dst string
+		}{handle, device, srcPath, dstPath}
+		return 12345, nil
+	}
+	out, err := a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"studio","source":"C:\\dest\\log.txt","destination":"C:\\data\\log.txt"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.handle != "u1" || got.device != "studio" || got.src != `C:\dest\log.txt` || got.dst != `C:\data\log.txt` {
+		t.Fatalf("PullFile args = %+v, want the tool's source/destination intact", got)
+	}
+	if !strings.Contains(out, "12345") || !strings.Contains(out, "studio") {
+		t.Fatalf("result = %q, want the byte count + device", out)
+	}
+	if _, err := a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"ghost","source":"x","destination":"y"}`)); err == nil {
+		t.Fatal("device_pull to an unknown device must be a structured failure")
+	}
+	a.Node.PullFile = nil
+	if _, err := a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"studio","source":"x","destination":"y"}`)); err == nil {
+		t.Fatal("device_pull without PullFile wired must be a structured failure")
+	}
+}

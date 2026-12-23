@@ -304,6 +304,70 @@ func TestFileWriteOffset(t *testing.T) {
 	}
 }
 
+// TestFileReadChunkedLarge: a file over the read cap is still readable in
+// explicit offset/limit chunks (the pull path) — only an uncapped
+// whole-file read is refused.
+func TestFileReadChunkedLarge(t *testing.T) {
+	dir := mustStateDir(t)
+	d := pairDaemon(t, dir, nil)
+	allowed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "files.json"), []byte(`{"dirs":[`+jsonQuote(allowed)+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, maxReadBytes+10)
+	for i := range want {
+		want[i] = byte(i)
+	}
+	p := filepath.Join(allowed, "big.bin")
+	if err := os.WriteFile(p, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// First chunk at offset 0 with an explicit limit: allowed.
+	res := dispatch(d, nodeproto.CapFile, map[string]any{"op": "read", "path": p, "offset": 0, "limit": maxReadBytes})
+	if !res.OK {
+		t.Fatalf("chunked read at offset 0: %+v", res)
+	}
+	var first struct {
+		B64       string `json:"b64"`
+		Size      int64  `json:"size"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(res.Result, &first); err != nil || len(first.B64) == 0 || first.Size != int64(len(want)) || !first.Truncated {
+		t.Fatalf("first chunk: b64_len=%d size=%d truncated=%v err=%v, want b64 + size %d + truncated", len(first.B64), first.Size, first.Truncated, err, len(want))
+	}
+	if raw, err := base64.StdEncoding.DecodeString(first.B64); err != nil || len(raw) != maxReadBytes || string(raw) != string(want[:maxReadBytes]) {
+		t.Fatalf("first chunk bytes differ (%v)", err)
+	}
+	// Tail chunk at the cap offset: the remaining 10 bytes (ASCII, so
+	// the node returns them as text — a pull must accept both forms).
+	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "read", "path": p, "offset": maxReadBytes, "limit": maxReadBytes})
+	if !res.OK {
+		t.Fatalf("tail chunk: %+v", res)
+	}
+	var tail struct {
+		Text      string `json:"text"`
+		B64       string `json:"b64"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(res.Result, &tail); err != nil || tail.Truncated {
+		t.Fatalf("tail = %s (%v), want untruncated", res.Result, err)
+	}
+	var raw []byte
+	if tail.B64 != "" {
+		raw, _ = base64.StdEncoding.DecodeString(tail.B64)
+	} else {
+		raw = []byte(tail.Text)
+	}
+	if string(raw) != string(want[maxReadBytes:]) {
+		t.Fatalf("tail bytes differ")
+	}
+	// An uncapped whole-file read is still refused.
+	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "read", "path": p})
+	if res.OK || !strings.Contains(res.Error, "read cap") {
+		t.Fatalf("whole-file read of a big file: %+v", res)
+	}
+}
+
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

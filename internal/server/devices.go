@@ -429,6 +429,105 @@ func streamFileToDevice(ctx context.Context, call func(args json.RawMessage) (js
 	return offset, nil
 }
 
+// pullChunkBytes is one device_pull chunk's payload (the node's
+// maxReadBytes — the read cap is the node's, the puller stays within
+// it). Base64 rides ~4/3 of it on the wire.
+const pullChunkBytes = 256 * 1024
+
+// nodePullFile is the agent bridge's PullFile: the reverse of
+// nodePushFile — stream one device file (allowlist-contained by the
+// node) to a destination inside the server's data dir, in offset
+// chunks through the hub "file" call. The bytes never pass through
+// the model.
+func (a *App) nodePullFile(ctx context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+	if n, err := a.nodeSrv.ResolveDevice(handle, device); err != nil {
+		return 0, err
+	} else if n == nil {
+		return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
+	}
+	abs, err := filepath.Abs(dstPath)
+	if err != nil {
+		return 0, fmt.Errorf("destination path: %w", err)
+	}
+	rel, err := filepath.Rel(a.dataDir, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return 0, fmt.Errorf("destination %q is outside the data dir", dstPath)
+	}
+	return streamFileFromDevice(ctx, func(args json.RawMessage) (json.RawMessage, error) {
+		return a.nodeDeviceCall(ctx, handle, device, "file", args, 0)
+	}, srcPath, abs)
+}
+
+// streamFileFromDevice downloads srcPath from a device into dstPath as
+// sequential offset reads through call (one capFile read per chunk,
+// each within the node's read cap). The first chunk reports the
+// file's total size; the loop stops at that size and the written
+// total is verified against it. A chunk arrives as base64 (binary)
+// or text (valid UTF-8) — both decode to the same bytes. An empty
+// file is one zero-byte read, which creates/truncates the
+// destination.
+func streamFileFromDevice(ctx context.Context, call func(args json.RawMessage) (json.RawMessage, error), srcPath, dstPath string) (int64, error) {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return 0, err
+	}
+	f, err := os.Create(dstPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	var offset, total int64
+	first := true
+	for {
+		args, _ := json.Marshal(map[string]any{
+			"op":     "read",
+			"path":   srcPath,
+			"offset": offset,
+			"limit":  pullChunkBytes,
+		})
+		res, err := call(args)
+		if err != nil {
+			return offset, fmt.Errorf("pull at offset %d: %w", offset, err)
+		}
+		var rd struct {
+			Text string `json:"text"`
+			B64  string `json:"b64"`
+			Size int64  `json:"size"`
+		}
+		if err := json.Unmarshal(res, &rd); err != nil {
+			return offset, fmt.Errorf("pull at offset %d: bad result: %v", offset, err)
+		}
+		if first {
+			total = rd.Size
+			first = false
+		} else if rd.Size != total {
+			return offset, fmt.Errorf("pull: file size changed mid-pull (%d → %d)", total, rd.Size)
+		}
+		var chunk []byte
+		if rd.B64 != "" {
+			chunk, err = base64.StdEncoding.DecodeString(rd.B64)
+			if err != nil {
+				return offset, fmt.Errorf("pull at offset %d: bad base64: %v", offset, err)
+			}
+		} else {
+			chunk = []byte(rd.Text)
+		}
+		if len(chunk) == 0 {
+			break // empty file (or a read at EOF): nothing more to pull
+		}
+		if _, err := f.Write(chunk); err != nil {
+			return offset, err
+		}
+		offset += int64(len(chunk))
+		if offset >= total {
+			break
+		}
+	}
+	if offset != total {
+		return offset, fmt.Errorf("pull: wrote %d bytes, node reported size %d", offset, total)
+	}
+	return offset, nil
+}
+
 // nodeRegisterJob is the agent bridge's job binding: a device_app result carrying {job} binds (node, job)
 // to the conversation that issued it — the connector's job-done push
 // (the node's event port → WS → the hub's routeJob) wakes that

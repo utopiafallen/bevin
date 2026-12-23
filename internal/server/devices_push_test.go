@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // fakeChunkSink simulates the node's capFile write: a byte buffer with
@@ -118,5 +119,78 @@ func TestStreamFileToDeviceMissing(t *testing.T) {
 	sink := &fakeChunkSink{}
 	if _, err := streamFileToDevice(context.Background(), sink.call, filepath.Join(t.TempDir(), "nope.bin"), `C:\dest\x.bin`); err == nil {
 		t.Fatal("missing source accepted")
+	}
+}
+
+// fakeReadSource simulates the node's capFile read over an in-memory
+// file: offset/limit chunks, b64 when the chunk is not valid UTF-8,
+// text otherwise, size always reported.
+type fakeReadSource struct {
+	data  []byte
+	calls int
+}
+
+func (s *fakeReadSource) call(args json.RawMessage) (json.RawMessage, error) {
+	var a struct {
+		Op     string `json:"op"`
+		Offset int64  `json:"offset"`
+		Limit  int64  `json:"limit"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return nil, err
+	}
+	if a.Op != "read" {
+		return nil, fmt.Errorf("source: unexpected op %q", a.Op)
+	}
+	s.calls++
+	end := int(a.Offset) + int(a.Limit)
+	if end > len(s.data) {
+		end = len(s.data)
+	}
+	chunk := s.data[a.Offset:end]
+	if utf8.Valid(chunk) {
+		return json.Marshal(map[string]any{"text": string(chunk), "size": int64(len(s.data)), "offset": a.Offset, "truncated": end < len(s.data)})
+	}
+	return json.Marshal(map[string]any{"b64": base64.StdEncoding.EncodeToString(chunk), "size": int64(len(s.data)), "offset": a.Offset, "truncated": end < len(s.data)})
+}
+
+func TestStreamFileFromDeviceChunks(t *testing.T) {
+	// 2.5 chunks: binary first (b64), then a chunk of valid UTF-8
+	// (text), then a short tail.
+	want := make([]byte, 2*pullChunkBytes+123)
+	for i := range want {
+		if i >= pullChunkBytes && i < 2*pullChunkBytes {
+			want[i] = byte('a' + i%26) // text chunk
+		} else {
+			want[i] = byte(0x80 + i%0x80) // binary (invalid UTF-8)
+		}
+	}
+	src := &fakeReadSource{data: want}
+	dst := filepath.Join(t.TempDir(), "pulled.bin")
+	n, err := streamFileFromDevice(context.Background(), src.call, `C:\dest\big.bin`, dst)
+	if err != nil {
+		t.Fatalf("streamFileFromDevice: %v", err)
+	}
+	if n != int64(len(want)) || src.calls != 3 {
+		t.Fatalf("n=%d calls=%d, want n=%d calls=3", n, src.calls, len(want))
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("pulled file differs (%v, %d bytes)", err, len(got))
+	}
+}
+
+func TestStreamFileFromDeviceEmpty(t *testing.T) {
+	src := &fakeReadSource{data: nil}
+	dst := filepath.Join(t.TempDir(), "empty.bin")
+	n, err := streamFileFromDevice(context.Background(), src.call, `C:\dest\empty.bin`, dst)
+	if err != nil {
+		t.Fatalf("streamFileFromDevice: %v", err)
+	}
+	if n != 0 || src.calls != 1 {
+		t.Fatalf("empty pull = n=%d calls=%d, want n=0 calls=1", n, src.calls)
+	}
+	if st, err := os.Stat(dst); err != nil || st.Size() != 0 {
+		t.Fatalf("empty destination: %v", err)
 	}
 }
