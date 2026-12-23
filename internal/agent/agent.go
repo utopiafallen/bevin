@@ -1338,6 +1338,11 @@ func (a *Agent) userStore(handle string) (*store.UserStore, error) {
 			a.NotifyMessage(handle, convID, seq)
 		}
 	}
+	us.AfterDelete = func(convID string, seq int) {
+		if a.NotifyMessage != nil {
+			a.NotifyMessage(handle, convID, seq)
+		}
+	}
 	a.users[handle] = us
 	// The cron built-ins sync into a store on FIRST open (boot's
 	// syncBuiltins covers the users that exist already; this covers a

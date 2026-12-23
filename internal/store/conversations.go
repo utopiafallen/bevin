@@ -1242,12 +1242,28 @@ func (s *UserStore) SetMessageCheckpointState(id int64, state string) error {
 // The freed seq is never reused (seq is the persistence-order record, not
 // a dense index). store.ErrNotFound when the id is missing.
 func (s *UserStore) DeleteMessage(id int64) error {
+	// Look the row up first: the delete hook owes the conversation id and
+	// the deleted row's seq (the multi-device nudge payload), and an unknown
+	// id is ErrNotFound exactly as before.
+	var convID string
+	var seq int
+	if err := s.db.QueryRow(`SELECT conversation_id, seq FROM messages WHERE id = ?`, id).Scan(&convID, &seq); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
 	res, err := s.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
+	}
+	if s.AfterDelete != nil {
+		// AFTER the delete: the row is gone, so the observer's view of it is
+		// always consistent. A failed delete never fires the hook.
+		s.AfterDelete(convID, seq)
 	}
 	return nil
 }

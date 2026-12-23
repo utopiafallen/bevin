@@ -41,6 +41,12 @@ type UserStore struct {
 	// not affect the append (the row is already committed; a hook failure
 	// is the observer's problem, never an append failure).
 	AfterAppend func(convID string, seq int)
+
+	// AfterDelete, if non-nil, is called after every successfully deleted
+	// message row, with the conversation id and the deleted row's seq. It
+	// mirrors AfterAppend: the agent wires it to the same multi-device
+	// nudge, so a deletion is owed a client pull just like an append.
+	AfterDelete func(convID string, seq int)
 }
 
 // OpenUser opens (creating if needed) a user's bevin.db under dir.
