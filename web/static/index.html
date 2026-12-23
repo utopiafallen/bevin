@@ -5879,6 +5879,18 @@
       Object.keys(chatBaseRows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (seq) {
         if (log.querySelector('[data-seq="' + seq + '"]')) return; // already present
         var m = chatBaseRows[seq];
+        // Promote an overlay row that carries this send's client_token: a
+        // queued chip or optimistic row becomes the base row in place (reuse
+        // the element) instead of inserting a duplicate.
+        if (m.client_token) {
+          var pidEl = log.querySelector('[data-pid="' + m.client_token + '"]');
+          if (pidEl && !pidEl.getAttribute("data-seq")) {
+            if (pidEl.classList.contains("msg-queued")) solidifyQueuedRow(pidEl, m);
+            else { pidEl.setAttribute("data-seq", String(seq)); clearUnconfirmed(pidEl); }
+            placePulledUserRow(seq, [pidEl]);
+            return;
+          }
+        }
         var before = log.children.length;
         renderHistoryMessage(m);
         var kq = 0;

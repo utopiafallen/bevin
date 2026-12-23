@@ -129,6 +129,29 @@ check("diff keeps base row seq 2", !!log.querySelector('[data-seq="2"]'), true);
 check("diff still preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
 check("diff still preserves the live bubble", !!log.querySelector(".msg.msg-assistant:not([data-seq])"), true);
 
+// ---- promotion: overlay rows reuse their element when the base row arrives ----
+log.innerHTML = "";
+const chip2 = window.document.createElement("div");
+chip2.className = "msg msg-user msg-queued";
+chip2.setAttribute("data-qid", "55");
+chip2.setAttribute("data-pid", "tok1");
+log.appendChild(chip2);
+
+model.applyChatSnapshot(10, [{ seq: 5, role: "user", content: "promoted", client_token: "tok1" }]);
+model.diffChatLog();
+check("promotion tags the chip with the base seq", chip2.getAttribute("data-seq"), "5");
+check("promotion drops the queued class", chip2.classList.contains("msg-queued"), false);
+check("promotion does not duplicate the base row", log.querySelectorAll('[data-seq="5"]').length, 1);
+
+const opt = window.document.createElement("div");
+opt.className = "msg msg-user";
+opt.setAttribute("data-pid", "tok2");
+log.appendChild(opt);
+model.applyChatSnapshot(11, [{ seq: 6, role: "user", content: "optimistic", client_token: "tok2" }]);
+model.diffChatLog();
+check("promotion tags the optimistic row with the base seq", opt.getAttribute("data-seq"), "6");
+check("promotion does not duplicate the optimistic base row", log.querySelectorAll('[data-seq="6"]').length, 1);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);
