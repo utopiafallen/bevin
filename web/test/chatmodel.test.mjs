@@ -188,6 +188,17 @@ check("assistant adoption tags the live bubble with the base seq", asstRows.leng
 check("assistant adoption re-renders authoritative content", asstRows.length === 1 && asstRows[0].textContent.indexOf("authoritative reply") >= 0, true);
 check("assistant adoption does not insert a duplicate", log.querySelectorAll(".msg.msg-assistant").length, 1);
 
+// ---- paged vs full snapshots: paged merges, full replaces ----
+log.innerHTML = "";
+model.applyChatSnapshot(20, [{ seq: 1, role: "user", content: "full one" }, { seq: 2, role: "assistant", content: "full two" }]);
+check("full snapshot replaces base", Object.keys(model.base()).length, 2);
+model.applyChatSnapshot(21, [{ seq: 3, role: "user", content: "paged three" }], true);
+check("paged snapshot merges and preserves older rows", Object.keys(model.base()).length, 3);
+check("paged snapshot keeps seq 1", !!model.base()["1"], true);
+model.applyChatSnapshot(22, [{ seq: 3, role: "user", content: "full three" }]);
+check("full snapshot replaces and drops rows outside it", Object.keys(model.base()).length, 1);
+check("full snapshot keeps only seq 3", !!model.base()["3"] && !model.base()["1"], true);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

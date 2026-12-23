@@ -5855,10 +5855,12 @@
     // Apply a versioned /messages snapshot to the base model. Returns true if
     // applied, false if stale (version <= applied) or invalid. DOM
     // reconciliation is a separate step (diffChatLog, next increment).
-    function applyChatSnapshot(version, messages) {
+    function applyChatSnapshot(version, messages, paged) {
       if (typeof version !== "number" || version <= chatAppliedVersion) return false;
       chatAppliedVersion = version;
-      chatBaseRows = {};
+      // Full snapshots replace the base whole; paged snapshots (lazy history)
+      // merge into it so rows outside the page are preserved.
+      if (!paged) chatBaseRows = {};
       (messages || []).forEach(function (m) {
         if (m && typeof m.seq === "number") chatBaseRows[m.seq] = m;
       });
