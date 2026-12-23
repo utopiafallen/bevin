@@ -15,7 +15,7 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 // Seam: expose the new model functions/state for the test.
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; } };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -176,6 +176,17 @@ model.applyChatSnapshot(15, [{ seq: 1, role: "assistant", content: "reply2", rea
 model.diffChatLog();
 var det2 = log.querySelector('[data-seq="1"] details');
 check("update preserves open details", !!det2 && det2.open, true);
+
+// ---- assistant adoption: adopt the untagged live bubble instead of duplicating ----
+log.innerHTML = "";
+const liveAsst = model.startAssistantMsg();
+if (liveAsst.bubble) liveAsst.bubble.textContent = "streamed partial";
+model.applyChatSnapshot(16, [{ seq: 1, role: "assistant", content: "authoritative reply", reasoning: "think" }]);
+model.diffChatLog();
+const asstRows = log.querySelectorAll(".msg.msg-assistant[data-seq='1']");
+check("assistant adoption tags the live bubble with the base seq", asstRows.length, 1);
+check("assistant adoption re-renders authoritative content", asstRows.length === 1 && asstRows[0].textContent.indexOf("authoritative reply") >= 0, true);
+check("assistant adoption does not insert a duplicate", log.querySelectorAll(".msg.msg-assistant").length, 1);
 
 if (failures) {
   console.error(failures + " check(s) FAILED");

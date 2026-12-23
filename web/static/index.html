@@ -5911,6 +5911,24 @@
             return;
           }
         }
+        // Adopt an untagged live assistant bubble for this base row instead
+        // of inserting a duplicate (the live bubble is the turn's own reply).
+        if (m.role === "assistant") {
+          var lu = lastUserRow();
+          var lastUserIdx = lu ? Array.prototype.indexOf.call(log.children, lu) : -1;
+          var liveBubble = null;
+          for (var ai = log.children.length - 1; ai >= 0; ai--) {
+            var ael = log.children[ai];
+            if (ael.className !== "msg msg-assistant" || ael.getAttribute("data-seq")) continue;
+            if (ael.querySelector(".error-text")) continue;
+            if (liveBubble === null && ai > lastUserIdx) liveBubble = ael;
+          }
+          if (liveBubble) {
+            adoptReplyRow(liveBubble, m);
+            liveBubble._chatMsg = m;
+            return;
+          }
+        }
         renderAndPlace(seq, m, log);
       });
     }
