@@ -1307,7 +1307,12 @@ func (a *App) getMessages(w http.ResponseWriter, r *http.Request) {
 	if perr != nil {
 		pending = nil
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore, "pending_agent_messages": pending})
+	version, verr := a.ag.ConversationStateVersion(u.Handle, id)
+	if verr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "has_more": hasMore, "pending_agent_messages": pending, "state_version": version})
 }
 
 // getRawMessages is the audit forensics view's data source: every row of the conversation in seq order, the
@@ -1679,7 +1684,12 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// start). No hanging call: the queue state is the whole reply
 	// (the client renders the chip; the "queue" nudge moves it).
 	if a.ag.TurnPending(u.Handle, id) {
-		writeJSON(w, http.StatusOK, map[string]any{"queued": qrow.ID, "queue": a.turnQueueRows(u.Handle, id)})
+		version, verr := a.ag.ConversationStateVersion(u.Handle, id)
+		if verr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queued": qrow.ID, "queue": a.turnQueueRows(u.Handle, id), "state_version": version})
 		return
 	}
 	// The turn runs on a context DETACHED from the request, exactly like
@@ -1782,7 +1792,12 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.ag.TurnPending(u.Handle, id) {
-		writeJSON(w, http.StatusOK, map[string]any{"queued": qrow.ID, "queue": a.turnQueueRows(u.Handle, id)})
+		version, verr := a.ag.ConversationStateVersion(u.Handle, id)
+		if verr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queued": qrow.ID, "queue": a.turnQueueRows(u.Handle, id), "state_version": version})
 		return
 	}
 	flusher, ok := w.(http.Flusher)

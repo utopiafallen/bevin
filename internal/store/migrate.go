@@ -657,6 +657,51 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			ALTER TABLE messages ADD COLUMN client_token TEXT NOT NULL DEFAULT '';
 		`,
 	},
+	{
+		// v33: per-conversation state version — a monotonic counter bumped by
+		// triggers on EVERY messages/queued_user_messages row mutation
+		// (insert, update, delete), inside the mutation's own transaction.
+		// The client discards stale snapshots and applies newer ones as whole
+		// replacements, deletions included; triggers make the bump coverage
+		// complete without editing each mutation method.
+		version: 33,
+		up: `
+			CREATE TABLE IF NOT EXISTS conversation_state (
+				conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+				version         INTEGER NOT NULL DEFAULT 0
+			);
+			CREATE TRIGGER IF NOT EXISTS messages_state_version_ai AFTER INSERT ON messages BEGIN
+				INSERT INTO conversation_state (conversation_id, version)
+				SELECT new.conversation_id, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = new.conversation_id)
+				ON CONFLICT(conversation_id) DO UPDATE SET version = version + 1;
+			END;
+			CREATE TRIGGER IF NOT EXISTS messages_state_version_au AFTER UPDATE ON messages BEGIN
+				INSERT INTO conversation_state (conversation_id, version)
+				SELECT new.conversation_id, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = new.conversation_id)
+				ON CONFLICT(conversation_id) DO UPDATE SET version = version + 1;
+			END;
+			CREATE TRIGGER IF NOT EXISTS messages_state_version_ad AFTER DELETE ON messages BEGIN
+				INSERT INTO conversation_state (conversation_id, version)
+				SELECT old.conversation_id, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = old.conversation_id)
+				ON CONFLICT(conversation_id) DO UPDATE SET version = version + 1;
+			END;
+			CREATE TRIGGER IF NOT EXISTS queued_user_messages_state_version_ai AFTER INSERT ON queued_user_messages BEGIN
+				INSERT INTO conversation_state (conversation_id, version)
+				SELECT new.conversation_id, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = new.conversation_id)
+				ON CONFLICT(conversation_id) DO UPDATE SET version = version + 1;
+			END;
+			CREATE TRIGGER IF NOT EXISTS queued_user_messages_state_version_au AFTER UPDATE ON queued_user_messages BEGIN
+				INSERT INTO conversation_state (conversation_id, version)
+				SELECT new.conversation_id, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = new.conversation_id)
+				ON CONFLICT(conversation_id) DO UPDATE SET version = version + 1;
+			END;
+			CREATE TRIGGER IF NOT EXISTS queued_user_messages_state_version_ad AFTER DELETE ON queued_user_messages BEGIN
+				INSERT INTO conversation_state (conversation_id, version)
+				SELECT old.conversation_id, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = old.conversation_id)
+				ON CONFLICT(conversation_id) DO UPDATE SET version = version + 1;
+			END;
+		`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

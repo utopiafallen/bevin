@@ -152,7 +152,12 @@ func (a *App) listQueue(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"queue": a.turnQueueRows(u.Handle, r.PathValue("id"))})
+	version, verr := a.ag.ConversationStateVersion(u.Handle, r.PathValue("id"))
+	if verr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queue": a.turnQueueRows(u.Handle, r.PathValue("id")), "state_version": version})
 }
 
 // editQueueRow is PATCH /api/conversations/{id}/queue/{qid}: the full
