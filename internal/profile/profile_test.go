@@ -207,3 +207,50 @@ func TestReasoningEffortFor(t *testing.T) {
 		t.Fatalf("qwen3.8 ReasoningEffortFor(\"\") = %q, want \"\" (nothing stored)", got)
 	}
 }
+
+// TestMaxOutputTokensFor pins the output-cap lookup: no registry entry sets
+// overrides yet, so every profile resolves to 0 (the request builder then
+// applies DefaultMaxOutputTokens). The override path itself is exercised on
+// a synthetic profile: a supported effort with an override returns it, an
+// unsupported/stale effort or a non-positive override resolves to 0.
+func TestMaxOutputTokensFor(t *testing.T) {
+	if DefaultMaxOutputTokens != 32768 {
+		t.Fatalf("DefaultMaxOutputTokens = %d, want 32768", DefaultMaxOutputTokens)
+	}
+	for _, name := range Names() {
+		p, err := Get(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.MaxOutputTokens) != 0 {
+			t.Fatalf("%s: MaxOutputTokens = %v, want none set (no overrides yet)", name, p.MaxOutputTokens)
+		}
+		for _, e := range p.ReasoningEfforts {
+			if got := p.MaxOutputTokensFor(e); got != 0 {
+				t.Fatalf("%s MaxOutputTokensFor(%q) = %d, want 0 (no override)", name, e, got)
+			}
+		}
+		if got := p.MaxOutputTokensFor(""); got != 0 {
+			t.Fatalf("%s MaxOutputTokensFor(\"\") = %d, want 0", name, got)
+		}
+	}
+	p := Profile{
+		ReasoningEfforts: []string{"low", "high"},
+		MaxOutputTokens:  map[string]int{"low": 4096, "high": 0},
+	}
+	if got := p.MaxOutputTokensFor("low"); got != 4096 {
+		t.Fatalf("override low = %d, want 4096", got)
+	}
+	if got := p.MaxOutputTokensFor("  low  "); got != 4096 {
+		t.Fatalf("override low (whitespace) = %d, want 4096 (trimmed)", got)
+	}
+	if got := p.MaxOutputTokensFor("high"); got != 0 {
+		t.Fatalf("non-positive override high = %d, want 0 (treated as unset)", got)
+	}
+	if got := p.MaxOutputTokensFor("xhigh"); got != 0 {
+		t.Fatalf("unsupported effort = %d, want 0", got)
+	}
+	if got := p.MaxOutputTokensFor(""); got != 0 {
+		t.Fatalf("empty effort = %d, want 0", got)
+	}
+}

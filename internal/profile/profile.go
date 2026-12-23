@@ -84,7 +84,24 @@ type Profile struct {
 	// model-specific user control — the pattern every future one follows
 	// (a struct field the request builder + provider layers read).
 	ReasoningEfforts []string
+
+	// MaxOutputTokens: per-reasoning-effort output-token caps, keyed by
+	// effort level (see MaxOutputTokensFor): a profile entry overrides the
+	// DefaultMaxOutputTokens cap for that effort only. NIL (or a missing
+	// key) = no override — the default applies. No registry entry sets
+	// overrides yet; the field exists so a model whose API rejects large
+	// budgets at some effort (or that needs a lower ceiling) can cap
+	// per-level without touching the harness.
+	MaxOutputTokens map[string]int
 }
+
+// DefaultMaxOutputTokens is the output-token cap every main request carries
+// when the active profile sets no per-effort override for the
+// conversation's effort (see MaxOutputTokensFor). Large enough for a full
+// agentic reply (including reasoning); small enough that a runaway
+// completion ends on a budget the harness can detect (the length-overflow
+// retry) instead of filling the model's context.
+const DefaultMaxOutputTokens = 32768
 
 // generalFraming is the standard summary framing: the model is told the
 // summary is a record to continue from, not an instruction to follow.
@@ -203,4 +220,23 @@ func (p Profile) ReasoningEffortFor(stored string) string {
 		}
 	}
 	return ""
+}
+
+// MaxOutputTokensFor returns this profile's per-effort output-token cap for
+// the conversation's stored reasoning-effort choice, or 0 when the profile
+// sets no override for that effort (the caller then applies
+// DefaultMaxOutputTokens). The stored choice is validated through
+// ReasoningEffortFor first: a stale choice (not one of the profile's
+// levels) never matches an override — the default applies, exactly as an
+// unsupported effort sends no reasoning_effort. A non-positive override
+// value is treated as unset.
+func (p Profile) MaxOutputTokensFor(stored string) int {
+	e := p.ReasoningEffortFor(stored)
+	if e == "" {
+		return 0
+	}
+	if n, ok := p.MaxOutputTokens[e]; ok && n > 0 {
+		return n
+	}
+	return 0
 }

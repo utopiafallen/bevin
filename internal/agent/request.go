@@ -527,6 +527,16 @@ func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof pr
 	if e := prof.ReasoningEffortFor(conv.ReasoningEffort); e != "" {
 		req.ReasoningEffort = e
 	}
+	// The output-token budget: the profile's per-effort override when it
+	// sets one for this conversation's (validated) effort, else the
+	// harness default. Every main request carries a cap — a completion
+	// that runs past it comes back with a length stop reason, which the
+	// turn loop retries once before surfacing the overflow.
+	maxTok := profile.DefaultMaxOutputTokens
+	if n := prof.MaxOutputTokensFor(conv.ReasoningEffort); n > 0 {
+		maxTok = n
+	}
+	req.MaxTokens = &maxTok
 	return req, tokens
 }
 
