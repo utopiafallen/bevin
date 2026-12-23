@@ -215,6 +215,7 @@ func (s *Service) Pair(code, name, osName string, caps []string, pubB64 string) 
 		PubKey:    base64.StdEncoding.EncodeToString(pub),
 		OS:        osName,
 		Caps:      caps,
+		Status:    "paired",
 		LastSeen:  nowStamp(),
 		CreatedAt: nowStamp(),
 	}

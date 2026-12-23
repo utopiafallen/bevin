@@ -62,6 +62,9 @@ func (a *App) devicePair(w http.ResponseWriter, r *http.Request) {
 		if err == nodes.ErrCodeInvalid {
 			code = http.StatusGone // the code is spent/expired — a distinct signal
 		}
+		if err == store.ErrNodeNameTaken {
+			code = http.StatusConflict // a PAIRED node already holds the name
+		}
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}

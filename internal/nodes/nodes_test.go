@@ -126,6 +126,51 @@ func TestHasNodesAndDevices(t *testing.T) {
 	}
 }
 
+// TestRePairSameNameAfterRevoke: revoking is terminal for the node, not
+// for its name — the key-rotation flow (revoke, then run the setup again)
+// re-pairs the same machine under the same name. A PAIRED node still
+// blocks its name (the uniqueness that remains).
+func TestRePairSameNameAfterRevoke(t *testing.T) {
+	svc, srv := testService(t)
+	testUser(t, srv)
+	_, _, pub := testPubKey(t)
+
+	code, _ := svc.PairRequest("alice")
+	first, err := svc.Pair(code, "battlematrix", "windows", []string{nodeproto.CapStatus}, pub)
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	// The name is held while the node is paired.
+	_, _, pub2 := testPubKey(t)
+	code, _ = svc.PairRequest("alice")
+	if _, err := svc.Pair(code, "battlematrix", "windows", []string{nodeproto.CapStatus}, pub2); !errors.Is(err, store.ErrNodeNameTaken) {
+		t.Fatalf("pair over a paired node: err = %v, want ErrNodeNameTaken", err)
+	}
+	if err := svc.Revoke(first.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	// Re-pairing under the revoked name succeeds: a NEW node (new id,
+	// new key), the revoked row kept as history.
+	code, _ = svc.PairRequest("alice")
+	second, err := svc.Pair(code, "battlematrix", "windows", []string{nodeproto.CapStatus}, pub2)
+	if err != nil {
+		t.Fatalf("re-pair after revoke: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatal("re-pair reused the revoked node's id")
+	}
+	if second.Status != "paired" {
+		t.Fatalf("re-paired node status = %q, want paired", second.Status)
+	}
+	if got, _ := svc.ResolveDevice("alice", "battlematrix"); got == nil || got.ID != second.ID {
+		t.Fatalf("ResolveDevice after re-pair = %v, want the new node", got)
+	}
+	devs, err := svc.Devices("alice")
+	if err != nil || len(devs) != 1 || devs[0].ID != second.ID {
+		t.Fatalf("Devices after re-pair = %v, %v; want exactly the new node", devs, err)
+	}
+}
+
 // TestSendOffline: no live session → the structured offline error (the
 // agent tool renders it; the user sees "device is offline").
 func TestSendOffline(t *testing.T) {

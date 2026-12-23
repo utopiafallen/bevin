@@ -1,6 +1,7 @@
 // S3 node registry: a paired bevin node
 // is a machine of one user's running the bevin-node binary. One row per
-// node: the owner handle, the display name (unique per user), the node's
+// node: the owner handle, the display name (unique among the user's PAIRED
+// nodes — a revoked node's name is reusable, the re-pair flow), the node's
 // Ed25519 PUBLIC key (the handshake proof target — the private key never
 // leaves the machine), the capability mask (the machine is the authority on
 // its own grants; the server filters routing too), and presence stamps.
@@ -78,8 +79,10 @@ func scanNode(r interface{ Scan(...any) error }) (*Node, error) {
 
 const nodeCols = `id, handle, name, pubkey, caps, os, status, last_seen, created_at`
 
-// CreateNode inserts a paired node (pairing). Fails if (handle, name) is
-// taken.
+// CreateNode inserts a paired node (pairing). Fails with
+// ErrNodeNameTaken only when a PAIRED (handle, name) already exists — a
+// revoked row with the same name does not block re-pairing (the partial
+// unique index from migration v10 enforces exactly this).
 func (s *ServerStore) CreateNode(n *Node) error {
 	caps, _ := json.Marshal(n.Caps)
 	_, err := s.db.Exec(

@@ -241,6 +241,38 @@ CREATE TABLE IF NOT EXISTS agent_mail_seen (
 DROP TABLE vault_access;
 `,
 	},
+	{
+		// v10: node names are unique only among PAIRED nodes. The v5
+		// table's UNIQUE (handle, name) covered revoked rows too, so
+		// re-pairing a revoked machine under its own name (the settled
+		// key-rotation flow — revoke, then pair again) was refused as
+		// "name taken" forever. Rebuild the table without the
+		// table-level constraint and add a partial unique index
+		// (status = 'paired'): a revoked row keeps its name as history,
+		// and every name lookup already filters to paired rows, so the
+		// name is free for the next pairing. (The v5 step keeps creating
+		// the constrained table; a fresh DB rebuilds it here.)
+		version: 10,
+		up: `
+CREATE TABLE nodes_new (
+	id         TEXT PRIMARY KEY,
+	handle     TEXT NOT NULL REFERENCES users(handle) ON DELETE CASCADE,
+	name       TEXT NOT NULL,
+	pubkey     TEXT NOT NULL,
+	caps       TEXT NOT NULL DEFAULT '[]',
+	os         TEXT NOT NULL DEFAULT '',
+	status     TEXT NOT NULL DEFAULT 'paired',
+	last_seen  TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+INSERT INTO nodes_new (id, handle, name, pubkey, caps, os, status, last_seen, created_at)
+	SELECT id, handle, name, pubkey, caps, os, status, last_seen, created_at FROM nodes;
+DROP TABLE nodes;
+ALTER TABLE nodes_new RENAME TO nodes;
+CREATE INDEX idx_nodes_handle ON nodes(handle);
+CREATE UNIQUE INDEX idx_nodes_handle_name_paired ON nodes(handle, name) WHERE status = 'paired';
+`,
+	},
 }
 
 // AgentMailIdentity is a provisioned agent-mailbox row.
