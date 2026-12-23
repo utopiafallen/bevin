@@ -302,3 +302,44 @@ func TestDeviceAppJobRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestDevicePush pins the large-file push tool: the bridge's PushFile
+// gets the tool's source/destination intact, the byte count is the
+// model-facing result, and a nil PushFile (a server without the push
+// wiring) is a structured failure, not a panic.
+func TestDevicePush(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	ctx := context.Background()
+
+	var got struct {
+		handle, device, src, dst string
+	}
+	a.Node = deviceBridge(true, nil)
+	a.Node.PushFile = func(_ context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+		if device != "studio" { // the server's ResolveDevice check
+			return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
+		}
+		got = struct {
+			handle, device, src, dst string
+		}{handle, device, srcPath, dstPath}
+		return 394_000_000, nil
+	}
+	out, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","source":"C:\\data\\build\\llama-server.exe","destination":"C:\\dest\\llama-server.exe"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.handle != "u1" || got.device != "studio" || got.src != `C:\data\build\llama-server.exe` || got.dst != `C:\dest\llama-server.exe` {
+		t.Fatalf("PushFile args = %+v, want the tool's source/destination intact", got)
+	}
+	if !strings.Contains(out, "394000000") || !strings.Contains(out, "studio") {
+		t.Fatalf("result = %q, want the byte count + device", out)
+	}
+	if _, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"ghost","source":"x","destination":"y"}`)); err == nil {
+		t.Fatal("device_push to an unknown device must be a structured failure")
+	}
+	a.Node.PushFile = nil
+	if _, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","source":"x","destination":"y"}`)); err == nil {
+		t.Fatal("device_push without PushFile wired must be a structured failure")
+	}
+}

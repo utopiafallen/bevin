@@ -11,11 +11,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -329,6 +333,100 @@ func (a *App) nodeDeviceCall(ctx context.Context, handle, device, cap string, ar
 		return nil, fmt.Errorf("device %s: %s: %s", device, cap, res.Error)
 	}
 	return res.Result, nil
+}
+
+// pushChunkBytes is one device_push chunk's payload (base64 rides
+// ~4/3 of it on the wire). Small enough to keep every frame well under
+// the hub's comfort zone and the 30 s file-cap timeout; large enough
+// that a 400 MB build is a few hundred round trips, not thousands.
+const pushChunkBytes = 1 << 20
+
+// nodePushFile is the agent bridge's PushFile: stream one local file to
+// a device path in offset chunks (the capFile write protocol — the
+// node's allowlist containment is the destination's trust story, the
+// source is contained to the server's data dir here). The bytes never
+// pass through the model: each chunk is a hub "file" call.
+func (a *App) nodePushFile(ctx context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+	if n, err := a.nodeSrv.ResolveDevice(handle, device); err != nil {
+		return 0, err
+	} else if n == nil {
+		return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
+	}
+	abs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return 0, fmt.Errorf("source path: %w", err)
+	}
+	rel, err := filepath.Rel(a.dataDir, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return 0, fmt.Errorf("source %q is outside the data dir", srcPath)
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return 0, err
+	}
+	if st.IsDir() {
+		return 0, fmt.Errorf("source %q is a directory", srcPath)
+	}
+	return streamFileToDevice(ctx, func(args json.RawMessage) (json.RawMessage, error) {
+		return a.nodeDeviceCall(ctx, handle, device, "file", args, 0)
+	}, abs, dstPath)
+}
+
+// streamFileToDevice sends srcPath to dstPath as sequential offset
+// chunks through call (one capFile write per chunk). The first chunk
+// (offset 0) truncates/creates; later chunks append at their offset.
+// The node's per-chunk result's total is checked against the expected
+// position, so a short or misplaced write fails the push instead of
+// silently corrupting the file. An empty file sends one zero-byte
+// offset-0 write (creates/truncates it).
+func streamFileToDevice(ctx context.Context, call func(args json.RawMessage) (json.RawMessage, error), srcPath, dstPath string) (int64, error) {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	buf := make([]byte, pushChunkBytes)
+	var offset int64
+	sent := false
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			args, _ := json.Marshal(map[string]any{
+				"op":      "write",
+				"path":    dstPath,
+				"offset":  offset,
+				"b64":     true,
+				"content": base64.StdEncoding.EncodeToString(buf[:n]),
+			})
+			res, err := call(args)
+			if err != nil {
+				return offset, fmt.Errorf("push at offset %d: %w", offset, err)
+			}
+			var wr struct {
+				Total int64 `json:"total"`
+			}
+			if err := json.Unmarshal(res, &wr); err != nil || wr.Total != offset+int64(n) {
+				return offset, fmt.Errorf("push at offset %d: node reported total %d, want %d", offset, wr.Total, offset+int64(n))
+			}
+			offset += int64(n)
+			sent = true
+		}
+		if rerr == io.EOF {
+			if !sent {
+				// Empty file: one zero-byte offset-0 write
+				// creates/truncates the destination.
+				args, _ := json.Marshal(map[string]any{"op": "write", "path": dstPath, "offset": int64(0), "b64": true, "content": ""})
+				if _, err := call(args); err != nil {
+					return offset, fmt.Errorf("push empty file: %w", err)
+				}
+			}
+			break
+		}
+		if rerr != nil {
+			return offset, rerr
+		}
+	}
+	return offset, nil
 }
 
 // nodeRegisterJob is the agent bridge's job binding: a device_app result carrying {job} binds (node, job)

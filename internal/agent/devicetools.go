@@ -11,6 +11,7 @@
 //	 .device-shots scratch root, and the result names its
 //	 user-environment path — the address image_analyze takes)
 //	device_file read/write/list files on a device (allowlisted dirs)
+//	device_push stream a local file to a device in chunks (large files)
 //	device_shortcuts list/add/remove launch shortcuts on a device
 //
 // The agent package stays store-free (the SendAgentMail seam pattern): the
@@ -51,9 +52,16 @@ type NodeBridge struct {
 	// server wakes this conversation by (node, job)). Optional: nil =
 	// no wake, the job stays pollable.
 	RegisterJob func(ctx context.Context, handle, device, job, convID string) error
+	// PushFile streams one file from the user's environment (srcPath —
+	// server-side) to a device path (dstPath — allowlist-contained by
+	// the node) in chunks, returning the total bytes written. The
+	// agent never sees the bytes: a large file (a build artifact) moves
+	// server→device directly. Optional: nil = the device_push tool
+	// reports it as not wired.
+	PushFile func(ctx context.Context, handle, device, srcPath, dstPath string) (int64, error)
 }
 
-// deviceToolNames are the six device tools (the wire filter + the
+// deviceToolNames are the seven device tools (the wire filter + the
 // registration share this list so the two can't drift).
 var deviceToolNames = map[string]bool{
 	"devices":          true,
@@ -61,6 +69,7 @@ var deviceToolNames = map[string]bool{
 	"device_app":       true,
 	"device_screen":    true,
 	"device_file":      true,
+	"device_push":      true,
 	"device_shortcuts": true,
 }
 
@@ -164,6 +173,20 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 				"required": []string{"device", "op", "path"},
 			},
 			Execute: a.toolDeviceFile,
+		},
+		{
+			Name:        "device_push",
+			Description: "Push a file from the user's environment to a paired device: streams source (a path in the user's environment, inside the data dir) to destination on the device (restricted to the device's configured allowlisted directories) in chunks — the large-file path (a build artifact, a model file); the bytes never pass through the conversation. device = the device's name, source = the local file path, destination = the device path. Returns the total bytes written.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"device":      map[string]any{"type": "string", "description": "the device's name"},
+					"source":      map[string]any{"type": "string", "description": "the local file path to push (inside the user's data dir)"},
+					"destination": map[string]any{"type": "string", "description": "the device path to write to (must be inside the device's allowlisted dirs)"},
+				},
+				"required": []string{"device", "source", "destination"},
+			},
+			Execute: a.toolDevicePush,
 		},
 		{
 			Name:        "device_shortcuts",
@@ -424,6 +447,32 @@ func (a *Agent) toolDeviceFile(ctx context.Context, handle string, args json.Raw
 		return "", err
 	}
 	return deviceResultText(raw), nil
+}
+
+func (a *Agent) toolDevicePush(ctx context.Context, handle string, args json.RawMessage) (string, error) {
+	b, err := a.bridgeOnly()
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Device      string `json:"device"`
+		Source      string `json:"source"`
+		Destination string `json:"destination"`
+	}
+	if err := json.Unmarshal(args, &v); err != nil {
+		return "", fmt.Errorf("device_push arguments: %v", err)
+	}
+	if b, err = a.requireNode(handle, v.Device); err != nil {
+		return "", err
+	}
+	if b.PushFile == nil {
+		return "", fmt.Errorf("device_push is not wired on this server")
+	}
+	n, err := b.PushFile(ctx, handle, v.Device, v.Source, v.Destination)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Pushed %d bytes from %s to %s on %s.", n, v.Source, v.Destination, v.Device), nil
 }
 
 func (a *Agent) toolDeviceShortcuts(ctx context.Context, handle string, args json.RawMessage) (string, error) {
