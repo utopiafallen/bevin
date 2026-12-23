@@ -11444,6 +11444,13 @@ if (threadPaneEl) {
     // reported version vs this server's copy, last seen, rename, revoke).
     function devRenderList() {
       var box = $("devList");
+      // An open file-access panel or an in-progress rename is user state
+      // this rebuild would destroy (the panel and its typed-but-unsaved
+      // input, the rename's focus and text) — defer the re-render until
+      // it closes. The fetch still lands in devList, so the next render
+      // after the close is current; presence is at most one poll stale
+      // while the user is editing.
+      if (box.querySelector(".dev-files-panel, .dev-rename")) return;
       box.innerHTML = "";
       if (!devList.length) {
         box.innerHTML = "<div class='muted' style='font-size:.9rem;'>No devices yet — set one up above.</div>";
@@ -11519,8 +11526,20 @@ if (threadPaneEl) {
       btn.replaceWith(input);
       input.focus();
       input.select();
+      // done: the input is settled (saved, cancelled, or blurred) — the
+      // blur after an Enter/Escape must not re-fire. Settle removes the
+      // input first: devRenderList defers while a .dev-rename exists, so
+      // the devRefresh below would otherwise never render.
+      var done = false;
+      var settle = function () {
+        if (done) return;
+        done = true;
+        input.replaceWith(btn);
+      };
       var save = function () {
+        if (done) return;
         var nn = input.value.trim();
+        settle();
         if (!nn || nn === d.name) { devRefresh(); return; }
         fetch("/api/devices/" + encodeURIComponent(d.name), {
           method: "PATCH",
@@ -11535,7 +11554,7 @@ if (threadPaneEl) {
       };
       input.addEventListener("keydown", function (e) {
         if (e.key === "Enter") save();
-        if (e.key === "Escape") devRefresh();
+        if (e.key === "Escape") { settle(); devRefresh(); }
       });
       input.addEventListener("blur", save);
     }
