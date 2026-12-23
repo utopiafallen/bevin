@@ -5967,6 +5967,15 @@
         // touching it.
         if (!syncReady()) return;
         var msgs = d.messages || [];
+        // Base reconciliation: apply the versioned snapshot to the model and
+        // diff the DOM. This fetch is paged (lazy history), so merge it into
+        // the model rather than replacing it; a full snapshot arrives on
+        // conversation open / watchdog catch-up. The existing loop below
+        // keeps handling the remaining special cases.
+        if (typeof d.state_version === "number") {
+          applyChatSnapshot(d.state_version, msgs, true);
+          diffChatLog();
+        }
         var log = chatLog;
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
