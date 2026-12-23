@@ -61,6 +61,7 @@ const (
 	CapScreen    = "screen"
 	CapFile      = "file"
 	CapShortcuts = "shortcuts"
+	CapFilePolicy = "filepolicy"
 )
 
 // ValidCaps is the full set of grantable capabilities.
@@ -71,11 +72,12 @@ var ValidCaps = map[string]bool{
 	CapScreen:    true,
 	CapFile:      true,
 	CapShortcuts: true,
+	CapFilePolicy: true,
 }
 
 // AllCaps is every grantable capability (pairing's default when the user
 // requests nothing).
-var AllCaps = []string{CapStatus, CapLaunch, CapApp, CapScreen, CapFile, CapShortcuts}
+var AllCaps = []string{CapStatus, CapLaunch, CapApp, CapScreen, CapFile, CapShortcuts, CapFilePolicy}
 
 // FilterCaps keeps only the grantable caps, preserving order and dropping
 // duplicates (pairing intersects the requested set with this).

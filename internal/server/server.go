@@ -479,6 +479,8 @@ func (a *App) routes() {
 	mux.HandleFunc("POST /api/devices/pair", a.devicePair)
 	mux.HandleFunc("GET /api/devices", a.chatGate(a.deviceList))
 	mux.HandleFunc("PATCH /api/devices/{name}", a.chatGate(a.deviceUpdate))
+	mux.HandleFunc("GET /api/devices/{name}/files", a.chatGate(a.deviceFiles))
+	mux.HandleFunc("POST /api/devices/{name}/files", a.chatGate(a.deviceFiles))
 	mux.HandleFunc("DELETE /api/devices/{name}", a.chatGate(a.deviceRemove))
 	// The node's distribution channel (the server carries the node
 	// binaries — the wizard's download + version compare).

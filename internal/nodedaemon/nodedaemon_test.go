@@ -53,13 +53,13 @@ func pairDaemon(t *testing.T, dir string, wantPub *ed25519.PublicKey) *Daemon {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Pair(context.Background(), "the-code", "studio", []string{nodeproto.CapStatus, nodeproto.CapShortcuts, nodeproto.CapFile, "bogus"}); err != nil {
+	if err := d.Pair(context.Background(), "the-code", "studio", []string{nodeproto.CapStatus, nodeproto.CapShortcuts, nodeproto.CapFile, nodeproto.CapFilePolicy, "bogus"}); err != nil {
 		t.Fatalf("Pair: %v", err)
 	}
 	if gotCode != "the-code" || gotName != "studio" {
 		t.Fatalf("pair request = (%q, %q)", gotCode, gotName)
 	}
-	if len(gotCaps) != 3 { // "bogus" filtered
+	if len(gotCaps) != 4 { // "bogus" filtered
 		t.Fatalf("caps = %v, want 3 filtered", gotCaps)
 	}
 	// The registered public key is the daemon's real key (the handshake
@@ -142,6 +142,52 @@ func TestShortcutsCRUD(t *testing.T) {
 	}
 	res = dispatch(d, nodeproto.CapShortcuts, map[string]any{"op": "remove", "name": "blender"})
 	if res.OK || !strings.Contains(res.Error, "no shortcut") {
+		t.Fatalf("remove missing: %+v", res)
+	}
+}
+
+// TestFilePolicyCRUD: list/add/remove round-trip through files.json (the
+// devices page's allowlist editor). Absolute paths only; duplicates and
+// removes of missing dirs are structured errors.
+func TestFilePolicyCRUD(t *testing.T) {
+	dir := mustStateDir(t)
+	d := pairDaemon(t, dir, nil)
+	res := dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "list"})
+	if !res.OK || !strings.Contains(string(res.Result), `"dirs":[]`) {
+		t.Fatalf("list empty: %s (%+v)", res.Result, res.Error)
+	}
+	// Relative paths are refused (they would resolve against the node's
+	// working directory, not a fixed boundary).
+	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "add", "dir": "relative/path"})
+	if res.OK {
+		t.Fatal("relative dir accepted")
+	}
+	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "add", "dir": `C:\Users\x\data`})
+	if !res.OK {
+		t.Fatalf("add: %+v", res)
+	}
+	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "add", "dir": `C:\Users\x\data`})
+	if res.OK {
+		t.Fatal("duplicate dir accepted")
+	}
+	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "list"})
+	var listed struct {
+		Dirs []string `json:"dirs"`
+	}
+	if !res.OK || json.Unmarshal(res.Result, &listed) != nil || len(listed.Dirs) != 1 || listed.Dirs[0] != `C:\Users\x\data` {
+		t.Fatalf("list: %s", res.Result)
+	}
+	// The file on disk reflects the change (capFile reads it per call).
+	fp, err := loadFiles(dir)
+	if err != nil || len(fp.Dirs) != 1 || fp.Dirs[0] != `C:\Users\x\data` {
+		t.Fatalf("files.json on disk: %+v (%v)", fp, err)
+	}
+	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "remove", "dir": `C:\Users\x\data`})
+	if !res.OK {
+		t.Fatalf("remove: %+v", res)
+	}
+	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "remove", "dir": `C:\Users\x\data`})
+	if res.OK || !strings.Contains(res.Error, "no allowlisted dir") {
 		t.Fatalf("remove missing: %+v", res)
 	}
 }

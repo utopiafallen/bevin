@@ -399,6 +399,69 @@ func (d *Daemon) capFile(ctx context.Context, args json.RawMessage) (json.RawMes
 	}
 }
 
+// capFilePolicy edits files.json (the file capability's allowlist) — the
+// devices page's oversight surface for it. It writes the policy file
+// directly, bypassing the containment check capFile enforces: the WS
+// session is pairing-signed, so this is the user speaking, not the agent
+// escaping the boundary. capFile re-reads files.json per call, so an edit
+// takes effect immediately.
+func (d *Daemon) capFilePolicy(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
+	var a struct {
+		Op  string `json:"op"`
+		Dir string `json:"dir"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return nil, fmt.Errorf("bad args: %v", err)
+	}
+	fp, err := loadFiles(d.dir)
+	if err != nil {
+		return nil, err
+	}
+	switch a.Op {
+	case "list":
+		if fp.Dirs == nil {
+			fp.Dirs = []string{}
+		}
+		return json.Marshal(map[string]any{"dirs": fp.Dirs})
+	case "add":
+		dir := filepath.Clean(strings.TrimSpace(a.Dir))
+		if dir == "" || !filepath.IsAbs(dir) {
+			return nil, errors.New("dir must be a non-empty absolute path")
+		}
+		for _, existing := range fp.Dirs {
+			if filepath.Clean(existing) == dir {
+				return nil, fmt.Errorf("dir %q is already allowlisted", dir)
+			}
+		}
+		fp.Dirs = append(fp.Dirs, dir)
+		if err := saveFiles(d.dir, fp); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"dirs": fp.Dirs})
+	case "remove":
+		dir := filepath.Clean(strings.TrimSpace(a.Dir))
+		var out []string
+		removed := false
+		for _, existing := range fp.Dirs {
+			if filepath.Clean(existing) == dir {
+				removed = true
+				continue
+			}
+			out = append(out, existing)
+		}
+		if !removed {
+			return nil, fmt.Errorf("no allowlisted dir %q", dir)
+		}
+		fp.Dirs = out
+		if err := saveFiles(d.dir, fp); err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"dirs": fp.Dirs})
+	default:
+		return nil, fmt.Errorf("op must be list, add, or remove (got %q)", a.Op)
+	}
+}
+
 // capScreen captures the display at NATIVE resolution (no downscaling — the
 // settled decision) and returns PNG bytes (the 64 MiB hard cap is enforced
 // in the platform capture path).

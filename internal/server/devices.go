@@ -184,6 +184,40 @@ func (a *App) deviceRemove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// deviceFiles is the devices page's file-allowlist editor (files.json on
+// the node). GET lists the allowlisted dirs; POST {op, dir} adds or
+// removes one. The node applies edits immediately (capFile re-reads
+// files.json per call). A node that was paired before the filepolicy
+// capability existed refuses with "not granted" — re-pair it once.
+func (a *App) deviceFiles(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	name := r.PathValue("name")
+	if r.Method == http.MethodGet {
+		result, err := a.nodeDeviceCall(r.Context(), u.Handle, name, nodeproto.CapFilePolicy, json.RawMessage(`{"op":"list"}`), 15*time.Second)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]json.RawMessage{"result": result})
+		return
+	}
+	var req struct {
+		Op  string `json:"op"`
+		Dir string `json:"dir"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || (req.Op != "add" && req.Op != "remove") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide op: add or remove, with dir"})
+		return
+	}
+	args, _ := json.Marshal(map[string]any{"op": req.Op, "dir": req.Dir})
+	result, err := a.nodeDeviceCall(r.Context(), u.Handle, name, nodeproto.CapFilePolicy, args, 15*time.Second)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]json.RawMessage{"result": result})
+}
+
 // nodeInfo is the embedded node matrix + version (the wizard's OS
 // selector is bounded by the matrix, and the page's version compare
 // uses the version — one session-gated read).

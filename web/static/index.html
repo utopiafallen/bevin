@@ -11483,6 +11483,12 @@ if (threadPaneEl) {
         upd.title = "This server's embedded copy is v" + devInfo.version + " — download it, replace the binary, and restart the node.";
         actions.appendChild(upd);
       }
+      var fa = document.createElement("button");
+      fa.type = "button";
+      fa.className = "btn btn-ghost dev-mini";
+      fa.textContent = "File access";
+      fa.addEventListener("click", function () { devFilesToggle(main, d, fa); });
+      actions.appendChild(fa);
       var ren = document.createElement("button");
       ren.type = "button";
       ren.className = "btn btn-ghost dev-mini";
@@ -11532,6 +11538,90 @@ if (threadPaneEl) {
         if (e.key === "Escape") devRefresh();
       });
       input.addEventListener("blur", save);
+    }
+    // The file-allowlist editor (files.json on the node): an inline panel
+    // under the row. GET/POST /api/devices/{name}/files — edits apply
+    // immediately (the node re-reads files.json per file call).
+    function devFilesToggle(main, d, btn) {
+      var existing = main.querySelector(".dev-files-panel");
+      if (existing) { existing.remove(); return; }
+      var panel = document.createElement("div");
+      panel.className = "dev-files-panel";
+      var hint = document.createElement("div");
+      hint.className = "dev-files-hint";
+      hint.textContent = "Directories the file capability may read and write on this device. Changes apply immediately.";
+      panel.appendChild(hint);
+      var list = document.createElement("div");
+      list.className = "dev-files-list";
+      panel.appendChild(list);
+      var form = document.createElement("div");
+      form.className = "dev-files-add";
+      var input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = "Absolute path, e.g. C:\\Users\\you\\Desktop\\llama-cpp-sycl16";
+      input.setAttribute("aria-label", "Directory to allowlist");
+      var add = document.createElement("button");
+      add.type = "button";
+      add.className = "btn btn-ghost dev-mini";
+      add.textContent = "Add";
+      form.appendChild(input);
+      form.appendChild(add);
+      panel.appendChild(form);
+      var msg = document.createElement("div");
+      msg.className = "dev-files-msg";
+      panel.appendChild(msg);
+      main.appendChild(panel);
+      function showErr(e) { msg.textContent = "⚠ " + e.message; msg.style.color = "var(--danger)"; }
+      function load() {
+        msg.textContent = "";
+        fetch("/api/devices/" + encodeURIComponent(d.name) + "/files").then(function (r) {
+          return r.json().then(function (j) {
+            if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+            return j.result;
+          });
+        }).then(function (res) {
+          list.innerHTML = "";
+          var dirs = (res && res.dirs) || [];
+          if (!dirs.length) {
+            list.innerHTML = "<div class='muted' style='font-size:.82rem;'>No directories allowlisted yet.</div>";
+            return;
+          }
+          dirs.forEach(function (dir) {
+            var row = document.createElement("div");
+            row.className = "dev-files-dir";
+            var span = document.createElement("span");
+            span.textContent = dir;
+            span.title = dir;
+            row.appendChild(span);
+            var rm = document.createElement("button");
+            rm.type = "button";
+            rm.className = "btn btn-ghost dev-mini dev-rev";
+            rm.textContent = "Remove";
+            rm.addEventListener("click", function () { mutate("remove", dir); });
+            row.appendChild(rm);
+            list.appendChild(row);
+          });
+        }).catch(showErr);
+      }
+      function mutate(op, dir) {
+        fetch("/api/devices/" + encodeURIComponent(d.name) + "/files", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ op: op, dir: dir })
+        }).then(function (r) {
+          return r.json().then(function (j) {
+            if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+          });
+        }).then(function () { load(); }).catch(showErr);
+      }
+      add.addEventListener("click", function () {
+        var v = input.value.trim();
+        if (!v) return;
+        mutate("add", v);
+        input.value = "";
+      });
+      input.addEventListener("keydown", function (e) { if (e.key === "Enter") add.click(); });
+      load();
     }
   </script>
 </body>

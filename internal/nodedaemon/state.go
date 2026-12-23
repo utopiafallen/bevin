@@ -196,6 +196,18 @@ func loadFiles(dir string) (*FilePolicy, error) {
 	return fp, nil
 }
 
+// saveFiles writes files.json (0600).
+func saveFiles(dir string, fp *FilePolicy) error {
+	if fp.Dirs == nil {
+		fp.Dirs = []string{}
+	}
+	b, err := json.MarshalIndent(fp, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "files.json"), b, 0o600)
+}
+
 // Descriptor is node.json: what a locally-installed connector needs to
 // reach this node's loopback event port. Rewritten on EVERY start (the
 // event port is random per start — the DevToolsActivePort precedent); the

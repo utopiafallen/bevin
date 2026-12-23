@@ -438,6 +438,8 @@ func (d *Daemon) handler(cap string) (capHandler, bool) {
 		return d.capApp, true
 	case nodeproto.CapFile:
 		return d.capFile, true
+	case nodeproto.CapFilePolicy:
+		return d.capFilePolicy, true
 	case nodeproto.CapScreen:
 		return d.capScreen, true
 	}
