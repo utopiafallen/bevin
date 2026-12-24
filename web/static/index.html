@@ -4609,6 +4609,13 @@
         return r.json();
       }).then(function (d) {
         if (!convID) return; // the view moved while the pull was in flight
+        // Base reconciliation: apply the fetched paged snapshot to the model
+        // and diff the DOM. All roles are passed so the model stays complete;
+        // the existing per-user-row logic below keeps handling transients.
+        if (typeof d.state_version === "number") {
+          applyChatSnapshot(d.state_version, d.messages || [], true);
+          diffChatLog();
+        }
         var pulled = 0;
         (d.messages || []).forEach(function (m) {
           if (m.role !== "user" || typeof m.seq !== "number" || onScreen[String(m.seq)]) return;
