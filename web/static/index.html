@@ -4961,7 +4961,8 @@
             accuracy_m: sentLocation.accuracy
           };
         }
-        var resp = await fetch("/api/conversations/" + convID + "/messages/stream", {
+        var sendConvID = convID;
+        var resp = await fetch("/api/conversations/" + sendConvID + "/messages/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -4982,6 +4983,7 @@
         var ctype = resp.headers.get("content-type") || "";
         if (ctype.indexOf("application/json") >= 0) {
           var qj = {}; try { qj = await resp.json(); } catch (e) {}
+          if (convID !== sendConvID) return; // the view switched while the busy response was in flight
           renderQueuedRows(qj.queue || [], qj.state_version, optimisticRow); // it becomes the queue's row
           return; // no stream state was set
         }

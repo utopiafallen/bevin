@@ -73,7 +73,7 @@ vc.on("error", (...a) => jsdomErrors.push(a.join(" ")));
 // queue state, JSON, not a stream).
 // state.queue: the conversation's queue (GET .../queue + the busy reply).
 // state.messages: the per-conversation history pages.
-const state = { busy: false, queue: [], queueC2: [], messages: {}, lastHold: null, lastHoldConv: null };
+const state = { busy: false, queue: [], queueC2: [], messages: {}, lastHold: null, lastHoldConv: null, busyResponse: null };
 
 const jsonResp = (obj, ctype) => ({
   ok: true,
@@ -97,6 +97,7 @@ const fetchImpl = async (url, opts) => {
     // Any conversation id — scenario 11 switches the view to "c2" and
     // the stub must serve it (the orphaned-hold repro).
     const sid = streamMatch[1];
+    if (state.busyResponse) return state.busyResponse(sid);
     return jsonResp({ queued: state.busy, queue: sid === "c2" ? state.queueC2 : state.queue });
   }
   const queueMatch = u.match(/^\/api\/conversations\/([^/?]+)\/queue(\/\d+)?(\/hold)?$/);
@@ -387,6 +388,29 @@ log.appendChild(toolRow12);
 check("after an interposed append the rows are still 41,42,43 below it",
   queuedRows().map((el) => el.getAttribute("data-qid")),
   ["41", "42", "43"]);
+
+console.log("scenario 13: a busy send response cannot render into another conversation");
+state.queue = [];
+state.queueC2 = [];
+state.messages.c1 = [];
+state.messages.c2 = [{ seq: 1, role: "user", content: "right chat history", created_at: "2026-12-24T00:00:00Z" }];
+window.mainView.open("c1");
+await sleep(80);
+const wrongQueue = [{ id: 91, content: "wrong chat user row", images: [], location: null, held: false }];
+state.queue = wrongQueue;
+state.busy = true;
+state.busyResponse = () => new Promise((resolve) => setTimeout(() => resolve(jsonResp({ queued: true, queue: wrongQueue })), 60));
+document.getElementById("message").value = "wrong chat user row";
+const pendingSend = window.__sendChat();
+await sleep(10);
+window.mainView.open("c2");
+await sleep(80);
+await pendingSend;
+await sleep(50);
+check("the old conversation's queued row does not render in the new conversation", queuedRows().some((el) => el.textContent.includes("wrong chat user row")), false);
+check("the new conversation's history remains", log.textContent.includes("right chat history"), true);
+state.busyResponse = null;
+state.busy = false;
 
 console.log("");
 if (failures) {
