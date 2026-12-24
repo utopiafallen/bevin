@@ -3217,6 +3217,13 @@ func (a *Agent) npCfg() npCfg {
 // trigger when it responds and its % declaration doesn't dangle with no cause.
 const checkinText = "Check-in: call report_progress before your next action — your honest estimated completion percent and your next step (a low or declining percent is useful information, not a failure)."
 
+// continuationCheckinText is the persistent check-in the harness appends
+// (as a roleCheckin row) when a profile with ContinuationRetries > 0
+// returns a text-only reply after tool work: it asks the model to make the
+// next tool call if work remains, or give the final answer if it is done.
+// The next call decides — the probe never guesses from the reply's text.
+const continuationCheckinText = "Continuation check: your last reply carried no tool call, so the turn would have ended. If work remains, make the next tool call now; if you are done, give the final answer."
+
 // stoppedNotice is the "stopped, not done" text appended to the reply when the
 // turn ends on the no-progress confidence threshold: the user must know the
 // trajectory was STOPPED (and the indicators), not silently cut off as if the
@@ -3589,6 +3596,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// SECOND overflow in the same turn ends it with the UI-only notice.
 	// No retry loops.
 	lengthRetried := false
+	// continuationProbed: how many continuation probes this turn has spent
+	// (the profile's ContinuationRetries budget). A probe persists the
+	// text-only reply as a mid-turn row and appends a check-in; the next
+	// call decides. Budget spent = the reply is final, as before.
+	continuationProbed := 0
 	// lastAcceptedSeq: the newest row in the last SUCCESSFUL model call's
 	// request (-1 = no successful call yet this turn) — the 5xx suspect
 	// boundary: a carrier persisted after it is the row the provider
@@ -3790,6 +3802,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 							log.Printf("bevin: failover notice %s: %v", convID, nerr)
 						}
 						usedModelID, p, prof, apiName, modelID = newModelID, fp, a.profileFor(newModelID), a.modelAPIName(newModelID), newModelID
+						continuationProbed = 0 // the fallback's profile carries its own probe budget
 						failoverRetried = true
 						log.Printf("bevin: turn %s failed over %s → %s: %v", convID, oldName, newName, err)
 						continue
@@ -3961,6 +3974,35 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if herr != nil {
 				a.persistTurnFailure(us, conv, herr)
 				return conv.ID, "", herr
+			}
+			if head == nil && iter > 0 && !np.stopped() && !reviewConv && len(tools) > 0 && continuationProbed < prof.ContinuationRetries {
+				// CONTINUATION PROBE: a profile that opts in (e.g.
+				// mistral-5-nano) tends to stop mid-loop with narration
+				// and no tool call, which the branch below takes for a
+				// finished answer. This is the first text-only reply
+				// after tool work (iter > 0 — a first-iteration answer
+				// to the user's prompt is never probed) and the
+				// profile's probe budget remains: persist the reply as
+				// a MID-TURN row (as the queue-extension branch below
+				// does — strict prefix extension, KV cache holds) and
+				// append the continuation check-in. The next call
+				// decides: tool calls resume the work, another
+				// text-only reply spends the budget and is final.
+				continuationProbed++
+				res.Text = stripLeadingTranscriptTimestamp(res.Text)
+				midMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+				if err != nil {
+					return conv.ID, "", err
+				}
+				if emit != nil {
+					if err := emit(provider.Chunk{AssistantSeq: &midMsg.Seq}); err != nil {
+						return conv.ID, "", err
+					}
+				}
+				if _, err := us.AppendMessage(convID, roleCheckin, continuationCheckinText, "", "", nil); err != nil {
+					return conv.ID, "", err
+				}
+				continue
 			}
 			if head == nil {
 				break // the final answer
