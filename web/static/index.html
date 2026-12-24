@@ -6063,9 +6063,7 @@
               }
               return;
             }
-            var fvBefore = log.children.length;
-            renderHistoryMessage(m);
-            collectPulledGroup(log, fvBefore, m.seq, appendedGroups);
+            renderAndPlace(m.seq, m, log);
             appended++;
             return;
           }
