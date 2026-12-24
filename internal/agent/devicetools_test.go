@@ -325,19 +325,17 @@ func TestDevicePush(t *testing.T) {
 		}{handle, device, workspace, srcPath, dstPath}
 		return 394_000_000, nil
 	}
-	out, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","source":"C:\\data\\build\\llama-server.exe","destination":"C:\\dest\\llama-server.exe"}`))
+	// No workspace: the data-dir mode is gone — a structured failure,
+	// never a guess at a host path.
+	if _, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","source":"C:\\data\\build\\llama-server.exe","destination":"C:\\dest\\llama-server.exe"}`)); err == nil || !strings.Contains(err.Error(), "workspace is required") {
+		t.Fatalf("workspace-less push: err = %v, want a workspace-required failure", err)
+	}
+	out, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","workspace":"47a406a4a01f5fd71468f9bf","source":"sycl-bin-13637.zip","destination":"C:\\dest\\sycl-bin-13637.zip"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.handle != "u1" || got.device != "studio" || got.workspace != "" || got.src != `C:\data\build\llama-server.exe` || got.dst != `C:\dest\llama-server.exe` {
-		t.Fatalf("PushFile args = %+v, want the tool's source/destination intact", got)
-	}
-	// Workspace mode: the id rides through, source stays workspace-relative.
-	if _, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","workspace":"47a406a4a01f5fd71468f9bf","source":"sycl-bin-13637.zip","destination":"C:\\dest\\sycl-bin-13637.zip"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if got.workspace != "47a406a4a01f5fd71468f9bf" || got.src != "sycl-bin-13637.zip" || got.dst != `C:\dest\sycl-bin-13637.zip` {
-		t.Fatalf("workspace PushFile args = %+v, want the workspace + relative source intact", got)
+	if got.handle != "u1" || got.device != "studio" || got.workspace != "47a406a4a01f5fd71468f9bf" || got.src != "sycl-bin-13637.zip" || got.dst != `C:\dest\sycl-bin-13637.zip` {
+		t.Fatalf("PushFile args = %+v, want the workspace + relative source intact", got)
 	}
 	if !strings.Contains(out, "394000000") || !strings.Contains(out, "studio") {
 		t.Fatalf("result = %q, want the byte count + device", out)

@@ -469,49 +469,38 @@ func (a *App) nodeDeviceCall(ctx context.Context, handle, device, cap string, ar
 // that a 400 MB build is a few hundred round trips, not thousands.
 const pushChunkBytes = 1 << 20
 
-// nodePushFile is the agent bridge's PushFile: stream one local file to
-// a device path in offset chunks (the capFile write protocol — the
-// node's allowlist containment is the destination's trust story; the
-// source is contained here). The bytes never pass through the model:
-// each chunk is a hub "file" call. With workspace set, srcPath is a
-// workspace-relative path resolved through the workspace store (the
-// agent's world — a file the agent just built or zipped); without it,
-// srcPath is an absolute path inside the server's data dir.
+// nodePushFile is the agent bridge's PushFile: stream one workspace
+// file to a device path in offset chunks (the capFile write protocol —
+// the node's allowlist containment is the destination's trust story,
+// the workspace store + workspacePushTarget contain the source). The
+// bytes never pass through the model: each chunk is a hub "file"
+// call. Sources are workspace-relative only — the model has no way of
+// knowing the host's data-dir layout, and a workspace id + relative
+// path is the address the agent actually has.
 func (a *App) nodePushFile(ctx context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
 	if n, err := a.nodeSrv.ResolveDevice(handle, device); err != nil {
 		return 0, err
 	} else if n == nil {
 		return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
 	}
-	var abs string
-	if workspace != "" {
-		us, err := a.ag.UserStoreFor(handle)
-		if err != nil {
-			return 0, err
-		}
-		ws, err := us.GetWorkspace(workspace)
-		if errors.Is(err, store.ErrNotFound) {
-			return 0, fmt.Errorf("workspace %q not found", workspace)
-		}
-		if err != nil {
-			return 0, err
-		}
-		folder := a.workspaceFolder(&store.User{Handle: handle}, ws)
-		target, err := workspacePushTarget(folder, srcPath)
-		if err != nil {
-			return 0, err
-		}
-		abs = target
-	} else {
-		var err error
-		abs, err = filepath.Abs(srcPath)
-		if err != nil {
-			return 0, fmt.Errorf("source path: %w", err)
-		}
-		rel, err := filepath.Rel(a.dataDir, abs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return 0, fmt.Errorf("source %q is outside the data dir", srcPath)
-		}
+	if strings.TrimSpace(workspace) == "" {
+		return 0, fmt.Errorf("workspace is required (source is a workspace-relative path)")
+	}
+	us, err := a.ag.UserStoreFor(handle)
+	if err != nil {
+		return 0, err
+	}
+	ws, err := us.GetWorkspace(workspace)
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, fmt.Errorf("workspace %q not found", workspace)
+	}
+	if err != nil {
+		return 0, err
+	}
+	folder := a.workspaceFolder(&store.User{Handle: handle}, ws)
+	abs, err := workspacePushTarget(folder, srcPath)
+	if err != nil {
+		return 0, err
 	}
 	st, err := os.Stat(abs)
 	if err != nil {

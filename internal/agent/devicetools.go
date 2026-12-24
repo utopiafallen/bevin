@@ -53,15 +53,13 @@ type NodeBridge struct {
 	// server wakes this conversation by (node, job)). Optional: nil =
 	// no wake, the job stays pollable.
 	RegisterJob func(ctx context.Context, handle, device, job, convID string) error
-	// PushFile streams one file to a device path (dstPath —
-	// allowlist-contained by the node) in chunks, returning the total
-	// bytes written. The agent never sees the bytes: a large file (a
-	// build artifact) moves server→device directly. When workspace is
-	// non-empty, srcPath is a workspace-relative path inside that
-	// workspace (the server resolves it through the workspace store);
-	// when empty, srcPath is an absolute path inside the server's data
-	// dir. Optional: nil = the device_push tool reports it as not
-	// wired.
+	// PushFile streams one file from a workspace to a device path
+	// (dstPath — allowlist-contained by the node) in chunks, returning
+	// the total bytes written. srcPath is workspace-relative inside
+	// the named workspace (the server resolves it through the
+	// workspace store). The agent never sees the bytes: a large file
+	// (a build artifact) moves server→device directly. Optional:
+	// nil = the device_push tool reports it as not wired.
 	PushFile func(ctx context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error)
 	// PullFile is the reverse of PushFile: stream one device file
 	// (srcPath — allowlist-contained by the node) to a destination in
@@ -187,16 +185,16 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "device_push",
-			Description: "Push a file to a paired device: streams source to destination on the device (restricted to the device's configured allowlisted directories) in chunks — the large-file path (a build artifact, a model file); the bytes never pass through the conversation. device = the device's name. With workspace set, source is a workspace-relative path inside that workspace (e.g. workspace='47a406a4a01f5fd71468f9bf', source='sycl-bin.zip'); without it, source is an absolute path inside the server's data dir. destination = the device path. Returns the total bytes written.",
+			Description: "Push a file from a workspace to a paired device: streams source (a workspace-relative path inside workspace) to destination on the device (restricted to the device's configured allowlisted directories) in chunks — the large-file path (a build artifact, a model file); the bytes never pass through the conversation. device = the device's name, workspace = the workspace id, source = the workspace-relative file path (e.g. 'sycl-bin.zip'), destination = the device path. Returns the total bytes written.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"device":      map[string]any{"type": "string", "description": "the device's name"},
-					"workspace":   map[string]any{"type": "string", "description": "optional: the workspace id — source is then a workspace-relative path inside it"},
-					"source":      map[string]any{"type": "string", "description": "the file to push: a workspace-relative path (with workspace) or an absolute path inside the data dir (without)"},
+					"workspace":   map[string]any{"type": "string", "description": "the workspace id — source is a workspace-relative path inside it"},
+					"source":      map[string]any{"type": "string", "description": "the workspace-relative file path to push"},
 					"destination": map[string]any{"type": "string", "description": "the device path to write to (must be inside the device's allowlisted dirs)"},
 				},
-				"required": []string{"device", "source", "destination"},
+				"required": []string{"device", "workspace", "source", "destination"},
 			},
 			Execute: a.toolDevicePush,
 		},
@@ -491,6 +489,9 @@ func (a *Agent) toolDevicePush(ctx context.Context, handle string, args json.Raw
 	}
 	if b, err = a.requireNode(handle, v.Device); err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(v.Workspace) == "" {
+		return "", fmt.Errorf("workspace is required (source is a workspace-relative path)")
 	}
 	if b.PushFile == nil {
 		return "", fmt.Errorf("device_push is not wired on this server")
