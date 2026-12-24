@@ -14,6 +14,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -470,22 +471,47 @@ const pushChunkBytes = 1 << 20
 
 // nodePushFile is the agent bridge's PushFile: stream one local file to
 // a device path in offset chunks (the capFile write protocol — the
-// node's allowlist containment is the destination's trust story, the
-// source is contained to the server's data dir here). The bytes never
-// pass through the model: each chunk is a hub "file" call.
-func (a *App) nodePushFile(ctx context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+// node's allowlist containment is the destination's trust story; the
+// source is contained here). The bytes never pass through the model:
+// each chunk is a hub "file" call. With workspace set, srcPath is a
+// workspace-relative path resolved through the workspace store (the
+// agent's world — a file the agent just built or zipped); without it,
+// srcPath is an absolute path inside the server's data dir.
+func (a *App) nodePushFile(ctx context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
 	if n, err := a.nodeSrv.ResolveDevice(handle, device); err != nil {
 		return 0, err
 	} else if n == nil {
 		return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
 	}
-	abs, err := filepath.Abs(srcPath)
-	if err != nil {
-		return 0, fmt.Errorf("source path: %w", err)
-	}
-	rel, err := filepath.Rel(a.dataDir, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return 0, fmt.Errorf("source %q is outside the data dir", srcPath)
+	var abs string
+	if workspace != "" {
+		us, err := a.ag.UserStoreFor(handle)
+		if err != nil {
+			return 0, err
+		}
+		ws, err := us.GetWorkspace(workspace)
+		if errors.Is(err, store.ErrNotFound) {
+			return 0, fmt.Errorf("workspace %q not found", workspace)
+		}
+		if err != nil {
+			return 0, err
+		}
+		folder := a.workspaceFolder(&store.User{Handle: handle}, ws)
+		target, err := workspacePushTarget(folder, srcPath)
+		if err != nil {
+			return 0, err
+		}
+		abs = target
+	} else {
+		var err error
+		abs, err = filepath.Abs(srcPath)
+		if err != nil {
+			return 0, fmt.Errorf("source path: %w", err)
+		}
+		rel, err := filepath.Rel(a.dataDir, abs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return 0, fmt.Errorf("source %q is outside the data dir", srcPath)
+		}
 	}
 	st, err := os.Stat(abs)
 	if err != nil {
@@ -497,6 +523,28 @@ func (a *App) nodePushFile(ctx context.Context, handle, device, srcPath, dstPath
 	return streamFileToDevice(ctx, func(args json.RawMessage) (json.RawMessage, error) {
 		return a.nodeDeviceCall(ctx, handle, device, "file", args, 0)
 	}, abs, dstPath)
+}
+
+// workspacePushTarget resolves a workspace-relative push source to an
+// absolute path inside the workspace folder (the file browser's
+// safeRelPath/joinSafe/resolveInside discipline — a source can never
+// escape the workspace, even through a symlink).
+func workspacePushTarget(folder, srcPath string) (string, error) {
+	if strings.TrimSpace(srcPath) == "" {
+		return "", errors.New("source path is required")
+	}
+	rel, err := safeRelPath(srcPath)
+	if err != nil {
+		return "", err
+	}
+	target, err := joinSafe(folder, rel)
+	if err != nil {
+		return "", err
+	}
+	if err := resolveInside(folder, target); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 // streamFileToDevice sends srcPath to dstPath as sequential offset

@@ -313,24 +313,31 @@ func TestDevicePush(t *testing.T) {
 	ctx := context.Background()
 
 	var got struct {
-		handle, device, src, dst string
+		handle, device, workspace, src, dst string
 	}
 	a.Node = deviceBridge(true, nil)
-	a.Node.PushFile = func(_ context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+	a.Node.PushFile = func(_ context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
 		if device != "studio" { // the server's ResolveDevice check
 			return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
 		}
 		got = struct {
-			handle, device, src, dst string
-		}{handle, device, srcPath, dstPath}
+			handle, device, workspace, src, dst string
+		}{handle, device, workspace, srcPath, dstPath}
 		return 394_000_000, nil
 	}
 	out, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","source":"C:\\data\\build\\llama-server.exe","destination":"C:\\dest\\llama-server.exe"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.handle != "u1" || got.device != "studio" || got.src != `C:\data\build\llama-server.exe` || got.dst != `C:\dest\llama-server.exe` {
+	if got.handle != "u1" || got.device != "studio" || got.workspace != "" || got.src != `C:\data\build\llama-server.exe` || got.dst != `C:\dest\llama-server.exe` {
 		t.Fatalf("PushFile args = %+v, want the tool's source/destination intact", got)
+	}
+	// Workspace mode: the id rides through, source stays workspace-relative.
+	if _, err := a.toolDevicePush(ctx, "u1", json.RawMessage(`{"device":"studio","workspace":"47a406a4a01f5fd71468f9bf","source":"sycl-bin-13637.zip","destination":"C:\\dest\\sycl-bin-13637.zip"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got.workspace != "47a406a4a01f5fd71468f9bf" || got.src != "sycl-bin-13637.zip" || got.dst != `C:\dest\sycl-bin-13637.zip` {
+		t.Fatalf("workspace PushFile args = %+v, want the workspace + relative source intact", got)
 	}
 	if !strings.Contains(out, "394000000") || !strings.Contains(out, "studio") {
 		t.Fatalf("result = %q, want the byte count + device", out)

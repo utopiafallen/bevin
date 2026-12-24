@@ -180,6 +180,30 @@ func TestStreamFileFromDeviceChunks(t *testing.T) {
 	}
 }
 
+func TestWorkspacePushTarget(t *testing.T) {
+	folder := t.TempDir()
+	if err := os.WriteFile(filepath.Join(folder, "bin.zip"), []byte("zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := workspacePushTarget(folder, "bin.zip")
+	if err != nil {
+		t.Fatalf("workspacePushTarget: %v", err)
+	}
+	if got != filepath.Join(folder, "bin.zip") {
+		t.Fatalf("target = %q, want %q", got, filepath.Join(folder, "bin.zip"))
+	}
+	// Nested relative paths resolve inside the folder.
+	if _, err := workspacePushTarget(folder, "sub/dir/file.bin"); err != nil {
+		t.Fatalf("nested relative path: %v", err)
+	}
+	// Escapes, absolutes, and drive-relative forms are refused.
+	for _, bad := range []string{"../escape", "/abs/path", `C:\abs`, "", "a/../../escape"} {
+		if _, err := workspacePushTarget(folder, bad); err == nil {
+			t.Fatalf("workspacePushTarget(%q) accepted, want refusal", bad)
+		}
+	}
+}
+
 func TestStreamFileFromDeviceEmpty(t *testing.T) {
 	src := &fakeReadSource{data: nil}
 	dst := filepath.Join(t.TempDir(), "empty.bin")
