@@ -286,6 +286,17 @@ check("paged diff keeps seq 1 outside the page", !!log.querySelector('[data-seq=
 check("paged diff inserts seq 2 from the page", !!log.querySelector('[data-seq="2"]'), true);
 check("paged diff preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
 
+// ---- conversation identity: a view-global model must reset on switch ----
+window.mainView.setConvId("c2");
+const appliedAcrossConversation = model.applyChatSnapshot(1, [
+  { seq: 99, role: "user", content: "c2 row" }
+]);
+check("conversation switch resets the version gate", appliedAcrossConversation, true);
+check("conversation switch drops the previous conversation's base", model.base(), {
+  "99": { seq: 99, role: "user", content: "c2 row" }
+});
+window.mainView.setConvId(null);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

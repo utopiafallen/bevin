@@ -5841,11 +5841,20 @@
     // whole replacements of the base map.
     var chatBaseRows = {};       // seq -> authoritative message
     var chatAppliedVersion = -1; // last applied server state_version
+    var chatModelConvID = null;  // the conversation that owns the base + version
 
     // Apply a versioned /messages snapshot to the base model. Returns true if
     // applied, false if stale (version <= applied) or invalid. DOM
     // reconciliation is a separate step (diffChatLog, next increment).
     function applyChatSnapshot(version, messages, paged) {
+      // A view can switch conversations without being recreated. The base
+      // and its version belong to one conversation, so the first snapshot
+      // for a new convID starts a fresh model instead of inheriting the old one.
+      if (chatModelConvID !== convID) {
+        chatModelConvID = convID;
+        chatBaseRows = {};
+        chatAppliedVersion = -1;
+      }
       if (typeof version !== "number" || version <= chatAppliedVersion) return false;
       chatAppliedVersion = version;
       // Full snapshots replace the base whole; paged snapshots (lazy history)
