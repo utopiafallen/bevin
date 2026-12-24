@@ -10682,16 +10682,17 @@ if (threadPaneEl) {
     // The harness turns each reference into a link so the user can read
     // the file WITHOUT navigating to the workspace file browser: the
     // reference is resolved against the DISK before it is linked (the
-    // /files/resolve stat for paths; the workspace listing — a UNIQUE
-    // basename match — for a bare name), so a renamed or deleted file
-    // simply stops resolving and no link 404s behind stale text.
+    // /files/resolve stat for paths; the batched /files/by-name lookup
+    // — a UNIQUE basename match — for a bare name), so a renamed or
+    // deleted file simply stops resolving and no link 404s behind stale text.
     // BevinMD is untouched (its http(s)-only link contract stands): the
     // reference is wrapped in a SPAN (the file browser's row-name
     // pattern) whose click opens the SAME preview modal (the
     // openWsPreviewAt above, which works with the workspace panel
     // closed — no file-browser navigation).
-    var wsRefCache = {};    // "wsId/path" -> the resolve fetch's promise (the entry or null)
-    var wsRefListings = {}; // wsId -> the listing fetch's promise (the files array)
+    var wsRefCache = {};       // "wsId/path" -> the resolve fetch's promise (the entry or null)
+    var wsRefBareCache = {};   // "wsId/name" -> the by-name fetch's promise (the entry or null)
+    var wsRefByNamePending = {}; // wsId -> { waiters: {name: [resolve fns]} } (unflushed batch)
     var wsRefLinkCap = 20;  // links per bubble (a fence full of names is not a reference)
 
     // wsRefInvalidate: the disk moved — a turn finished (the agent may
@@ -10700,7 +10701,7 @@ if (threadPaneEl) {
     // dropped before the next render pass.
     function wsRefInvalidate() {
       wsRefCache = {};
-      wsRefListings = {};
+      wsRefBareCache = {};
     }
 
     // wsFileRefCandidates(text) -> [{start, len, kind, wsId, path, raw}]
@@ -10767,7 +10768,7 @@ if (threadPaneEl) {
         }
       }
       // Pass 2: the relative + bare tokens (the caller's workspace is
-      // the reference frame — resolved against the disk / listing).
+      // the reference frame — resolved against the disk).
       var TK = /(?:\.)?[A-Za-z0-9_\-]+(?:[\\/](?:\.)?[A-Za-z0-9_\-]+)*\.[A-Za-z0-9]{2,8}/g;
       var tm;
       while ((tm = TK.exec(text)) !== null) {
@@ -10805,30 +10806,53 @@ if (threadPaneEl) {
       return wsRefCache[key];
     }
 
-    // wsFileRefListing: the workspace's file listing (the bare names'
-    // resolution frame) — one fetch per workspace per conversation.
-    function wsFileRefListing(wsId) {
-      if (!wsRefListings[wsId]) {
-        wsRefListings[wsId] = fetch("/api/workspaces/" + encodeURIComponent(wsId) + "/files")
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (d) { return d && d.files ? d.files : []; })
-          .catch(function () { return []; });
+    // wsFileRefResolveBare: a bare file name against the disk — a UNIQUE
+    // basename match (the name in two folders is an ambiguous
+    // reference: it stays plain text). Bare names queue into one batch
+    // per workspace (flushed on a microtask, so every bubble rendered
+    // in one pass — a history page — shares one POST and one server
+    // walk, and the response carries only the matches). Cached per
+    // conversation (wsRefInvalidate drops it).
+    function wsFileRefResolveBare(wsId, name) {
+      var key = wsId + "/" + name;
+      if (!wsRefBareCache[key]) {
+        wsRefBareCache[key] = new Promise(function (resolve) {
+          var q = wsRefByNamePending[wsId];
+          if (!q) {
+            q = wsRefByNamePending[wsId] = { waiters: {}, scheduled: false };
+          }
+          (q.waiters[name] || (q.waiters[name] = [])).push(resolve);
+          if (!q.scheduled) {
+            q.scheduled = true;
+            (typeof queueMicrotask === "function" ? queueMicrotask : function (fn) { setTimeout(fn, 0); })
+              (function () { wsFileRefFlushByName(wsId, q); });
+          }
+        });
       }
-      return wsRefListings[wsId];
+      return wsRefBareCache[key];
     }
 
-    // wsFileRefResolveBare: a bare file name against the listing — a
-    // UNIQUE basename match (the name in two folders is an ambiguous
-    // reference: it stays plain text).
-    function wsFileRefResolveBare(wsId, name) {
-      return wsFileRefListing(wsId).then(function (files) {
-        var hit = null, n = 0;
-        for (var i = 0; i < files.length; i++) {
-          if (files[i].dir) continue;
-          if (files[i].name === name) { hit = files[i]; n++; if (n > 1) break; }
+    // wsFileRefFlushByName: send the queued names for one workspace as
+    // one JSON batch and settle every waiter (entry or null — absent
+    // from the response means no match or ambiguous).
+    function wsFileRefFlushByName(wsId, q) {
+      if (wsRefByNamePending[wsId] === q) delete wsRefByNamePending[wsId];
+      var names = Object.keys(q.waiters);
+      if (!names.length) return;
+      var done = function (files) {
+        for (var i = 0; i < names.length; i++) {
+          var name = names[i];
+          var e = files && files[name] ? files[name] : null;
+          q.waiters[name].forEach(function (resolve) { resolve(e && e.path ? e : null); });
         }
-        return n === 1 ? hit : null;
-      });
+      };
+      fetch("/api/workspaces/" + encodeURIComponent(wsId) + "/files/by-name", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ names: names })
+      }).then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) { done(d && d.files ? d.files : null); })
+        .catch(function () { done(null); });
     }
 
     // wsFileRefLocate: the [start, len) range inside the bubble's text

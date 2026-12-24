@@ -8,9 +8,9 @@
 //    strings (plan.md-v2) are not candidates; the DISK is the final
 //    filter — a candidate that does not resolve stays plain text.
 //  - The render pass (linkifyWsFileRefs): idempotent (the settled DOM
-//    is never re-scanned), bare names resolve against the workspace
-//    listing (a UNIQUE basename match — an ambiguous name stays plain),
-//    paths against the /files/resolve stat endpoint.
+//    is never re-scanned), bare names resolve through the batched
+//    /files/by-name endpoint (a UNIQUE basename match — an ambiguous
+//    name stays plain), paths against the /files/resolve stat endpoint.
 //  - The click: a document-delegated handler opens the SAME preview
 //    modal via openWsPreviewAt (which works with the workspace panel
 //    closed — no file-browser navigation).
@@ -68,13 +68,15 @@ const state = {
     { name: "notes.md", path: "notes.md", dir: false, size: 42 },
     { name: "a.md", path: "x/a.md", dir: false, size: 5 },
     { name: "a.md", path: "y/a.md", dir: false, size: 6 }, // the ambiguous pair
-    { name: "log.txt", path: "log.txt", dir: false, size: 10 }
+    { name: "log.txt", path: "log.txt", dir: false, size: 10 },
+    { name: "thing.md", path: "thing.md", dir: true } // a directory with an extension: never a bare match
   ],
   resolveFetches: [], // every /files/resolve URL (the disk is the filter)
+  byNameFetches: [], // every /files/by-name batch ({ wsId, names })
   rawFetches: [] // every raw URL (markdown must not fetch — the server renders)
 };
 const json = (obj) => ({ ok: true, status: 200, json: async () => obj });
-const fetchImpl = async (url) => {
+const fetchImpl = async (url, init) => {
   const u = String(url);
   if (u === "/api/me") return json({ handle: "tester", role: "user" });
   if (u === "/api/onboarding") return json({ complete: true });
@@ -92,7 +94,18 @@ const fetchImpl = async (url) => {
     state.rawFetches.push(u);
     return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
   }
-  if (/^\/api\/workspaces\/[^/?]+\/files$/.test(u)) return json({ files: state.files, size: 0 });
+  const byName = u.match(/^\/api\/workspaces\/([^/?]+)\/files\/by-name$/);
+  if (byName && init && init.method === "POST") {
+    let names = [];
+    try { names = JSON.parse(String(init.body || "{}")).names || []; } catch (e) { /* malformed: no matches */ }
+    state.byNameFetches.push({ wsId: byName[1], names: names.slice() });
+    const matches = {};
+    for (const name of names) {
+      const hits = state.files.filter((f) => !f.dir && f.name === name);
+      if (hits.length === 1) matches[name] = hits[0]; // unique, non-dir only
+    }
+    return json({ files: matches });
+  }
   return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
 };
 
@@ -219,8 +232,11 @@ const linkify = async (text, wsId) => {
 };
 const spans = (b) => [...b.querySelectorAll(".ws-file-ref")];
 
+const byNameBefore = state.byNameFetches.length;
 let b1 = await linkify("the plan is in docs/plan.md (see notes.md) and a.md plus missing.md", ID);
 let s1 = spans(b1);
+check("flow: the bare names ride in ONE by-name batch", state.byNameFetches.length - byNameBefore, 1);
+check("flow: the batch carries every bare name (and no rel path)", state.byNameFetches[state.byNameFetches.length - 1].names.slice().sort(), ["a.md", "missing.md", "notes.md"]);
 check("flow: the rel + the unique bare reference link", s1.length, 2);
 check("flow: the linked spans carry the resolved path",
   s1.map((s) => s.getAttribute("data-path")).sort(),
@@ -245,12 +261,23 @@ check("flow: re-scanning a settled bubble is a no-op", [spans(b1).length, state.
 b1 = await linkify("see https://example.com/a/plan.md here", ID);
 check("flow: a URL tail that is not a workspace file stays plain", spans(b1).length, 0);
 
+// A directory whose name looks like a file never links.
+b1 = await linkify("see thing.md here", ID);
+check("flow: a directory with a file extension stays plain", spans(b1).length, 0);
+
 // Cache invalidation: the next pass re-asks the disk.
 const fetches2 = state.resolveFetches.length;
 window.__wsRefInvalidate();
 b1 = await linkify("docs/plan.md again", ID);
 check("flow: after invalidation the reference links again", spans(b1).length, 1);
 check("flow: after invalidation the disk is asked again", state.resolveFetches.length > fetches2, true);
+
+// Bare-name answers are cached too — invalidation re-asks the batch.
+const byName2 = state.byNameFetches.length;
+window.__wsRefInvalidate();
+b1 = await linkify("notes.md again", ID);
+check("flow: after invalidation a bare reference links again", spans(b1).length, 1);
+check("flow: after invalidation the bare batch is asked again", state.byNameFetches.length > byName2, true);
 
 // The click: the document-delegated handler opens the preview modal
 // (the workspace panel is CLOSED — no file-browser navigation).

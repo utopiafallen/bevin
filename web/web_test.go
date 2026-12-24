@@ -1394,11 +1394,13 @@ func TestWsFileRefLinksWiring(t *testing.T) {
 		`function wsFileRefLocate(bubble, start, len) {`,
 		`function linkifyWsFileRefs(bubble, wsId) {`,
 		`function wsRefInvalidate() {`,
-		// The resolution: the stat endpoint + the listing's UNIQUE
-		// basename rule (a candidate that misses stays plain text —
-		// a renamed/deleted file never 404s behind a stale link).
+		// The resolution: the stat endpoint for paths + the batched
+		// /files/by-name lookup for bare names (a candidate that
+		// misses stays plain text — a renamed/deleted file never 404s
+		// behind a stale link).
 		`/files/resolve?path=`,
-		`return n === 1 ? hit : null;`,
+		`/files/by-name`,
+		`JSON.stringify({ names: names })`,
 		// The link is a SPAN (not an <a>) — the settled DOM is scanned
 		// once, and a BevinMD http link's text is never a candidate.
 		`span.className = "ws-file-ref";`,
