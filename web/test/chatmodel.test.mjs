@@ -229,6 +229,33 @@ check("promotion tags the wire seq", promoted && promoted.getAttribute("data-seq
 const orderAfterPromotion = Array.prototype.map.call(log.querySelectorAll("[data-seq]"), function (el) { return el.getAttribute("data-seq"); });
 check("promotion lands in seq order", orderAfterPromotion.join(","), "1,5");
 
+// ---- selection preservation on update ----
+log.innerHTML = "";
+model.applyChatSnapshot(40, [{ seq: 1, role: "user", content: "hello world" }]);
+model.diffChatLog();
+var selRow = log.querySelector('[data-seq="1"]');
+function findTextNode(root, needle) {
+  var w = window.document.createTreeWalker(root, window.NodeFilter.SHOW_TEXT);
+  var n;
+  while ((n = w.nextNode())) { if (n.textContent.indexOf(needle) >= 0) return n; }
+  return null;
+}
+var tn = findTextNode(selRow, "hello world");
+check("selection setup finds the text node", !!tn, true);
+if (tn) {
+  var off = tn.textContent.indexOf("world");
+  var rng = window.document.createRange();
+  rng.setStart(tn, off);
+  rng.setEnd(tn, off + "world".length);
+  var sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(rng);
+  check("selection set before update", sel.toString(), "world");
+}
+model.applyChatSnapshot(41, [{ seq: 1, role: "user", content: "hello world updated" }]);
+model.diffChatLog();
+check("selection preserved after update", window.getSelection().toString(), "world");
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

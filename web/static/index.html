@@ -5904,12 +5904,45 @@
             var openIdx = [];
             Array.prototype.forEach.call(el.querySelectorAll("details"), function (d, i) { if (d.open) openIdx.push(i); });
             var hadFocus = el.contains(document.activeElement);
+            // Capture the selection within this row so it can be restored
+            // on the freshly rendered row.
+            var sel = window.getSelection();
+            var selInfo = null;
+            if (sel && sel.rangeCount > 0) {
+              var range = sel.getRangeAt(0);
+              if (el.contains(range.startContainer) && el.contains(range.endContainer)) {
+                var pre = range.cloneRange();
+                pre.selectNodeContents(el);
+                pre.setEnd(range.startContainer, range.startOffset);
+                var startOff = pre.toString().length;
+                selInfo = { start: startOff, end: startOff + range.toString().length };
+              }
+            }
             el.remove();
             renderAndPlace(seq, m, log);
             var fresh = log.querySelector('[data-seq="' + seq + '"]');
             if (fresh) {
               Array.prototype.forEach.call(fresh.querySelectorAll("details"), function (d, i) { if (openIdx.indexOf(i) !== -1) d.open = true; });
               if (hadFocus) { var f = fresh.querySelector("textarea, input, button, [tabindex]"); if (f) f.focus(); }
+              // Restore the selection by text offsets within the fresh row.
+              if (selInfo) {
+                var walker = document.createTreeWalker(fresh, NodeFilter.SHOW_TEXT);
+                var node, pos = 0, startNode = null, startOff2 = 0, endNode = null, endOff2 = 0;
+                while ((node = walker.nextNode())) {
+                  var len = node.textContent.length;
+                  if (startNode === null && pos + len >= selInfo.start) { startNode = node; startOff2 = selInfo.start - pos; }
+                  if (endNode === null && pos + len >= selInfo.end) { endNode = node; endOff2 = selInfo.end - pos; }
+                  pos += len;
+                  if (startNode && endNode) break;
+                }
+                if (startNode && endNode) {
+                  var nr = document.createRange();
+                  nr.setStart(startNode, startOff2);
+                  nr.setEnd(endNode, endOff2);
+                  sel.removeAllRanges();
+                  sel.addRange(nr);
+                }
+              }
             }
           } else if (!prev) {
             el._chatMsg = m;
