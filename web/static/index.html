@@ -5754,28 +5754,6 @@
         for (var b = 0; b < group.length; b++) chatLog.insertBefore(group[b], kids[i + 1]);
       }
     }
-    // The pulled group's bookkeeping (see placeRowGroup): the contiguous
-    // children one stored row just added, queued for the placement pass
-    // that runs ONCE after the pull's reconciliation — an adoption tags
-    // a row in place during the pass, and the walk must see those
-    // tagged rows when it looks for the first higher-seq anchor.
-    function collectPulledGroup(log, before, seq, out) {
-      if (typeof seq !== "number") return;
-      // The tag pass's tail-invariant rule: the row's elements sit just
-      // before the pinned queue chip run (the appendChild wrapper
-      // re-appends the chips after every element the render added), so
-      // the blind [before..] range would collect the chips and miss the
-      // rows. Start before the run, skip any chip.
-      var kq = 0;
-      while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
-      var els = [];
-      for (var i = before - kq; i < log.children.length - kq; i++) {
-        if (String(log.children[i].className).indexOf("msg-queued") !== -1) continue;
-        els.push(log.children[i]);
-      }
-      out.push({ seq: seq, els: els });
-    }
-
     // The sync pull's self-heal for a DROPPED stream: the live remnant of
     // the interrupted turn (an untagged assistant row — history rows tag
     // at render, and doSync runs only when no local stream owns the tail,
@@ -6031,7 +6009,6 @@
         var log = chatLog;
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
-        var appendedGroups = []; // the pulled groups, for the placement pass
         // The orphan-adoption gate (renderHistoryMessage's tool rows):
         // an untagged tool row can only belong to the NEWEST assistant
         // carrier in the batch — one in-flight turn per conversation,
@@ -6244,13 +6221,6 @@
           appended++;
         });
         pullLastCarrierSeq = null;
-        // The systemic placement pass (placeRowGroup): the pulled
-        // groups land at their persisted seq among the on-screen rows —
-        // a late row (its live stream event missed) no longer sits at
-        // the tail, below newer rows, until a full refresh.
-        for (var pg = 0; pg < appendedGroups.length; pg++) {
-          placeRowGroup(appendedGroups[pg].seq, appendedGroups[pg].els);
-        }
         // The pending-queue reconciliation (agent messaging v2, spec
         // §10): a message delivered by this pull retires its faded row
         // (the solid delivery row just rendered above is the record);
