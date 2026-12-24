@@ -93,6 +93,17 @@ type Profile struct {
 	// budgets at some effort (or that needs a lower ceiling) can cap
 	// per-level without touching the harness.
 	MaxOutputTokens map[string]int
+
+	// ContinuationRetries: how many times the tool loop probes a text-only
+	// reply that arrives after tool work (iter > 0) before accepting it as
+	// the final answer (see internal/agent's continuation probe). Some
+	// models stop mid-loop with narration and no tool call, which the loop
+	// would otherwise take for a finished answer. The probe persists the
+	// reply as a mid-turn row and appends a check-in asking the model to
+	// call a tool if work remains; the next call decides. ZERO (general)
+	// = off: a text-only reply is final, exactly as before. The first
+	// tool-loop behavior a profile controls.
+	ContinuationRetries int
 }
 
 // DefaultMaxOutputTokens is the output-token cap every main request carries
@@ -145,13 +156,17 @@ var registry = map[string]Profile{
 	// place, while a supported choice is sent as reasoning_effort.
 	"mistral-5-nano": {
 		Name:                      "mistral-5-nano",
-		Description:               "Tuned for Mistral 5 Nano (NemoChonk) models: the standard context management and transcript behavior, plus a per-conversation reasoning-effort control (low/high/max) the model honors — the chat's controls row lets you pick how hard it thinks, and the provider maps the choice to its native reasoning_effort field (or drops it when the API has no such control).",
+		Description:               "Tuned for Mistral 5 Nano (NemoChonk) models: the standard context management and transcript behavior, plus a per-conversation reasoning-effort control (low/high/max) the model honors — the chat's controls row lets you pick how hard it thinks, and the provider maps the choice to its native reasoning_effort field (or drops it when the API has no such control). A text-only reply after tool work is probed once before being taken as final, since this model tends to stop mid-loop with narration and no tool call.",
 		ReasoningInTranscript:     true,
 		SummaryFraming:            generalFraming,
 		CompactionTriggerFraction: 0.8,
 		KeepLastMessages:          5,
 		CharsPerToken:             4,
 		ReasoningEfforts:          []string{"low", "high", "max"},
+		// Mistral 5 Nano tends to stop mid-loop with narration and no
+		// tool call; probe a text-only reply once before accepting it
+		// as final (see ContinuationRetries).
+		ContinuationRetries: 1,
 	},
 	// glimmer-1.5: general's harness behavior + Muse Glimmer 1.5's native
 	// reasoning levels. The model card specifies low/medium/high/xhigh

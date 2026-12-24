@@ -175,6 +175,18 @@ func TestMistral5NanoAndGlimmer15Profiles(t *testing.T) {
 	if got := gl.ReasoningEffortFor("max"); got != "" {
 		t.Fatalf("glimmer-1.5 ReasoningEffortFor(max) = %q, want empty", got)
 	}
+
+	// ContinuationRetries: only mistral-5-nano opts in (one probe per
+	// turn); every other profile takes a text-only reply as final.
+	if m.ContinuationRetries != 1 {
+		t.Fatalf("mistral-5-nano ContinuationRetries = %d, want 1", m.ContinuationRetries)
+	}
+	if gl.ContinuationRetries != 0 {
+		t.Fatalf("glimmer-1.5 ContinuationRetries = %d, want 0", gl.ContinuationRetries)
+	}
+	if got := Default().ContinuationRetries; got != 0 {
+		t.Fatalf("general ContinuationRetries = %d, want 0", got)
+	}
 }
 
 // TestReasoningEffortFor pins the request builder's gate: a conversation's
