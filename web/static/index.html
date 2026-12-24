@@ -4678,11 +4678,7 @@
             pulled++;
             return;
           }
-          var before = chatLog.children.length;
-          renderHistoryMessage(m);
-          var groups = [];
-          collectPulledGroup(chatLog, before, m.seq, groups);
-          if (groups.length) placePulledUserRow(m.seq, groups[0].els);
+          renderAndPlace(m.seq, m, chatLog, placePulledUserRow);
           pulled++;
         });
         if (pulled && wasAtBottom && !noAutoScroll) scrollChat();
@@ -5993,7 +5989,7 @@
 
     // Render a base row fresh, tag its elements with seq, and place the group
     // by seq. Shared by the insert path and the update path's re-render.
-    function renderAndPlace(seq, m, log) {
+    function renderAndPlace(seq, m, log, placeFn) {
       var before = log.children.length;
       renderHistoryMessage(m);
       var kq = 0;
@@ -6005,7 +6001,7 @@
         log.children[t]._chatMsg = m;
         group.push(log.children[t]);
       }
-      if (group.length) placeRowGroup(seq, group);
+      if (group.length) (placeFn || placeRowGroup)(seq, group);
     }
 
     async function doSync() {
