@@ -234,6 +234,46 @@ check("gate: one row per carrier, no untagged row",
   toolRows().filter((r) => r.name === "workspace_list" && r.seq === null).length === 0,
   true);
 
+console.log("scenario 5: a versioned pull sets the carrier gate before diffChatLog");
+window.mainView.clearLog();
+evt("user", { seq: 700 });
+evt("tool_start", { name: "workspace_list", index: 0 });
+var tEls5 = log.querySelectorAll(".msg-tool");
+var orphan5 = tEls5[tEls5.length - 1];
+messagesPayload = {
+  messages: [
+    { seq: 701, role: "assistant", tool_calls: [{ name: "workspace_list", success: false }] },
+    { seq: 702, role: "assistant", tool_calls: [{ name: "workspace_list", success: true }] }
+  ],
+  pending_agent_messages: [],
+  state_version: 500
+};
+await window.mainView.doSync();
+check("versioned diff: the orphan is adopted by the newest carrier", orphan5.getAttribute("data-seq"), "702");
+check("versioned diff: the adopted row carries the newest outcome", orphan5.querySelector(".tool-dot").className, "tool-dot ok");
+check("versioned diff: the older carrier renders its own row", toolRows().filter((r) => r.seq === "701").map((r) => r.dot), ["tool-dot bad"]);
+check("versioned diff: no untagged tool row remains", toolRows().filter((r) => r.seq === null).length, 0);
+
+console.log("scenario 6: the in-stream user pull sets the gate before its diff");
+window.mainView.clearLog();
+evt("user", { seq: 800 });
+evt("tool_start", { name: "skill_search", index: 0 });
+var tEls6 = log.querySelectorAll(".msg-tool");
+var orphan6 = tEls6[tEls6.length - 1];
+messagesPayload = {
+  messages: [
+    { seq: 801, role: "assistant", tool_calls: [{ name: "skill_search", success: false }] },
+    { seq: 802, role: "assistant", tool_calls: [{ name: "skill_search", success: true }] }
+  ],
+  pending_agent_messages: [],
+  state_version: 600
+};
+await window.mainView.pullNewUserRows();
+check("user pull: the orphan is adopted by the newest carrier", orphan6.getAttribute("data-seq"), "802");
+check("user pull: the adopted row carries the newest outcome", orphan6.querySelector(".tool-dot").className, "tool-dot ok");
+check("user pull: the older carrier renders its own row", toolRows().filter((r) => r.seq === "801").map((r) => r.dot), ["tool-dot bad"]);
+check("user pull: no untagged tool row remains", toolRows().filter((r) => r.seq === null).length, 0);
+
 console.log("");
 if (failures) {
   console.log(failures + " check(s) FAILED");

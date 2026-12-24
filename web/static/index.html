@@ -1955,6 +1955,15 @@
     // carrier in the pulled batch — one in-flight turn per conversation,
     // and nothing persists after its carrier. Set/cleared around the batch.
     var pullLastCarrierSeq = null;
+    function setPullLastCarrierSeq(msgs) {
+      pullLastCarrierSeq = null;
+      for (var i = (msgs || []).length - 1; i >= 0; i--) {
+        if (msgs[i].role === "assistant" && msgs[i].tool_calls && msgs[i].tool_calls.length) {
+          pullLastCarrierSeq = msgs[i].seq;
+          break;
+        }
+      }
+    }
     function abortStream(conv) {
       if (!conv) return;
       var ac = streamAborts[conv];
@@ -4639,10 +4648,12 @@
         // Base reconciliation: apply the fetched paged snapshot to the model
         // and diff the DOM. All roles are passed so the model stays complete;
         // the existing per-user-row logic below keeps handling transients.
+        setPullLastCarrierSeq(d.messages || []);
         if (typeof d.state_version === "number") {
           applyChatSnapshot(d.state_version, d.messages || [], true);
           diffChatLog();
         }
+        pullLastCarrierSeq = null;
         var pulled = 0;
         (d.messages || []).forEach(function (m) {
           if (m.role !== "user" || typeof m.seq !== "number" || onScreen[String(m.seq)]) return;
@@ -5588,12 +5599,14 @@
           if (!chatLog.children[hi].classList.contains("msg-queued")) { preExisting = 1; break; }
         }
         if (preExisting) return; // chat started meanwhile
+        setPullLastCarrierSeq(d.messages || []);
         if (typeof d.state_version === "number") {
           applyChatSnapshot(d.state_version, d.messages || [], true);
           diffChatLog();
         } else {
           (d.messages || []).forEach(renderHistoryMessage);
         }
+        pullLastCarrierSeq = null;
         // The undelivered inbound queue (agent messaging v2, spec §10):
         // the faded pending rows (a pure UI read — the solid bubble
         // appears with the delivery row; the reconciliation retires a
@@ -5629,6 +5642,7 @@
         if (!msgs.length) { historyHasMore = false; return; }
         var log = chatLog;
         var scrollEl = chatScroll;
+        setPullLastCarrierSeq(msgs);
         if (typeof d.state_version === "number") {
           applyChatSnapshot(d.state_version, msgs, true);
           diffChatLog(); // inserts the older rows at their seq positions and anchors the viewport
@@ -5651,6 +5665,7 @@
           // Preserve the view: shift the scroll down by the height added.
           scrollEl.scrollTop = scrollEl.scrollHeight - oldHeight + oldTop;
         }
+        pullLastCarrierSeq = null;
         historyOldestSeq = msgs[0].seq;
         historyHasMore = !!d.has_more;
         refreshThreadAffordances(); // the prepended rows carry their icons too
@@ -6039,15 +6054,6 @@
         // touching it.
         if (convID !== syncConvID || !syncReady()) return;
         var msgs = d.messages || [];
-        // Base reconciliation: apply the versioned snapshot to the model and
-        // diff the DOM. This fetch is paged (lazy history), so merge it into
-        // the model rather than replacing it; a full snapshot arrives on
-        // conversation open / watchdog catch-up. The existing loop below
-        // keeps handling the remaining special cases.
-        if (typeof d.state_version === "number") {
-          applyChatSnapshot(d.state_version, msgs, true);
-          diffChatLog();
-        }
         var log = chatLog;
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
@@ -6057,12 +6063,17 @@
         // and nothing persists after its carrier. Letting an older
         // carrier adopt it would tag the row with the wrong seq and
         // render its own twin (the cross-message duplicate).
-        pullLastCarrierSeq = null;
-        for (var mc = msgs.length - 1; mc >= 0; mc--) {
-          if (msgs[mc].role === "assistant" && msgs[mc].tool_calls && msgs[mc].tool_calls.length) {
-            pullLastCarrierSeq = msgs[mc].seq;
-            break;
-          }
+        setPullLastCarrierSeq(msgs);
+        // Base reconciliation: apply the versioned snapshot to the model and
+        // diff the DOM. This fetch is paged (lazy history), so merge it into
+        // the model rather than replacing it; a full snapshot arrives on
+        // conversation open / watchdog catch-up. The existing loop below
+        // keeps handling the remaining special cases. The carrier gate above
+        // must be set before this diff: renderHistoryMessage uses it to adopt
+        // an early tool row only into the NEWEST carrier.
+        if (typeof d.state_version === "number") {
+          applyChatSnapshot(d.state_version, msgs, true);
+          diffChatLog();
         }
         msgs.forEach(function (m) {
           if (m.role === "browser_flow" || m.role === "vault_flow") {
