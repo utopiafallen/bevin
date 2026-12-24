@@ -256,6 +256,21 @@ model.applyChatSnapshot(41, [{ seq: 1, role: "user", content: "hello world updat
 model.diffChatLog();
 check("selection preserved after update", window.getSelection().toString(), "world");
 
+// ---- edge case: empty full snapshot removes base rows but preserves overlay ----
+log.innerHTML = "";
+const keepChip = window.document.createElement("div");
+keepChip.className = "msg msg-user msg-queued";
+keepChip.setAttribute("data-qid", "88");
+log.appendChild(keepChip);
+const baseRow = window.document.createElement("div");
+baseRow.className = "msg msg-user";
+baseRow.setAttribute("data-seq", "1");
+log.appendChild(baseRow);
+model.applyChatSnapshot(50, []);
+model.diffChatLog();
+check("empty full snapshot removes the base row", !!log.querySelector('[data-seq="1"]'), false);
+check("empty full snapshot preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);
