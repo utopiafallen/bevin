@@ -1249,6 +1249,108 @@ func (a *App) workspaceFileResolve(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, e)
 }
 
+// POST /api/workspaces/{id}/files/by-name — resolve a BATCH of bare file
+// names (the chat's file-reference auto-linking, when the assistant wrote
+// a name with no folder) in one disk walk. Body: {"names": ["plan.md", ...]}.
+// Response: {"files": {"plan.md": <entry>}} with one entry per UNIQUE,
+// non-directory basename match; a name with no match, or a name in two
+// folders, is simply absent (the client leaves it as plain text — the
+// same rule the listing scan used). One walk per batch, not per name,
+// and only the matched entries cross the wire (never the full listing).
+func (a *App) workspaceFilesByName(w http.ResponseWriter, r *http.Request) {
+	_, us, ok := a.workspaceStore(w, r)
+	if !ok {
+		return
+	}
+	ws, ok := a.workspaceFor(w, r, us)
+	if !ok {
+		return
+	}
+	var req struct {
+		Names []string `json:"names"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if len(req.Names) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "names is required"})
+		return
+	}
+	for _, name := range req.Names {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "names must be bare file names"})
+			return
+		}
+	}
+	matches, err := matchWorkspaceByName(ws.FolderPath, req.Names)
+	if err != nil {
+		log.Printf("workspace by-name walk: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": matches})
+}
+
+// errWalkStopped aborts a matchWorkspaceByName walk early: either every
+// requested name is already known-ambiguous, or the wsWalkLimit cap hit
+// (the same truncation the full listing applies).
+var errWalkStopped = errors.New("by-name walk stopped")
+
+// matchWorkspaceByName walks folder once and returns, for each requested
+// bare name with exactly one non-directory match, its listing-shaped
+// entry. A second match drops the name (ambiguous) and, once every
+// requested name is ambiguous, the walk stops. Unreadable entries are
+// skipped, as in walkWorkspace.
+func matchWorkspaceByName(folder string, names []string) (map[string]wsEntry, error) {
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
+	counts := make(map[string]int, len(wanted))
+	matches := make(map[string]wsEntry, len(wanted))
+	ambiguous := 0
+	scanned := 0
+	err := filepath.Walk(folder, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil // unreadable entry: skip
+		}
+		if p == folder {
+			return nil
+		}
+		scanned++
+		if scanned >= wsWalkLimit {
+			return errWalkStopped
+		}
+		if info.IsDir() || !wanted[info.Name()] {
+			return nil
+		}
+		counts[info.Name()]++
+		if counts[info.Name()] == 1 {
+			rel, rerr := filepath.Rel(folder, p)
+			if rerr != nil {
+				return nil
+			}
+			matches[info.Name()] = wsEntry{
+				Name: info.Name(), Path: filepath.ToSlash(rel),
+				Size: info.Size(), Mod: info.ModTime().UTC().Format(time.RFC3339),
+			}
+			return nil
+		}
+		// Second match: ambiguous — drop it and stop once all are.
+		delete(matches, info.Name())
+		ambiguous++
+		if ambiguous == len(wanted) {
+			return errWalkStopped
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errWalkStopped) {
+		return nil, err
+	}
+	return matches, nil
+}
+
 // DELETE /api/workspaces/{id}/files?path=... — delete a file or
 // directory from the workspace (disk first, then the metadata rows for
 // the path and everything beneath it).
