@@ -15,7 +15,7 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 // Seam: expose the new model functions/state for the test.
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -362,6 +362,18 @@ await latePull;
 await sleep(80);
 check("an in-flight user pull does not render after a conversation switch", !!log.querySelector('[data-seq="50"]'), false);
 check("an in-flight user pull does not populate the new conversation's base", !!model.base()["50"], false);
+window.mainView.setConvId(null);
+
+// ---- queue snapshots: discard stale versions and reset on conversation switch ----
+window.mainView.setConvId("c8");
+log.innerHTML = "";
+model.renderQueuedRows([{ id: 1, content: "new queue row", images: [], location: null, held: false }], 10);
+check("a versioned queue snapshot renders", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("new queue row"), true);
+model.renderQueuedRows([{ id: 2, content: "stale queue row", images: [], location: null, held: false }], 9);
+check("an older queue snapshot is discarded", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("new queue row"), true);
+window.mainView.setConvId("c9");
+model.renderQueuedRows([{ id: 3, content: "c9 queue row", images: [], location: null, held: false }], 1);
+check("the queue version gate resets across conversations", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("c9 queue row"), true);
 window.mainView.setConvId(null);
 
 if (failures) {

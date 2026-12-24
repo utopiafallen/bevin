@@ -51,8 +51,8 @@ html = html.replace(
   "    window.__sendChat = sendChat;\n    async function sendChat() {"
 );
 html = html.replace(
-  "    function renderQueuedRows(rows) {",
-  "    window.__renderQueuedRows = renderQueuedRows;\n    function renderQueuedRows(rows) {"
+  "    function renderQueuedRows(rows, version, optimisticRow) {",
+  "    window.__renderQueuedRows = renderQueuedRows;\n    function renderQueuedRows(rows, version, optimisticRow) {"
 );
 html = html.replace(
   "    function pullNewUserRows() {",

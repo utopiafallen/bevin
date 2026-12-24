@@ -79,8 +79,8 @@ html = html.replace(
   "    window.__selectModel = selectModel;\n    async function selectModel(next) {"
 );
 html = html.replace(
-  "    function renderQueuedRows(rows) {",
-  "    window.__renderQueuedRows = renderQueuedRows;\n    function renderQueuedRows(rows) {"
+  "    function renderQueuedRows(rows, version, optimisticRow) {",
+  "    window.__renderQueuedRows = renderQueuedRows;\n    function renderQueuedRows(rows, version, optimisticRow) {"
 );
 
 const jsdomErrors = [];

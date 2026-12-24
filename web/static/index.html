@@ -4317,16 +4317,33 @@
     // them. The hold is released only when the row actually leaves the
     // queue (delivered/deleted) — a re-render must not strand a held
     // row either way.
-    function renderQueuedRows(rows) {
-      if (!convID) return;
+    var chatQueueAppliedVersion = -1;
+    var chatQueueConvID = null;
+    function acceptQueueSnapshot(version) {
+      if (chatQueueConvID !== convID) {
+        chatQueueConvID = convID;
+        chatQueueAppliedVersion = -1;
+      }
+      if (typeof version !== "number") return true; // unversioned legacy response
+      if (version <= chatQueueAppliedVersion) return false;
+      chatQueueAppliedVersion = version;
+      return true;
+    }
+
+    function renderQueuedRows(rows, version, optimisticRow) {
+      if (!convID) return false;
+      if (!acceptQueueSnapshot(version)) return false;
       if (rows === undefined) {
-        return fetch("/api/conversations/" + convID + "/queue").then(function (r) {
+        var queueConvID = convID;
+        return fetch("/api/conversations/" + queueConvID + "/queue").then(function (r) {
           if (!r.ok) return { queue: [] };
           return r.json();
         }).then(function (j) {
-          if (convID) renderQueuedRows((j && j.queue) || []);
+          if (convID !== queueConvID) return false;
+          return renderQueuedRows((j && j.queue) || [], j && j.state_version);
         }).catch(function () {});
       }
+      if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove();
       var wasAtBottom = pinScroll(chatScroll);
       var editing = queueEditRow;
       queueRows = rows; // the last rendered queue (the swap's match data)
@@ -4953,8 +4970,7 @@
         var ctype = resp.headers.get("content-type") || "";
         if (ctype.indexOf("application/json") >= 0) {
           var qj = {}; try { qj = await resp.json(); } catch (e) {}
-          if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove(); // it becomes the queue's row
-          renderQueuedRows(qj.queue || []);
+          renderQueuedRows(qj.queue || [], qj.state_version, optimisticRow); // it becomes the queue's row
           return; // no stream state was set
         }
         // The stream's records (set on the SSE branch only - the busy
