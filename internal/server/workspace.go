@@ -265,7 +265,11 @@ func resolveInside(base, abs string) error {
 }
 
 // GET /api/workspaces — the user's workspaces, each with its live size
-// (walked from disk) and file count.
+// (walked from disk) and file count. ?meta=1 skips the walk: titles +
+// the stored size only. The chat's loadWorkspaces only ever reads
+// titles (the chip / picker / history labels), and a full walk of
+// every workspace on every conversation open cost 500ms+ — the
+// workspace browser and disk pages keep the live walk.
 func (a *App) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	_, us, ok := a.workspaceStore(w, r)
 	if !ok {
@@ -279,18 +283,24 @@ func (a *App) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	type listed struct {
 		store.Workspace
-		Files int `json:"files"`
+		Files *int `json:"files,omitempty"`
 	}
 	out := make([]listed, 0, len(wss))
 	for _, ws := range wss {
 		l := listed{Workspace: ws}
+		if r.URL.Query().Get("meta") == "1" {
+			out = append(out, l) // stored size rides on the row; no walk
+			continue
+		}
 		if entries, total, err := walkWorkspace(ws.FolderPath); err == nil {
 			l.Size = total
+			n := 0
 			for _, e := range entries {
 				if !e.Dir {
-					l.Files++
+					n++
 				}
 			}
+			l.Files = &n
 		}
 		out = append(out, l)
 	}
