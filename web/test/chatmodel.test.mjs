@@ -199,6 +199,36 @@ model.applyChatSnapshot(22, [{ seq: 3, role: "user", content: "full three" }]);
 check("full snapshot replaces and drops rows outside it", Object.keys(model.base()).length, 1);
 check("full snapshot keeps only seq 3", !!model.base()["3"] && !model.base()["1"], true);
 
+// ---- ordering: multiple inserts land in seq order; promotion lands at wire position ----
+log.innerHTML = "";
+model.applyChatSnapshot(30, [
+  { seq: 3, role: "assistant", content: "three" },
+  { seq: 1, role: "user", content: "one" },
+  { seq: 2, role: "assistant", content: "two" }
+]);
+model.diffChatLog();
+const seqs = Array.prototype.map.call(log.querySelectorAll("[data-seq]"), function (el) { return el.getAttribute("data-seq"); });
+check("diff inserts multiple rows in seq order", seqs.join(","), "1,2,3");
+
+log.innerHTML = "";
+model.applyChatSnapshot(31, [{ seq: 1, role: "user", content: "existing" }]);
+model.diffChatLog();
+const chip3 = window.document.createElement("div");
+chip3.className = "msg msg-user msg-queued";
+chip3.setAttribute("data-qid", "77");
+chip3.setAttribute("data-pid", "tok-77");
+log.appendChild(chip3);
+model.applyChatSnapshot(32, [
+  { seq: 1, role: "user", content: "existing" },
+  { seq: 5, role: "user", content: "promoted five", client_token: "tok-77" }
+]);
+model.diffChatLog();
+const promoted = log.querySelector('[data-pid="tok-77"]');
+check("promotion keeps the chip element", !!promoted, true);
+check("promotion tags the wire seq", promoted && promoted.getAttribute("data-seq"), "5");
+const orderAfterPromotion = Array.prototype.map.call(log.querySelectorAll("[data-seq]"), function (el) { return el.getAttribute("data-seq"); });
+check("promotion lands in seq order", orderAfterPromotion.join(","), "1,5");
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);
