@@ -5600,33 +5600,40 @@
     // head of the conversation is not fetched twice.
     async function loadOlderMessages() {
       if (!convID || historyLoading || !historyHasMore || historyOldestSeq === null) return;
+      var olderConvID = convID;
       historyLoading = true;
       noAutoScroll = true; // the prepend must not scroll to the bottom
       try {
-        var r = await fetch("/api/conversations/" + convID + "/messages?limit=" + HISTORY_PAGE_SIZE + "&before=" + historyOldestSeq);
+        var r = await fetch("/api/conversations/" + olderConvID + "/messages?limit=" + HISTORY_PAGE_SIZE + "&before=" + historyOldestSeq);
         if (!r.ok) return;
         var d = await r.json();
+        if (convID !== olderConvID) return; // the view switched while the page was in flight
         var msgs = d.messages || [];
         if (!msgs.length) { historyHasMore = false; return; }
         var log = chatLog;
         var scrollEl = chatScroll;
-        var oldHeight = scrollEl.scrollHeight;
-        var oldTop = scrollEl.scrollTop;
-        var anchor = log.firstChild; // the first currently-loaded message
-        var beforeCount = log.children.length;
-        msgs.forEach(renderHistoryMessage); // appends the older batch to the end
-        // Move the just-rendered (older) messages to the front (before the
-        // anchor — the first previously-loaded message), in order.
-        var newOnes = [];
-        for (var i = beforeCount; i < log.children.length; i++) {
-          newOnes.push(log.children[i]);
+        if (typeof d.state_version === "number") {
+          applyChatSnapshot(d.state_version, msgs, true);
+          diffChatLog(); // inserts the older rows at their seq positions and anchors the viewport
+        } else {
+          var oldHeight = scrollEl.scrollHeight;
+          var oldTop = scrollEl.scrollTop;
+          var anchor = log.firstChild; // the first currently-loaded message
+          var beforeCount = log.children.length;
+          msgs.forEach(renderHistoryMessage); // appends the older batch to the end
+          // Move the just-rendered (older) messages to the front (before the
+          // anchor — the first previously-loaded message), in order.
+          var newOnes = [];
+          for (var i = beforeCount; i < log.children.length; i++) {
+            newOnes.push(log.children[i]);
+          }
+          newOnes.forEach(function (el) {
+            if (anchor) log.insertBefore(el, anchor);
+            else log.appendChild(el);
+          });
+          // Preserve the view: shift the scroll down by the height added.
+          scrollEl.scrollTop = scrollEl.scrollHeight - oldHeight + oldTop;
         }
-        newOnes.forEach(function (el) {
-          if (anchor) log.insertBefore(el, anchor);
-          else log.appendChild(el);
-        });
-        // Preserve the view: shift the scroll down by the height added.
-        scrollEl.scrollTop = scrollEl.scrollHeight - oldHeight + oldTop;
         historyOldestSeq = msgs[0].seq;
         historyHasMore = !!d.has_more;
         refreshThreadAffordances(); // the prepended rows carry their icons too
@@ -5851,8 +5858,9 @@
     var chatModelConvID = null;  // the conversation that owns the base + version
 
     // Apply a versioned /messages snapshot to the base model. Returns true if
-    // applied, false if stale (version <= applied) or invalid. DOM
-    // reconciliation is a separate step (diffChatLog, next increment).
+    // applied, false if stale (an older version, or a same-version full
+    // snapshot) or invalid. Paged pages at the same version are complementary
+    // and merge; DOM reconciliation is a separate step (diffChatLog).
     function applyChatSnapshot(version, messages, paged) {
       // A view can switch conversations without being recreated. The base
       // and its version belong to one conversation, so the first snapshot
@@ -5862,7 +5870,7 @@
         chatBaseRows = {};
         chatAppliedVersion = -1;
       }
-      if (typeof version !== "number" || version <= chatAppliedVersion) return false;
+      if (typeof version !== "number" || version < chatAppliedVersion || (version === chatAppliedVersion && !paged)) return false;
       chatAppliedVersion = version;
       // Full snapshots replace the base whole; paged snapshots (lazy history)
       // merge into it so rows outside the page are preserved.

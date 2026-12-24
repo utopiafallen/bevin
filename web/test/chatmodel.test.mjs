@@ -15,7 +15,7 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 // Seam: expose the new model functions/state for the test.
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -29,7 +29,8 @@ const fetchImpl = async (url) => {
   if (u.startsWith("/api/models")) return { ok: true, status: 200, json: async () => ({ models: [] }) };
   const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages\?/);
   if (msgMatch) {
-    const response = historyResponses[msgMatch[1]] || { messages: [], has_more: false, pending_agent_messages: [] };
+    const configured = historyResponses[msgMatch[1]];
+    const response = (typeof configured === "function" ? configured(u) : configured) || { messages: [], has_more: false, pending_agent_messages: [] };
     return { ok: true, status: 200, json: async () => response };
   }
   if (u.includes("/queue")) return { ok: true, status: 200, json: async () => ({ queue: [] }) };
@@ -303,17 +304,30 @@ check("conversation switch drops the previous conversation's base", model.base()
 window.mainView.setConvId(null);
 
 // ---- initial history: the versioned response must populate the base ----
-historyResponses.c3 = {
+const c3Initial = {
   messages: [{ seq: 7, role: "user", content: "from c3 history", created_at: "2026-12-23T00:00:00Z" }],
+  has_more: true,
+  pending_agent_messages: [],
+  state_version: 100
+};
+const c3Older = {
+  messages: [{ seq: 6, role: "assistant", content: "older c3 row", created_at: "2026-12-22T00:00:00Z" }],
   has_more: false,
   pending_agent_messages: [],
   state_version: 100
 };
+historyResponses.c3 = (u) => u.includes("before=") ? c3Older : c3Initial;
 log.innerHTML = "";
 window.mainView.setConvId("c3");
 await model.loadHistory();
 check("loadHistory applies the versioned snapshot to the base", model.base()["7"] && model.base()["7"].content, "from c3 history");
 check("loadHistory renders the versioned row", !!log.querySelector('[data-seq="7"]'), true);
+await model.loadOlderMessages();
+check("loadOlderMessages applies the paged snapshot to the base", model.base()["6"] && model.base()["6"].content, "older c3 row");
+check("loadOlderMessages renders the older row", !!log.querySelector('[data-seq="6"]'), true);
+model.applyChatSnapshot(102, [{ seq: 7, role: "user", content: "from c3 history" }], true);
+model.diffChatLog();
+check("a later paged diff keeps the older row", !!log.querySelector('[data-seq="6"]'), true);
 window.mainView.setConvId(null);
 
 if (failures) {
