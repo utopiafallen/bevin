@@ -5889,6 +5889,9 @@
     // touched here. Content updates are the next increment.
     function diffChatLog() {
       var log = chatLog;
+      var scrollEl = chatScroll;
+      var oldTop = scrollEl.scrollTop;
+      var oldHeight = scrollEl.scrollHeight;
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
         if (seq === null) return; // overlay/untagged: not base-owned
@@ -5982,6 +5985,10 @@
         }
         renderAndPlace(seq, m, log);
       });
+      // Keep the viewport place when rows are inserted or removed above it.
+      if (scrollEl.scrollHeight !== oldHeight) {
+        scrollEl.scrollTop = oldTop + (scrollEl.scrollHeight - oldHeight);
+      }
     }
 
     // Render a base row fresh, tag its elements with seq, and place the group
