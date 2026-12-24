@@ -6122,9 +6122,7 @@
               if ((m.compacted_from || m.compacted_to) && lab && lab.textContent === compactionLabel(m.compacted_from, m.compacted_to)) { hit = marks[mi]; break; }
             }
             if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }
-            var smBefore = log.children.length;
-            renderHistoryMessage(m); // no live marker on screen — this tab was away
-            collectPulledGroup(log, smBefore, m.seq, appendedGroups);
+            renderAndPlace(m.seq, m, log); // no live marker on screen — this tab was away
             appended++;
             return;
           }
