@@ -3726,8 +3726,15 @@
         if (p.client_token) uRow = chatLog.querySelector('[data-pid="' + p.client_token + '"]');
         if (!uRow) uRow = lastUserRow();
         if (uRow && !uRow.getAttribute("data-seq")) {
-          uRow.setAttribute("data-seq", String(p.seq));
-          clearUnconfirmed(uRow); // a late confirmation undoes the "send failed" mark
+          if (uRow.classList.contains("msg-queued")) {
+            // The bound row is a queued chip: promote it in place rather
+            // than leaving a tagged chip that a later queue re-render
+            // would remove.
+            solidifyQueuedRow(uRow, { seq: p.seq });
+          } else {
+            uRow.setAttribute("data-seq", String(p.seq));
+            clearUnconfirmed(uRow); // a late confirmation undoes the "send failed" mark
+          }
         }
         // The delivered head's queue identity (the queued-row dedupe):
         // retire a queued twin already on screen for that id (a
@@ -3736,10 +3743,12 @@
         // and remember the id so a snapshot taken before the delivered
         // mark (in flight when the turn started) filters the head out
         // of its apply instead of rendering it again (renderQueuedRows).
+        // Only remove a DIFFERENT element: if qTwin is uRow itself it was
+        // just promoted above and must stay on screen.
         if (typeof p.queue_row === "number") {
           deliveredQueueIds[String(p.queue_row)] = true;
           var qTwin = chatLog.querySelector('.msg-queued[data-qid="' + p.queue_row + '"]');
-          if (qTwin) {
+          if (qTwin && qTwin !== uRow) {
             var qti = queuedEls.indexOf(qTwin);
             if (qti !== -1) queuedEls.splice(qti, 1);
             qTwin.remove();
