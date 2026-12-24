@@ -75,7 +75,7 @@ const fetchImpl = async (url) => {
   if (u === "/api/me") return json({ handle: "tester", role: "user" });
   if (u === "/api/onboarding") return json({ complete: true });
   if (u === "/api/conversations") return json({ conversations: [] });
-  if (u === "/api/workspaces") return json({ workspaces: state.workspaces });
+  if (u === "/api/workspaces" || u === "/api/workspaces?meta=1") return json({ workspaces: state.workspaces });
   if (/^\/api\/workspaces\/[^/?]+\/files\/raw\?/.test(u)) {
     const p = new URL(u, "http://127.0.0.1").searchParams.get("path");
     state.rawFetches.push(u);

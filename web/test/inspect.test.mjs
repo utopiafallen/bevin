@@ -57,7 +57,7 @@ const fetchImpl = async (url) => {
   if (u === "/api/me") return json({ handle: "tester", role: "user" });
   if (u === "/api/onboarding") return json({ complete: true });
   if (u === "/api/conversations") return json({ conversations: state.list });
-  if (u === "/api/workspaces") return json({ workspaces: state.workspaces });
+  if (u === "/api/workspaces" || u === "/api/workspaces?meta=1") return json({ workspaces: state.workspaces });
   if (u.indexOf("/api/audit/egress") === 0) {
     const m = u.match(/conversation=([^&]+)/);
     if (m) return json({ events: state.egressByConv[decodeURIComponent(m[1])] || [] });

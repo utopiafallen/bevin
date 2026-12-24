@@ -57,7 +57,7 @@ const fetchImpl = async (url, opts) => {
       })
     };
   }
-  if (u === "/api/workspaces") {
+  if (u === "/api/workspaces" || u === "/api/workspaces?meta=1") {
     return { ok: true, status: 200, json: async () => ({ workspaces: [] }) };
   }
   if (u === "/api/models" || u.startsWith("/api/models")) {

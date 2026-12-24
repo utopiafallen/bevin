@@ -38,7 +38,7 @@ function stubFetch(window) {
     const json = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
     if (u === "/api/models") return json({ models: [], default: "", vision: false });
     if (u === "/api/conversations") return json({ conversations: [] });
-    if (u === "/api/workspaces") return json({ workspaces: [] });
+    if (u === "/api/workspaces" || u === "/api/workspaces?meta=1") return json({ workspaces: [] });
     return json({});
   };
 }

@@ -91,7 +91,7 @@ function makeFetch(patchBodies) {
     if (u === "/api/models") {
       return { ok: true, status: 200, json: async () => ({ models: [MODEL], default: MODEL.id, vision: false }) };
     }
-    if (u === "/api/workspaces") {
+    if (u === "/api/workspaces" || u === "/api/workspaces?meta=1") {
       return { ok: true, status: 200, json: async () => ({ workspaces: WORKSPACES }) };
     }
     if (u === "/api/conversations") {

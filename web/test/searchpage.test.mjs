@@ -156,7 +156,7 @@ const fetchImpl = async (url, opts) => {
   }
   if (u === "/api/me") return { ok: true, status: 200, json: async () => ({ handle: "tester", role: "user" }) };
   if (u === "/api/conversations") return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
-  if (u === "/api/workspaces") {
+  if (u === "/api/workspaces" || u === "/api/workspaces?meta=1") {
     return {
       ok: true,
       status: 200,

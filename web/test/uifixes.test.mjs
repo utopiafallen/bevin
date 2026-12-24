@@ -132,7 +132,7 @@ const fetchImpl = async (url, opts) => {
   if (method === "GET" && u === "/api/conversations") {
     return { ok: true, status: 200, json: async () => ({ conversations: state.list }) };
   }
-  if (method === "GET" && u === "/api/workspaces") {
+  if (method === "GET" && (u === "/api/workspaces" || u === "/api/workspaces?meta=1")) {
     return { ok: true, status: 200, json: async () => ({ workspaces: state.workspaces }) };
   }
   if (u.indexOf("/messages?") >= 0) {

@@ -84,4 +84,4 @@ func TestWorkspaceListMeta(t *testing.T) {
 	if meta["size"] != float64(len(content)) {
 		t.Fatalf("meta size = %v, want the stored %d", meta["size"], len(content))
 	}
-} 
+}

@@ -7790,15 +7790,24 @@ if (threadPaneEl) {
     // longer supports shows the default (the request builder drops it).
     var workspaces = [];
     var wsTitles = {};
-    async function loadWorkspaces() {
-      try {
-        var r = await fetch("/api/workspaces");
+    var wsListInflight = null; // the one in-flight list fetch (shared)
+    // The meta form (?meta=1): titles + stored size only, no disk walk —
+    // this cache only ever reads titles (the chip / picker / history
+    // labels). Concurrent callers share one fetch: openConversation
+    // reaches this via both loadConvMeta and refreshHistory.
+    function loadWorkspaces() {
+      if (wsListInflight) return wsListInflight;
+      wsListInflight = fetch("/api/workspaces?meta=1").then(function (r) {
         if (!r.ok) return;
-        var j = await r.json();
+        return r.json();
+      }).then(function (j) {
+        if (!j) return;
         workspaces = j.workspaces || [];
         wsTitles = {};
         workspaces.forEach(function (w) { wsTitles[w.id] = w.title; });
-      } catch (e) { /* best-effort — the picker degrades to ids */ }
+      }).catch(function () { /* best-effort — the picker degrades to ids */ })
+        .then(function () { wsListInflight = null; });
+      return wsListInflight;
     }
     async function diskRedirect(r) {
       if (r.status !== 413) return false;
