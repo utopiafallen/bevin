@@ -36,6 +36,21 @@ type noProgress struct {
 	lastPct          int
 	hasPct           bool
 	declaredThisIter int
+	// pendingNextStep is the next_step of THIS iteration's declaration
+	// (observe sets it with declaredThisIter; settle commits it into
+	// lastNextStep, so the continuation probe can name the pending step).
+	pendingNextStep string
+	// lastNextStep is the next_step of the most recent COMMITTED
+	// declaration.
+	lastNextStep string
+	// totalActions counts successful action (non-report_progress) calls
+	// this turn — the deterministic anchor for trustedDone.
+	// actionsAtDecl is totalActions as of the most recent committed
+	// declaration; actionsAtPrevDecl, as of the declaration before it
+	// (0 = none yet).
+	totalActions      int
+	actionsAtDecl     int
+	actionsAtPrevDecl int
 	// checkinOut: a check-in was issued and is awaiting the model's
 	// declaration; lastCheckin is the iteration that issued it (the rate-limit
 	// — at most one check-in per K iterations, so a stuck model isn't spammed).
@@ -144,6 +159,16 @@ func (np *noProgress) stopped() bool {
 	return np.conf >= np.cfg.Threshold
 }
 
+// trustedDone reports whether the model's most recent committed
+// declaration credibly means the work is finished: a 100% declaration
+// with successful action work executed since the PREVIOUS declaration
+// (or since the turn began). A bare 100% — no action work since the
+// last declaration — is a flip, not evidence, and is not trusted: the
+// declaration is only as credible as the work that intervened.
+func (np *noProgress) trustedDone() bool {
+	return np.hasPct && np.lastPct >= 100 && np.totalActions > np.actionsAtPrevDecl
+}
+
 // confidence returns the current accumulated confidence (for the "stopped,
 // not done" notice — transparency about why the turn stopped).
 func (np *noProgress) confidence() float64 {
@@ -179,10 +204,12 @@ func (np *noProgress) observe(name string, args json.RawMessage, resultText stri
 	if name == reportProgressTool {
 		if ok {
 			var a struct {
-				Percent int `json:"percent"`
+				Percent  int    `json:"percent"`
+				NextStep string `json:"next_step"`
 			}
 			if json.Unmarshal(args, &a) == nil {
 				np.declaredThisIter = a.Percent
+				np.pendingNextStep = a.NextStep
 			}
 		}
 		return
@@ -190,6 +217,7 @@ func (np *noProgress) observe(name string, args json.RawMessage, resultText stri
 	if !ok {
 		return
 	}
+	np.totalActions++
 	np.window = append(np.window, npRec{
 		callKey:   npCallKey(name, args),
 		resultKey: npResultKey(name, resultText),
@@ -228,6 +256,11 @@ func (np *noProgress) settle(iter int) (stop, checkin bool) {
 		// Commit the declaration as the new baseline for next time's decline.
 		np.lastPct = np.declaredThisIter
 		np.hasPct = true
+		np.lastNextStep = np.pendingNextStep
+		// Snapshot the action count: the previous declaration's snapshot
+		// becomes the baseline trustedDone measures work against.
+		np.actionsAtPrevDecl = np.actionsAtDecl
+		np.actionsAtDecl = np.totalActions
 		// A declaration (voluntary or in response to a check-in) satisfies an
 		// outstanding check-in.
 		np.checkinOut = false
@@ -238,6 +271,7 @@ func (np *noProgress) settle(iter int) (stop, checkin bool) {
 		np.checkinOut = false
 	}
 	np.declaredThisIter = -1
+	np.pendingNextStep = ""
 
 	// Accumulate the deterministic layers + the progress signal.
 	if l0 {

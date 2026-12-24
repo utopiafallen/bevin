@@ -99,13 +99,23 @@ type Profile struct {
 	// the final answer (see internal/agent's continuation probe). Some
 	// models stop mid-loop with narration and no tool call, which the loop
 	// would otherwise take for a finished answer. The probe persists the
-	// reply as a mid-turn row and appends a check-in asking the model to
-	// call a tool if work remains; the next call decides. A probe that
-	// comes back with tool calls refunds the budget, so a long turn can
-	// be probed again after a later stall. ZERO (general) = off: a
-	// text-only reply is final, exactly as before. The first
-	// tool-loop behavior a profile controls.
+	// reply as a mid-turn row and appends a declaration-aware check-in;
+	// the next call decides. The budget resets when a call executes an
+	// action tool (work resumed — a new stall episode), not when it
+	// only re-declares progress. ZERO (general) = off: a text-only
+	// reply is final, exactly as before. The first tool-loop behavior
+	// a profile controls.
 	ContinuationRetries int
+
+	// RequireCompletionDeclaration: when on, a text-only reply after
+	// tool work is accepted as final only on a TRUSTED 100% progress
+	// declaration (see internal/agent's noProgress.trustedDone: action
+	// work executed since the previous declaration). Otherwise the
+	// continuation probe fires even after a successful probe, since a
+	// resumed model can still end prematurely. ZERO (general) = off:
+	// any text-only reply within the ContinuationRetries budget is
+	// final. Only meaningful with ContinuationRetries > 0.
+	RequireCompletionDeclaration bool
 }
 
 // DefaultMaxOutputTokens is the output-token cap every main request carries
@@ -158,7 +168,7 @@ var registry = map[string]Profile{
 	// place, while a supported choice is sent as reasoning_effort.
 	"mistral-5-nano": {
 		Name:                      "mistral-5-nano",
-		Description:               "Tuned for Mistral 5 Nano (NemoChonk) models: the standard context management and transcript behavior, plus a per-conversation reasoning-effort control (low/high/max) the model honors — the chat's controls row lets you pick how hard it thinks, and the provider maps the choice to its native reasoning_effort field (or drops it when the API has no such control). A text-only reply after tool work is probed once before being taken as final, since this model tends to stop mid-loop with narration and no tool call.",
+		Description:               "Tuned for Mistral 5 Nano (NemoChonk) models: the standard context management and transcript behavior, plus a per-conversation reasoning-effort control (low/high/max) the model honors — the chat's controls row lets you pick how hard it thinks, and the provider maps the choice to its native reasoning_effort field (or drops it when the API has no such control). A text-only reply after tool work is probed before being taken as final, and a final is accepted only on a trusted 100% progress declaration, since this model tends to stop mid-loop with narration and no tool call — and to end prematurely even after resuming.",
 		ReasoningInTranscript:     true,
 		SummaryFraming:            generalFraming,
 		CompactionTriggerFraction: 0.8,
@@ -166,9 +176,12 @@ var registry = map[string]Profile{
 		CharsPerToken:             4,
 		ReasoningEfforts:          []string{"low", "high", "max"},
 		// Mistral 5 Nano tends to stop mid-loop with narration and no
-		// tool call; probe a text-only reply once before accepting it
-		// as final (see ContinuationRetries).
-		ContinuationRetries: 1,
+		// tool call, and can end prematurely even after resuming; probe
+		// text-only replies and accept a final only on a trusted 100%
+		// progress declaration (see ContinuationRetries and
+		// RequireCompletionDeclaration).
+		ContinuationRetries:          1,
+		RequireCompletionDeclaration: true,
 	},
 	// glimmer-1.5: general's harness behavior + Muse Glimmer 1.5's native
 	// reasoning levels. The model card specifies low/medium/high/xhigh

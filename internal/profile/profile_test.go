@@ -187,6 +187,17 @@ func TestMistral5NanoAndGlimmer15Profiles(t *testing.T) {
 	if got := Default().ContinuationRetries; got != 0 {
 		t.Fatalf("general ContinuationRetries = %d, want 0", got)
 	}
+	// RequireCompletionDeclaration: only mistral-5-nano gates finals on
+	// a trusted 100% progress declaration.
+	if !m.RequireCompletionDeclaration {
+		t.Fatal("mistral-5-nano RequireCompletionDeclaration = false, want true")
+	}
+	if gl.RequireCompletionDeclaration {
+		t.Fatal("glimmer-1.5 RequireCompletionDeclaration = true, want false")
+	}
+	if Default().RequireCompletionDeclaration {
+		t.Fatal("general RequireCompletionDeclaration = true, want false")
+	}
 }
 
 // TestReasoningEffortFor pins the request builder's gate: a conversation's

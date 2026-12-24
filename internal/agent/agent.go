@@ -3219,10 +3219,21 @@ const checkinText = "Check-in: call report_progress before your next action — 
 
 // continuationCheckinText is the persistent check-in the harness appends
 // (as a roleCheckin row) when a profile with ContinuationRetries > 0
-// returns a text-only reply after tool work: it asks the model to make the
-// next tool call if work remains, or give the final answer if it is done.
-// The next call decides — the probe never guesses from the reply's text.
-const continuationCheckinText = "Continuation check: your last reply carried no tool call, so the turn would have ended. If work remains, make the next tool call now; if you are done, give the final answer."
+// returns a text-only reply after tool work that is not a trusted done.
+// It names the model's own last progress declaration (or its absence)
+// so the probe argues from declared state, not from the reply's text:
+// make the next tool call, or update report_progress honestly. The next
+// call decides.
+func continuationCheckinText(np *noProgress) string {
+	base := "Continuation check: your last reply carried no tool call, so the turn would have ended. If work remains, make the next tool call now; if you are done, update report_progress to 100% and give the final answer."
+	if !np.hasPct {
+		return base + " No progress declaration has landed this turn."
+	}
+	if np.lastNextStep != "" {
+		return fmt.Sprintf("%s Your last declaration was %d%% — next step: %s.", base, np.lastPct, np.lastNextStep)
+	}
+	return fmt.Sprintf("%s Your last declaration was %d%%.", base, np.lastPct)
+}
 
 // stoppedNotice is the "stopped, not done" text appended to the reply when the
 // turn ends on the no-progress confidence threshold: the user must know the
@@ -3596,17 +3607,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// SECOND overflow in the same turn ends it with the UI-only notice.
 	// No retry loops.
 	lengthRetried := false
-	// continuationProbed: how many continuation probes this turn has spent
-	// (the profile's ContinuationRetries budget). A probe persists the
-	// text-only reply as a mid-turn row and appends a check-in; the next
-	// call decides. Budget spent = the reply is final, as before. A probe
-	// that succeeds (the next call carries tool calls) refunds the budget
-	// — see continuationProbePending below.
+	// continuationProbed: how many continuation probes this stall
+	// episode has spent (the profile's ContinuationRetries budget). A
+	// probe persists the text-only reply as a mid-turn row and appends
+	// a declaration-aware check-in; the next call decides. The budget
+	// resets when a call executes an action tool (work resumed — a new
+	// episode), not when it only re-declares progress.
 	continuationProbed := 0
-	// continuationProbePending: a probe was issued and its verdict call
-	// has not landed yet. Tool calls on that call refund the budget and
-	// clear the flag; a text-only verdict leaves the budget spent.
-	continuationProbePending := false
 	// lastAcceptedSeq: the newest row in the last SUCCESSFUL model call's
 	// request (-1 = no successful call yet this turn) — the 5xx suspect
 	// boundary: a carrier persisted after it is the row the provider
@@ -3809,7 +3816,6 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 						}
 						usedModelID, p, prof, apiName, modelID = newModelID, fp, a.profileFor(newModelID), a.modelAPIName(newModelID), newModelID
 						continuationProbed = 0 // the fallback's profile carries its own probe budget
-						continuationProbePending = false
 						failoverRetried = true
 						log.Printf("bevin: turn %s failed over %s → %s: %v", convID, oldName, newName, err)
 						continue
@@ -3982,22 +3988,26 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				a.persistTurnFailure(us, conv, herr)
 				return conv.ID, "", herr
 			}
-			if head == nil && iter > 0 && !np.stopped() && !reviewConv && len(tools) > 0 && continuationProbed < prof.ContinuationRetries {
+			if head == nil && iter > 0 && !np.stopped() && !reviewConv && len(tools) > 0 && continuationProbed < prof.ContinuationRetries && (!prof.RequireCompletionDeclaration || !np.trustedDone()) {
 				// CONTINUATION PROBE: a profile that opts in (e.g.
 				// mistral-5-nano) tends to stop mid-loop with narration
 				// and no tool call, which the branch below takes for a
-				// finished answer. This is the first text-only reply
-				// after tool work (iter > 0 — a first-iteration answer
-				// to the user's prompt is never probed) and the
-				// profile's probe budget remains: persist the reply as
-				// a MID-TURN row (as the queue-extension branch below
-				// does — strict prefix extension, KV cache holds) and
-				// append the continuation check-in. The next call
-				// decides: tool calls resume the work and refund
-				// the probe (see below); another text-only reply
-				// leaves the budget spent and is final.
+				// finished answer. This is a text-only reply after
+				// tool work (iter > 0 — a first-iteration answer to
+				// the user's prompt is never probed), the profile's
+				// probe budget remains, and — when the profile gates
+				// finals on a declaration — the model's last
+				// declaration is not a trusted done (a resumed model
+				// can still end prematurely, so a bare text-only
+				// reply is not proof of completion). Persist the
+				// reply as a MID-TURN row (as the queue-extension
+				// branch below does — strict prefix extension, KV
+				// cache holds) and append the declaration-aware
+				// check-in. The next call decides: an action tool
+				// resets the budget (a new stall episode), a
+				// declaration-only verdict leaves it spent, and
+				// another text-only reply is final.
 				continuationProbed++
-				continuationProbePending = true
 				res.Text = stripLeadingTranscriptTimestamp(res.Text)
 				midMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
 				if err != nil {
@@ -4008,7 +4018,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 						return conv.ID, "", err
 					}
 				}
-				if _, err := us.AppendMessage(convID, roleCheckin, continuationCheckinText, "", "", nil); err != nil {
+				if _, err := us.AppendMessage(convID, roleCheckin, continuationCheckinText(np), "", "", nil); err != nil {
 					return conv.ID, "", err
 				}
 				continue
@@ -4042,12 +4052,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 			continue // the next request: ... assistant answer, user steer
 		}
-		// A probed call that comes back with tool calls succeeded: the
-		// model is still working, so refund the probe — a later stall
-		// in this same turn gets a fresh probe.
-		if continuationProbePending {
-			continuationProbed = 0
-			continuationProbePending = false
+		// An action tool call means work resumed: a new stall
+		// episode starts, so the probe budget resets. A call that
+		// only re-declares progress does not reset it.
+		for _, tc := range res.ToolCalls {
+			if tc.Name != reportProgressTool {
+				continuationProbed = 0
+				break
+			}
 		}
 		// The reflection nudge's count: from here the iteration's calls
 		// belong to the turn (the runaway stop and the normal path
