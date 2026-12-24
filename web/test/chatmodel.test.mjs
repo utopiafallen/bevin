@@ -14,6 +14,10 @@ const md = fs.readFileSync(path.join(staticDir, "markdown.js"), "utf8");
 html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "</script>");
 // Seam: expose the new model functions/state for the test.
 html = html.replace(
+  "    function openEventChannel() {",
+  "    window.__openEventChannel = openEventChannel;\n    function openEventChannel() {"
+);
+html = html.replace(
   "    async function doSync() {",
   "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
 );
@@ -27,7 +31,7 @@ const fetchImpl = async (url) => {
   if (u === "/api/me") return { ok: true, status: 200, json: async () => ({ handle: "tester", role: "admin" }) };
   if (u === "/api/conversations") return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
   if (u.startsWith("/api/models")) return { ok: true, status: 200, json: async () => ({ models: [] }) };
-  const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages\?/);
+  const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages(?:\?|$)/);
   if (msgMatch) {
     const configured = historyResponses[msgMatch[1]];
     const response = (typeof configured === "function" ? configured(u) : configured) || { messages: [], has_more: false, pending_agent_messages: [] };
@@ -52,10 +56,11 @@ const dom = new JSDOM(html, {
     window.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
     window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
     window.EventSource = class {
-      constructor(url) { this.url = url; this._listeners = {}; }
+      constructor(url) { this.url = url; this._listeners = {}; window.__es = this; }
       addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); }
       removeEventListener() {}
       close() {}
+      fire(type, payload) { (this._listeners[type] || []).forEach((fn) => fn({ data: JSON.stringify(payload) })); }
     };
   }
 });
@@ -287,7 +292,7 @@ model.applyChatSnapshot(60, [{ seq: 1, role: "user", content: "keep me" }]);
 model.diffChatLog();
 check("paged diff setup renders seq 1", !!log.querySelector('[data-seq="1"]'), true);
 model.applyChatSnapshot(61, [{ seq: 2, role: "assistant", content: "new page row" }], true);
-model.diffChatLog();
+model.diffChatLog(true);
 check("paged diff keeps seq 1 outside the page", !!log.querySelector('[data-seq="1"]'), true);
 check("paged diff inserts seq 2 from the page", !!log.querySelector('[data-seq="2"]'), true);
 check("paged diff preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
@@ -326,7 +331,7 @@ await model.loadOlderMessages();
 check("loadOlderMessages applies the paged snapshot to the base", model.base()["6"] && model.base()["6"].content, "older c3 row");
 check("loadOlderMessages renders the older row", !!log.querySelector('[data-seq="6"]'), true);
 model.applyChatSnapshot(102, [{ seq: 7, role: "user", content: "from c3 history" }], true);
-model.diffChatLog();
+model.diffChatLog(true);
 check("a later paged diff keeps the older row", !!log.querySelector('[data-seq="6"]'), true);
 window.mainView.setConvId(null);
 
@@ -374,6 +379,31 @@ check("an older queue snapshot is discarded", log.querySelectorAll(".msg-queued"
 window.mainView.setConvId("c9");
 model.renderQueuedRows([{ id: 3, content: "c9 queue row", images: [], location: null, held: false }], 1);
 check("the queue version gate resets across conversations", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("c9 queue row"), true);
+window.mainView.setConvId(null);
+
+// ---- paged diffs preserve rows the page does not own ----
+log.innerHTML = "";
+const untrackedLive = window.document.createElement("div");
+untrackedLive.className = "msg msg-user";
+untrackedLive.setAttribute("data-seq", "999");
+log.appendChild(untrackedLive);
+model.applyChatSnapshot(1000, [{ seq: 1, role: "user", content: "paged base" }], true);
+model.diffChatLog(true);
+check("a paged diff preserves an untracked live-tagged row", !!log.querySelector('[data-seq="999"]'), true);
+model.diffChatLog();
+check("a full diff removes a row absent from the base", !!log.querySelector('[data-seq="999"]'), false);
+
+// ---- deletion: an on-screen row's nudge must force a full reconciliation ----
+window.__openEventChannel();
+window.mainView.setConvId("c10");
+log.innerHTML = "";
+model.applyChatSnapshot(1, [{ seq: 1, role: "user", content: "delete me" }], false);
+model.diffChatLog();
+check("delete setup renders the row", !!log.querySelector('[data-seq="1"]'), true);
+historyResponses.c10 = { messages: [], has_more: false, pending_agent_messages: [], state_version: 2 };
+window.__es.fire("message", { conversation_id: "c10", seq: 1 });
+await sleep(500);
+check("an on-screen delete nudge removes the row after full sync", !!log.querySelector('[data-seq="1"]'), false);
 window.mainView.setConvId(null);
 
 if (failures) {

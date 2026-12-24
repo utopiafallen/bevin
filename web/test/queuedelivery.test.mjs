@@ -148,7 +148,7 @@ const fetchImpl = async (url, opts) => {
   if (u === "/api/me") {
     return { ok: true, status: 200, json: async () => ({ handle: "tester", role: "admin" }) };
   }
-  const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages\?/);
+  const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages(?:\?|$)/);
   if (msgMatch) {
     return {
       ok: true,

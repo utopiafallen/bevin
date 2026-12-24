@@ -4649,9 +4649,10 @@
         // and diff the DOM. All roles are passed so the model stays complete;
         // the existing per-user-row logic below keeps handling transients.
         setPullLastCarrierSeq(d.messages || []);
+        var snapshotPaged = !!d.has_more;
         if (typeof d.state_version === "number") {
-          applyChatSnapshot(d.state_version, d.messages || [], true);
-          diffChatLog();
+          applyChatSnapshot(d.state_version, d.messages || [], snapshotPaged);
+          diffChatLog(snapshotPaged);
         }
         pullLastCarrierSeq = null;
         var pulled = 0;
@@ -5600,9 +5601,10 @@
         }
         if (preExisting) return; // chat started meanwhile
         setPullLastCarrierSeq(d.messages || []);
+        var snapshotPaged = !!d.has_more;
         if (typeof d.state_version === "number") {
-          applyChatSnapshot(d.state_version, d.messages || [], true);
-          diffChatLog();
+          applyChatSnapshot(d.state_version, d.messages || [], snapshotPaged);
+          diffChatLog(snapshotPaged);
         } else {
           (d.messages || []).forEach(renderHistoryMessage);
         }
@@ -5645,7 +5647,7 @@
         setPullLastCarrierSeq(msgs);
         if (typeof d.state_version === "number") {
           applyChatSnapshot(d.state_version, msgs, true);
-          diffChatLog(); // inserts the older rows at their seq positions and anchors the viewport
+          diffChatLog(true); // inserts the older rows at their seq positions and anchors the viewport
         } else {
           var oldHeight = scrollEl.scrollHeight;
           var oldTop = scrollEl.scrollTop;
@@ -5709,6 +5711,8 @@
     // a local stream ends.
     var syncTimer = 0;             // the open-conversation sync debounce
     var syncPending = false;       // a sync is owed but deferred (off the chat page, or reading older history)
+    var syncFullPending = false;   // a full (unbounded) snapshot is required for deletion/catch-up reconciliation
+    var syncFullConvID = null;     // the conversation that requested it
     var historyNewestSeq = null;   // the newest rendered seq (a nudge at/under it is already on screen)
     function syncReady() {
       return !!(convID && page === "chat" && !streamingConvs[convID]);
@@ -5724,7 +5728,8 @@
       }
       return null;
     }
-    function scheduleSync() {
+    function scheduleSync(full) {
+      if (full) { syncFullPending = true; syncFullConvID = convID; }
       if (!syncReady()) {
         // Off the chat page, or a local stream owns the tail (it syncs
         // when it ends) — apply the sync on the way back.
@@ -5917,7 +5922,7 @@
     // the snapshot, insert missing rows at their seq position. Overlay
     // elements (no data-seq: chips, live bubble, optimistic rows) are never
     // touched here. Content updates are the next increment.
-    function diffChatLog() {
+    function diffChatLog(paged) {
       var log = chatLog;
       var scrollEl = chatScroll;
       var oldTop = scrollEl.scrollTop;
@@ -5925,7 +5930,10 @@
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
         if (seq === null) return; // overlay/untagged: not base-owned
-        if (!chatBaseRows[seq]) el.remove();
+        // A paged response is not authoritative outside its page: preserve
+        // untracked live rows. A full snapshot replaces the base and removes
+        // every base-tagged row absent from it.
+        if (!chatBaseRows[seq] && !paged) el.remove();
       });
       Object.keys(chatBaseRows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (seq) {
         var m = chatBaseRows[seq];
@@ -6043,10 +6051,15 @@
       if (!syncReady()) { syncPending = true; return; }
       var wasAtBottom = chatAtBottom(80);
       if (!wasAtBottom) { syncPending = true; return; } // don't yank them to the bottom
+      var fullSync = syncFullPending && syncFullConvID === convID;
       syncPending = false;
+      syncFullPending = false;
+      syncFullConvID = null;
       var syncConvID = convID;
       try {
-        var r = await fetch("/api/conversations/" + syncConvID + "/messages?limit=" + HISTORY_PAGE_SIZE);
+        var syncURL = "/api/conversations/" + syncConvID + "/messages";
+        if (!fullSync) syncURL += "?limit=" + HISTORY_PAGE_SIZE;
+        var r = await fetch(syncURL);
         if (!r.ok) return;
         var d = await r.json();
         // The view may have moved while the pull was in flight (a
@@ -6071,9 +6084,10 @@
         // keeps handling the remaining special cases. The carrier gate above
         // must be set before this diff: renderHistoryMessage uses it to adopt
         // an early tool row only into the NEWEST carrier.
+        var snapshotPaged = fullSync ? false : !!d.has_more;
         if (typeof d.state_version === "number") {
-          applyChatSnapshot(d.state_version, msgs, true);
-          diffChatLog();
+          applyChatSnapshot(d.state_version, msgs, snapshotPaged);
+          diffChatLog(snapshotPaged);
         }
         msgs.forEach(function (m) {
           if (m.role === "browser_flow" || m.role === "vault_flow") {
@@ -6740,6 +6754,7 @@
       root: root,
       getConvId: function () { return convID; },
       setConvId: function (id) { convID = id || null; },
+      hasRow: function (seq) { return !!chatLog.querySelector('[data-seq="' + seq + '"]'); },
       newestSeq: function () { return historyNewestSeq; },
       open: openConversation,
       newChat: startNewChat,
@@ -6766,9 +6781,11 @@
       abortStream: abortStream,
       addNote: addNote,
       scrollChat: scrollChat,
-      flushSync: function () { if (syncPending) doSync(); },
+      flushSync: function () { if (syncPending || syncFullPending) doSync(); },
       resetSync: function () {
         syncPending = false;
+        syncFullPending = false;
+        syncFullConvID = null;
         if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
       },
       // ---- The thread-pane surface (the design log's CHAT THREADS): the
@@ -8006,11 +8023,11 @@ if (threadPaneEl) {
     function channelCatchUp() {
       nudgeLastAt = Date.now();
       scheduleListSync();
-      mainView.scheduleSync();
+      mainView.scheduleSync(true); // catch-up covers deletions that arrived while the channel was dark
       mainView.renderQueuedRows();
       var tconv = threadView && threadView.getConvId();
       if (tconv) {
-        threadView.scheduleSync();
+        threadView.scheduleSync(true);
         threadView.renderQueuedRows();
       }
     }
@@ -8037,16 +8054,15 @@ if (threadPaneEl) {
         // scoped doSync. The main view's path is untouched.
         var tconv = threadView && threadView.getConvId();
         if (tconv && d.conversation_id === tconv) {
-          var tns = threadView.newestSeq();
-          if (tns === null || d.seq > tns) threadView.scheduleSync();
+          threadView.scheduleSync(threadView.hasRow(d.seq)); // an on-screen row may be a deletion
           return;
         }
         if (d.conversation_id !== mainView.getConvId()) { scheduleListSync(); return; }
         // The base model discards stale snapshots itself (applyChatSnapshot),
-        // so a nudge always schedules a sync; the row-presence check below
-        // avoids redundant pulls only when the row is already on screen.
-        if (chatLog.querySelector('[data-seq="' + d.seq + '"]')) return; // already rendered
-        mainView.scheduleSync();
+        // so every nudge schedules a sync. An on-screen row may be a deletion,
+        // which needs a full reconciliation; other nudges use the paged path.
+        var nudgeRow = chatLog.querySelector('[data-seq="' + d.seq + '"]');
+        mainView.scheduleSync(!!nudgeRow); // an on-screen row may be a deletion; force full reconciliation
       });
       // The thread badge nudge (the design log's CHAT THREADS): a thread
       // was created or a reply landed in it — the list syncs (the thread
