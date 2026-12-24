@@ -14,15 +14,17 @@ import (
 // DeviceView is one device in the user's device list (the devices page +
 // the agent's devices tool render from the same shape).
 type DeviceView struct {
-	Name     string              `json:"name"`
-	ID       string              `json:"id"`
-	OS       string              `json:"os"`
-	Caps     []string            `json:"caps"`
-	Online   bool                `json:"online"`
-	LastSeen string              `json:"last_seen"`
-	Created  string              `json:"created_at"`
-	Version  string              `json:"version,omitempty"` // the node binary's reported version (blank offline / pre-0.2 nodes)
-	Presence *nodeproto.Presence `json:"presence,omitempty"`
+	Name         string              `json:"name"`
+	ID           string              `json:"id"`
+	OS           string              `json:"os"`
+	Caps         []string            `json:"caps"`
+	Online       bool                `json:"online"`
+	LastSeen     string              `json:"last_seen"`
+	Created      string              `json:"created_at"`
+	Version      string              `json:"version,omitempty"`       // the node binary's reported version (blank offline / pre-0.2 nodes)
+	Arch         string              `json:"arch,omitempty"`          // the node's reported GOARCH (blank on pre-0.3 nodes)
+	ReportedCaps []string            `json:"reported_caps,omitempty"` // caps the running binary reports implementing (hello claim — delta vs Caps = newly available)
+	Presence     *nodeproto.Presence `json:"presence,omitempty"`
 }
 
 // Devices returns the user's paired devices (store rows) with the hub's
@@ -40,15 +42,17 @@ func (s *Service) Devices(handle string) ([]DeviceView, error) {
 		}
 		p := s.hub.Snapshot(n.ID)
 		v := DeviceView{
-			Name:     n.Name,
-			ID:       n.ID,
-			OS:       n.OS,
-			Caps:     n.Caps,
-			Online:   p.Online,
-			LastSeen: p.LastSeen,
-			Created:  n.CreatedAt,
-			Version:  p.Version,
-			Presence: p.At,
+			Name:         n.Name,
+			ID:           n.ID,
+			OS:           n.OS,
+			Caps:         n.Caps,
+			Online:       p.Online,
+			LastSeen:     p.LastSeen,
+			Created:      n.CreatedAt,
+			Version:      p.Version,
+			Arch:         p.Arch,
+			ReportedCaps: p.Caps,
+			Presence:     p.At,
 		}
 		if v.LastSeen == "" {
 			v.LastSeen = n.LastSeen // the row's stamp (a never-seen offline node)

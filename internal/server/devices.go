@@ -11,6 +11,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -259,6 +260,132 @@ func (a *App) nodeDownload(w http.ResponseWriter, r *http.Request) {
 	// resume) + Content-Length. The embed is immutable per build, so no
 	// modtime is advertised (the version IS the cache key).
 	http.ServeContent(w, r, filename, time.Time{}, bytes.NewReader(b))
+}
+
+// nodeVersion is the PUBLIC self-update manifest: the embedded version +
+// per-platform SHA-256 digests. No session gate — the version and digests
+// are public facts (the binary is in the public repo); the download
+// itself is node-authenticated (nodeUpdateDownload). A node polls this to
+// decide whether an update exists; the digest is what its download is
+// verified against.
+func (a *App) nodeVersion(w http.ResponseWriter, r *http.Request) {
+	platforms := make([]map[string]string, 0, len(nodebin.Platforms()))
+	for _, p := range nodebin.Platforms() {
+		sum, err := nodebin.SHA256(p.OS, p.Arch)
+		if err != nil {
+			continue
+		}
+		platforms = append(platforms, map[string]string{
+			"os": p.OS, "arch": p.Arch, "file": p.File, "sha256": sum,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":   nodebin.Version(),
+		"platforms": platforms,
+	})
+}
+
+// nodeNonce mints a download nonce for a node (PUBLIC — the nonce alone
+// is worthless; the download requires a signature over it from the node's
+// private key). The node_id must be a real paired node.
+func (a *App) nodeNonce(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || req.NodeID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide node_id"})
+		return
+	}
+	n, err := a.nodeSrv.GetNode(req.NodeID)
+	if err != nil || n.Status != "paired" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown node"})
+		return
+	}
+	nonce, err := a.nodeSrv.IssueNonce(req.NodeID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"nonce": nonce})
+}
+
+// nodeUpdateDownload serves the embedded binary to a PAIRED NODE proving
+// key possession: a single-use nonce (nodeNonce) + an Ed25519 signature
+// over nonce‖node_id (the same proof as the WS handshake, over HTTP).
+// This is the self-update channel — no browser session, no re-pair.
+func (a *App) nodeUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	os, arch, nodeID, nonce, sig := q.Get("os"), q.Get("arch"), q.Get("node_id"), q.Get("nonce"), q.Get("sig")
+	if os == "" || arch == "" || nodeID == "" || nonce == "" || sig == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide os, arch, node_id, nonce, sig"})
+		return
+	}
+	if !a.nodeSrv.ConsumeNonce(nodeID, nonce) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "bad, expired, or reused nonce"})
+		return
+	}
+	n, err := a.nodeSrv.GetNode(nodeID)
+	if err != nil || n.Status != "paired" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown node"})
+		return
+	}
+	pub, err := base64.StdEncoding.DecodeString(n.PubKey)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "bad stored key"})
+		return
+	}
+	if err := nodeproto.VerifyClient(ed25519.PublicKey(pub), sig, nonce, nodeID); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "bad proof"})
+		return
+	}
+	b, err := nodebin.Bytes(os, arch)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	sum, err := nodebin.SHA256(os, arch)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var filename string
+	for _, p := range nodebin.Platforms() {
+		if p.OS == os && p.Arch == arch {
+			filename = p.File
+		}
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("X-Node-Version", nodebin.Version())
+	w.Header().Set("X-Node-SHA256", sum)
+	http.ServeContent(w, r, filename, time.Time{}, bytes.NewReader(b))
+}
+
+// deviceSelfUpdate asks a device to self-update (the Devices page's "Update
+// now" — the node runs its scheduled download/verify/swap path on
+// request). 202 when the request was delivered; the page watches the
+// reported version for the result.
+func (a *App) deviceSelfUpdate(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	name := r.PathValue("name")
+	n, err := a.nodeSrv.ResolveDevice(u.Handle, name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if n == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such device"})
+		return
+	}
+	if err := a.nodeSrv.UpdateNow(n.ID); err != nil {
+		if err == nodes.ErrNodeOffline {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "device is offline — it will check for updates on its next start"})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "update requested"})
 }
 
 // nodeWSHandler is the node session upgrade (GET /api/node/ws — PUBLIC:

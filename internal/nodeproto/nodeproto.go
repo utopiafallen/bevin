@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Version is the protocol version (v1 from day one — the connector store
@@ -31,7 +32,7 @@ const Version = 1
 // update prompt), and cmd/bevin-node's --version prints it. ONE constant
 // both binaries share — the embedded copy and the running node can never
 // disagree about what "the server's version" is.
-const NodeVersion = "0.2.0"
+const NodeVersion = "0.3.0"
 
 // Frame types (the "t" field).
 const (
@@ -44,12 +45,14 @@ const (
 	TypeEvent    = "event"
 	TypeHB       = "hb"
 	TypeBye      = "bye"
+	TypeUpdate   = "update"
 )
 
 // Event kinds.
 const (
 	EventJob      = "job"
 	EventPresence = "presence"
+	EventUpdate   = "update"
 )
 
 // Capability names (the "cap" field of cmd frames). The node enforces its
@@ -209,12 +212,14 @@ func VerifyServer(pub ed25519.PublicKey, sig, nonce, sessionID, nodeID string) e
 // Hello is the node's first frame: an identity claim (no proof yet — the
 // proof follows the server's challenge).
 type Hello struct {
-	T       string `json:"t"`
-	V       int    `json:"v"`
-	NodeID  string `json:"node_id"`
-	OS      string `json:"os"`
-	Name    string `json:"name"`
-	Version string `json:"version,omitempty"` // the node binary's version (NodeVersion; blank on pre-0.2 nodes)
+	T       string   `json:"t"`
+	V       int      `json:"v"`
+	NodeID  string   `json:"node_id"`
+	OS      string   `json:"os"`
+	Arch    string   `json:"arch,omitempty"` // the node's GOARCH (update matrix lookup; blank on pre-0.3 nodes)
+	Name    string   `json:"name"`
+	Version string   `json:"version,omitempty"` // the node binary's version (NodeVersion; blank on pre-0.2 nodes)
+	Caps    []string `json:"caps,omitempty"`    // the caps the binary implements (reported, not granted — the server's stored mask stays authoritative)
 }
 
 // Auth is the server's challenge (the FRESH per-session nonce).
@@ -230,11 +235,27 @@ type AuthResp struct {
 }
 
 // Authed is the server's proof + the session id (the node verifies the
-// signature against the key it pinned at pairing).
+// signature against the key it pinned at pairing). Caps is the server's
+// STORED mask for this node — the node persists it, so a devices-page
+// cap edit takes effect on the next reconnect (the node-side mask used
+// to be pinned at pairing and never refreshed).
 type Authed struct {
-	T         string `json:"t"`
-	SessionID string `json:"session_id"`
-	Sig       string `json:"sig"`
+	T         string   `json:"t"`
+	SessionID string   `json:"session_id"`
+	Sig       string   `json:"sig"`
+	Caps      []string `json:"caps,omitempty"`
+}
+
+// Update is a server→node self-update request (the Devices page's
+// "Update now" button; NOT a capability — it bypasses the cap mask, like
+// hb/bye). The node re-checks the public version endpoint and runs the
+// same download/verify/swap path as its scheduled check, then reports
+// the outcome as an EventUpdate. Version is advisory (the node's own
+// check decides; a stale request for a version it already runs is a
+// no-op).
+type Update struct {
+	T       string `json:"t"`
+	Version string `json:"version,omitempty"`
 }
 
 // Cmd is a server→node capability invocation. ONE in-flight command per
@@ -309,4 +330,46 @@ type HB struct {
 type Bye struct {
 	T      string `json:"t"`
 	Reason string `json:"reason,omitempty"`
+}
+
+// CompareVersions compares two dotted numeric versions ("0.3.0"): -1 when
+// a < b, 0 when equal, 1 when a > b. Missing segments count as 0 and a
+// leading "v" is ignored; a non-numeric segment counts as 0 (a version
+// that does not parse cleanly never compares as "newer" by accident —
+// the caller additionally requires the result to be strictly positive
+// before updating, and NodeVersion is always X.Y.Z).
+func CompareVersions(a, b string) int {
+	as, bs := splitVersion(a), splitVersion(b)
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		var av, bv int
+		if i < len(as) {
+			av = as[i]
+		}
+		if i < len(bs) {
+			bv = bs[i]
+		}
+		if av != bv {
+			if av < bv {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func splitVersion(v string) []int {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	var out []int
+	for _, part := range strings.Split(v, ".") {
+		n := 0
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				break
+			}
+			n = n*10 + int(r-'0')
+		}
+		out = append(out, n)
+	}
+	return out
 }

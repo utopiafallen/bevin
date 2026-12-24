@@ -483,11 +483,17 @@ func (a *App) routes() {
 	mux.HandleFunc("PATCH /api/devices/{name}", a.chatGate(a.deviceUpdate))
 	mux.HandleFunc("GET /api/devices/{name}/files", a.chatGate(a.deviceFiles))
 	mux.HandleFunc("POST /api/devices/{name}/files", a.chatGate(a.deviceFiles))
+	mux.HandleFunc("POST /api/devices/{name}/update", a.chatGate(a.deviceSelfUpdate))
 	mux.HandleFunc("DELETE /api/devices/{name}", a.chatGate(a.deviceRemove))
 	// The node's distribution channel (the server carries the node
-	// binaries — the wizard's download + version compare).
+	// binaries — the wizard's download + version compare; the
+	// self-update manifest + download are node-key-authenticated, no
+	// browser session).
 	mux.HandleFunc("GET /api/node/info", a.chatGate(a.nodeInfo))
 	mux.HandleFunc("GET /api/node/download", a.chatGate(a.nodeDownload))
+	mux.HandleFunc("GET /api/node/version", a.nodeVersion)
+	mux.HandleFunc("POST /api/node/nonce", a.nodeNonce)
+	mux.HandleFunc("GET /api/node/update", a.nodeUpdateDownload)
 	mux.HandleFunc("GET /api/node/ws", a.nodeWSHandler)
 
 	// Per-user sandbox (environment) API: the user's OWN environment

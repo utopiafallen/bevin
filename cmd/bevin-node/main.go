@@ -33,6 +33,9 @@ func main() {
 		data     = flag.String("data", "", "state dir override (default: %LOCALAPPDATA%\\bevin | ~/.config/bevin)")
 		insecure = flag.Bool("allow-insecure-local", false, "allow a plain http server base URI (trusted LAN only — the LAN sees commands + screens)")
 		showVer  = flag.Bool("version", false, "print the version and exit")
+		updOnce  = flag.Bool("update", false, "check for a newer binary and install it now, then exit")
+		updInt   = flag.Duration("update-interval", 6*time.Hour, "how often to auto-check for updates (0 disables the schedule)")
+		noAuto   = flag.Bool("no-auto-update", false, "disable scheduled self-updates (manual --update still works)")
 	)
 	flag.Parse()
 
@@ -82,7 +85,17 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	d.ConfigureUpdate(*updInt, *noAuto)
 	fmt.Printf("bevin-node %s: node %s → %s (ctrl-c to stop)\n", nodeproto.NodeVersion, d.St().NodeID, d.St().BaseURI)
+	if *updOnce {
+		uctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		if err := d.RunUpdate(uctx); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("bevin-node %s: already current\n", nodeproto.NodeVersion)
+		return
+	}
 	fatal(d.Run(ctx))
 }
 

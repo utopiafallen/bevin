@@ -11651,14 +11651,53 @@ if (threadPaneEl) {
       var actions = document.createElement("div");
       actions.className = "dev-row-actions";
       // The update prompt: the node's reported version vs the server's
-      // embedded copy (a mismatch = this server can hand it a newer one).
+      // embedded copy. The node self-updates in place (download +
+      // verify + swap + restart, identity kept) — "Update now" asks the
+      // live session; the node also checks on its own schedule.
       if (d.version && devInfo && d.version !== devInfo.version && (d.os === "windows" || d.os === "linux")) {
-        var upd = document.createElement("a");
-        upd.className = "dev-upd";
-        upd.href = "/api/node/download?os=" + encodeURIComponent(d.os) + "&arch=amd64";
-        upd.textContent = "node v" + d.version + " — get v" + devInfo.version;
-        upd.title = "This server's embedded copy is v" + devInfo.version + " — download it, replace the binary, and restart the node.";
+        var upd = document.createElement("button");
+        upd.type = "button";
+        upd.className = "btn btn-ghost dev-mini dev-upd";
+        upd.textContent = "Update now (v" + d.version + " → v" + devInfo.version + ")";
+        upd.title = "Ask the node to download v" + devInfo.version + ", verify it, and restart into it. No re-pairing — its identity and grants stay.";
+        upd.addEventListener("click", function () {
+          upd.disabled = true;
+          upd.textContent = "Updating…";
+          fetch("/api/devices/" + encodeURIComponent(d.name) + "/update", { method: "POST" }).then(function (r) {
+            return r.json().then(function (j) {
+              if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+              devMsg(d.name + " is updating to v" + devInfo.version + " — the version updates here when it reconnects.");
+              devRefresh();
+            });
+          }).catch(function (err) { devMsg("⚠ " + err.message, true); devRefresh(); });
+        });
         actions.appendChild(upd);
+      }
+      // New capabilities: the running binary reports caps the grant
+      // does not cover yet (after an update). Never auto-granted —
+      // one click here, and the live session takes the new mask at once.
+      var freshCaps = (d.reported_caps || []).filter(function (c) { return (d.caps || []).indexOf(c) === -1; });
+      if (freshCaps.length) {
+        var grant = document.createElement("button");
+        grant.type = "button";
+        grant.className = "btn btn-ghost dev-mini dev-grant";
+        grant.textContent = "New capabilities: " + freshCaps.join(", ") + " — Grant";
+        grant.title = "The running binary implements these, but they are not granted yet. Granting applies to the live session at once.";
+        grant.addEventListener("click", function () {
+          var caps = (d.caps || []).concat(freshCaps);
+          fetch("/api/devices/" + encodeURIComponent(d.name), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ caps: caps })
+          }).then(function (r) {
+            return r.json().then(function (j) {
+              if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+              devMsg(d.name + " now has: " + caps.join(", ") + ".");
+              devRefresh();
+            });
+          }).catch(function (err) { devMsg("⚠ " + err.message, true); devRefresh(); });
+        });
+        actions.appendChild(grant);
       }
       var fa = document.createElement("button");
       fa.type = "button";

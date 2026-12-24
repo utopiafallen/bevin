@@ -67,6 +67,9 @@ type Service struct {
 	codeMu sync.Mutex
 	codes  map[string]pairCode
 
+	nonceMu sync.Mutex
+	nonces  map[string]nodeNonce // download nonces: single-use, 60 s (the self-update download's proof-of-key)
+
 	hub *Hub
 
 	jobMu sync.Mutex
@@ -84,6 +87,7 @@ func NewService(dataDir string, srv *store.ServerStore) *Service {
 		srv:     srv,
 		dataDir: dataDir,
 		codes:   map[string]pairCode{},
+		nonces:  map[string]nodeNonce{},
 		jobs:    map[string]string{},
 	}
 	s.hub = &Hub{svc: s, conns: map[string]*conn{}, presence: map[string]*presence{}}
@@ -334,6 +338,12 @@ func capResult(res *nodeproto.Res) {
 	res.Result = append(append([]byte{}, res.Result[:maxNodeResultBytes]...), []byte(fmt.Sprintf(` … (truncated: result exceeds %d MiB)`, maxNodeResultBytes>>20))...)
 }
 
+// GetNode returns the stored row by id (the self-update download's
+// proof target — the pubkey lives on the row).
+func (s *Service) GetNode(id string) (*store.Node, error) {
+	return s.srv.GetNode(id)
+}
+
 // ResolveDevice maps a device NAME to its node for a user (the device
 // tools' argument is the name). (nil, nil) = the user has no such device.
 func (s *Service) ResolveDevice(handle, name string) (*store.Node, error) {
@@ -349,6 +359,62 @@ func (s *Service) UpdateNodeName(id, name string) error {
 // SetNodeCaps replaces a node's capability mask (the devices page).
 func (s *Service) SetNodeCaps(id string, caps []string) error {
 	return s.srv.SetNodeCaps(id, caps)
+}
+
+// nodeNonce is an in-memory single-use download nonce (the self-update
+// path's challenge — the node signs nonce‖node_id with its Ed25519 key,
+// proving key possession without a session cookie).
+type nodeNonce struct {
+	nodeID  string
+	expires time.Time
+}
+
+// nonceTTL bounds a download nonce's life (long enough for a LAN round
+// trip, short enough that a leaked one is worthless).
+const nonceTTL = 60 * time.Second
+
+// IssueNonce mints a single-use download nonce for a node (pruning
+// expired ones first).
+func (s *Service) IssueNonce(nodeID string) (string, error) {
+	nonce, err := nodeproto.NewNonce()
+	if err != nil {
+		return "", err
+	}
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	now := time.Now()
+	for k, v := range s.nonces {
+		if now.After(v.expires) {
+			delete(s.nonces, k)
+		}
+	}
+	s.nonces[nonce] = nodeNonce{nodeID: nodeID, expires: now.Add(nonceTTL)}
+	return nonce, nil
+}
+
+// ConsumeNonce validates + burns a download nonce: it must exist, be
+// unexpired, and belong to nodeID. Presentation burns it (a failed
+// signature check after this is still one attempt — no replay window).
+func (s *Service) ConsumeNonce(nodeID, nonce string) bool {
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	v, ok := s.nonces[nonce]
+	if !ok {
+		return false
+	}
+	delete(s.nonces, nonce)
+	return v.nodeID == nodeID && time.Now().Before(v.expires)
+}
+
+// UpdateNow asks a live node to self-update (the Devices page's "Update
+// now"). The frame is a control message, not a capability — it bypasses
+// the cap mask. ErrNodeOffline when the node has no live session.
+func (s *Service) UpdateNow(nodeID string) error {
+	nc := s.hub.Get(nodeID)
+	if nc == nil {
+		return ErrNodeOffline
+	}
+	return nc.write(nodeproto.Update{T: nodeproto.TypeUpdate, Version: nodeproto.NodeVersion})
 }
 
 // RefreshCaps pushes a new mask to the LIVE session (a devices-page edit

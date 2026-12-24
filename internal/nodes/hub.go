@@ -49,6 +49,8 @@ type presence struct {
 	At       *nodeproto.Presence `json:"presence,omitempty"`
 	LastSeen string              `json:"last_seen"`
 	Version  string              `json:"version,omitempty"` // the node binary's reported version (live claim — blank offline)
+	Arch     string              `json:"arch,omitempty"`    // the node's reported GOARCH (blank on pre-0.3 nodes)
+	Caps     []string            `json:"caps,omitempty"`    // caps the running binary reports implementing (hello claim — reported, not granted)
 }
 
 // conn is one live node session.
@@ -175,10 +177,10 @@ func (h *Hub) setPresence(nodeID string, p *nodeproto.Presence) {
 	v.LastSeen = nowStamp()
 }
 
-// setVersion records the node binary's reported version (the hello claim;
-// the Devices page's update prompt compares it against the embedded
-// copy's version).
-func (h *Hub) setVersion(nodeID, version string) {
+// setHello records the hello claims (version, arch, reported caps — the
+// Devices page's update prompt compares the version against the embedded
+// copy's, and the caps delta against the stored mask).
+func (h *Hub) setHello(nodeID, version, arch string, caps []string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	v := h.presence[nodeID]
@@ -187,6 +189,8 @@ func (h *Hub) setVersion(nodeID, version string) {
 		h.presence[nodeID] = v
 	}
 	v.Version = version
+	v.Arch = arch
+	v.Caps = caps
 }
 
 // Snapshot returns the hub's view of one node (nil-safe: unknown node =
@@ -344,7 +348,7 @@ func (s *Service) WSHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := writeRaw(c, nodeproto.Authed{T: nodeproto.TypeAuthed, SessionID: sid, Sig: sig}); err != nil {
+	if err := writeRaw(c, nodeproto.Authed{T: nodeproto.TypeAuthed, SessionID: sid, Sig: sig, Caps: n.Caps}); err != nil {
 		return
 	}
 
@@ -353,7 +357,7 @@ func (s *Service) WSHandler(w http.ResponseWriter, r *http.Request) {
 	nc := newConn(s, c, n)
 	s.hub.Register(nc)
 	s.hub.setOnline(n.ID, true)
-	s.hub.setVersion(n.ID, hello.Version)
+	s.hub.setHello(n.ID, hello.Version, hello.Arch, hello.Caps)
 	_ = s.srv.SetNodeLastSeen(n.ID, nowStamp())
 
 	// The event pump: node→server events (job → the wake routing; presence
@@ -367,6 +371,11 @@ func (s *Service) WSHandler(w http.ResponseWriter, r *http.Request) {
 					s.routeJob(n.ID, e)
 				case nodeproto.EventPresence:
 					s.hub.setPresence(n.ID, e.Presence)
+				case nodeproto.EventUpdate:
+					// A self-update outcome (the node's next hello stamps
+					// the new version into presence); the Devices page
+					// polls presence, so this is audit, not state.
+					log.Printf("node: %s: update: %s", n.ID, e.Summary)
 				}
 			case <-nc.done:
 				return

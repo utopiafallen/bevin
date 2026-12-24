@@ -121,3 +121,26 @@ func TestFilterCaps(t *testing.T) {
 		t.Fatalf("FilterCaps(nil) = %v, want empty", got)
 	}
 }
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"0.3.0", "0.2.0", 1},
+		{"0.2.0", "0.3.0", -1},
+		{"0.3.0", "0.3.0", 0},
+		{"1.0.0", "0.9.9", 1},
+		{"0.10.0", "0.9.0", 1}, // numeric, not lexical
+		{"0.3", "0.3.0", 0},    // missing segment = 0
+		{"v0.4.1", "0.4.0", 1},
+		{"", "0.1.0", -1}, // blank (pre-0.2 node) is older than anything
+		{"0.3.0", "", 1},
+		{"", "", 0},
+	}
+	for _, tc := range cases {
+		if got := CompareVersions(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}

@@ -52,12 +52,14 @@ vc.on("error", (...a) => jsdomErrors.push(a.join(" ")));
 // ---- the scriptable network ----
 // state.dirs: the allowlisted directories the node reports (the file
 // panel's list). state.filePosts: every POST to .../files, parsed.
-const state = { dirs: ["C:\\Users\\LocalAdmin\\Desktop\\llama-cpp-sycl16"], filePosts: [] };
+const state = { dirs: ["C:\\Users\\LocalAdmin\\Desktop\\llama-cpp-sycl16"], filePosts: [], updatePosts: [], patches: [] };
 const device = {
   name: "battlematrix",
   id: "n1",
   os: "windows",
   caps: ["status", "file"],
+  reported_caps: ["status", "file", "screen"], // screen: implemented, not yet granted
+  version: "0.2.0", // behind the stub's server copy (9.9.9)
   online: true,
   last_seen: "2026-12-23T00:00:00Z",
   created_at: "2026-12-23T00:00:00Z"
@@ -78,6 +80,16 @@ const fetchImpl = async (url, opts) => {
   if (filesMatch && method === "POST") {
     state.filePosts.push(JSON.parse(opts.body));
     return { ok: true, status: 200, json: async () => ({ result: { dirs: state.dirs.slice() } }) };
+  }
+  const updateMatch = u.match(/^\/api\/devices\/[^/]+\/update$/);
+  if (updateMatch && method === "POST") {
+    state.updatePosts.push(u);
+    return { ok: true, status: 202, json: async () => ({ status: "update requested" }) };
+  }
+  const patchMatch = u.match(/^\/api\/devices\/[^/]+$/);
+  if (patchMatch && method === "PATCH") {
+    state.patches.push(JSON.parse(opts.body));
+    return { ok: true, status: 200, json: async () => ({ devices: [device] }) };
   }
   return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
 };
@@ -171,6 +183,19 @@ try {
   if (ri) ri.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await flush();
   check("escape: rename input gone", !!renameInput(), false);
+
+  // ---- self-update + capability grant ----
+  console.log("scenario 3: an outdated node offers Update now; new caps offer Grant");
+  const updBtn = Array.from(document.querySelectorAll("#devList .dev-row-actions .btn")).find((b) => b.textContent.startsWith("Update now"));
+  check("update: button shows both versions", updBtn ? updBtn.textContent : null, "Update now (v0.2.0 → v9.9.9)");
+  const grantBtn = Array.from(document.querySelectorAll("#devList .dev-row-actions .btn")).find((b) => b.textContent.startsWith("New capabilities:"));
+  check("grant: button names only the ungranted cap", grantBtn ? grantBtn.textContent : null, "New capabilities: screen — Grant");
+  if (updBtn) updBtn.click();
+  await flush();
+  check("update: POST to the device update endpoint", state.updatePosts, ["/api/devices/battlematrix/update"]);
+  if (grantBtn) grantBtn.click();
+  await flush();
+  check("grant: PATCH carries the union mask", state.patches, [{ caps: ["status", "file", "screen"] }]);
 } finally {
   window.__devClosePage(); // stop the real 3s interval so the process exits
 }

@@ -22,8 +22,11 @@
 package nodebin
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
+	"sync"
 
 	"github.com/utopiafallen/bevin/internal/nodeproto"
 )
@@ -71,3 +74,24 @@ func Bytes(os, arch string) ([]byte, error) {
 // on the Devices page ("your node is older than the server's copy")
 // compares like with like by construction.
 func Version() string { return nodeproto.NodeVersion }
+
+// SHA256 returns the hex digest of the embedded binary for the platform
+// (ErrPlatform when unembedded). The node self-update verifies a download
+// against the digest the public version endpoint advertises — computed
+// once per platform (hashing ~12 MB per request is not free).
+var sha256Cache sync.Map // "os/arch" -> hex digest
+
+func SHA256(os, arch string) (string, error) {
+	key := os + "/" + arch
+	if v, ok := sha256Cache.Load(key); ok {
+		return v.(string), nil
+	}
+	b, err := Bytes(os, arch)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	d := hex.EncodeToString(sum[:])
+	sha256Cache.Store(key, d)
+	return d, nil
+}

@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/utopiafallen/bevin/internal/nodeproto"
@@ -45,6 +46,11 @@ type Daemon struct {
 	serverPub ed25519.PublicKey
 	insecure  bool // -allow-insecure-local (a plain http base URI)
 	verbose   bool
+
+	updateInterval time.Duration
+	noAutoUpdate   bool
+	authed         atomic.Bool // first authenticated session of this process (the update watchdog's signal)
+	updateRunning  atomic.Bool // one update cycle at a time (scheduled + UpdateNow frame)
 
 	wmu    sync.Mutex           // serializes WS writes (nhooyr conns are not write-safe)
 	events chan nodeproto.Event // local events (the event port's pushes)
@@ -167,6 +173,16 @@ func stKeypair(seedB64 string) (ed25519.PrivateKey, ed25519.PublicKey, error) {
 
 // Run is the reconnect loop (runs until ctx is done).
 func (d *Daemon) Run(ctx context.Context) error {
+	// A pending-update marker means this process is a just-swapped
+	// binary that has not yet proven itself — guard it with the
+	// rollback watchdog. Auto-update runs off the session loop so a
+	// slow or unreachable server never disturbs the connection.
+	if _, err := d.readUpdateMarker(); err == nil {
+		go d.rollbackWatchdog(ctx)
+	}
+	if !d.noAutoUpdate {
+		go d.autoUpdateLoop(ctx)
+	}
 	backoff := baseBackoff
 	for {
 		if ctx.Err() != nil {
@@ -221,8 +237,9 @@ func (d *Daemon) connect(ctx context.Context) error {
 	hostname, _ := os.Hostname()
 	if err := d.writeFrame(ctx, c, nodeproto.Hello{
 		T: nodeproto.TypeHello, V: nodeproto.Version,
-		NodeID: d.st.NodeID, OS: runtime.GOOS, Name: hostname,
+		NodeID: d.st.NodeID, OS: runtime.GOOS, Arch: runtime.GOARCH, Name: hostname,
 		Version: nodeproto.NodeVersion,
+		Caps:    append([]string(nil), d.st.Caps...),
 	}); err != nil {
 		return err
 	}
@@ -254,6 +271,18 @@ func (d *Daemon) connect(ctx context.Context) error {
 	if err := nodeproto.VerifyServer(d.serverPub, auf.Sig, af.Nonce, auf.SessionID, d.st.NodeID); err != nil {
 		return fmt.Errorf("server identity mismatch (the pinned key says no): %w — delete state.json and re-pair if the server was legitimately re-keyed", err)
 	}
+	// The server's stored mask is the grant authority: persist it so
+	// devices-page cap edits take effect without a re-pair (the mask
+	// used to be pinned at pairing and never refreshed).
+	if auf.Caps != nil && !sameStringSet(auf.Caps, d.st.Caps) {
+		d.st.Caps = append([]string(nil), auf.Caps...)
+		if err := SaveState(d.dir, d.st); err != nil {
+			log.Printf("node: persist caps: %v", err)
+		} else {
+			log.Printf("node: capability mask updated: %v", d.st.Caps)
+		}
+	}
+	d.onAuthed()
 	log.Printf("node: session established (session %s)", auf.SessionID)
 
 	return d.session(ctx, c)
@@ -318,6 +347,11 @@ func (d *Daemon) session(ctx context.Context, c *websocket.Conn) error {
 				case <-done:
 					return
 				}
+			case nodeproto.TypeUpdate:
+				// A control frame (not a capability): run the update
+				// cycle off the session loop. Success re-execs the
+				// process; a no-op or failure reports an event.
+				go d.handleUpdateRequest(ctx)
 			case nodeproto.TypeBye:
 				finish(nil)
 				return
@@ -376,6 +410,42 @@ loop:
 		return errors.New("connection closed")
 	}
 	return serr
+}
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]bool, len(a))
+	for _, s := range a {
+		seen[s] = true
+	}
+	for _, s := range b {
+		if !seen[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// handleUpdateRequest runs one update cycle on demand (the Devices
+// page's "Update now"). One cycle at a time; the outcome goes to the
+// server as an EventUpdate (success exits via the re-exec, so only
+// no-op/failure events are sent).
+func (d *Daemon) handleUpdateRequest(ctx context.Context) {
+	if !d.updateRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.updateRunning.Store(false)
+	err := d.runUpdate(ctx)
+	summary := "node already on v" + nodeproto.NodeVersion
+	if err != nil {
+		summary = "node update failed: " + err.Error()
+	}
+	select {
+	case d.events <- nodeproto.Event{T: nodeproto.TypeEvent, Kind: nodeproto.EventUpdate, Summary: summary}:
+	default:
+	}
 }
 
 // writeFrame serializes all WS writes (the conn is not write-safe).
