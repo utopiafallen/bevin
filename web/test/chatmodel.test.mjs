@@ -271,6 +271,21 @@ model.diffChatLog();
 check("empty full snapshot removes the base row", !!log.querySelector('[data-seq="1"]'), false);
 check("empty full snapshot preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
 
+// ---- paged snapshot in the diff: rows outside the page are preserved ----
+log.innerHTML = "";
+const keepChip2 = window.document.createElement("div");
+keepChip2.className = "msg msg-user msg-queued";
+keepChip2.setAttribute("data-qid", "99");
+log.appendChild(keepChip2);
+model.applyChatSnapshot(60, [{ seq: 1, role: "user", content: "keep me" }]);
+model.diffChatLog();
+check("paged diff setup renders seq 1", !!log.querySelector('[data-seq="1"]'), true);
+model.applyChatSnapshot(61, [{ seq: 2, role: "assistant", content: "new page row" }], true);
+model.diffChatLog();
+check("paged diff keeps seq 1 outside the page", !!log.querySelector('[data-seq="1"]'), true);
+check("paged diff inserts seq 2 from the page", !!log.querySelector('[data-seq="2"]'), true);
+check("paged diff preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);
