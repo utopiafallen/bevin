@@ -129,4 +129,4 @@ func TestWorkspaceFilesByName(t *testing.T) {
 			t.Fatalf("code = %d body=%s, want 400", rec.Code, rec.Body.String())
 		}
 	})
-}  
+}
