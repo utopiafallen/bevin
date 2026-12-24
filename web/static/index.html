@@ -5555,10 +5555,12 @@
     // failed re-fetch never blocks the chat itself.
     async function loadHistory() {
       if (!convID) return;
+      var historyConvID = convID;
       try {
-        var r = await fetch("/api/conversations/" + convID + "/messages?limit=" + HISTORY_PAGE_SIZE);
+        var r = await fetch("/api/conversations/" + historyConvID + "/messages?limit=" + HISTORY_PAGE_SIZE);
         if (!r.ok) return;
         var d = await r.json();
+        if (convID !== historyConvID) return; // the view switched while the pull was in flight
         // A queued row alone is not "the chat started": a conversation
         // opened with a non-empty queue (another device's queued row, or
         // this one's own pre-send render) must still get its history.
@@ -5569,7 +5571,12 @@
           if (!chatLog.children[hi].classList.contains("msg-queued")) { preExisting = 1; break; }
         }
         if (preExisting) return; // chat started meanwhile
-        (d.messages || []).forEach(renderHistoryMessage);
+        if (typeof d.state_version === "number") {
+          applyChatSnapshot(d.state_version, d.messages || [], true);
+          diffChatLog();
+        } else {
+          (d.messages || []).forEach(renderHistoryMessage);
+        }
         // The undelivered inbound queue (agent messaging v2, spec §10):
         // the faded pending rows (a pure UI read — the solid bubble
         // appears with the delivery row; the reconciliation retires a
