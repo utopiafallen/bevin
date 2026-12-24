@@ -7980,8 +7980,10 @@ if (threadPaneEl) {
           return;
         }
         if (d.conversation_id !== mainView.getConvId()) { scheduleListSync(); return; }
-        var ns = mainView.newestSeq();
-        if (ns !== null && d.seq <= ns) return; // already rendered
+        // The base model discards stale snapshots itself (applyChatSnapshot),
+        // so a nudge always schedules a sync; the row-presence check below
+        // avoids redundant pulls only when the row is already on screen.
+        if (chatLog.querySelector('[data-seq="' + d.seq + '"]')) return; // already rendered
         mainView.scheduleSync();
       });
       // The thread badge nudge (the design log's CHAT THREADS): a thread
