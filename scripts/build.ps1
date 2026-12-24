@@ -52,6 +52,21 @@ if (-not $SkipEmbeds) {
     & go build -o internal\nodebin\bevin-node-linux-amd64 ./cmd/bevin-node
     if ($LASTEXITCODE -ne 0) { throw "embed build failed (bevin-node linux)." }
     $env:GOOS = ""; $env:GOARCH = ""
+
+    # Verify the just-built host-platform node binary reports the
+    # current NodeVersion constant. A merge refreshes source only (the
+    # embeds are gitignored), so a stale embed must fail loudly here
+    # instead of shipping silently inside the server binary.
+    $nv = Select-String -Path (Join-Path $repoRoot "internal\nodeproto\nodeproto.go") -Pattern 'const NodeVersion = "([^"]+)"'
+    if ($nv) {
+        $want = $nv.Matches[0].Groups[1].Value
+        $hostNode = if ($env:OS -eq "Windows_NT") { "internal\nodebin\bevin-node-windows-amd64.exe" } else { "internal\nodebin\bevin-node-linux-amd64" }
+        $out = & (Join-Path $repoRoot $hostNode) -version 2>&1
+        if ($LASTEXITCODE -ne 0 -or $out -notmatch [regex]::Escape($want)) {
+            throw "embed verification failed: $hostNode reported '$out', want version $want (stale embed?)"
+        }
+        Write-Host "Verified host node binary reports v$want"
+    }
 }
 
 Write-Host "== Building the server binary: $Output =="
