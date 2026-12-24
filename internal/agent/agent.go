@@ -3599,8 +3599,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// continuationProbed: how many continuation probes this turn has spent
 	// (the profile's ContinuationRetries budget). A probe persists the
 	// text-only reply as a mid-turn row and appends a check-in; the next
-	// call decides. Budget spent = the reply is final, as before.
+	// call decides. Budget spent = the reply is final, as before. A probe
+	// that succeeds (the next call carries tool calls) refunds the budget
+	// — see continuationProbePending below.
 	continuationProbed := 0
+	// continuationProbePending: a probe was issued and its verdict call
+	// has not landed yet. Tool calls on that call refund the budget and
+	// clear the flag; a text-only verdict leaves the budget spent.
+	continuationProbePending := false
 	// lastAcceptedSeq: the newest row in the last SUCCESSFUL model call's
 	// request (-1 = no successful call yet this turn) — the 5xx suspect
 	// boundary: a carrier persisted after it is the row the provider
@@ -3803,6 +3809,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 						}
 						usedModelID, p, prof, apiName, modelID = newModelID, fp, a.profileFor(newModelID), a.modelAPIName(newModelID), newModelID
 						continuationProbed = 0 // the fallback's profile carries its own probe budget
+						continuationProbePending = false
 						failoverRetried = true
 						log.Printf("bevin: turn %s failed over %s → %s: %v", convID, oldName, newName, err)
 						continue
@@ -3986,9 +3993,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// a MID-TURN row (as the queue-extension branch below
 				// does — strict prefix extension, KV cache holds) and
 				// append the continuation check-in. The next call
-				// decides: tool calls resume the work, another
-				// text-only reply spends the budget and is final.
+				// decides: tool calls resume the work and refund
+				// the probe (see below); another text-only reply
+				// leaves the budget spent and is final.
 				continuationProbed++
+				continuationProbePending = true
 				res.Text = stripLeadingTranscriptTimestamp(res.Text)
 				midMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
 				if err != nil {
@@ -4032,6 +4041,13 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				return conv.ID, "", err
 			}
 			continue // the next request: ... assistant answer, user steer
+		}
+		// A probed call that comes back with tool calls succeeded: the
+		// model is still working, so refund the probe — a later stall
+		// in this same turn gets a fresh probe.
+		if continuationProbePending {
+			continuationProbed = 0
+			continuationProbePending = false
 		}
 		// The reflection nudge's count: from here the iteration's calls
 		// belong to the turn (the runaway stop and the normal path

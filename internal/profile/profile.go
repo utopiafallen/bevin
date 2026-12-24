@@ -100,8 +100,10 @@ type Profile struct {
 	// models stop mid-loop with narration and no tool call, which the loop
 	// would otherwise take for a finished answer. The probe persists the
 	// reply as a mid-turn row and appends a check-in asking the model to
-	// call a tool if work remains; the next call decides. ZERO (general)
-	// = off: a text-only reply is final, exactly as before. The first
+	// call a tool if work remains; the next call decides. A probe that
+	// comes back with tool calls refunds the budget, so a long turn can
+	// be probed again after a later stall. ZERO (general) = off: a
+	// text-only reply is final, exactly as before. The first
 	// tool-loop behavior a profile controls.
 	ContinuationRetries int
 }
