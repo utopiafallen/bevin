@@ -6240,9 +6240,7 @@
               return;
             }
           }
-          var gnBefore = log.children.length;
-          renderHistoryMessage(m);
-          collectPulledGroup(log, gnBefore, m.seq, appendedGroups);
+          renderAndPlace(m.seq, m, log);
           appended++;
         });
         pullLastCarrierSeq = null;
