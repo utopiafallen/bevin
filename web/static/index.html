@@ -4607,17 +4607,18 @@
     // "queue" nudge while a stream is active.
     function pullNewUserRows() {
       if (!convID) return;
+      var pullConvID = convID;
       var wasAtBottom = pinScroll(chatScroll);
       var onScreen = {};
       for (var i = 0; i < chatLog.children.length; i++) {
         var s = chatLog.children[i].getAttribute("data-seq");
         if (s) onScreen[s] = true;
       }
-      return fetch("/api/conversations/" + convID + "/messages?limit=20").then(function (r) {
+      return fetch("/api/conversations/" + pullConvID + "/messages?limit=20").then(function (r) {
         if (!r.ok) return [];
         return r.json();
       }).then(function (d) {
-        if (!convID) return; // the view moved while the pull was in flight
+        if (convID !== pullConvID) return; // the view moved while the pull was in flight
         // Base reconciliation: apply the fetched paged snapshot to the model
         // and diff the DOM. All roles are passed so the model stays complete;
         // the existing per-user-row logic below keeps handling transients.
@@ -6012,14 +6013,15 @@
       var wasAtBottom = chatAtBottom(80);
       if (!wasAtBottom) { syncPending = true; return; } // don't yank them to the bottom
       syncPending = false;
+      var syncConvID = convID;
       try {
-        var r = await fetch("/api/conversations/" + convID + "/messages?limit=" + HISTORY_PAGE_SIZE);
+        var r = await fetch("/api/conversations/" + syncConvID + "/messages?limit=" + HISTORY_PAGE_SIZE);
         if (!r.ok) return;
         var d = await r.json();
         // The view may have moved while the pull was in flight (a
         // conversation switch, a stream that started) — re-check before
         // touching it.
-        if (!syncReady()) return;
+        if (convID !== syncConvID || !syncReady()) return;
         var msgs = d.messages || [];
         // Base reconciliation: apply the versioned snapshot to the model and
         // diff the DOM. This fetch is paged (lazy history), so merge it into

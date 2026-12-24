@@ -15,7 +15,7 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 // Seam: expose the new model functions/state for the test.
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -328,6 +328,40 @@ check("loadOlderMessages renders the older row", !!log.querySelector('[data-seq=
 model.applyChatSnapshot(102, [{ seq: 7, role: "user", content: "from c3 history" }], true);
 model.diffChatLog();
 check("a later paged diff keeps the older row", !!log.querySelector('[data-seq="6"]'), true);
+window.mainView.setConvId(null);
+
+// ---- async conversation identity: an old sync must not land in a new view ----
+window.mainView.setConvId("c4");
+await sleep(20);
+log.innerHTML = "";
+historyResponses.c4 = () => new Promise((resolve) => setTimeout(() => resolve({
+  messages: [{ seq: 40, role: "user", content: "late c4 row" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 200
+}), 40));
+const lateSync = model.doSync();
+window.mainView.setConvId("c5");
+await lateSync;
+await sleep(80);
+check("an in-flight sync does not render after a conversation switch", !!log.querySelector('[data-seq="40"]'), false);
+check("an in-flight sync does not populate the new conversation's base", !!model.base()["40"], false);
+window.mainView.setConvId(null);
+
+// ---- the in-stream pull has the same captured-conversation requirement ----
+window.mainView.setConvId("c6");
+historyResponses.c6 = () => new Promise((resolve) => setTimeout(() => resolve({
+  messages: [{ seq: 50, role: "user", content: "late c6 row" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 300
+}), 40));
+const latePull = model.pullNewUserRows();
+window.mainView.setConvId("c7");
+await latePull;
+await sleep(80);
+check("an in-flight user pull does not render after a conversation switch", !!log.querySelector('[data-seq="50"]'), false);
+check("an in-flight user pull does not populate the new conversation's base", !!model.base()["50"], false);
 window.mainView.setConvId(null);
 
 if (failures) {
