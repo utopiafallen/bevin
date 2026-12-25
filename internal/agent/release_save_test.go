@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/utopiafallen/bevin/internal/provider"
 )
@@ -114,4 +115,70 @@ func TestPoolExitSavesLlamaCache(t *testing.T) {
 		t.Fatalf("unhealthy-pool job: %v", err)
 	}
 	assertSaves(t, mu, saves, 4)
+}
+
+// TestPoolExitSavesOnHeldPoolBackend pins the save target: a job granted
+// into a sibling pool (the queue migration) saves on THAT backend at
+// exit, not on its home pool's — the conversation's cache lives where the
+// turn executed, and saving on the home backend would persist the wrong
+// conversation contents.
+func TestPoolExitSavesOnHeldPoolBackend(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	splitEndpoints(cfg)
+	sameUpstreamCfg(t, cfg) // m2 satisfies m1 (the same display name)
+	var mu sync.Mutex
+	var saves1, saves2 []string
+	stub := func(dst *[]string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.RawQuery, "action=save") {
+				mu.Lock()
+				*dst = append(*dst, r.URL.Path+"?"+r.URL.RawQuery)
+				mu.Unlock()
+			}
+		}))
+	}
+	s1 := stub(&saves1)
+	defer s1.Close()
+	s2 := stub(&saves2)
+	defer s2.Close()
+	ll1 := provider.NewLlama(s1.URL, "k")
+	ll2 := provider.NewLlama(s2.URL, "k")
+	a.providers["m1"] = ll1
+	a.providers["m2"] = ll2
+	// Pin c1 on BOTH backends so either save target is observable.
+	for _, ll := range []*provider.Llama{ll1, ll2} {
+		if _, err := ll.Stream(context.Background(), "m", provider.ChatRequest{
+			ConversationID: "c1",
+			Messages:       []provider.Message{{Role: provider.RoleUser, Text: "hi"}},
+		}, nil); err != nil {
+			t.Fatalf("pin stream: %v", err)
+		}
+	}
+	a.sched.SetMigration(a.modelSatisfyingPools, 100*time.Millisecond)
+
+	// A holder keeps m1's (home) slot; c1's job queues and migrates to m2.
+	holderStarted := make(chan struct{})
+	releaseHolder := make(chan struct{})
+	go func() {
+		_ = a.sched.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "c0", ModelID: "m1"}, func(context.Context) error {
+			close(holderStarted)
+			<-releaseHolder
+			return nil
+		})
+	}()
+	<-holderStarted
+	done := make(chan error, 1)
+	go func() {
+		done <- a.sched.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: "c1", ModelID: "m1"}, func(context.Context) error { return nil })
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("migrated job: %v", err)
+	}
+	close(releaseHolder)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(saves2) != 1 || len(saves1) != 0 {
+		t.Fatalf("saves: home(m1)=%v sibling(m2)=%v, want exactly one save on the sibling (the pool the job ran in)", saves1, saves2)
+	}
 }

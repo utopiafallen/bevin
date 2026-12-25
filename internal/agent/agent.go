@@ -318,7 +318,10 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// could not reach the endpoint, and the file already holds the last
 	// healthy turn's state (every healthy exit saved). Own deadline: never
 	// the job's context (a canceled job is exactly one way a pool exit
-	// happens); best-effort: a failure never blocks the release.
+	// happens); best-effort: a failure never blocks the release. The
+	// hook's info.ModelID names the pool the slot was held in, so the save
+	// lands on the backend that executed the turn — a migrated or
+	// re-routed job does not save on its home backend.
 	a.sched.SetOnRelease(func(info JobInfo) {
 		if h := a.healthState(info.ModelID); h != nil && h.checked && !h.healthy {
 			return

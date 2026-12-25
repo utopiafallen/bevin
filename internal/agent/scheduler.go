@@ -209,7 +209,10 @@ func NewScheduler(slotsFor func(modelID string) int) *Scheduler {
 // job's info when a job RETURNS a slot it held (the RELEASE-save rule's
 // seam — the agent persists the conversation's llama slot cache there).
 // It runs outside the scheduler lock, synchronously in the releasing path,
-// and before the freed slot's pool dispatches its next job.
+// and before the freed slot's pool dispatches its next job. The info's
+// ModelID names the pool the slot was HELD IN — a migrated or re-routed
+// job's home model is not the save target: the conversation's cache lives
+// on the backend that executed it.
 func (s *Scheduler) SetOnRelease(f func(JobInfo)) {
 	s.mu.Lock()
 	s.onRelease = f
@@ -323,6 +326,7 @@ func (s *Scheduler) releaseHeld(j *job) {
 		j.held = false
 		removeRunningLocked(s.pools[j.pool], j)
 		s.pools[j.pool].busy--
+		info.ModelID = poolID // the hook's save target is the held pool's backend
 	}
 	onR := s.onRelease
 	s.mu.Unlock()
@@ -946,6 +950,7 @@ func (y *jobYielder) Yield() error {
 	poolID := j.pool
 	onR := y.s.onRelease
 	info := j.info
+	info.ModelID = poolID
 	y.s.mu.Unlock()
 	if onR != nil {
 		onR(info)
@@ -1054,9 +1059,11 @@ func (y *jobYielder) ReRoute(excludeBaseURL string) (string, error) {
 	s.queueLocked(s.poolFor(home), j)
 	s.rerouteLocked(j)
 	onR := s.onRelease
+	relInfo := j.info
+	relInfo.ModelID = oldPool // the slot being released is oldPool's
 	s.mu.Unlock()
 	if onR != nil {
-		onR(j.info)
+		onR(relInfo)
 	}
 	s.mu.Lock()
 	if home != oldPool {
