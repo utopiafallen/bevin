@@ -504,6 +504,22 @@ check("token-less steering stays above the live reply", Array.prototype.map.call
 check("token-less steering has no duplicate live assistant bubble", log.querySelectorAll(".msg.msg-assistant:not([data-seq])").length, 0);
 window.mainView.setConvId(null);
 
+// ---- systemic identity + ordering: token-less steering on the first user row ----
+window.mainView.setConvId("steerFirst");
+log.innerHTML = "";
+const firstSteeringLive = model.startAssistantMsg();
+firstSteeringLive.bubble.textContent = "answering first steering";
+model.renderQueuedRows([{ id: 92, content: "first steering", images: [], location: null, held: false }]);
+model.applyChatSnapshot(1, [
+  { seq: 0, role: "user", content: "first steering" },
+  { seq: 1, role: "assistant", content: "answering first steering" }
+], false);
+model.diffChatLog();
+model.renderQueuedRows([]);
+check("first token-less steering row is adopted in wire order", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "0,1");
+check("first token-less steering has no duplicate live assistant bubble", log.querySelectorAll(".msg.msg-assistant:not([data-seq])").length, 0);
+window.mainView.setConvId(null);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

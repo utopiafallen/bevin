@@ -2082,6 +2082,7 @@
     function startAssistantMsg() {
       var m = document.createElement("div");
       m.className = "msg msg-assistant";
+      m._chatLive = true;
       // The bubble starts with an animated "Thinking…" placeholder (removed
       // on the first paint, when real content lands). The stats line under
       // the bubble is filled live while the reply streams, then finalized
@@ -5920,6 +5921,131 @@
       return true;
     }
 
+    function captureChatRowState(el) {
+      var openIdx = [];
+      Array.prototype.forEach.call(el.querySelectorAll("details"), function (d, i) { if (d.open) openIdx.push(i); });
+      var hadFocus = el.contains(document.activeElement);
+      var sel = window.getSelection();
+      var selInfo = null;
+      if (sel && sel.rangeCount > 0) {
+        var range = sel.getRangeAt(0);
+        if (el.contains(range.startContainer) && el.contains(range.endContainer)) {
+          var pre = range.cloneRange();
+          pre.selectNodeContents(el);
+          pre.setEnd(range.startContainer, range.startOffset);
+          var startOff = pre.toString().length;
+          selInfo = { start: startOff, end: startOff + range.toString().length };
+        }
+      }
+      return { openIdx: openIdx, hadFocus: hadFocus, sel: sel, selInfo: selInfo };
+    }
+
+    function restoreChatRowState(el, state) {
+      if (!el || !state) return;
+      Array.prototype.forEach.call(el.querySelectorAll("details"), function (d, i) { if (state.openIdx.indexOf(i) !== -1) d.open = true; });
+      if (state.hadFocus) {
+        var f = el.querySelector("textarea, input, button, [tabindex]");
+        if (f) f.focus();
+      }
+      if (!state.selInfo || !state.sel) return;
+      var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      var node, pos = 0, startNode = null, startOff = 0, endNode = null, endOff = 0;
+      while ((node = walker.nextNode())) {
+        var len = node.textContent.length;
+        if (startNode === null && pos + len >= state.selInfo.start) { startNode = node; startOff = state.selInfo.start - pos; }
+        if (endNode === null && pos + len >= state.selInfo.end) { endNode = node; endOff = state.selInfo.end - pos; }
+        pos += len;
+        if (startNode && endNode) break;
+      }
+      if (startNode && endNode) {
+        var range = document.createRange();
+        range.setStart(startNode, startOff);
+        range.setEnd(endNode, endOff);
+        state.sel.removeAllRanges();
+        state.sel.addRange(range);
+      }
+    }
+
+    // Match a live assistant overlay by stream identity first, then by its
+    // raw/visible content. Position in the log is not an identity signal.
+    function findLiveAssistantForMessage(m, allowCurrentStream) {
+      var carrier = streamCarrierRow && streamCarrierRow.m;
+      if (carrier && carrier.parentNode === chatLog && !carrier.getAttribute("data-seq") && m.tool_calls && m.tool_calls.length) return carrier;
+      var toolOnly = m.tool_calls && m.tool_calls.length && !m.content && !m.reasoning;
+      if (toolOnly) return null; // the history renderer adopts the early tool row, not the bare placeholder
+      if (streamAsst && streamAsst.m && streamAsst.m.parentNode === chatLog && !streamAsst.m.getAttribute("data-seq")) {
+        var live = streamAsst.m;
+        var buf = streamAsst.buf || "";
+        var trace = streamReasoning || "";
+        if (allowCurrentStream || (m.content && buf && (m.content === buf || m.content.indexOf(buf) === 0 || buf.indexOf(m.content) === 0)) || (!m.content && !buf && (!m.reasoning || m.reasoning === trace))) return live;
+      }
+      var candidates = [];
+      Array.prototype.slice.call(chatLog.children).forEach(function (el) {
+        if (el.className !== "msg msg-assistant" || el.getAttribute("data-seq")) return;
+        if (el.querySelector(".error-text")) return;
+        var bubble = el.querySelector(".bubble");
+        var text = "";
+        if (bubble) {
+          var clone = bubble.cloneNode(true);
+          var thinking = clone.querySelectorAll(".thinking");
+          for (var i = 0; i < thinking.length; i++) thinking[i].remove();
+          text = clone.textContent;
+        }
+        var pre = el.querySelector("details.reasoning pre");
+        var reasoning = pre ? pre.textContent : "";
+        var content = m.content || "", wantedReason = m.reasoning || "";
+        var match = false;
+        if (content && text && (text === content || content.indexOf(text) === 0 || text.indexOf(content) === 0)) match = true;
+        if (!match && wantedReason && reasoning === wantedReason) match = true;
+        if (!match && !content && !wantedReason && !text && !reasoning) match = true;
+        if (match) candidates.push({ el: el, text: text });
+      });
+      if (!candidates.length) {
+        var marked = Array.prototype.slice.call(chatLog.children).filter(function (el) {
+          return el._chatLive && el.className === "msg msg-assistant" && !el.getAttribute("data-seq") && !el.querySelector(".error-text");
+        });
+        return marked.length === 1 ? marked[0] : null;
+      }
+      if (streamAsst && streamAsst.m) {
+        for (var i = 0; i < candidates.length; i++) if (candidates[i].el === streamAsst.m) return streamAsst.m;
+      }
+      var best = candidates[0];
+      for (var j = 1; j < candidates.length; j++) if (candidates[j].text.length > best.text.length) best = candidates[j];
+      return best.el;
+    }
+
+    // Compute one desired order for the whole log: base groups by seq, then
+    // unmatched live overlays, then queued rows in queue order. No row-type
+    // or seq-value placement special cases are needed here.
+    function orderChatLog(log) {
+      var groups = [], bySeq = {};
+      Array.prototype.slice.call(log.children).forEach(function (el) {
+        var seq = el.getAttribute("data-seq");
+        if (seq === null) return;
+        if (!bySeq[seq]) { bySeq[seq] = { seq: Number(seq), els: [] }; groups.push(bySeq[seq]); }
+        bySeq[seq].els.push(el);
+      });
+      groups.sort(function (a, b) { return a.seq - b.seq; });
+      var overlays = [], queued = [];
+      Array.prototype.slice.call(log.children).forEach(function (el) {
+        if (el.getAttribute("data-seq") !== null) return;
+        if (el.classList.contains("msg-queued")) queued.push(el);
+        else overlays.push(el);
+      });
+      var orderedQueued = [];
+      queuedEls.forEach(function (el) { if (queued.indexOf(el) !== -1) orderedQueued.push(el); });
+      queued.forEach(function (el) { if (orderedQueued.indexOf(el) === -1) orderedQueued.push(el); });
+      var desired = [];
+      groups.forEach(function (g) { desired = desired.concat(g.els); });
+      desired = desired.concat(overlays, orderedQueued);
+      var current = Array.prototype.slice.call(log.children);
+      var same = current.length === desired.length;
+      if (same) {
+        for (var i = 0; i < current.length; i++) if (current[i] !== desired[i]) { same = false; break; }
+      }
+      if (!same) desired.forEach(function (el) { log.appendChild(el); });
+    }
+
     // Reconcile the DOM with the base model: remove base rows deleted from
     // the snapshot, insert missing rows at their seq position. Overlay
     // elements (no data-seq: chips, live bubble, optimistic rows) are never
@@ -5931,112 +6057,83 @@
       var oldHeight = scrollEl.scrollHeight;
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
-        if (seq === null) return; // overlay/untagged: not base-owned
-        // A paged response is not authoritative outside its page: preserve
-        // untracked live rows. A full snapshot replaces the base and removes
-        // every base-tagged row absent from it.
+        if (seq === null) return;
         if (!chatBaseRows[seq] && !paged) el.remove();
+      });
+
+      // Phase 1: reconcile existing rows and adopt overlays by identity.
+      // Fresh rendering is deferred until every overlay that can be matched
+      // has had its chance to be reused.
+      var pending = [], updates = [];
+      var newestAssistantSeq = null;
+      Object.keys(chatBaseRows).forEach(function (key) {
+        if (chatBaseRows[key].role !== "assistant") return;
+        var seq = Number(key);
+        if (newestAssistantSeq === null || seq > newestAssistantSeq) newestAssistantSeq = seq;
       });
       Object.keys(chatBaseRows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (seq) {
         var m = chatBaseRows[seq];
-        var el = log.querySelector('[data-seq="' + seq + '"]');
-        if (el) {
-          var prev = el._chatMsg;
+        var els = Array.prototype.slice.call(log.children).filter(function (el) {
+          return el.getAttribute("data-seq") === String(seq);
+        });
+        if (els.length) {
+          var prev = els[0]._chatMsg;
           if (prev && (prev.content !== m.content || prev.reasoning !== m.reasoning)) {
-            // Content changed: capture user-input UI state, re-render in place.
-            var openIdx = [];
-            Array.prototype.forEach.call(el.querySelectorAll("details"), function (d, i) { if (d.open) openIdx.push(i); });
-            var hadFocus = el.contains(document.activeElement);
-            // Capture the selection within this row so it can be restored
-            // on the freshly rendered row.
-            var sel = window.getSelection();
-            var selInfo = null;
-            if (sel && sel.rangeCount > 0) {
-              var range = sel.getRangeAt(0);
-              if (el.contains(range.startContainer) && el.contains(range.endContainer)) {
-                var pre = range.cloneRange();
-                pre.selectNodeContents(el);
-                pre.setEnd(range.startContainer, range.startOffset);
-                var startOff = pre.toString().length;
-                selInfo = { start: startOff, end: startOff + range.toString().length };
-              }
-            }
-            el.remove();
-            renderAndPlace(seq, m, log);
-            var fresh = log.querySelector('[data-seq="' + seq + '"]');
-            if (fresh) {
-              Array.prototype.forEach.call(fresh.querySelectorAll("details"), function (d, i) { if (openIdx.indexOf(i) !== -1) d.open = true; });
-              if (hadFocus) { var f = fresh.querySelector("textarea, input, button, [tabindex]"); if (f) f.focus(); }
-              // Restore the selection by text offsets within the fresh row.
-              if (selInfo) {
-                var walker = document.createTreeWalker(fresh, NodeFilter.SHOW_TEXT);
-                var node, pos = 0, startNode = null, startOff2 = 0, endNode = null, endOff2 = 0;
-                while ((node = walker.nextNode())) {
-                  var len = node.textContent.length;
-                  if (startNode === null && pos + len >= selInfo.start) { startNode = node; startOff2 = selInfo.start - pos; }
-                  if (endNode === null && pos + len >= selInfo.end) { endNode = node; endOff2 = selInfo.end - pos; }
-                  pos += len;
-                  if (startNode && endNode) break;
-                }
-                if (startNode && endNode) {
-                  var nr = document.createRange();
-                  nr.setStart(startNode, startOff2);
-                  nr.setEnd(endNode, endOff2);
-                  sel.removeAllRanges();
-                  sel.addRange(nr);
-                }
-              }
-            }
-          } else if (!prev) {
-            el._chatMsg = m;
+            var state = captureChatRowState(els[0]);
+            els.forEach(function (old) { old.remove(); });
+            updates.push({ seq: seq, m: m, state: state });
+          } else {
+            els.forEach(function (owned) { owned._chatMsg = m; });
           }
           return;
         }
-        // Promote an overlay row that carries this send's client_token: a
-        // queued chip or optimistic row becomes the base row in place (reuse
-        // the element) instead of inserting a duplicate.
         if (m.client_token) {
           var pidEl = log.querySelector('[data-pid="' + m.client_token + '"]');
           if (pidEl && !pidEl.getAttribute("data-seq")) {
             if (pidEl.classList.contains("msg-queued")) solidifyQueuedRow(pidEl, m);
             else { pidEl.setAttribute("data-seq", String(seq)); clearUnconfirmed(pidEl); }
             pidEl._chatMsg = m;
-            placePulledUserRow(seq, [pidEl]);
             return;
           }
         }
-        // Adopt an untagged live assistant bubble for this base row instead
-        // of inserting a duplicate (the live bubble is the turn's own reply).
+        if (m.role === "user") {
+          var queued = findQueuedRowFor(m);
+          if (queued) {
+            solidifyQueuedRow(queued, m);
+            queued._chatMsg = m;
+            return;
+          }
+        }
         if (m.role === "assistant") {
-          var lu = lastUserRow();
-          var lastUserIdx = lu ? Array.prototype.indexOf.call(log.children, lu) : -1;
-          var liveBubble = null;
-          for (var ai = log.children.length - 1; ai >= 0; ai--) {
-            var ael = log.children[ai];
-            if (ael.className !== "msg msg-assistant" || ael.getAttribute("data-seq")) continue;
-            if (ael.querySelector(".error-text")) continue;
-            if (liveBubble === null && ai > lastUserIdx) liveBubble = ael;
-          }
-          if (liveBubble) {
-            adoptReplyRow(liveBubble, m);
-            liveBubble._chatMsg = m;
+          var live = findLiveAssistantForMessage(m, seq === newestAssistantSeq);
+          if (live) {
+            adoptReplyRow(live, m);
+            live._chatMsg = m;
             return;
           }
         }
-        // A delivered steering row needs the live-tail-aware placement when
-        // this conversation already has a user row; otherwise use generic seq
-        // placement so an unrelated live overlay is not pulled into adoption.
-        renderAndPlace(seq, m, log, m.role === "user" && lastUserRow() ? placePulledUserRow : placeRowGroup);
+        pending.push({ seq: seq, m: m });
       });
-      // Keep the viewport place when rows are inserted or removed above it.
+
+      // Phase 2: render only rows that could not be matched or adopted.
+      pending.forEach(function (item) { renderRowGroup(item.seq, item.m, log); });
+      updates.forEach(function (item) { renderRowGroup(item.seq, item.m, log); });
+
+      // Phase 3: impose one desired order on base groups and overlays.
+      orderChatLog(log);
+      updates.forEach(function (item) {
+        var fresh = log.querySelector('[data-seq="' + item.seq + '"]');
+        if (fresh) restoreChatRowState(fresh, item.state);
+      });
       if (scrollEl.scrollHeight !== oldHeight) {
         scrollEl.scrollTop = oldTop + (scrollEl.scrollHeight - oldHeight);
       }
     }
 
-    // Render a base row fresh, tag its elements with seq, and place the group
-    // by seq. Shared by the insert path and the update path's re-render.
-    function renderAndPlace(seq, m, log, placeFn) {
+    // Render a base row fresh and tag every element it added. Placement is
+    // deliberately separate: reconciliation first adopts overlays, then orders
+    // the complete base + overlay list.
+    function renderRowGroup(seq, m, log) {
       var before = log.children.length;
       renderHistoryMessage(m);
       var kq = 0;
@@ -6048,6 +6145,13 @@
         log.children[t]._chatMsg = m;
         group.push(log.children[t]);
       }
+      return group;
+    }
+
+    // Legacy pull paths still place immediately; the base diff uses
+    // renderRowGroup + orderChatLog instead.
+    function renderAndPlace(seq, m, log, placeFn) {
+      var group = renderRowGroup(seq, m, log);
       if (group.length) (placeFn || placeRowGroup)(seq, group);
     }
 
