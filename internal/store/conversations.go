@@ -455,8 +455,18 @@ func (s *UserStore) ListThreads(parentID string) ([]Conversation, error) {
 	return out, rows.Err()
 }
 
+// convListCols is the slim projection for ListConversations: the
+// summary + roster read only these fields. The full convCols pulls
+// frozen_system_prompt and skill_block (rendered prompt text, KBs
+// each) for every row on every list load — the list never shows them.
+const convListCols = `id, title, created_at, last_activity_at, owner_task_id, active_model_id, reasoning_effort, purpose, workspace_id, archived_at, parent_conversation_id, origin_message_id, origin_seq`
+
+func scanConvList(rs interface{ Scan(...any) error }, c *Conversation) error {
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.WorkspaceID, &c.ArchivedAt, &c.ParentConversationID, &c.OriginMessageID, &c.OriginSeq)
+}
+
 func (s *UserStore) ListConversations() ([]Conversation, error) {
-	rows, err := s.db.Query(`SELECT ` + convCols + ` FROM conversations ORDER BY last_activity_at DESC`)
+	rows, err := s.db.Query(`SELECT ` + convListCols + ` FROM conversations ORDER BY last_activity_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +474,7 @@ func (s *UserStore) ListConversations() ([]Conversation, error) {
 	var out []Conversation
 	for rows.Next() {
 		var c Conversation
-		if err := scanConv(rows, &c); err != nil {
+		if err := scanConvList(rows, &c); err != nil {
 			return nil, err
 		}
 		out = append(out, c)

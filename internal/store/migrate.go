@@ -702,6 +702,15 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 			END;
 		`,
 	},
+	{
+		// v34: covering index for ConversationStats — the chat list's
+		// per-row count + watermark GROUP BY over messages. Without
+		// the role in the index, every list load fetched every message
+		// row just to filter on role; (conversation_id, role, seq)
+		// makes it an index-only walk.
+		version: 34,
+		up:      `CREATE INDEX IF NOT EXISTS idx_msg_conv_role_seq ON messages(conversation_id, role, seq);`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 
