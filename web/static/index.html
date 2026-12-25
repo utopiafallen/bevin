@@ -6066,8 +6066,15 @@
 
       // Phase 1: reconcile existing rows and adopt overlays by identity.
       // Fresh rendering is deferred until every overlay that can be matched
-      // has had its chance to be reused.
+      // has had its chance to be reused. The seq -> elements index is
+      // built once: rescanning log.children per base row was O(n^2) on
+      // a full snapshot.
       var pending = [], updates = [];
+      var elsBySeq = {};
+      Array.prototype.slice.call(log.children).forEach(function (el) {
+        var seq = el.getAttribute("data-seq");
+        if (seq !== null) (elsBySeq[seq] || (elsBySeq[seq] = [])).push(el);
+      });
       var newestAssistantSeq = null;
       Object.keys(chatBaseRows).forEach(function (key) {
         if (chatBaseRows[key].role !== "assistant") return;
@@ -6076,9 +6083,7 @@
       });
       Object.keys(chatBaseRows).map(Number).sort(function (a, b) { return a - b; }).forEach(function (seq) {
         var m = chatBaseRows[seq];
-        var els = Array.prototype.slice.call(log.children).filter(function (el) {
-          return el.getAttribute("data-seq") === String(seq);
-        });
+        var els = elsBySeq[String(seq)] || [];
         if (els.length) {
           var prev = els[0]._chatMsg;
           if (prev && (prev.content !== m.content || prev.reasoning !== m.reasoning)) {
@@ -6208,6 +6213,17 @@
           applyChatSnapshot(d.state_version, msgs, snapshotPaged);
           diffChatLog(snapshotPaged);
         }
+        // One seq -> elements index for the whole pull: the per-message
+        // querySelector scans below were O(n) each (the orphan /
+        // compaction scans O(n) per hit) — O(n^2) on a full snapshot.
+        // The orphan / compaction lists scan lazily once, on first need.
+        var seqEls = {};
+        Array.prototype.slice.call(log.children).forEach(function (el) {
+          var s = el.getAttribute("data-seq");
+          if (s !== null) (seqEls[s] || (seqEls[s] = [])).push(el);
+        });
+        var orphanEls = null;
+        var compactionMarks = null;
         msgs.forEach(function (m) {
           if (m.role === "browser_flow" || m.role === "vault_flow") {
             // The flow / vault card settles IN PLACE (the seq is
@@ -6215,7 +6231,8 @@
             // row): update the on-screen card's state, render it when
             // it isn't on screen yet (a card persisted while this tab
             // was away).
-            var fex = log.querySelector('[data-seq="' + m.seq + '"]');
+            var fexList = seqEls[String(m.seq)];
+            var fex = fexList && fexList[0] || null;
             var isFlow = m.role === "browser_flow";
             if (fex && (isFlow ? fex.classList.contains("msg-flow") : fex.classList.contains("msg-vault"))) {
               var fcard = null;
@@ -6230,7 +6247,8 @@
             appended++;
             return;
           }
-          var seqEx = log.querySelector('[data-seq="' + m.seq + '"]');
+          var seqList = seqEls[String(m.seq)];
+          var seqEx = seqList && seqList[0] || null;
           if (seqEx) {
             if (m.role === "assistant" && m.content) {
               // The reply is already on screen (this tab saw the done
@@ -6238,9 +6256,9 @@
               // streamed the turn to completion into a fresh bubble):
               // the turn's dead remnant (see rowHasSettledContent) is
               // dropped — the tagged row is the record.
-              var orphans = log.querySelectorAll(".msg.msg-assistant");
-              for (var oi = 0; oi < orphans.length; oi++) {
-                var oe = orphans[oi];
+              if (orphanEls === null) orphanEls = Array.prototype.slice.call(log.querySelectorAll(".msg.msg-assistant"));
+              for (var oi = 0; oi < orphanEls.length; oi++) {
+                var oe = orphanEls[oi];
                 if (oe.getAttribute("data-seq") || oe.querySelector(".error-text")) continue;
                 if (rowHasSettledContent(oe)) continue; // a carrier, not a remnant
                 retireStreamErr(oe);
@@ -6259,9 +6277,8 @@
               // siblings are stuck twins — pruned here, so a pair an
               // older build already duplicated repairs itself on the
               // next sync.
-              var twins = log.querySelectorAll('[data-seq="' + m.seq + '"]');
-              for (var ti = 0; ti < twins.length; ti++) {
-                if (twins[ti] !== seqEx) twins[ti].remove();
+              for (var ti = 0; ti < seqList.length; ti++) {
+                if (seqList[ti] !== seqEx) seqList[ti].remove();
               }
             }
             return; // already on screen
@@ -6276,12 +6293,12 @@
             // "duplicate message around compaction" case. Match the
             // label's from/to first (two compactions in one pull are rare
             // but possible), else the last untagged marker.
-            var marks = log.querySelectorAll(".msg-compaction");
+            if (compactionMarks === null) compactionMarks = Array.prototype.slice.call(log.querySelectorAll(".msg-compaction"));
             var hit = null;
-            for (var mi = marks.length - 1; mi >= 0; mi--) {
-              if (marks[mi].getAttribute("data-seq")) continue;
-              if (!hit) hit = marks[mi];
-              var lab = marks[mi].querySelector(".cp-label");
+            for (var mi = compactionMarks.length - 1; mi >= 0; mi--) {
+              if (compactionMarks[mi].getAttribute("data-seq")) continue;
+              if (!hit) hit = compactionMarks[mi];
+              var lab = compactionMarks[mi].querySelector(".cp-label");
               if ((m.compacted_from || m.compacted_to) && lab && lab.textContent === compactionLabel(m.compacted_from, m.compacted_to)) { hit = marks[mi]; break; }
             }
             if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }
@@ -6388,9 +6405,9 @@
               // carriers untagged WITH content (the done payload tags
               // only the final bubble, the tool chips tag at render),
               // and pruning them deletes the turn's own replies.
-              var orphans = log.querySelectorAll(".msg.msg-assistant");
-              for (var oi = 0; oi < orphans.length; oi++) {
-                var oe = orphans[oi];
+              if (orphanEls === null) orphanEls = Array.prototype.slice.call(log.querySelectorAll(".msg.msg-assistant"));
+              for (var oi = 0; oi < orphanEls.length; oi++) {
+                var oe = orphanEls[oi];
                 if (oe === adoptedEl) continue;
                 if (oe.getAttribute("data-seq") || oe.querySelector(".error-text")) continue;
                 if (rowHasSettledContent(oe)) continue; // a carrier, not a remnant
@@ -8192,15 +8209,15 @@ if (threadPaneEl) {
         // scoped doSync. The main view's path is untouched.
         var tconv = threadView && threadView.getConvId();
         if (tconv && d.conversation_id === tconv) {
-          threadView.scheduleSync(threadView.hasRow(d.seq)); // an on-screen row may be a deletion
+          threadView.scheduleSync(!!d.deleted); // only a deletion needs a full reconciliation
           return;
         }
         if (d.conversation_id !== mainView.getConvId()) { scheduleListSync(); return; }
         // The base model discards stale snapshots itself (applyChatSnapshot),
-        // so every nudge schedules a sync. An on-screen row may be a deletion,
-        // which needs a full reconciliation; other nudges use the paged path.
-        var nudgeRow = chatLog.querySelector('[data-seq="' + d.seq + '"]');
-        mainView.scheduleSync(!!nudgeRow); // an on-screen row may be a deletion; force full reconciliation
+        // so every nudge schedules a sync. An append is fully served by the
+        // paged path; only a deletion (the deleted flag — a paged merge
+        // cannot prove a row vanished) needs a full reconciliation.
+        mainView.scheduleSync(!!d.deleted);
       });
       // The thread badge nudge (the design log's CHAT THREADS): a thread
       // was created or a reply landed in it — the list syncs (the thread
