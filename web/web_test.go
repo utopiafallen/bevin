@@ -998,14 +998,14 @@ func TestStreamDropRepairWiring(t *testing.T) {
 		// Sibling dead remnants of the same turn (a re-attach after the
 		// drop rendered a second live bubble) are removed — the adopted
 		// row is the record.
-		`var orphans = log.querySelectorAll(".msg.msg-assistant");`,
+		`if (orphanEls === null) orphanEls = Array.prototype.slice.call(log.querySelectorAll(".msg.msg-assistant"));`,
 		// The hang's SECOND form: the re-attach SUCCEEDED (this tab saw
 		// the done live, the reply is already on screen) but the
 		// original send bubble still hangs untagged below the user row.
 		// The "already on screen" early-return must prune it too —
 		// without that the user keeps a permanent "Thinking…" row above
 		// the complete reply.
-		`var seqEx = log.querySelector('[data-seq="' + m.seq + '"]');`,
+		`var seqList = seqEls[String(m.seq)];`,
 		`return; // already on screen`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
@@ -1111,7 +1111,7 @@ func TestQueueDupWiring(t *testing.T) {
 		`var wd = new Date(m.created_at);`,
 		// doSync's same-seq user-row prune (the self-heal).
 		`// FIRST row carrying the seq is the record, its same-seq`,
-		`var twins = log.querySelectorAll('[data-seq="' + m.seq + '"]');`,
+		`for (var ti = 0; ti < seqList.length; ti++) {`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the queue-dup wiring: %s", want)
