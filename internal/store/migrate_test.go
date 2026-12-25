@@ -99,6 +99,12 @@ func checkPostMigration(t *testing.T, dir string) {
 	if err := raw.QueryRow(`SELECT COUNT(*) FROM agent_messages`).Scan(&n); err != nil {
 		t.Fatalf("agent_messages not queryable: %v", err)
 	}
+	// v35: the history-load expiry sweep must be able to seek pending rows
+	// by expiry instead of scanning the whole agent_messages table.
+	var indexName string
+	if err := raw.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_am_state_expires'`).Scan(&indexName); err != nil {
+		t.Fatalf("agent_messages expiry index missing: %v", err)
+	}
 	// v4: the tasks origin column exists.
 	if err := raw.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'origin_conversation_id'`).Scan(&n); err != nil {
 		t.Fatalf("tasks origin column not queryable: %v", err)

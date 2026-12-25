@@ -711,6 +711,13 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		version: 34,
 		up:      `CREATE INDEX IF NOT EXISTS idx_msg_conv_role_seq ON messages(conversation_id, role, seq);`,
 	},
+	{
+		// v35: every history load sweeps expired agent messages. The sweep
+		// filters state + expires_at; without this index SQLite scans the
+		// whole queue on each /messages response.
+		version: 35,
+		up:      `CREATE INDEX IF NOT EXISTS idx_am_state_expires ON agent_messages(state, expires_at);`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 
