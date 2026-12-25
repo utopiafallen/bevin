@@ -8142,14 +8142,22 @@ if (threadPaneEl) {
     // queue re-render PULLS the queue state, so a delivery whose nudge
     // was lost drops its chip here — the queued row's only other
     // self-heal was a full conversation reopen).
+    var evChannelEverOpened = false;
     function channelCatchUp() {
       nudgeLastAt = Date.now();
       scheduleListSync();
-      mainView.scheduleSync(true); // catch-up covers deletions that arrived while the channel was dark
+      // The FIRST connect is not a recovery: loadHistory already pulled
+      // the latest page, so a full (unlimited) sync here only re-downloads
+      // the whole history and re-renders it synchronously on top of the
+      // page just rendered. A paged sync is a cheap retry if that pull
+      // failed; only a reconnect / stale watchdog needs the full pass.
+      var first = !evChannelEverOpened;
+      evChannelEverOpened = true;
+      mainView.scheduleSync(!first);
       mainView.renderQueuedRows();
       var tconv = threadView && threadView.getConvId();
       if (tconv) {
-        threadView.scheduleSync(true);
+        threadView.scheduleSync(!first);
         threadView.renderQueuedRows();
       }
     }

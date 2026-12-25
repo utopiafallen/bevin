@@ -5,6 +5,8 @@
 package server
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -344,8 +346,89 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	return a, nil
 }
 
-// ServeHTTP implements http.Handler.
-func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.mux.ServeHTTP(w, r) }
+// ServeHTTP implements http.Handler. JSON responses are gzip-compressed
+// when the client accepts it (a full /messages payload is megabytes of
+// text — reasoning traces — and compresses several-fold; the reverse
+// proxy may or may not encode, so the origin does it itself). Only
+// application/json responses engage: event streams, file downloads, and
+// page assets pass through untouched.
+func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if acceptsGzip(r) {
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		a.mux.ServeHTTP(gw, r)
+		_ = gw.Close()
+		return
+	}
+	a.mux.ServeHTTP(w, r)
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, tok := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "gzip" || strings.HasPrefix(tok, "gzip;") {
+			return true
+		}
+	}
+	return false
+}
+
+// gzipResponseWriter compresses only when the handler's response is
+// JSON: the decision lands at WriteHeader, when the handler has set
+// its Content-Type. Other content types (event streams, raw files,
+// HTML) are written through uncompressed.
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz      *gzip.Writer
+	started bool // the gzip decision has been made
+}
+
+func (w *gzipResponseWriter) WriteHeader(code int) {
+	if !w.started {
+		w.started = true
+		if strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Vary", "Accept-Encoding")
+			w.Header().Del("Content-Length")
+			w.gz = gzip.NewWriter(w.ResponseWriter)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.started {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.gz != nil {
+		return w.gz.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *gzipResponseWriter) Close() error {
+	if w.gz != nil {
+		return w.gz.Close()
+	}
+	return nil
+}
+
+// Hijack passes through to the underlying writer (the node WebSocket
+// upgrade) — a gzip wrapper must not break it.
+func (w *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("underlying ResponseWriter does not support hijacking")
+}
 
 // Close releases per-user stores and stops every running user container
 // (the server-shutdown cleanup: a browser child or a host-side container
