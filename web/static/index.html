@@ -3034,6 +3034,8 @@
         await loadWorkspaces();
         if (cid !== convID) return; // a loadWorkspaces await can race a switch
         currentWorkspaceID = c.workspace_id || "";
+        wsRefMetaReady = true; // the reference frame is now this conversation's
+        wsRefFlushDeferred(currentWorkspaceID); // history bubbles rendered before the meta landed
         buildWorkspaceChip();
         // The rolling purpose is the conversation's label (it replaces the
         // title in the top bar, as in the list) — the title is the
@@ -6429,7 +6431,8 @@
       abortStream(convID);
       abandonQueueEdit(convID); // an in-progress queued edit held THIS conversation's head
       convID = null;
-      wsRefInvalidate(); // no conversation: no reference frame
+      wsRefMetaReady = false;
+      wsRefDeferred = [];
       resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
       queuedEls.forEach(function (el) { el.remove(); });
       queuedEls = []; // a new conversation has no queue
@@ -6511,7 +6514,8 @@
         abandonQueueEdit(old); // an in-progress queued edit held the OLD conversation's head
       }
       convID = id;
-      wsRefInvalidate(); // a different conversation: a different workspace is the reference frame
+      wsRefMetaReady = false; // the meta for this conversation has not landed yet
+      wsRefDeferred = []; // queued bubbles belong to the previous view (detached)
       resetSkillsPop(); // the previous conversation's list is stale until the meta load lands
       pendingModelID = "";
       pendingWorkspaceID = ""; // the opened conversation's own pointer takes over
@@ -10811,12 +10815,15 @@ if (threadPaneEl) {
     var wsRefCache = {};       // "wsId/path" -> the resolve fetch's promise (the entry or null)
     var wsRefBareCache = {};   // "wsId/name" -> the by-name fetch's promise (the entry or null)
     var wsRefByNamePending = {}; // wsId -> { waiters: {name: [resolve fns]} } (unflushed batch)
+    var wsRefMetaReady = false;  // currentWorkspaceID belongs to the open conversation
+    var wsRefDeferred = [];    // bubbles rendered before the meta landed (queued for the flush)
     var wsRefLinkCap = 20;  // links per bubble (a fence full of names is not a reference)
 
     // wsRefInvalidate: the disk moved — a turn finished (the agent may
-    // have written or renamed files) or the conversation switched (a
-    // different workspace is the reference frame). Cached answers are
-    // dropped before the next render pass.
+    // have written or renamed files) or a file-browser mutation landed
+    // (upload / delete / folder create, via loadWsFiles). The caches
+    // are keyed by wsId, so a conversation switch alone is not a disk
+    // event and drops nothing: switching back reuses the answers.
     function wsRefInvalidate() {
       wsRefCache = {};
       wsRefBareCache = {};
@@ -10912,7 +10919,7 @@ if (threadPaneEl) {
 
     // wsFileRefEntry: the stat fetch for one (workspace, path) — the
     // listing's entry shape (name/path/size/modified_at/dir) or null.
-    // Cached per conversation (wsRefInvalidate drops it).
+    // Cached by workspace + path (wsRefInvalidate drops it).
     function wsFileRefEntry(wsId, p) {
       var key = wsId + "/" + p;
       if (!wsRefCache[key]) {
@@ -10929,8 +10936,8 @@ if (threadPaneEl) {
     // reference: it stays plain text). Bare names queue into one batch
     // per workspace (flushed on a microtask, so every bubble rendered
     // in one pass — a history page — shares one POST and one server
-    // walk, and the response carries only the matches). Cached per
-    // conversation (wsRefInvalidate drops it).
+    // walk, and the response carries only the matches). Cached by
+    // workspace + name (wsRefInvalidate drops it).
     function wsFileRefResolveBare(wsId, name) {
       var key = wsId + "/" + name;
       if (!wsRefBareCache[key]) {
@@ -11006,8 +11013,20 @@ if (threadPaneEl) {
     // never touched by the renderer again). wsId = the conversation's
     // loaded workspace (the reference frame for the relative + bare
     // candidates; the absolute ones carry their own).
+    //
+    // The history render outruns loadConvMeta, so on a switch the
+    // wsId passed here is still the PREVIOUS conversation's workspace
+    // (or "" on first open). Resolving against that frame wastes a
+    // full server walk and links into the wrong workspace — and the
+    // scanned guard would never re-run. Until the meta for the open
+    // conversation has landed (wsRefMetaReady), the bubble queues in
+    // wsRefDeferred for wsRefFlushDeferred instead of marking scanned.
     function linkifyWsFileRefs(bubble, wsId) {
       if (!bubble || bubble.getAttribute("data-wsref-scanned")) return;
+      if (!wsRefMetaReady) {
+        if (wsRefDeferred.indexOf(bubble) === -1) wsRefDeferred.push(bubble);
+        return;
+      }
       bubble.setAttribute("data-wsref-scanned", "1");
       var doc = bubble.ownerDocument;
       // The candidate text: the bubble's text nodes in document order
@@ -11049,6 +11068,16 @@ if (threadPaneEl) {
           });
         })(cands[i]);
       }
+    }
+
+    // wsRefFlushDeferred: the meta for the open conversation has
+    // landed and wsId is now the right reference frame — run the
+    // queued history bubbles through the pass with it.
+    function wsRefFlushDeferred(wsId) {
+      if (!wsRefDeferred.length) return;
+      var bubbles = wsRefDeferred;
+      wsRefDeferred = [];
+      bubbles.forEach(function (b) { linkifyWsFileRefs(b, wsId); });
     }
 
     // The click: ONE delegated listener on the document (the thread
@@ -11230,6 +11259,9 @@ if (threadPaneEl) {
         var d = await (await fetch("/api/workspaces/" + ws.current + "/files")).json();
         ws.files = d.files || [];
         renderWsFiles();
+        // The disk moved under the chat's file references (upload /
+        // delete / folder create all re-fetch through here).
+        wsRefInvalidate();
       } catch (err) {
         wsMsg("⚠ " + err.message, true);
       }

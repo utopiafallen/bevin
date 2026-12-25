@@ -41,9 +41,11 @@ html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "<
 // Test seams: the candidate core, the render pass, the cache reset,
 // the locator, and the explicit-workspace preview entry.
 for (const [needle, seam] of [
+  ["    var wsRefMetaReady = false;", "    window.__setWsRefMetaReady = function (v) { wsRefMetaReady = v; };"],
   ["    function wsFileRefCandidates(text) {", "    window.__wsFileRefCandidates = wsFileRefCandidates;"],
   ["    function wsFileRefLocate(bubble, start, len) {", "    window.__wsFileRefLocate = wsFileRefLocate;"],
   ["    function linkifyWsFileRefs(bubble, wsId) {", "    window.__linkifyWsFileRefs = linkifyWsFileRefs;"],
+  ["    function wsRefFlushDeferred(wsId) {", "    window.__wsRefFlushDeferred = wsRefFlushDeferred;"],
   ["    function wsRefInvalidate() {", "    window.__wsRefInvalidate = wsRefInvalidate;"],
   ["    async function openWsPreviewAt(wsId, f) {", "    window.__openWsPreviewAt = openWsPreviewAt;"],
 ]) {
@@ -139,7 +141,8 @@ window.fetch = fetchImpl;
 // the identity directly (the top-level var IS window.me).
 window.me = { handle: "tester", role: "user" };
 
-const missing = ["wsFileRefCandidates", "wsFileRefLocate", "linkifyWsFileRefs", "wsRefInvalidate", "openWsPreviewAt"].filter((k) => typeof window["__" + k] !== "function");
+const missing = ["wsFileRefCandidates", "wsFileRefLocate", "linkifyWsFileRefs", "wsRefInvalidate", "wsRefFlushDeferred", "openWsPreviewAt"].filter((k) => typeof window["__" + k] !== "function")
+  .concat(["__setWsRefMetaReady"].filter((k) => typeof window[k] !== "function"));
 if (missing.length) {
   console.error("FATAL: the test seams did not land: " + missing.join(", "));
   jsdomErrors.slice(0, 20).forEach((e) => console.error("  jsdomError: " + e));
@@ -232,6 +235,10 @@ const linkify = async (text, wsId) => {
 };
 const spans = (b) => [...b.querySelectorAll(".ws-file-ref")];
 
+// The meta for the open conversation has landed (loadConvMeta sets
+// wsRefMetaReady) — the live flow below renders against a ready frame.
+window.__setWsRefMetaReady(true);
+
 const byNameBefore = state.byNameFetches.length;
 let b1 = await linkify("the plan is in docs/plan.md (see notes.md) and a.md plus missing.md", ID);
 let s1 = spans(b1);
@@ -278,6 +285,39 @@ window.__wsRefInvalidate();
 b1 = await linkify("notes.md again", ID);
 check("flow: after invalidation a bare reference links again", spans(b1).length, 1);
 check("flow: after invalidation the bare batch is asked again", state.byNameFetches.length > byName2, true);
+
+// Meta deferral: the history render outruns loadConvMeta, so a bubble
+// rendered before the meta lands must NOT resolve against the previous
+// conversation's workspace (or "" on first open) — it queues, unmarked,
+// and the meta flush runs it against the right frame.
+window.__setWsRefMetaReady(false);
+const deferBefore = state.byNameFetches.length;
+const db = document.createElement("div");
+db.className = "bubble";
+db.textContent = "see log.txt"; // uncached: the flush must fetch it
+document.body.appendChild(db);
+window.__linkifyWsFileRefs(db, ID);
+await sleep(30);
+check("defer: rendered before meta, no batch fires", state.byNameFetches.length, deferBefore);
+check("defer: the bubble is not marked scanned yet", db.getAttribute("data-wsref-scanned"), null);
+window.__setWsRefMetaReady(true);
+window.__wsRefFlushDeferred(ID);
+await sleep(40);
+check("defer: the meta flush links the queued bubble", spans(db).length, 1);
+check("defer: exactly one batch fired on flush", state.byNameFetches.length - deferBefore, 1);
+
+// Cache persistence: answers are keyed by workspace, not conversation —
+// a repeat bare name in a new bubble links from cache, no second batch.
+const cacheBefore = state.byNameFetches.length;
+const cb = document.createElement("div");
+cb.className = "bubble";
+cb.textContent = "notes.md once more";
+document.body.appendChild(cb);
+window.__linkifyWsFileRefs(cb, ID);
+await sleep(40);
+check("cache: a repeat bare name links from cache", spans(cb).length, 1);
+check("cache: no second batch for a cached name", state.byNameFetches.length, cacheBefore);
+window.__setWsRefMetaReady(true);
 
 // The click: the document-delegated handler opens the preview modal
 // (the workspace panel is CLOSED — no file-browser navigation).
