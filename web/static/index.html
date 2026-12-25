@@ -6023,7 +6023,10 @@
             return;
           }
         }
-        renderAndPlace(seq, m, log);
+        // A delivered steering row needs the live-tail-aware placement when
+        // this conversation already has a user row; otherwise use generic seq
+        // placement so an unrelated live overlay is not pulled into adoption.
+        renderAndPlace(seq, m, log, m.role === "user" && lastUserRow() ? placePulledUserRow : placeRowGroup);
       });
       // Keep the viewport place when rows are inserted or removed above it.
       if (scrollEl.scrollHeight !== oldHeight) {

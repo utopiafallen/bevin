@@ -480,6 +480,30 @@ log.appendChild(zeroRow2);
 model.placePulledUserRow(0, [zeroRow2]);
 check("pulled seq zero stays below an existing zero row", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "0,0,1,2");
 
+// ---- token-less mid-turn steering: the delivered user row must precede the live reply ----
+window.mainView.setConvId("steer");
+log.innerHTML = "";
+model.applyChatSnapshot(1, [
+  { seq: 1, role: "user", content: "first message" },
+  { seq: 2, role: "assistant", content: "earlier reply" }
+], false);
+model.diffChatLog();
+const steeringLive = model.startAssistantMsg();
+steeringLive.bubble.textContent = "answering steering";
+model.renderQueuedRows([{ id: 91, content: "steering message", images: [], location: null, held: false }]);
+const steeringMessages = [
+  { seq: 1, role: "user", content: "first message" },
+  { seq: 2, role: "assistant", content: "earlier reply" },
+  { seq: 3, role: "user", content: "steering message" },
+  { seq: 4, role: "assistant", content: "answering steering" }
+];
+model.applyChatSnapshot(2, steeringMessages, false);
+model.diffChatLog();
+model.renderQueuedRows([]);
+check("token-less steering stays above the live reply", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "1,2,3,4");
+check("token-less steering has no duplicate live assistant bubble", log.querySelectorAll(".msg.msg-assistant:not([data-seq])").length, 0);
+window.mainView.setConvId(null);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);
