@@ -218,24 +218,26 @@ func (l *Llama) assignSlotLocked(sc *slotCache, convID string, numSlots int) int
 // saveSlotCache saves a slot's KV cache to a file (POST /slots/{id}?action=save).
 // Best-effort: failures are logged, never fatal.
 func (l *Llama) saveSlotCache(ctx context.Context, slot int, filename string) {
-	l.slotAction(ctx, "save", slot, map[string]any{"filename": filename}, "save", filename)
+	_ = l.slotAction(ctx, "save", slot, map[string]any{"filename": filename}, "save", filename)
 }
 
 // restoreSlotCache restores a slot's KV cache from a file
 // (POST /slots/{id}?action=restore). Best-effort: a missing/mismatched file is
 // a non-fatal failure (the slot then starts with a cold cache).
 func (l *Llama) restoreSlotCache(ctx context.Context, slot int, filename string) {
-	l.slotAction(ctx, "restore", slot, map[string]any{"filename": filename}, "restore", filename)
+	_ = l.slotAction(ctx, "restore", slot, map[string]any{"filename": filename}, "restore", filename)
 }
 
 // deleteSlotCache deletes a conversation's on-disk KV cache file on the
 // server (POST /slots/{id}?action=delete). The fork's delete action is
 // SLOT-AGNOSTIC: it removes the named file and never touches any slot's
 // in-memory KV state, so any valid slot id serves as the address (slot 0
-// always exists). Best-effort: a server failure is logged, never fatal.
-func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) {
+// always exists). Best-effort: a server failure is logged, never fatal —
+// the caller that needs to know (the archive purge sweep) reads the
+// returned error and retries on a later tick.
+func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) error {
 	filename := cacheFile(convID)
-	l.slotAction(ctx, "delete", slot, map[string]any{"filename": filename}, "delete", filename)
+	return l.slotAction(ctx, "delete", slot, map[string]any{"filename": filename}, "delete", filename)
 }
 
 // SaveConversationCache saves the conversation's pinned slot's KV cache to
@@ -277,11 +279,13 @@ func (l *Llama) SaveConversationCache(ctx context.Context, convID string) {
 // conversation" so the slot's next conversation restores ITS OWN cache
 // instead of the release-save rule re-saving the closed conversation's
 // in-memory KV back to disk at its next slot release (the one path that
-// would resurrect the deleted file). Best-effort: the delete failure is logged, never
-// returned. Called once per distinct llama server (baseURL).
-func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey string) {
+// would resurrect the deleted file). Called once per distinct llama server
+// (baseURL). Returns the delete error (if any) so the archive purge sweep
+// can retry on a later tick; delete paths that are already best-effort
+// ignore it.
+func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey string) error {
 	if convID == "" {
-		return
+		return nil
 	}
 	sc := slotCacheFor(baseURL)
 	sc.mu.Lock()
@@ -294,15 +298,15 @@ func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey s
 		}
 	}
 	sc.mu.Unlock()
-	NewLlama(baseURL, apiKey).deleteSlotCache(ctx, 0, convID)
+	return NewLlama(baseURL, apiKey).deleteSlotCache(ctx, 0, convID)
 }
 
 // slotAction issues a native slot API call at the server root:
 // POST /slots/{slot}?action={save|restore|delete}. A non-nil body is sent as
-// JSON (save/restore/delete carry {filename}). Best-effort: the
-// failure is logged and swallowed (the request continues normally — the
-// user's explicit requirement).
-func (l *Llama) slotAction(ctx context.Context, action string, slot int, body map[string]any, verb, filename string) {
+// JSON (save/restore/delete carry {filename}). Failures are logged and
+// returned; save/restore callers ignore the error (best-effort), the
+// delete caller reports it so the archive purge sweep can retry.
+func (l *Llama) slotAction(ctx context.Context, action string, slot int, body map[string]any, verb, filename string) error {
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var rd io.Reader
@@ -312,7 +316,7 @@ func (l *Llama) slotAction(ctx context.Context, action string, slot int, body ma
 	}
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, fmt.Sprintf("%s/slots/%d?action=%s", l.serverRoot(), slot, action), rd)
 	if err != nil {
-		return
+		return err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -321,10 +325,12 @@ func (l *Llama) slotAction(ctx context.Context, action string, slot int, body ma
 	resp, err := l.HTTP.Do(req)
 	if err != nil {
 		log.Printf("bevin: llama cache %s failed (slot %d, %s): %v", verb, slot, filename, err)
-		return
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		log.Printf("bevin: llama cache %s failed (slot %d, %s): status %d", verb, slot, filename, resp.StatusCode)
+		return fmt.Errorf("llama cache %s: status %d", verb, resp.StatusCode)
 	}
+	return nil
 }

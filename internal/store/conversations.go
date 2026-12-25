@@ -562,6 +562,41 @@ func (s *UserStore) SetConversationArchived(id string, archived bool) error {
 	return nil
 }
 
+// ArchivedPastGrace returns the conversations whose current archive
+// period started before cutoff and whose KV cache has not been purged
+// for that period (the deferred archive purge's work list). Only
+// id + archived_at are populated. A re-archive re-stamps archived_at,
+// which re-arms the purge for the new period.
+func (s *UserStore) ArchivedPastGrace(cutoff string) ([]Conversation, error) {
+	rows, err := s.db.Query(`SELECT id, archived_at FROM conversations
+		WHERE archived_at != '' AND archived_at < ?
+		  AND (kv_cache_purged_at = '' OR kv_cache_purged_at != archived_at)
+		ORDER BY archived_at`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Conversation
+	for rows.Next() {
+		var c Conversation
+		if err := rows.Scan(&c.ID, &c.ArchivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// MarkKVCachePurged records that the conversation's KV cache was
+// purged for the archive period that started at archivedAt (the
+// deferred purge's done marker — keyed to the period, not "now", so a
+// re-archive that re-stamps archived_at re-arms the purge even when
+// the stamps share a second).
+func (s *UserStore) MarkKVCachePurged(id, archivedAt string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET kv_cache_purged_at = ? WHERE id = ?`, archivedAt, id)
+	return err
+}
+
 // SetConversationLastWake stamps the wake spacing clock for this
 // conversation (R1 — the human-facing recipient; R2 wakes stamp the
 // owning task row). Fixed-width RFC3339 seconds.

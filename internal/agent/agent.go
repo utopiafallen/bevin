@@ -589,6 +589,10 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// Shares the ingest sweep's lifecycle: both are periodic background
 	// passes, and Close's cancel covers both.
 	a.startReflectionSweep(a.ingestCtx)
+	// The deferred archive KV-cache purge (archiving stamps only; the
+	// sweep deletes caches that have stayed archived past the grace
+	// period). Same lifecycle as the other sweeps.
+	a.startArchiveKVCacheSweep(a.ingestCtx)
 	// The provider health monitor (PROVIDER HEALTH — the periodic Models()
 	// probe pass; the live-call marks come from the turn loop). OPT-IN via
 	// WithHealthProbe (the server's wiring enables it; hand-built test
@@ -2430,9 +2434,10 @@ func (a *Agent) DeleteConversation(ctx context.Context, handle, convID string) e
 // conversation on every distinct llama server in the config (the server
 // releases the conversation's slot cache — memory and disk). It dedupes by
 // base URL (several models may share one llama server; the cache is a
-// per-server resource) and is best-effort (a server blip is logged inside the
-// provider, never returned).
-func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string) {
+// per-server resource) and attempts every server even if one fails;
+// the returned error reports the first failure (the archive purge sweep
+// retries on a later tick; delete paths ignore it).
+func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string) error {
 	a.cfgMu.Lock()
 	type srv struct{ base, key string }
 	seen := map[string]struct{}{}
@@ -2448,9 +2453,13 @@ func (a *Agent) deleteLlamaConversationCache(ctx context.Context, convID string)
 		servers = append(servers, srv{m.BaseURL, m.APIKey})
 	}
 	a.cfgMu.Unlock()
+	var firstErr error
 	for _, s := range servers {
-		provider.DeleteLlamaConversationCache(ctx, s.base, convID, s.key)
+		if err := provider.DeleteLlamaConversationCache(ctx, s.base, convID, s.key); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
 // ConversationSummary is one row of the user's conversation list: the
@@ -2730,26 +2739,16 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 		}
 	}
 	// The archive stamp (the CHAT ARCHIVE section): visibility only —
-	// the conversation keeps its messages and stays usable.
+	// the conversation keeps its messages and stays usable. The KV
+	// cache is NOT deleted here: archiving returns immediately (the
+	// old synchronous per-server delete blocked the PATCH for up to
+	// 30s per llama server while busy), and a conversation restored
+	// inside the grace period keeps its warm cache. The deferred
+	// purge (startArchiveKVCacheSweep) deletes the cache once the
+	// conversation has stayed archived past archiveKVCacheGrace.
 	if archived != nil {
 		if err := us.SetConversationArchived(convID, *archived); err != nil {
 			return nil, err
-		}
-		// Closing the conversation releases its KV cache (the KV-CACHE
-		// HYGIENE rule): every llama provider deletes the conversation's
-		// slot cache entry (the delete path's helper — the slot's
-		// in-memory KV + the on-disk cache_conv_<id>.bin, best-effort, a
-		// no-op when never pinned on that server this run) and the holder
-		// tracking is cleared (the file it points at is gone — otherwise
-		// model resolution would keep preferring a backend with no cache
-		// left). A restore changes nothing here: the conversation stays
-		// usable, and the next llama completion re-saves the cache +
-		// re-records the holder.
-		if *archived {
-			a.deleteLlamaConversationCache(ctx, convID)
-			if cerr := us.SetConversationKVBackend(convID, ""); cerr != nil {
-				log.Printf("bevin: clearing kv-cache backend tracking for archived conversation %s: %v", convID, cerr)
-			}
 		}
 	}
 	c, err := us.GetConversation(convID)

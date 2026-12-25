@@ -584,15 +584,15 @@ func TestSystemOwnedConversationKeepsKVCache(t *testing.T) {
 	}
 }
 
-// TestArchiveConversationReleasesKVCache verifies the KV-CACHE HYGIENE
-// release: archiving a conversation deletes its slot cache
-// entries on every llama provider (the same cleanup the conversation
-// delete runs — the pinned slot's in-memory KV + the on-disk
-// cache_conv_<id>.bin, via the slot API's delete action) and clears the
-// KV-cache holder tracking (the file it points at is gone), while the
+// TestArchiveConversationReleasesKVCache verifies the deferred
+// KV-CACHE HYGIENE release: archiving stamps only (no cache delete,
+// holder tracking kept — a restore inside the grace period keeps the
+// warm cache); once the conversation has stayed archived past the
+// grace period the sweep deletes its slot cache entries on every
+// llama provider and clears the holder tracking, while the
 // conversation row itself stays (archive is a visibility stamp).
-// Restoring the conversation issues no further delete and leaves it
-// usable — the next turn's release save re-saves the cache + the next model
+// Restoring the conversation issues no delete and leaves it usable —
+// the next turn's release save re-saves the cache + the next model
 // call re-records the holder.
 func TestArchiveConversationReleasesKVCache(t *testing.T) {
 	type slotCall struct {
@@ -691,16 +691,35 @@ func TestArchiveConversationReleasesKVCache(t *testing.T) {
 	if conv.ArchivedAt == nil {
 		t.Fatal("conversation row's ArchivedAt is nil after archiving")
 	}
+	if got := snapshot(); count(got, "delete") != 0 {
+		t.Fatalf("archiving must NOT delete the cache during the grace period, calls = %+v", got)
+	}
+	if b, err := us.GetConversationKVBackend(convID); err != nil || b != srv.URL {
+		t.Fatalf("post-archive kv backend = (%q, %v), want (%q, nil) (tracking kept during grace)", b, err, srv.URL)
+	}
+
+	// Past the grace period the sweep purges the cache: exactly one
+	// delete of the conversation's file, and the holder tracking
+	// clears (the file is gone).
+	origGrace := archiveKVCacheGrace
+	archiveKVCacheGrace = -time.Hour // every archived row is past grace
+	defer func() { archiveKVCacheGrace = origGrace }()
+	a.sweepArchivedKVCache(context.Background())
 	got := snapshot()
 	if count(got, "delete") != 1 {
-		t.Fatalf("archiving must issue exactly one delete (the conversation's pinned slot), calls = %+v", got)
+		t.Fatalf("the sweep must issue exactly one delete, calls = %+v", got)
 	}
 	last := got[len(got)-1]
 	if last.action != "delete" || last.filename != "cache_conv_"+convID+".bin" {
 		t.Fatalf("the delete must target the conversation's cache file, last call = %+v", last)
 	}
 	if b, err := us.GetConversationKVBackend(convID); err != nil || b != "" {
-		t.Fatalf("post-archive kv backend = (%q, %v), want (\"\", nil) (the holder file is gone)", b, err)
+		t.Fatalf("post-purge kv backend = (%q, %v), want (\"\", nil) (the holder file is gone)", b, err)
+	}
+	// A second sweep does not re-delete (the purged marker).
+	a.sweepArchivedKVCache(context.Background())
+	if got := snapshot(); count(got, "delete") != 1 {
+		t.Fatalf("a second sweep must not re-delete, calls = %+v", got)
 	}
 
 	// Restore: the stamp clears, no further delete is issued, and the

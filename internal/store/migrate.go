@@ -718,6 +718,18 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		version: 35,
 		up:      `CREATE INDEX IF NOT EXISTS idx_am_state_expires ON agent_messages(state, expires_at);`,
 	},
+	{
+		// v36: conversations.kv_cache_purged_at — the archived_at
+		// stamp of the archive period whose KV cache the deferred
+		// purge already deleted ('' = not yet purged). Archiving no
+		// longer deletes the cache synchronously; the background sweep
+		// purges conversations that have stayed archived past the
+		// grace period, and this stamp keeps it from re-deleting on
+		// every tick. A re-archive re-stamps archived_at, which
+		// re-arms the purge.
+		version: 36,
+		up:      `ALTER TABLE conversations ADD COLUMN kv_cache_purged_at TEXT NOT NULL DEFAULT '';`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

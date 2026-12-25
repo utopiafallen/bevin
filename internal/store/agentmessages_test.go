@@ -292,6 +292,13 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 			t.Fatalf("dropping %s.client_token: %v", tbl, err)
 		}
 	}
+	// v36 (archive KV-cache purge stamp) sits above v35 the same way
+	// (v35 is a CREATE INDEX — idempotent, nothing to strip): the
+	// rollback drops its column or the re-open's v36 ALTER hits a
+	// duplicate.
+	if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN kv_cache_purged_at`); err != nil {
+		t.Fatalf("dropping conversations.kv_cache_purged_at: %v", err)
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {
