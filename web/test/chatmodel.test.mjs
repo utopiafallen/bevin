@@ -520,6 +520,89 @@ check("first token-less steering row is adopted in wire order", Array.prototype.
 check("first token-less steering has no duplicate live assistant bubble", log.querySelectorAll(".msg.msg-assistant:not([data-seq])").length, 0);
 window.mainView.setConvId(null);
 
+// ---- scroll anchoring: tail appends must not pull a reader away ----
+window.mainView.setConvId("scroll");
+log.innerHTML = "";
+const scrollEl = window.document.getElementById("chatScroll");
+const rowHeight = 100;
+let scrollTopValue = 0;
+Object.defineProperty(scrollEl, "scrollHeight", {
+  configurable: true,
+  get() { return log.children.length * rowHeight; }
+});
+Object.defineProperty(scrollEl, "clientHeight", {
+  configurable: true,
+  get() { return 200; }
+});
+Object.defineProperty(scrollEl, "scrollTop", {
+  configurable: true,
+  get() { return scrollTopValue; },
+  set(value) { scrollTopValue = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); }
+});
+historyResponses.scroll = (u) => u.includes("before=") ? {
+  messages: [{ seq: 0, role: "user", content: "older" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 3
+} : {
+  messages: [
+    { seq: 1, role: "user", content: "one" },
+    { seq: 2, role: "assistant", content: "two" },
+    { seq: 3, role: "user", content: "three" }
+  ],
+  has_more: true,
+  pending_agent_messages: [],
+  state_version: 1
+};
+await model.loadHistory();
+scrollTopValue = 0; // reading older history: not within 80px of the bottom
+model.applyChatSnapshot(2, [{ seq: 4, role: "assistant", content: "tail" }], true);
+model.diffChatLog(true);
+check("tail append leaves a scrolled-up reader in place", scrollTopValue, 0);
+scrollTopValue = 0;
+await model.loadOlderMessages();
+check("prepend preserves the reader's anchor", scrollTopValue, 100);
+scrollTopValue = 300; // following the tail: 500 - 300 - 200 = 0
+model.applyChatSnapshot(4, [{ seq: 5, role: "user", content: "new tail" }], true);
+model.diffChatLog(true);
+check("tail append keeps a following reader pinned", scrollTopValue, 400);
+
+const scrollRows = [1, 2, 3, 4, 5].map(function (seq) {
+  return { seq: seq, role: seq % 2 ? "user" : "assistant", content: "row " + seq };
+});
+window.mainView.setConvId("scrollSync");
+log.innerHTML = "";
+model.applyChatSnapshot(10, scrollRows, false);
+model.diffChatLog();
+scrollTopValue = 300;
+historyResponses.scrollSync = () => new Promise((resolve) => setTimeout(() => resolve({
+  messages: scrollRows.concat([{ seq: 6, role: "user", content: "late tail" }]),
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+}), 40));
+const scrollSync = model.doSync();
+scrollTopValue = 0; // the reader moves up while the sync is in flight
+await scrollSync;
+check("sync finishing after scroll-up does not pull the reader", scrollTopValue, 0);
+
+window.mainView.setConvId("scrollPull");
+log.innerHTML = "";
+model.applyChatSnapshot(10, scrollRows, false);
+model.diffChatLog();
+scrollTopValue = 300;
+historyResponses.scrollPull = () => new Promise((resolve) => setTimeout(() => resolve({
+  messages: scrollRows.concat([{ seq: 6, role: "user", content: "late user row" }]),
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+}), 40));
+const scrollPull = model.pullNewUserRows();
+scrollTopValue = 0;
+await scrollPull;
+check("user-row pull finishing after scroll-up does not pull the reader", scrollTopValue, 0);
+window.mainView.setConvId(null);
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

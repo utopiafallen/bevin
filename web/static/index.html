@@ -1973,7 +1973,7 @@
       var log = chatScroll;
       if (log) log.scrollTop = log.scrollHeight;
     }
-    function addUserMsg(text, iso, imgs, loc, pid) {
+    function addUserMsg(text, iso, imgs, loc, pid, follow) {
       var m = document.createElement("div");
       m.className = "msg msg-user";
       // Row identity: the client token generated at send time (the send's
@@ -2028,7 +2028,7 @@
         m.querySelector(".bubble").appendChild(lc);
       }
       chatLog.appendChild(m);
-      if (!noAutoScroll) chatScroll.scrollTop = chatScroll.scrollHeight;
+      if (!noAutoScroll && follow !== false) chatScroll.scrollTop = chatScroll.scrollHeight;
       return m;
     }
 
@@ -4637,7 +4637,6 @@
     function pullNewUserRows() {
       if (!convID) return;
       var pullConvID = convID;
-      var wasAtBottom = pinScroll(chatScroll);
       var onScreen = {};
       for (var i = 0; i < chatLog.children.length; i++) {
         var s = chatLog.children[i].getAttribute("data-seq");
@@ -4648,6 +4647,7 @@
         return r.json();
       }).then(function (d) {
         if (convID !== pullConvID) return; // the view moved while the pull was in flight
+        var stillAtBottom = pinScroll(chatScroll);
         // Base reconciliation: apply the fetched paged snapshot to the model
         // and diff the DOM. All roles are passed so the model stays complete;
         // the existing per-user-row logic below keeps handling transients.
@@ -4714,7 +4714,7 @@
           renderAndPlace(m.seq, m, chatLog, placePulledUserRow);
           pulled++;
         });
-        if (pulled && wasAtBottom && !noAutoScroll) scrollChat();
+        if (pulled && stillAtBottom && !noAutoScroll) scrollChat();
       }).catch(function () {});
     }
 
@@ -5297,7 +5297,7 @@
           }
           if (!attImgs.length) attImgs = null;
         }
-        addUserMsg(m.content, m.created_at, attImgs, attLoc);
+        addUserMsg(m.content, m.created_at, attImgs, attLoc, null, pinScroll(chatScroll));
       } else if (m.role === "assistant") {
         // The row's tool calls render as indicator rows after the
         // bubble (or after the thinking-only block); a tool-call
@@ -5652,7 +5652,7 @@
         setPullLastCarrierSeq(msgs);
         if (typeof d.state_version === "number") {
           applyChatSnapshot(d.state_version, msgs, true);
-          diffChatLog(true); // inserts the older rows at their seq positions and anchors the viewport
+          diffChatLog(true, true); // older rows are prepended; preserve the viewport
         } else {
           var oldHeight = scrollEl.scrollHeight;
           var oldTop = scrollEl.scrollTop;
@@ -6052,11 +6052,12 @@
     // the snapshot, insert missing rows at their seq position. Overlay
     // elements (no data-seq: chips, live bubble, optimistic rows) are never
     // touched here. Content updates are the next increment.
-    function diffChatLog(paged) {
+    function diffChatLog(paged, prepend) {
       var log = chatLog;
       var scrollEl = chatScroll;
       var oldTop = scrollEl.scrollTop;
       var oldHeight = scrollEl.scrollHeight;
+      var wasAtBottom = pinScroll(scrollEl);
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
         if (seq === null) return;
@@ -6128,7 +6129,13 @@
         if (fresh) restoreChatRowState(fresh, item.state);
       });
       if (scrollEl.scrollHeight !== oldHeight) {
-        scrollEl.scrollTop = oldTop + (scrollEl.scrollHeight - oldHeight);
+        if (wasAtBottom) {
+          scrollChat(); // keep a following reader pinned to the new tail
+        } else if (prepend) {
+          // Only an older-page prepend adds height above the reader.
+          scrollEl.scrollTop = oldTop + (scrollEl.scrollHeight - oldHeight);
+        }
+        // Any other diff leaves a scrolled-up reader's position alone.
       }
     }
 
@@ -6177,6 +6184,7 @@
         // conversation switch, a stream that started) — re-check before
         // touching it.
         if (convID !== syncConvID || !syncReady()) return;
+        var stillAtBottom = chatAtBottom(80);
         var msgs = d.messages || [];
         var log = chatLog;
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
@@ -6416,7 +6424,7 @@
           markConvSeen(); // the new rows are on screen: the watermark advances
           applyThreadMask(); // the pane's separator count follows the new rows
           refreshThreadAffordances(); // a pulled turn's rows pick up the icon
-          scrollChat(); // wasAtBottom — keep pinned (re-measured after the append)
+          if (stillAtBottom) scrollChat(); // keep a following reader pinned
         }
       } catch (e) { /* a sync is a convenience — never break the view */ }
     }
