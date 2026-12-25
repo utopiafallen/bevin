@@ -19,7 +19,7 @@ html = html.replace(
 );
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, placePulledUserRow: placePulledUserRow, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -405,6 +405,80 @@ window.__es.fire("message", { conversation_id: "c10", seq: 1 });
 await sleep(500);
 check("an on-screen delete nudge removes the row after full sync", !!log.querySelector('[data-seq="1"]'), false);
 window.mainView.setConvId(null);
+
+// ---- final reply: the post-done full sync must not duplicate the first row ----
+window.mainView.setConvId("final");
+log.innerHTML = "";
+model.applyChatSnapshot(1, [
+  { seq: 1, role: "user", content: "first message" },
+  { seq: 2, role: "assistant", content: "earlier reply" }
+], false);
+model.diffChatLog();
+const finalLive = model.startAssistantMsg();
+finalLive.bubble.textContent = "final reply";
+finalLive.m.setAttribute("data-seq", "3");
+historyResponses.final = {
+  messages: [
+    { seq: 1, role: "user", content: "first message", reasoning: null },
+    { seq: 2, role: "assistant", content: "earlier reply", reasoning: null },
+    { seq: 3, role: "assistant", content: "final reply" }
+  ],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+};
+await model.doSync();
+check("final sync keeps exactly one first user row", log.querySelectorAll(".msg-user").length, 1);
+check("final sync keeps the first user row's content", log.querySelector(".msg-user").textContent.includes("first message"), true);
+check("final sync keeps the final assistant row", log.querySelectorAll('[data-seq="3"]').length, 1);
+check("final sync preserves wire order", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "1,2,3");
+window.mainView.setConvId(null);
+
+// ---- zero-based first seq: placement must not treat seq 0 as missing ----
+window.mainView.setConvId("zero");
+log.innerHTML = "";
+model.applyChatSnapshot(1, [
+  { seq: 0, role: "user", content: "zero first message" },
+  { seq: 1, role: "assistant", content: "earlier reply" }
+], false);
+model.diffChatLog();
+log.querySelector('[data-seq="0"]').remove();
+historyResponses.zero = {
+  messages: [
+    { seq: 0, role: "user", content: "zero first message" },
+    { seq: 1, role: "assistant", content: "earlier reply" },
+    { seq: 2, role: "user", content: "new user message" }
+  ],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+};
+await model.doSync();
+check("seq zero first row returns in wire order", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "0,1,2");
+window.mainView.setConvId(null);
+
+// ---- pulled-row placement also accepts seq zero and its anchor ----
+log.innerHTML = "";
+const higher1 = window.document.createElement("div");
+higher1.className = "msg msg-user";
+higher1.setAttribute("data-seq", "1");
+log.appendChild(higher1);
+const higher2 = window.document.createElement("div");
+higher2.className = "msg msg-assistant";
+higher2.setAttribute("data-seq", "2");
+log.appendChild(higher2);
+const zeroRow = window.document.createElement("div");
+zeroRow.className = "msg msg-user";
+zeroRow.setAttribute("data-seq", "0");
+log.appendChild(zeroRow);
+model.placePulledUserRow(0, [zeroRow]);
+check("pulled seq zero moves before higher rows", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "0,1,2");
+const zeroRow2 = window.document.createElement("div");
+zeroRow2.className = "msg msg-user";
+zeroRow2.setAttribute("data-seq", "0");
+log.appendChild(zeroRow2);
+model.placePulledUserRow(0, [zeroRow2]);
+check("pulled seq zero stays below an existing zero row", Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq")).join(","), "0,0,1,2");
 
 if (failures) {
   console.error(failures + " check(s) FAILED");
