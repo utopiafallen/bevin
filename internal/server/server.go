@@ -199,6 +199,12 @@ func NewNormal(dataDir string, srv *store.ServerStore, prov auth.Provider) (*App
 	a.ag.NotifyMessage = func(handle, convID string, seq int) {
 		a.events.broadcast(handle, event{Type: "message", ConversationID: convID, Seq: seq})
 	}
+	// Deletions ride the same event with the deleted flag: only a
+	// deletion can need the client's full-history reconciliation
+	// (an append is fully served by the paged path).
+	a.ag.NotifyMessageDeleted = func(handle, convID string, seq int) {
+		a.events.broadcast(handle, event{Type: "message", ConversationID: convID, Seq: seq, Deleted: true})
+	}
 	// The user message queue's delivery (a queued row became a P3 row at
 	// a turn's boundary or start): the "queue" nudge (the clients
 	// re-pull the strip — the delivered chip leaves) + the transcript.

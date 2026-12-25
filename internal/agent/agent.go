@@ -215,6 +215,14 @@ type Agent struct {
 	// can never lose or duplicate content).
 	NotifyMessage func(handle, convID string, seq int)
 
+	// NotifyMessageDeleted, if set, is called after a row is DELETED from
+	// a conversation (the AfterDelete hook) — the deletion twin of
+	// NotifyMessage. The server wires it to a "message" nudge with the
+	// deleted flag, so the client can reserve the full-history
+	// reconciliation for actual deletions (a paged merge cannot prove a
+	// row vanished) and keep appends on the cheap paged path.
+	NotifyMessageDeleted func(handle, convID string, seq int)
+
 	// NotifyConversation, if set, is called after one of the user's
 	// conversation rows changed in a way the conversation LIST must
 	// reflect (currently: the rolling purpose, via the set_purpose tool —
@@ -1346,7 +1354,9 @@ func (a *Agent) userStore(handle string) (*store.UserStore, error) {
 		}
 	}
 	us.AfterDelete = func(convID string, seq int) {
-		if a.NotifyMessage != nil {
+		if a.NotifyMessageDeleted != nil {
+			a.NotifyMessageDeleted(handle, convID, seq)
+		} else if a.NotifyMessage != nil {
 			a.NotifyMessage(handle, convID, seq)
 		}
 	}

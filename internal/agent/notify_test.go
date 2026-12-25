@@ -56,4 +56,20 @@ func TestNotifyMessageViaStoreHook(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("nil hook must not fire: %v", calls)
 	}
+
+	// A deletion fires NotifyMessageDeleted (not the append hook), so the
+	// client can reserve full reconciliations for actual deletions.
+	var deleted []string
+	a.NotifyMessageDeleted = func(handle, convID string, seq int) {
+		deleted = append(deleted, fmt.Sprintf("%s %s %d", handle, convID, seq))
+	}
+	if err := us.DeleteMessage(m.ID); err != nil {
+		t.Fatalf("DeleteMessage: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != want {
+		t.Fatalf("deleted hook calls = %v, want [%s]", deleted, want)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("a deletion must not fire the append hook: %v", calls)
+	}
 }

@@ -20,6 +20,7 @@ type event struct {
 	Type           string `json:"type"` // "message" | "conversation"
 	ConversationID string `json:"conversation_id"`
 	Seq            int    `json:"seq,omitempty"`    // type=message: the persisted row's seq
+	Deleted        bool   `json:"deleted,omitempty"` // type=message: the row was deleted (not appended) — the client needs a full reconciliation only for these
 	Action         string `json:"action,omitempty"` // type=conversation: created|updated|deleted
 }
 
