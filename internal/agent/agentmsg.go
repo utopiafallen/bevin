@@ -100,15 +100,23 @@ type replyState struct {
 // awaiting)"). A recipient that never turns back leaves its questions
 // awaiting (the limbo the spec states, not papers).
 func questionReplyStates(us *store.UserStore, sender, recipient string) map[int64]replyState {
-	states := map[int64]replyState{}
 	questions, err := us.SentAgentMessages(sender, "")
 	if err != nil {
-		return states
+		return map[int64]replyState{}
 	}
 	replies, err := us.ReceivedAgentMessages(recipient, sender, "")
 	if err != nil {
-		return states
+		return map[int64]replyState{}
 	}
+	return questionReplyStatesFrom(questions, replies)
+}
+
+// questionReplyStatesFrom is the pure core of questionReplyStates over
+// already-fetched rows (questions = everything the sender sent,
+// replies = everything the recipient sent back), so the conversation
+// list can compute every pair from one AllAgentMessages pass.
+func questionReplyStatesFrom(questions, replies []store.AgentMessage) map[int64]replyState {
+	states := map[int64]replyState{}
 	// First pass: id-carrying replies resolve by id.
 	resolved := map[int64]replyState{}
 	for _, r := range replies {
@@ -258,6 +266,52 @@ func awaitingReplyOut(us *store.UserStore, convID string) int {
 		}
 	}
 	return n
+}
+
+// awaitingReplyOutByConversation is awaitingReplyOut for every sender
+// in one AllAgentMessages pass (the conversation list's per-row chip —
+// the per-row version re-reads the sender's rows, and then every pair's
+// rows again, once per conversation). Same pair rule, same bounced
+// exclusion. Conversations with nothing awaiting are absent.
+func awaitingReplyOutByConversation(us *store.UserStore) map[string]int {
+	all, err := us.AllAgentMessages()
+	if err != nil {
+		return nil
+	}
+	sentByFrom := map[string][]store.AgentMessage{}
+	byPair := map[[2]string][]store.AgentMessage{} // [from, to] -> rows
+	for _, m := range all {
+		sentByFrom[m.FromConversation] = append(sentByFrom[m.FromConversation], m)
+		byPair[[2]string{m.FromConversation, m.ToConversation}] = append(byPair[[2]string{m.FromConversation, m.ToConversation}], m)
+	}
+	out := map[string]int{}
+	for sender, sent := range sentByFrom {
+		recipients := map[string]bool{}
+		for _, m := range sent {
+			if m.Kind == store.AgentMsgQuestion {
+				recipients[m.ToConversation] = true
+			}
+		}
+		n := 0
+		for rec := range recipients {
+			states := questionReplyStatesFrom(sent, byPair[[2]string{rec, sender}])
+			for _, m := range sent {
+				if m.ToConversation != rec || m.Kind != store.AgentMsgQuestion {
+					continue
+				}
+				if m.State == store.AgentMsgBounced {
+					continue
+				}
+				if !states[m.ID].resolved {
+					n++
+				}
+			}
+		}
+		if n > 0 {
+			out[sender] = n
+		}
+	}
+	return out
 }
 
 // PendingAgentMessageInfo is one UNDELIVERED inbound agent message from

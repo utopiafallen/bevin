@@ -213,6 +213,28 @@ func (s *UserStore) CountPendingAgentMessagesTo(toConvID string) (int, error) {
 	return n, err
 }
 
+// PendingAgentMessageCounts is CountPendingAgentMessagesTo for every
+// conversation in one pass (the chat list's per-row pill — a GROUP BY
+// beats N+1 per-row queries). Conversations with no pending inbound
+// are absent.
+func (s *UserStore) PendingAgentMessageCounts() (map[string]int, error) {
+	rows, err := s.db.Query(`SELECT to_conversation, COUNT(*) FROM agent_messages WHERE state = ? GROUP BY to_conversation`, AgentMsgPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var to string
+		var n int
+		if err := rows.Scan(&to, &n); err != nil {
+			return nil, err
+		}
+		out[to] = n
+	}
+	return out, rows.Err()
+}
+
 // MarkAgentMessageDelivered stamps one queue row delivered, naming the
 // consuming delivery row (the receipt's substance). The caller runs it
 // AFTER the delivery row is persisted in the target's history — marking
@@ -296,6 +318,27 @@ func (s *UserStore) ReceivedAgentMessages(from, to, since string) ([]AgentMessag
 	}
 	q += ` ORDER BY id`
 	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentMessage
+	for rows.Next() {
+		var m AgentMessage
+		if err := scanAgentMessage(rows, &m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// AllAgentMessages returns every agent message in the user's store,
+// oldest first — the batch read behind the conversation list's
+// awaiting-reply counts (one pass, grouped in memory, instead of a
+// SentAgentMessages + ReceivedAgentMessages pair per conversation).
+func (s *UserStore) AllAgentMessages() ([]AgentMessage, error) {
+	rows, err := s.db.Query(`SELECT ` + agentMessageCols + ` FROM agent_messages ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

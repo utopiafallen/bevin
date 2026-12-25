@@ -2524,14 +2524,16 @@ type ConversationSummary struct {
 	ThreadCount int `json:"thread_count,omitempty"`
 }
 
-// conversationSummary builds a ConversationSummary from a store conversation,
-// resolving the display name (the user-facing model identity) from the
-// concrete active model ID. WorkspaceID carries the ACTIVE workspace
-// (the explicit pointer, or the default harness workspace — the
-// always-active default), not the raw pointer. The row's message stats
+// conversationSummary builds a ConversationSummary from a store
+// conversation, resolving the display name (the user-facing model
+// identity) from the concrete active model ID. activeWS is the
+// conversation's ACTIVE workspace (the explicit pointer, or the default
+// harness workspace — the always-active default), resolved by the
+// caller: the list passes one fallback resolution for every default
+// row instead of re-querying the seed per row. The row's message stats
 // are filled by the callers (Conversations batches them, Conversation
 // fetches its one).
-func (a *Agent) conversationSummary(us *store.UserStore, c store.Conversation) ConversationSummary {
+func (a *Agent) conversationSummary(c store.Conversation, activeWS string) ConversationSummary {
 	archivedAt := ""
 	if c.ArchivedAt != nil {
 		archivedAt = *c.ArchivedAt
@@ -2544,7 +2546,7 @@ func (a *Agent) conversationSummary(us *store.UserStore, c store.Conversation) C
 	if c.OriginMessageID != nil {
 		originMsgID = *c.OriginMessageID
 	}
-	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: ActiveWorkspaceID(us, c.WorkspaceID), ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
+	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: activeWS, ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
 }
 
 // Conversations lists the user's conversations, most recently active
@@ -2577,20 +2579,34 @@ func (a *Agent) Conversations(handle string) ([]ConversationSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The agent-messaging list markers in two more one-pass reads (the
+	// pending-inbound counts and the awaiting-reply-out counts) — the
+	// per-row versions re-queried the agent_messages table once per
+	// conversation (and per recipient pair). Best-effort, as before:
+	// a failure leaves the markers unset rather than failing the list.
+	pendingCounts, _ := us.PendingAgentMessageCounts()
+	awaiting := awaitingReplyOutByConversation(us)
 	out := make([]ConversationSummary, 0, len(convos))
+	fallbackWS, fallbackResolved := "", false
 	for _, c := range convos {
 		if c.OwnerTaskID != nil {
 			continue // task substrate — board-only
 		}
-		s := a.conversationSummary(us, c)
+		activeWS := c.WorkspaceID
+		if activeWS == "" {
+			if !fallbackResolved {
+				fallbackWS = ActiveWorkspaceID(us, "")
+				fallbackResolved = true
+			}
+			activeWS = fallbackWS
+		}
+		s := a.conversationSummary(c, activeWS)
 		if st, ok := stats[c.ID]; ok {
 			s.MessageCount = st.MessageCount
 			s.MaxDisplaySeq = st.MaxDisplaySeq
 		}
-		if n, err := us.CountPendingAgentMessagesTo(c.ID); err == nil {
-			s.PendingAgentIn = n
-		}
-		s.AwaitingReplyOut = awaitingReplyOut(us, c.ID)
+		s.PendingAgentIn = pendingCounts[c.ID]
+		s.AwaitingReplyOut = awaiting[c.ID]
 		s.ThreadCount = threadCounts[c.ID]
 		out = append(out, s)
 	}
@@ -2609,7 +2625,7 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 	if err != nil {
 		return nil, err
 	}
-	s := a.conversationSummary(us, *c)
+	s := a.conversationSummary(*c, ActiveWorkspaceID(us, c.WorkspaceID))
 	st, err := us.ConversationStatsFor(convID)
 	if err != nil {
 		return nil, err
@@ -2737,7 +2753,7 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 	if err != nil {
 		return nil, err
 	}
-	s := a.conversationSummary(us, *c)
+	s := a.conversationSummary(*c, ActiveWorkspaceID(us, c.WorkspaceID))
 	st, err := us.ConversationStatsFor(convID)
 	if err != nil {
 		return nil, err
