@@ -10602,8 +10602,8 @@ if (threadPaneEl) {
       // card above it gets its Escape in the global handler). The job
       // DETAIL modal sits under the transcript (z 65 < 70), so it gets the
       // next Escape out.
-      if (transcriptConv) closeJobTranscript();
-      else if (!$("jobDetailModal").hidden) closeJobDetail();
+      if (e.key === "Escape" && transcriptConv) closeJobTranscript();
+      else if (e.key === "Escape" && !$("jobDetailModal").hidden) closeJobDetail();
     });
     // The image viewer modal (chat-native): the attachment previews
     // (the staged send's thumbs + the sent message's grid) open the

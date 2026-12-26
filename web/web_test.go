@@ -230,6 +230,36 @@ func TestJobsFinishedFilterWiring(t *testing.T) {
 	}
 }
 
+// TestJobTranscriptEscapeWiring pins the job-transcript keydown handler:
+// only Escape may close the transcript (or the job-detail modal beneath
+// it). The handler previously ran `if (transcriptConv) closeJobTranscript();`
+// unconditionally, so ANY key pressed while the transcript was open —
+// including typing in the moved-in chat composer — closed it instead of
+// reaching the composer.
+func TestJobTranscriptEscapeWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		`if (e.key === "Escape" && transcriptConv) closeJobTranscript();`,
+		`else if (e.key === "Escape" && !$("jobDetailModal").hidden) closeJobDetail();`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the Escape-gated transcript/detail close: %s", want)
+		}
+	}
+	if bytes.Contains(page, []byte(`if (transcriptConv) closeJobTranscript();`)) {
+		t.Errorf("index.html still closes the job transcript on any key: unconditional `if (transcriptConv) closeJobTranscript();` present")
+	}
+}
+
 // TestIndexInlineJSValid syntax-checks every inline <script> block in the
 // main user page with `node --check` (the page is the only UI with
 // hand-maintained shell logic — the sidebar/drawer wiring — so a typo there
