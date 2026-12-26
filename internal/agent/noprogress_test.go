@@ -212,6 +212,26 @@ func TestNoProgressReportProgressExcludedFromLayers(t *testing.T) {
 	}
 }
 
+// env_pty_wait is NOT an action — polling the same session (same args, same
+// "still running" result) does not fire L0/L1, does not count toward
+// totalActions, and does not stop the turn.
+func TestNoProgressEnvPtyWaitExcludedFromLayers(t *testing.T) {
+	np := newNoProgress(defaultNPCfg())
+	for iter := 0; iter < 15; iter++ {
+		np.observe(envPtyWaitTool, npJSON(t, map[string]any{"session": "s0", "timeout_seconds": 120}), "still running", true)
+		np.settle(iter)
+	}
+	if l0, l1 := np.fired(); l0 || l1 {
+		t.Error("repeating env_pty_wait should not fire L0/L1")
+	}
+	if np.totalActions != 0 {
+		t.Errorf("env_pty_wait should not count as action work (totalActions = %d)", np.totalActions)
+	}
+	if np.stopped() {
+		t.Errorf("repeating env_pty_wait should not stop the turn (conf %v)", np.confidence())
+	}
+}
+
 // Config sanitization: a zero/invalid config falls back to safe defaults
 // (a partial admin config must not disable the detector), and N/K clamp to W.
 func TestNoProgressCfgSanitize(t *testing.T) {

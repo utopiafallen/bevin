@@ -56,9 +56,9 @@ type noProgress struct {
 	// — at most one check-in per K iterations, so a stuck model isn't spammed).
 	checkinOut  bool
 	lastCheckin int
-	// window: the recent ACTION calls (report_progress excluded), each with a
-	// callKey (tool+canonical args, for L0) and a resultKey (tool+result hash,
-	// for L1). Bounded to the last W action calls.
+	// window: the recent ACTION calls (report_progress and env_pty_wait
+	// excluded), each with a callKey (tool+canonical args, for L0) and a
+	// resultKey (tool+result hash, for L1). Bounded to the last W action calls.
 	window []npRec
 
 	cfg npCfg
@@ -153,6 +153,12 @@ func newNoProgress(cfg npCfg) *noProgress {
 // layers; this tool feeds the progress signal.
 const reportProgressTool = "report_progress"
 
+// envPtyWaitTool is EXCLUDED from the L0/L1 detectors and from totalActions
+// like report_progress: polling a running pty session is waiting, not work —
+// repeated identical waits (same session, same timeout, "still running" result)
+// are the normal way to ride out a long command, not a repeat loop.
+const envPtyWaitTool = "env_pty_wait"
+
 // stopped reports whether the confidence has crossed the threshold — the
 // trigger for the forced text-only final call (the design's hard stop).
 func (np *noProgress) stopped() bool {
@@ -196,10 +202,11 @@ func (np *noProgress) signals() []string {
 }
 
 // observe records one EXECUTED tool call. report_progress updates the pending
-// declaration (declaredThisIter) and is NOT added to the action window; an
-// action call (ok) is appended to the window and trimmed to W. A FAILED call
-// (ok=false) is not recorded at all — a tool that errors is the model
-// self-healing (the error is its signal), not "no progress."
+// declaration (declaredThisIter) and is NOT added to the action window;
+// env_pty_wait is likewise NOT added (polling a running session is waiting,
+// not an action). An action call (ok) is appended to the window and trimmed
+// to W. A FAILED call (ok=false) is not recorded at all — a tool that errors
+// is the model self-healing (the error is its signal), not "no progress."
 func (np *noProgress) observe(name string, args json.RawMessage, resultText string, ok bool) {
 	if name == reportProgressTool {
 		if ok {
@@ -212,6 +219,9 @@ func (np *noProgress) observe(name string, args json.RawMessage, resultText stri
 				np.pendingNextStep = a.NextStep
 			}
 		}
+		return
+	}
+	if name == envPtyWaitTool {
 		return
 	}
 	if !ok {
