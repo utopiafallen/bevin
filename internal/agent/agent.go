@@ -3577,10 +3577,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// history on the next iteration (re-read from the store, so the request
 	// builder's compaction/selection applies to it unchanged). The loop has NO
 	// hard count cap: it stops when the no-progress confidence accumulator
-	// crosses its threshold (the model is stuck) — the call after that goes
-	// out with NO tools on the wire, forcing a plain-text answer from whatever
-	// the tool results showed (see the np state below). With an empty registry
-	// the loop body never fires and the turn is exactly today's single call.
+	// crosses its threshold (the model is stuck). The request keeps its tools;
+	// post-stop tool calls are recorded but not executed (see the np state
+	// below). With an empty registry the loop body never fires and the turn is
+	// exactly today's single call.
 	// wireTools (not tools.Wire) builds the per-turn list: web_search is
 	// filtered out while disabled/unconfigured, advance_task out of
 	// non-task conversations, and web_browser carries the matching search
@@ -3672,7 +3672,6 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 		}
 		if np.stopped() {
-			tools = nil // the forced text-only final call (the hard stop)
 			stopped = true
 		}
 		hist, err := us.ListMessages(convID)
@@ -3958,8 +3957,8 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// (the reply_start rule). This gate runs BEFORE the empty-response
 		// gate: a length-cut completion may also be empty, and it is an
 		// overflow, not a dud (the two recoveries share the one-retry
-		// discipline, but a dud must not mask an overflow). The forced
-		// text-only call (the no-progress stop) is exempt: its answer is
+		// discipline, but a dud must not mask an overflow). The no-progress
+		// stop is exempt: its answer is
 		// final by design and the stopped notice is what the user needs
 		// to see. One retry per turn: a second overflow ends the turn
 		// with the harness's UI-only notice (the user's next message
@@ -3987,8 +3986,8 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// for the retry's reply (the reply_start rule). A reasoning-only
 		// completion is NOT a dud — the model produced a completion (the
 		// genuine empty-reply class, the restored history renders it as
-		// "(empty reply)"). The forced text-only call (the no-progress stop)
-		// is exempt: an empty answer there ends the turn with the stopped
+		// "(empty reply)"). The no-progress stop is exempt: an empty answer
+		// there ends the turn with the stopped
 		// notice, which is what the user needs to see. One retry per turn
 		// (like the 5xx self-heal): a second dud ends the turn with the
 		// harness's UI-only notice (the user's next message starts a clean
@@ -4094,13 +4093,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// both — the len==0 branch above has already taken its way).
 		turnToolCalls += len(res.ToolCalls)
 		if np.stopped() {
-			// The stop: this call went out with NO tools on the wire, yet the
-			// model still returned tool calls (runaway). Executing them would
-			// defeat the stop — the turn ends here: the narration (plus the
-			// "stopped, not done" notice) is persisted as the reply and the
-			// calls are recorded as FAILED P7 rows (wire-valid complete pairs
-			// — the model sees why they never ran, and the pair can never
-			// orphan).
+			// The stop: the model returned tool calls after the no-progress
+			// threshold. Executing them would defeat the stop — the turn ends
+			// here: the narration (plus the "stopped, not done" notice) is
+			// persisted as the reply and the calls are recorded as FAILED P7 rows
+			// (wire-valid complete pairs — the model sees why they never ran, and
+			// the pair can never orphan).
 			res.Text = stripLeadingTranscriptTimestamp(res.Text) + stoppedNotice(np)
 			assistantMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
 			if err != nil {
@@ -4206,7 +4204,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// accumulate the confidence, apply decay. A check-in (a persistent,
 		// tail-appended, UI-hidden roleCheckin row) is issued when a layer fired
 		// and the rate-limit allows — UNLESS the turn is already stopping (then
-		// the next call is text-only and a check-in is moot).
+		// a check-in is moot).
 		if stop, checkin := np.settle(iter); checkin && !stop && !reviewConv {
 			if _, err := us.AppendMessage(convID, roleCheckin, checkinText, "", "", nil); err != nil {
 				return conv.ID, "", err
@@ -4281,10 +4279,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// below would double-persist it.
 		return conv.ID, res.Text, nil
 	}
-	// The turn was stopped by the no-progress threshold (the model gave a final
-	// answer on the forced text-only call): append the "stopped, not done"
-	// notice so the user knows the trajectory was STOPPED, not finished (a
-	// silent cut would look like a completed answer).
+	// The turn was stopped by the no-progress threshold: append the
+	// "stopped, not done" notice so the user knows the trajectory was STOPPED,
+	// not finished (a silent cut would look like a completed answer).
 	if stopped {
 		res.Text += stoppedNotice(np)
 	}
@@ -4342,12 +4339,8 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	}
 	// The live request's wire tool list at the FINAL call (the checkpoint
 	// request must carry the SAME array — a different one invalidates the
-	// cached prefix): the no-progress stop sent the final call with no
-	// tools (the forced text-only answer).
+	// cached prefix).
 	postTools := wireTools
-	if np.stopped() {
-		postTools = nil
-	}
 	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, actualTokens, prof, false, postTools, emit); cerr != nil {
 		log.Printf("compact after turn: %v", cerr)
 	}

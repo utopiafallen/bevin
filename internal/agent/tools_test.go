@@ -302,7 +302,7 @@ func TestTurnToolLoopRoundTrip(t *testing.T) {
 // TestTurnNoProgressStop: a runaway model that returns the SAME tool call
 // every time (the worst-case loop) is stopped by the no-progress confidence
 // accumulator — WELL BEFORE the old 21-iteration cap — the reply carries the
-// "stopped, not done" notice, the final call went out with NO tools on the
+// "stopped, not done" notice, the final call kept the same tools on the
 // wire, and the unexecuted calls are recorded as FAILED P7 rows (complete
 // pairs: the model sees why they never ran).
 func TestTurnNoProgressStop(t *testing.T) {
@@ -348,10 +348,9 @@ func TestTurnNoProgressStop(t *testing.T) {
 	if len(calls) < 5 {
 		t.Errorf("provider calls = %d, want at least a few iterations before the stop", len(calls))
 	}
-	// The final call went out with NO tools on the wire (the forced text-only
-	// call).
-	if got := len(calls[len(calls)-1].Tools); got != 0 {
-		t.Errorf("final call tools = %d, want 0 (the forced text-only call)", got)
+	// The no-progress stop must not remove tools from the final request.
+	if got, want := len(calls[len(calls)-1].Tools), len(calls[0].Tools); got != want {
+		t.Errorf("final call tools = %d, want %d (the original tool list)", got, want)
 	}
 	// The final call's call was recorded as a failed row, never executed; the
 	// earlier iterations' calls WERE executed.

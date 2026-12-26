@@ -445,7 +445,7 @@ func TestQueueHeldNotDelivered(t *testing.T) {
 
 // TestQueueStopRescind is the no-progress RESCIND: the model is stuck in a
 // tool loop (the same action + result repeating), the no-progress detector
-// crosses its threshold, and — instead of the forced text-only stop — a queued
+// crosses its threshold, and — instead of the no-progress stop — a queued
 // user message is delivered at the stop point (the user's new input breaks
 // the no-progress state): the accumulator resets, the tools stay on the wire,
 // and the turn completes on the steering's answer.
