@@ -294,7 +294,8 @@ func TestSchedulerLoadRunningAcrossYield(t *testing.T) {
 				t.Error("YieldFromContext returned nil in a job context")
 				return nil
 			}
-			return yield()
+			_, err := yield()
+			return err
 		})
 		close(doneA)
 	}()

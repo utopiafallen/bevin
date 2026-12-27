@@ -459,15 +459,18 @@ func TestSchedulerMigratesYieldedJob(t *testing.T) {
 	signalYield := make(chan struct{})
 	releaseR := make(chan struct{})
 	var resumed int32
+	var resumedPool string
 	doneR := make(chan error, 1)
 	go func() {
 		doneR <- s.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "cr", ModelID: "m1"}, func(ctx context.Context) error {
 			close(startR)
 			<-signalYield
 			if y := YieldFromContext(ctx); y != nil {
-				if err := y(); err != nil {
+				pool, err := y()
+				if err != nil {
 					return err
 				}
+				resumedPool = pool
 				atomic.StoreInt32(&resumed, 1)
 			}
 			<-releaseR
@@ -521,6 +524,9 @@ func TestSchedulerMigratesYieldedJob(t *testing.T) {
 	}
 	if atomic.LoadInt32(&resumed) != 1 {
 		t.Fatal("the yielded job did not resume after migrating")
+	}
+	if resumedPool != "m2" {
+		t.Fatalf("Yield reported pool %q, want m2 (the pool it resumed in)", resumedPool)
 	}
 	// Drain: both slots release from the pools the jobs actually hold.
 	close(holdJ)

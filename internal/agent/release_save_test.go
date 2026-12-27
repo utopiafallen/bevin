@@ -98,7 +98,7 @@ func TestPoolExitSavesLlamaCache(t *testing.T) {
 	// saves again.
 	if err := a.sched.Submit(context.Background(), JobInfo{Handle: "u3", ConvID: "c1", ModelID: "m1"}, func(jobCtx context.Context) error {
 		if y := YieldFromContext(jobCtx); y != nil {
-			if err := y(); err != nil {
+			if _, err := y(); err != nil {
 				return err
 			}
 		}

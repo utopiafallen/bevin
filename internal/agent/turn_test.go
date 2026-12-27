@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/profile"
@@ -1684,5 +1685,134 @@ func TestTurnRecoverFromContextOverflow(t *testing.T) {
 	// compaction's summarization, the successful retry).
 	if got := fp.callCount(); got != 3 {
 		t.Fatalf("provider calls = %d, want 3 (failed call + forced-compaction summary + retry)", got)
+	}
+}
+
+// TestTurnYieldRebindsToMigratedPool pins the yield re-grant rebind: a turn
+// that yields after a tool batch and is re-granted into a satisfying pool
+// (the re-wait migrates) resumes calling THAT pool's provider — the slot
+// and the call stay in the same pool, and the exit save lands on the
+// backend that executed. Without the rebind the turn kept calling its
+// first pool's provider while holding a slot in the second (the dashboard
+// desync: two endpoints shown busy, both calls alternating on one).
+func TestTurnYieldRebindsToMigratedPool(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	splitEndpoints(cfg)
+	sameUpstreamCfg(t, cfg) // m2 satisfies m1 (the same display name)
+
+	toolStarted := make(chan struct{})
+	releaseTool := make(chan struct{})
+	var once sync.Once
+	if err := a.tools.Register(Tool{
+		Name:       "ping",
+		Parameters: map[string]any{"type": "object"},
+		Execute: func(context.Context, string, json.RawMessage) (string, error) {
+			once.Do(func() { close(toolStarted) })
+			<-releaseTool // hold the batch until the second job queues
+			return "pong", nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fp1 := &fakeProvider{toolCalls: []provider.ToolCall{{Name: "ping", Arguments: `{}`}}}
+	fp2 := &fakeProvider{}
+	a.providers["m1"] = fp1
+	a.providers["m2"] = fp2
+	a.sched.SetMigration(a.modelSatisfyingPools, 100*time.Millisecond)
+
+	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
+	if err != nil {
+		t.Fatalf("EnsureConversation: %v", err)
+	}
+	// Pin to m1 explicitly: with m1 and m2 sharing a display name,
+	// default resolution picks the least-loaded provider.
+	if us, err := a.userStore("u1"); err != nil {
+		t.Fatal(err)
+	} else if err := us.SetConversationModel(convID, "m1"); err != nil {
+		t.Fatalf("pin to m1: %v", err)
+	}
+
+	type turnResult struct {
+		id, reply string
+		err       error
+	}
+	done := make(chan turnResult, 1)
+	go func() {
+		id, reply, err := a.Turn(context.Background(), "u1", convID, "hi", nil, nil, 0)
+		done <- turnResult{id, reply, err}
+	}()
+
+	<-toolStarted // the turn's first call (m1) returned the tool call
+	// Queue a second job on m1 behind the turn's job, then let the tool
+	// finish: the yield sees a non-empty queue, parks, and the second job
+	// takes m1's slot — the turn's re-wait migrates to m2.
+	releaseSecond := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- a.sched.Submit(context.Background(), JobInfo{Handle: "u2", ConvID: "c2", ModelID: "m1"}, func(context.Context) error {
+			<-releaseSecond
+			return nil
+		})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for a.sched.QueueLen("m1") < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if a.sched.QueueLen("m1") < 1 {
+		t.Fatal("the second job did not queue behind the turn")
+	}
+	close(releaseTool)
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("Turn: %v", r.err)
+		}
+		if r.reply != "ok" {
+			t.Fatalf("reply = %q, want ok", r.reply)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn did not complete")
+	}
+	close(releaseSecond)
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second job: %v", err)
+	}
+	if got := fp1.callCount(); got != 1 {
+		t.Fatalf("m1 calls = %d, want 1 (the first batch only)", got)
+	}
+	if got := fp2.callCount(); got != 1 {
+		t.Fatalf("m2 calls = %d, want 1 (the post-yield call rebinds to the pool the job resumed in)", got)
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawMoved, sawReply bool
+	var lastReplyModel string
+	for _, m := range msgs {
+		if m.Role == roleHarnessNotice && strings.Contains(m.Content, "moved to the") {
+			sawMoved = true
+		}
+		if m.Role == roleAssistant && m.Content == "ok" {
+			if m.ModelID != nil {
+				lastReplyModel = *m.ModelID
+			}
+			sawReply = true
+		}
+	}
+	if lastReplyModel != "m2" {
+		t.Fatalf("the final reply row's model = %q, want m2 (the endpoint that generated it)", lastReplyModel)
+	}
+	if !sawMoved {
+		t.Fatalf("no yield-regrant notice row:\n%+v", msgs)
+	}
+	if !sawReply {
+		t.Fatalf("no reply row:\n%+v", msgs)
 	}
 }

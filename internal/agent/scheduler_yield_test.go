@@ -30,8 +30,9 @@ func TestSchedulerYieldReleasesSlotAndResumes(t *testing.T) {
 				return errors.New("no yield function on the job context")
 			}
 			close(aEntered)
-			<-proceedA     // yield only once B is queued (an empty-queue yield just bounces)
-			return yield() // park until the slot comes back
+			<-proceedA        // yield only once B is queued (an empty-queue yield just bounces)
+			_, err := yield() // park until the slot comes back
+			return err
 		})
 	}()
 	<-aEntered
@@ -96,7 +97,7 @@ func TestSchedulerYieldRequeuesAtTail(t *testing.T) {
 			run("A", func(ctx context.Context) error {
 				close(aEntered)
 				<-proceedA
-				if err := YieldFromContext(ctx)(); err != nil {
+				if _, err := YieldFromContext(ctx)(); err != nil {
 					return err
 				}
 				order <- "A" // resumed
@@ -163,8 +164,9 @@ func TestSchedulerYieldCancelWhileParked(t *testing.T) {
 	go func() {
 		errA <- s.Submit(ctxA, JobInfo{Handle: "u", ConvID: "c1", ModelID: "m"}, func(ctx context.Context) error {
 			close(aEntered)
-			<-proceedA                     // yield only once B is queued (an empty-queue yield just bounces)
-			return YieldFromContext(ctx)() // parks behind B
+			<-proceedA                        // yield only once B is queued (an empty-queue yield just bounces)
+			_, err := YieldFromContext(ctx)() // parks behind B
+			return err
 		})
 	}()
 	<-aEntered
@@ -220,7 +222,7 @@ func TestSchedulerYieldFrozenExempt(t *testing.T) {
 			aOrder <- "A"
 			close(aEntered)
 			<-proceedA
-			if err := YieldFromContext(ctx)(); err != nil {
+			if _, err := YieldFromContext(ctx)(); err != nil {
 				return err
 			}
 			aOrder <- "A2"
@@ -294,11 +296,11 @@ func TestSchedulerYieldCrossingYieldsComplete(t *testing.T) {
 			close(aEntered)
 			order <- "A1"
 			<-aYield1 // yield only once B is actually queued
-			if err := yield(); err != nil {
+			if _, err := yield(); err != nil {
 				return err
 			}
 			order <- "A2"
-			if err := yield(); err != nil {
+			if _, err := yield(); err != nil {
 				return err
 			}
 			order <- "A3"
@@ -310,7 +312,7 @@ func TestSchedulerYieldCrossingYieldsComplete(t *testing.T) {
 		doneB <- s.Submit(context.Background(), JobInfo{Handle: "u", ConvID: "c2", ModelID: "m"}, func(ctx context.Context) error {
 			yield := YieldFromContext(ctx)
 			order <- "B1"
-			if err := yield(); err != nil {
+			if _, err := yield(); err != nil {
 				return err
 			}
 			order <- "B2"

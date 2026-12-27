@@ -698,7 +698,8 @@ func (a *Agent) flowYieldIfBusy(ctx context.Context, handle, convID string) func
 			// The slot is about to go to another conversation: the yield's
 			// slot return fires the pool-exit save (the scheduler's
 			// release-save seam, before the freed slot's next dispatch).
-			return yield()
+			_, err := yield()
+			return err
 		}
 		return nil
 	}

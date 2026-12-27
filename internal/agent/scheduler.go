@@ -920,12 +920,15 @@ type jobYielder struct {
 // Yield releases the job's slot, re-queues the job at the TAIL of its pool's
 // queue (full FIFO — behind everything currently waiting; the pool is the
 // one the job currently holds — a migrated job yields back into ITS pool),
-// and blocks until a slot is granted again. It returns the job's context
-// error if the job is canceled while parked (the job is dropped from the
-// queue, and any slot granted at the cancel moment is returned without the
-// job resuming). The job's goroutine — and with it the turn's loop state —
-// survives the park.
-func (y *jobYielder) Yield() error {
+// and blocks until a slot is granted again. It returns the pool the job was
+// re-granted into — which may be a satisfying pool other than the one it
+// yielded from (the re-wait migrates like any queue wait) — so the caller
+// can rebind to that pool's provider; the job's goroutine — and with it
+// the turn's loop state — survives the park. It returns the job's context
+// error (and an empty pool) if the job is canceled while parked (the job
+// is dropped from the queue, and any slot granted at the cancel moment is
+// returned without the job resuming).
+func (y *jobYielder) Yield() (string, error) {
 	j := y.j
 	y.s.mu.Lock()
 	q := y.s.pools[j.pool]
@@ -933,7 +936,7 @@ func (y *jobYielder) Yield() error {
 		// Not holding a slot (a yield point reached after a cancel already
 		// dropped the job): nothing to yield.
 		y.s.mu.Unlock()
-		return j.ctx.Err()
+		return "", j.ctx.Err()
 	}
 	// Release the slot and re-queue this job at the tail — the release
 	// fires the pool-exit hook (the yield-save) before the pool dispatches
@@ -960,7 +963,10 @@ func (y *jobYielder) Yield() error {
 	y.s.mu.Unlock()
 	select {
 	case <-j.waitCh:
-		return nil
+		y.s.mu.Lock()
+		pool := j.pool
+		y.s.mu.Unlock()
+		return pool, nil
 	case <-j.ctx.Done():
 		y.s.mu.Lock()
 		if j.held {
@@ -968,7 +974,7 @@ func (y *jobYielder) Yield() error {
 			// hook fires for it) without resuming.
 			y.s.mu.Unlock()
 			y.s.releaseHeld(j)
-			return j.ctx.Err()
+			return "", j.ctx.Err()
 		}
 		j.started = true
 		if j.timer != nil {
@@ -983,14 +989,15 @@ func (y *jobYielder) Yield() error {
 			}
 		}
 		y.s.mu.Unlock()
-		return j.ctx.Err()
+		return "", j.ctx.Err()
 	}
 }
 
 // YieldFromContext returns the running job's yield function (the tier 2
 // cooperative yield) — nil when the context is not a scheduler job context
-// (direct calls, tests).
-func YieldFromContext(ctx context.Context) func() error {
+// (direct calls, tests). The yield function returns the pool the job was
+// re-granted into.
+func YieldFromContext(ctx context.Context) func() (string, error) {
 	y, _ := ctx.Value(yieldKey{}).(*jobYielder)
 	if y == nil {
 		return nil

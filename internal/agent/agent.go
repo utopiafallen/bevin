@@ -3567,6 +3567,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	prof := a.profileFor(usedModelID)
 	apiName := a.modelAPIName(usedModelID)
 	modelID := usedModelID
+	// poolID tracks the pool the job's slot is in (the initial grant's
+	// pool, updated on every yield re-grant): the yield decision checks
+	// THIS pool's queue, and a re-grant into a different pool rebinds
+	// the turn to that pool's provider below.
+	poolID := usedModelID
 	// failoverRetried: the provider-down failover retried a call AT MOST
 	// ONCE per turn (a second failure surfaces — no failover loops).
 	failoverRetried := false
@@ -4264,13 +4269,36 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// queue a yield would just bounce the slot back, so keep going. The
 		// final-answer path breaks out of the loop above: no yield after the
 		// last message.
-		if yield := YieldFromContext(ctx); yield != nil && a.sched.QueueLen(conv.ActiveModelID) > 0 {
+		if yield := YieldFromContext(ctx); yield != nil && a.sched.QueueLen(poolID) > 0 {
 			// The slot is about to go to another conversation: the yield's
 			// slot return fires the pool-exit save (the scheduler's
 			// release-save seam, before the freed slot's next dispatch).
-			if yerr := yield(); yerr != nil {
+			granted, yerr := yield()
+			if yerr != nil {
 				return conv.ID, "", yerr
 			}
+			// The re-wait may have migrated the job into a satisfying
+			// pool: the turn resumes on THAT pool's provider, not the one
+			// it yielded from (the slot and the call must stay in the
+			// same pool — the dashboard cannot desync).
+			if granted != "" && granted != usedModelID {
+				if p2, okp := a.providerFor(granted); okp {
+					endpoint := a.modelBaseURL(granted)
+					if endpoint == "" {
+						endpoint = granted
+					}
+					if _, nerr := us.AppendMessage(convID, roleHarnessNotice,
+						fmt.Sprintf("This reply moved to the %s endpoint.", endpoint),
+						"", "", nil); nerr != nil {
+						log.Printf("bevin: yield-regrant notice %s: %v", convID, nerr)
+					}
+					log.Printf("bevin: turn %s yield-regranted %s → %s", convID, usedModelID, granted)
+					usedModelID, p, prof, apiName, modelID = granted, p2, a.profileFor(granted), a.modelAPIName(granted), granted
+				} else {
+					log.Printf("bevin: turn %s yield-regrant target %s gone from the config — the turn stays on %s", convID, granted, usedModelID)
+				}
+			}
+			poolID = granted
 		}
 	}
 	if persistedInLoop {
