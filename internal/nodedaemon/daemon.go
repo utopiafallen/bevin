@@ -62,6 +62,12 @@ func New(dir string, insecure bool) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The state dir is always a working directory, so a fresh or
+	// re-paired node is usable immediately. Best-effort: a write
+	// failure here must not keep the node from starting.
+	if err := ensureStateWorkingDir(dir); err != nil {
+		log.Printf("node: could not default the state dir into working directories: %v", err)
+	}
 	return buildDaemon(dir, st, insecure)
 }
 
@@ -508,8 +514,8 @@ func (d *Daemon) handler(cap string) (capHandler, bool) {
 		return d.capApp, true
 	case nodeproto.CapFile:
 		return d.capFile, true
-	case nodeproto.CapFilePolicy:
-		return d.capFilePolicy, true
+	case nodeproto.CapWorkingDirs:
+		return d.capWorkingDirs, true
 	case nodeproto.CapScreen:
 		return d.capScreen, true
 	}

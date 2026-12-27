@@ -1,6 +1,6 @@
 // state.go — the node's on-disk state (the BEVIN NODE design, settled
 // layout): the keypair + pinned server key (state.json), the launch
-// shortcuts, the connector list, the file allowlist, the audit log, and the
+// shortcuts, the connector list, the working directories, the audit log, and the
 // connector-facing descriptor (node.json, rewritten on every start).
 //
 // Everything lives in ONE directory, 0600: %LOCALAPPDATA%\bevin (windows)
@@ -175,37 +175,63 @@ func loadConnectors(dir string) ([]Connector, error) {
 	return out, nil
 }
 
-// FilePolicy is files.json: the allowlisted directories the file capability
-// may touch (containment is enforced per call).
-type FilePolicy struct {
+// WorkingDirs is files.json: the directories the file capability may work
+// in (containment is enforced per call). The node state directory is
+// always one of them — see ensureStateWorkingDir — so connector setup
+// never needs a manual first step. This is a working-directory guard
+// against the agent straying, not a sandbox: launch shortcuts and
+// connectors run as the user with full access.
+type WorkingDirs struct {
 	Dirs []string `json:"dirs"`
 }
 
-func loadFiles(dir string) (*FilePolicy, error) {
+func loadWorkingDirs(dir string) (*WorkingDirs, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "files.json"))
 	if os.IsNotExist(err) {
-		return &FilePolicy{}, nil
+		return &WorkingDirs{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	fp := &FilePolicy{}
-	if err := json.Unmarshal(b, &fp); err != nil {
+	wd := &WorkingDirs{}
+	if err := json.Unmarshal(b, &wd); err != nil {
 		return nil, fmt.Errorf("corrupt files.json: %w", err)
 	}
-	return fp, nil
+	return wd, nil
 }
 
-// saveFiles writes files.json (0600).
-func saveFiles(dir string, fp *FilePolicy) error {
-	if fp.Dirs == nil {
-		fp.Dirs = []string{}
+// saveWorkingDirs writes files.json (0600).
+func saveWorkingDirs(dir string, wd *WorkingDirs) error {
+	if wd.Dirs == nil {
+		wd.Dirs = []string{}
 	}
-	b, err := json.MarshalIndent(fp, "", "  ")
+	b, err := json.MarshalIndent(wd, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "files.json"), b, 0o600)
+}
+
+// ensureStateWorkingDir adds the node state directory itself to the
+// working directories (idempotent, preserves existing entries). Called
+// on daemon startup so a fresh or re-paired node is usable immediately.
+func ensureStateWorkingDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	abs = filepath.Clean(abs)
+	wd, err := loadWorkingDirs(dir)
+	if err != nil {
+		return err
+	}
+	for _, existing := range wd.Dirs {
+		if filepath.Clean(existing) == abs {
+			return nil
+		}
+	}
+	wd.Dirs = append(wd.Dirs, abs)
+	return saveWorkingDirs(dir, wd)
 }
 
 // Descriptor is node.json: what a locally-installed connector needs to

@@ -53,7 +53,7 @@ func pairDaemon(t *testing.T, dir string, wantPub *ed25519.PublicKey) *Daemon {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Pair(context.Background(), "the-code", "studio", []string{nodeproto.CapStatus, nodeproto.CapShortcuts, nodeproto.CapFile, nodeproto.CapFilePolicy, "bogus"}); err != nil {
+	if err := d.Pair(context.Background(), "the-code", "studio", []string{nodeproto.CapStatus, nodeproto.CapShortcuts, nodeproto.CapFile, nodeproto.CapWorkingDirs, "bogus"}); err != nil {
 		t.Fatalf("Pair: %v", err)
 	}
 	if gotCode != "the-code" || gotName != "studio" {
@@ -146,31 +146,31 @@ func TestShortcutsCRUD(t *testing.T) {
 	}
 }
 
-// TestFilePolicyCRUD: list/add/remove round-trip through files.json (the
-// devices page's allowlist editor). Absolute paths only; duplicates and
+// TestWorkingDirsCRUD: list/add/remove round-trip through files.json (the
+// devices page's working-directories editor). Absolute paths only; duplicates and
 // removes of missing dirs are structured errors.
-func TestFilePolicyCRUD(t *testing.T) {
+func TestWorkingDirsCRUD(t *testing.T) {
 	dir := mustStateDir(t)
 	d := pairDaemon(t, dir, nil)
-	res := dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "list"})
+	res := dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "list"})
 	if !res.OK || !strings.Contains(string(res.Result), `"dirs":[]`) {
 		t.Fatalf("list empty: %s (%+v)", res.Result, res.Error)
 	}
 	// Relative paths are refused (they would resolve against the node's
 	// working directory, not a fixed boundary).
-	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "add", "dir": "relative/path"})
+	res = dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "add", "dir": "relative/path"})
 	if res.OK {
 		t.Fatal("relative dir accepted")
 	}
-	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "add", "dir": `C:\Users\x\data`})
+	res = dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "add", "dir": `C:\Users\x\data`})
 	if !res.OK {
 		t.Fatalf("add: %+v", res)
 	}
-	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "add", "dir": `C:\Users\x\data`})
+	res = dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "add", "dir": `C:\Users\x\data`})
 	if res.OK {
 		t.Fatal("duplicate dir accepted")
 	}
-	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "list"})
+	res = dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "list"})
 	var listed struct {
 		Dirs []string `json:"dirs"`
 	}
@@ -178,16 +178,16 @@ func TestFilePolicyCRUD(t *testing.T) {
 		t.Fatalf("list: %s", res.Result)
 	}
 	// The file on disk reflects the change (capFile reads it per call).
-	fp, err := loadFiles(dir)
+	fp, err := loadWorkingDirs(dir)
 	if err != nil || len(fp.Dirs) != 1 || fp.Dirs[0] != `C:\Users\x\data` {
 		t.Fatalf("files.json on disk: %+v (%v)", fp, err)
 	}
-	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "remove", "dir": `C:\Users\x\data`})
+	res = dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "remove", "dir": `C:\Users\x\data`})
 	if !res.OK {
 		t.Fatalf("remove: %+v", res)
 	}
-	res = dispatch(d, nodeproto.CapFilePolicy, map[string]any{"op": "remove", "dir": `C:\Users\x\data`})
-	if res.OK || !strings.Contains(res.Error, "no allowlisted dir") {
+	res = dispatch(d, nodeproto.CapWorkingDirs, map[string]any{"op": "remove", "dir": `C:\Users\x\data`})
+	if res.OK || !strings.Contains(res.Error, "no such working directory") {
 		t.Fatalf("remove missing: %+v", res)
 	}
 }
@@ -216,28 +216,28 @@ func TestDefaultCaps(t *testing.T) {
 }
 
 // TestFileContainment: the file surface refuses paths outside the
-// allowlisted directories (the device_file tool's whole trust story).
+// working directories (the device_file tool's guard against straying).
 func TestFileContainment(t *testing.T) {
 	dir := mustStateDir(t)
 	d := pairDaemon(t, dir, nil)
-	// Configure the allowlist (files.json) — one real directory.
+	// Configure the working directories (files.json) — one real directory.
 	allowed := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "files.json"), []byte(`{"dirs":[`+jsonQuote(allowed)+`]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// A read INSIDE the allowlist works.
+	// A read INSIDE the working directories works.
 	p := filepath.Join(allowed, "note.txt")
 	if err := os.WriteFile(p, []byte("hello device"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res := dispatch(d, nodeproto.CapFile, map[string]any{"op": "read", "path": p})
 	if !res.OK || !strings.Contains(string(res.Result), "hello device") {
-		t.Fatalf("read inside allowlist: %s (%+v)", res.Result, res.Error)
+		t.Fatalf("read inside working directories: %s (%+v)", res.Result, res.Error)
 	}
 	// A read OUTSIDE is refused.
 	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "read", "path": "/etc/passwd"})
 	if res.OK || !strings.Contains(res.Error, "outside") {
-		t.Fatalf("read outside allowlist: %s", res.Result)
+		t.Fatalf("read outside working directories: %s", res.Result)
 	}
 	// A path-escape (.. out of the allowed dir) is refused.
 	escape := filepath.Join(allowed, "..", "sibling.txt")
@@ -248,7 +248,67 @@ func TestFileContainment(t *testing.T) {
 	// A write INSIDE works.
 	res = dispatch(d, nodeproto.CapFile, map[string]any{"op": "write", "path": filepath.Join(allowed, "out.txt"), "content": "written"})
 	if !res.OK {
-		t.Fatalf("write inside allowlist: %+v", res)
+		t.Fatalf("write inside working directories: %+v", res)
+	}
+}
+
+// TestResolveContained: the containment decision, including the
+// separator-boundary trap (a sibling sharing a prefix) and a symlink
+// inside a working directory pointing outside it.
+func TestResolveContained(t *testing.T) {
+	root := t.TempDir()
+	other := t.TempDir()
+	// Sibling sharing a lexical prefix: root + "-sibling" must not match.
+	sibling := root + "-sibling"
+	if err := os.MkdirAll(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveContained([]string{root}, filepath.Join(sibling, "x.txt")); err == nil {
+		t.Fatal("sibling prefix accepted")
+	}
+	// A plain nested path is fine, and so is a not-yet-created one.
+	if _, err := resolveContained([]string{root}, filepath.Join(root, "sub", "new.txt")); err != nil {
+		t.Fatalf("nested new path: %v", err)
+	}
+	// Empty path must not silently resolve to the process cwd.
+	if _, err := resolveContained([]string{root}, ""); err == nil {
+		t.Fatal("empty path accepted")
+	}
+	// Symlink inside the working directory pointing outside it.
+	link := filepath.Join(root, "escape")
+	if err := os.Symlink(other, link); err != nil {
+		t.Skipf("symlink creation unavailable here: %v", err)
+	}
+	if _, err := resolveContained([]string{root}, filepath.Join(link, "secret.txt")); err == nil {
+		t.Fatal("symlink escape accepted")
+	}
+}
+
+// TestEnsureStateWorkingDir: the state dir lands in files.json on
+// startup, exactly once, without dropping existing entries.
+func TestEnsureStateWorkingDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := ensureStateWorkingDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	wd, err := loadWorkingDirs(dir)
+	if err != nil || len(wd.Dirs) != 1 || filepath.Clean(wd.Dirs[0]) != filepath.Clean(dir) {
+		t.Fatalf("after ensure: %+v (%v)", wd, err)
+	}
+	// Idempotent, and an existing entry survives.
+	existing, _ := json.Marshal(map[string]any{"dirs": []string{filepath.Join(dir, "extra")}})
+	if err := os.WriteFile(filepath.Join(dir, "files.json"), existing, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureStateWorkingDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureStateWorkingDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	wd, err = loadWorkingDirs(dir)
+	if err != nil || len(wd.Dirs) != 2 {
+		t.Fatalf("after second ensure: %+v (%v)", wd, err)
 	}
 }
 

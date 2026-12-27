@@ -1,5 +1,5 @@
 // caps.go — the capability handlers: status (presence), shortcuts, launch,
-// app (the connector proxy), and file (the allowlisted file surface).
+// app (the connector proxy), and file (the working-directory file surface).
 // Each handler validates its own arguments (a bad argument is a STRUCTURED
 // result back to the agent, never a crash) and honors its ctx (the
 // node-side timeout).
@@ -302,9 +302,11 @@ func (d *Daemon) capApp(ctx context.Context, args json.RawMessage) (json.RawMess
 	return env.Result, nil
 }
 
-// capFile is the allowlisted file surface (read/write/list). Every path is
-// containment-checked against the allowlist (the device_file tool's whole
-// trust story). Writes are chunk-addressed: offset 0 truncates/creates
+// capFile is the working-directory file surface (read/write/list). Every
+// path is containment-checked against the working directories (the
+// device_file tool's guard against the agent straying — not a sandbox:
+// launch shortcuts and connectors run as the user with full access).
+// Writes are chunk-addressed: offset 0 truncates/creates
 // (the whole-file write); a positive offset writes a chunk at that byte
 // position without truncating, so a large file arrives as a sequence of
 // offset writes (the push path — each chunk stays under the per-write
@@ -324,14 +326,14 @@ func (d *Daemon) capFile(ctx context.Context, args json.RawMessage) (json.RawMes
 	if a.Op == "" {
 		return nil, errors.New("op is required (read, write, list)")
 	}
-	fp, err := loadFiles(d.dir)
+	wd, err := loadWorkingDirs(d.dir)
 	if err != nil {
 		return nil, err
 	}
-	if len(fp.Dirs) == 0 {
-		return nil, errors.New("no file allowlist directories configured on this device (files.json is empty — the user must add directories first)")
+	if len(wd.Dirs) == 0 {
+		return nil, errors.New("no working directories configured on this device (files.json is empty — add directories in the device's Working directories panel)")
 	}
-	p, err := resolveContained(fp.Dirs, a.Path)
+	p, err := resolveContained(wd.Dirs, a.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -431,13 +433,13 @@ func (d *Daemon) capFile(ctx context.Context, args json.RawMessage) (json.RawMes
 	}
 }
 
-// capFilePolicy edits files.json (the file capability's allowlist) — the
-// devices page's oversight surface for it. It writes the policy file
-// directly, bypassing the containment check capFile enforces: the WS
-// session is pairing-signed, so this is the user speaking, not the agent
-// escaping the boundary. capFile re-reads files.json per call, so an edit
-// takes effect immediately.
-func (d *Daemon) capFilePolicy(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
+// capWorkingDirs edits files.json (the file capability's working
+// directories) — the devices page's oversight surface for it. It writes
+// the policy file directly, bypassing the containment check capFile
+// enforces: the WS session is pairing-signed, so this is the user
+// speaking, not the agent escaping the boundary. capFile re-reads
+// files.json per call, so an edit takes effect immediately.
+func (d *Daemon) capWorkingDirs(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
 	var a struct {
 		Op  string `json:"op"`
 		Dir string `json:"dir"`
@@ -445,36 +447,36 @@ func (d *Daemon) capFilePolicy(ctx context.Context, args json.RawMessage) (json.
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("bad args: %v", err)
 	}
-	fp, err := loadFiles(d.dir)
+	wd, err := loadWorkingDirs(d.dir)
 	if err != nil {
 		return nil, err
 	}
 	switch a.Op {
 	case "list":
-		if fp.Dirs == nil {
-			fp.Dirs = []string{}
+		if wd.Dirs == nil {
+			wd.Dirs = []string{}
 		}
-		return json.Marshal(map[string]any{"dirs": fp.Dirs})
+		return json.Marshal(map[string]any{"dirs": wd.Dirs})
 	case "add":
 		dir := filepath.Clean(strings.TrimSpace(a.Dir))
 		if dir == "" || !filepath.IsAbs(dir) {
 			return nil, errors.New("dir must be a non-empty absolute path")
 		}
-		for _, existing := range fp.Dirs {
+		for _, existing := range wd.Dirs {
 			if filepath.Clean(existing) == dir {
-				return nil, fmt.Errorf("dir %q is already allowlisted", dir)
+				return nil, fmt.Errorf("dir %q is already a working directory", dir)
 			}
 		}
-		fp.Dirs = append(fp.Dirs, dir)
-		if err := saveFiles(d.dir, fp); err != nil {
+		wd.Dirs = append(wd.Dirs, dir)
+		if err := saveWorkingDirs(d.dir, wd); err != nil {
 			return nil, err
 		}
-		return json.Marshal(map[string]any{"dirs": fp.Dirs})
+		return json.Marshal(map[string]any{"dirs": wd.Dirs})
 	case "remove":
 		dir := filepath.Clean(strings.TrimSpace(a.Dir))
 		var out []string
 		removed := false
-		for _, existing := range fp.Dirs {
+		for _, existing := range wd.Dirs {
 			if filepath.Clean(existing) == dir {
 				removed = true
 				continue
@@ -482,13 +484,13 @@ func (d *Daemon) capFilePolicy(ctx context.Context, args json.RawMessage) (json.
 			out = append(out, existing)
 		}
 		if !removed {
-			return nil, fmt.Errorf("no allowlisted dir %q", dir)
+			return nil, fmt.Errorf("no such working directory %q", dir)
 		}
-		fp.Dirs = out
-		if err := saveFiles(d.dir, fp); err != nil {
+		wd.Dirs = out
+		if err := saveWorkingDirs(d.dir, wd); err != nil {
 			return nil, err
 		}
-		return json.Marshal(map[string]any{"dirs": fp.Dirs})
+		return json.Marshal(map[string]any{"dirs": wd.Dirs})
 	default:
 		return nil, fmt.Errorf("op must be list, add, or remove (got %q)", a.Op)
 	}
@@ -558,25 +560,72 @@ func (d *Daemon) pingConnector(ctx context.Context, c Connector, out *nodeproto.
 	return true
 }
 
-// resolveContained maps a requested path into an allowlisted directory
-// (abs + clean + prefix check; ".." is dead once cleaned).
+// resolveContained maps a requested path into a working directory
+// (abs + clean + separator-boundary prefix check; ".." is dead once
+// cleaned). Containment is decided on the REAL path: the existing
+// prefix is symlink-resolved (junctions included) and re-checked, so a
+// link inside a working directory pointing outside does not escape.
+// This is a guard against the agent straying, not a sandbox — the
+// returned path is the lexical one; only the containment decision
+// uses the real path.
 func resolveContained(dirs []string, p string) (string, error) {
+	if strings.TrimSpace(p) == "" || strings.ContainsRune(p, 0) {
+		return "", errors.New("path must be a non-empty path without NUL")
+	}
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", fmt.Errorf("bad path: %v", err)
 	}
 	abs = filepath.Clean(abs)
+	real, err := realPath(abs)
+	if err != nil {
+		return "", fmt.Errorf("bad path: %v", err)
+	}
 	for _, dir := range dirs {
 		root, err := filepath.Abs(dir)
 		if err != nil {
 			continue
 		}
 		root = filepath.Clean(root)
-		if abs == root || strings.HasPrefix(abs, root+string(filepath.Separator)) {
+		rootReal, err := realPath(root)
+		if err != nil {
+			rootReal = root
+		}
+		if real == rootReal || strings.HasPrefix(real, rootReal+string(filepath.Separator)) {
 			return abs, nil
 		}
 	}
-	return "", fmt.Errorf("path is outside the device's file allowlist (dirs: %s)", strings.Join(dirs, ", "))
+	return "", fmt.Errorf("path is outside the device's working directories (dirs: %s)", strings.Join(dirs, ", "))
+}
+
+// realPath resolves the existing prefix of p through symlinks and
+// re-appends the non-existent remainder, so a not-yet-created file
+// under a linked directory still resolves to its real location.
+func realPath(p string) (string, error) {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r, nil
+	}
+	var rest []string
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %q", p)
+		}
+		rest = append([]string{filepath.Base(cur)}, rest...)
+		cur = parent
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+	}
+	r, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", err
+	}
+	for _, part := range rest {
+		r = filepath.Join(r, part)
+	}
+	return filepath.Clean(r), nil
 }
 
 func trimForError(b []byte) string {
