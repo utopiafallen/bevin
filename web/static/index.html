@@ -11945,7 +11945,7 @@ if (threadPaneEl) {
       var fa = document.createElement("button");
       fa.type = "button";
       fa.className = "btn btn-ghost dev-mini";
-      fa.textContent = "File access";
+      fa.textContent = "Working directories";
       fa.addEventListener("click", function () { devFilesToggle(main, d, fa); });
       actions.appendChild(fa);
       var ren = document.createElement("button");
@@ -12010,9 +12010,10 @@ if (threadPaneEl) {
       });
       input.addEventListener("blur", save);
     }
-    // The file-allowlist editor (files.json on the node): an inline panel
+    // The working-directories editor (files.json on the node): an inline panel
     // under the row. GET/POST /api/devices/{name}/files — edits apply
-    // immediately (the node re-reads files.json per file call).
+    // immediately (the node re-reads files.json per file call). The node
+    // state directory is always included (defaulted on node startup).
     function devFilesToggle(main, d, btn) {
       var existing = main.querySelector(".dev-files-panel");
       if (existing) { existing.remove(); return; }
@@ -12020,7 +12021,7 @@ if (threadPaneEl) {
       panel.className = "dev-files-panel";
       var hint = document.createElement("div");
       hint.className = "dev-files-hint";
-      hint.textContent = "Directories the file capability may read and write on this device. Changes apply immediately.";
+      hint.textContent = "Directories bevin may work in on this device (file reads and writes, connector setup). The node state directory is always included. Changes apply immediately.";
       panel.appendChild(hint);
       var list = document.createElement("div");
       list.className = "dev-files-list";
@@ -12030,7 +12031,7 @@ if (threadPaneEl) {
       var input = document.createElement("input");
       input.type = "text";
       input.placeholder = "Absolute path, e.g. C:\\Users\\you\\Desktop\\llama-cpp-sycl16";
-      input.setAttribute("aria-label", "Directory to allowlist");
+      input.setAttribute("aria-label", "Working directory path");
       var add = document.createElement("button");
       add.type = "button";
       add.className = "btn btn-ghost dev-mini";
@@ -12054,7 +12055,7 @@ if (threadPaneEl) {
           list.innerHTML = "";
           var dirs = (res && res.dirs) || [];
           if (!dirs.length) {
-            list.innerHTML = "<div class='muted' style='font-size:.82rem;'>No directories allowlisted yet.</div>";
+            list.innerHTML = "<div class='muted' style='font-size:.82rem;'>No working directories yet.</div>";
             return;
           }
           dirs.forEach(function (dir) {

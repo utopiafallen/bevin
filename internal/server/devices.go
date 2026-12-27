@@ -193,16 +193,16 @@ func (a *App) deviceRemove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// deviceFiles is the devices page's file-allowlist editor (files.json on
-// the node). GET lists the allowlisted dirs; POST {op, dir} adds or
+// deviceFiles is the devices page's working-directories editor (files.json on
+// the node). GET lists the working directories; POST {op, dir} adds or
 // removes one. The node applies edits immediately (capFile re-reads
-// files.json per call). A node that was paired before the filepolicy
-// capability existed refuses with "not granted" — re-pair it once.
+// files.json per call). A node that was paired before the working
+// directories capability existed refuses with "not granted" — re-pair it once.
 func (a *App) deviceFiles(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	name := r.PathValue("name")
 	if r.Method == http.MethodGet {
-		result, err := a.nodeDeviceCall(r.Context(), u.Handle, name, nodeproto.CapFilePolicy, json.RawMessage(`{"op":"list"}`), 15*time.Second)
+		result, err := a.nodeDeviceCall(r.Context(), u.Handle, name, nodeproto.CapWorkingDirs, json.RawMessage(`{"op":"list"}`), 15*time.Second)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
@@ -219,7 +219,7 @@ func (a *App) deviceFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args, _ := json.Marshal(map[string]any{"op": req.Op, "dir": req.Dir})
-	result, err := a.nodeDeviceCall(r.Context(), u.Handle, name, nodeproto.CapFilePolicy, args, 15*time.Second)
+	result, err := a.nodeDeviceCall(r.Context(), u.Handle, name, nodeproto.CapWorkingDirs, args, 15*time.Second)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -471,7 +471,7 @@ const pushChunkBytes = 1 << 20
 
 // nodePushFile is the agent bridge's PushFile: stream one workspace
 // file to a device path in offset chunks (the capFile write protocol —
-// the node's allowlist containment is the destination's trust story,
+// the node's working-directory containment is the destination's trust story,
 // the workspace store + workspacePushTarget contain the source). The
 // bytes never pass through the model: each chunk is a hub "file"
 // call. Sources are workspace-relative only — the model has no way of
@@ -599,7 +599,7 @@ func streamFileToDevice(ctx context.Context, call func(args json.RawMessage) (js
 const pullChunkBytes = 256 * 1024
 
 // nodePullFile is the agent bridge's PullFile: the reverse of
-// nodePushFile — stream one device file (allowlist-contained by the
+// nodePushFile — stream one device file (working-directory-contained by the
 // node) to a destination inside the server's data dir, in offset
 // chunks through the hub "file" call. The bytes never pass through
 // the model.

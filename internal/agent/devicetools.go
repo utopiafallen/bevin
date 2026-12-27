@@ -10,7 +10,7 @@
 //	 downscaling; the capture is saved to the per-user
 //	 .device-shots scratch root, and the result names its
 //	 user-environment path — the address image_analyze takes)
-//	device_file read/write/list files on a device (allowlisted dirs)
+//	device_file read/write/list files on a device (working directories)
 //	device_push stream a local file to a device in chunks (large files)
 //	device_pull stream a device file to the local environment (large files)
 //	device_shortcuts list/add/remove launch shortcuts on a device
@@ -54,7 +54,7 @@ type NodeBridge struct {
 	// no wake, the job stays pollable.
 	RegisterJob func(ctx context.Context, handle, device, job, convID string) error
 	// PushFile streams one file from a workspace to a device path
-	// (dstPath — allowlist-contained by the node) in chunks, returning
+	// (dstPath — working-directory-contained by the node) in chunks, returning
 	// the total bytes written. srcPath is workspace-relative inside
 	// the named workspace (the server resolves it through the
 	// workspace store). The agent never sees the bytes: a large file
@@ -62,7 +62,7 @@ type NodeBridge struct {
 	// nil = the device_push tool reports it as not wired.
 	PushFile func(ctx context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error)
 	// PullFile is the reverse of PushFile: stream one device file
-	// (srcPath — allowlist-contained by the node) to a destination in
+	// (srcPath — working-directory-contained by the node) to a destination in
 	// the user's environment (dstPath — server-side), returning the
 	// total bytes written. Optional: nil = the device_pull tool
 	// reports it as not wired.
@@ -168,13 +168,13 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "device_file",
-			Description: "Read, write, or list files on a paired device (restricted to the device's configured allowlisted directories). device = the device's name, op = 'read' | 'write' | 'list', path = the file or directory path, offset/limit = byte range for a read (a full read is capped at 256 KiB — narrow with offset/limit), content = the text for a write.",
+			Description: "Read, write, or list files on a paired device (restricted to the device's working directories). device = the device's name, op = 'read' | 'write' | 'list', path = the file or directory path, offset/limit = byte range for a read (a full read is capped at 256 KiB — narrow with offset/limit), content = the text for a write.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"device":  map[string]any{"type": "string", "description": "the device's name"},
 					"op":      map[string]any{"type": "string", "enum": []string{"read", "write", "list"}, "description": "the file operation"},
-					"path":    map[string]any{"type": "string", "description": "the file or directory path (must be inside the device's allowlisted dirs)"},
+					"path":    map[string]any{"type": "string", "description": "the file or directory path (must be inside a working directory)"},
 					"offset":  map[string]any{"type": "integer", "description": "read: the start byte offset (default 0)"},
 					"limit":   map[string]any{"type": "integer", "description": "read: max bytes (default + cap 256 KiB)"},
 					"content": map[string]any{"type": "string", "description": "write: the file content (text)"},
@@ -185,14 +185,14 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "device_push",
-			Description: "Push a file from a workspace to a paired device: streams source (a workspace-relative path inside workspace) to destination on the device (restricted to the device's configured allowlisted directories) in chunks — the large-file path (a build artifact, a model file); the bytes never pass through the conversation. device = the device's name, workspace = the workspace id, source = the workspace-relative file path (e.g. 'sycl-bin.zip'), destination = the device path. Returns the total bytes written.",
+			Description: "Push a file from a workspace to a paired device: streams source (a workspace-relative path inside workspace) to destination on the device (restricted to the device's working directories) in chunks — the large-file path (a build artifact, a model file); the bytes never pass through the conversation. device = the device's name, workspace = the workspace id, source = the workspace-relative file path (e.g. 'sycl-bin.zip'), destination = the device path. Returns the total bytes written.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"device":      map[string]any{"type": "string", "description": "the device's name"},
 					"workspace":   map[string]any{"type": "string", "description": "the workspace id — source is a workspace-relative path inside it"},
 					"source":      map[string]any{"type": "string", "description": "the workspace-relative file path to push"},
-					"destination": map[string]any{"type": "string", "description": "the device path to write to (must be inside the device's allowlisted dirs)"},
+					"destination": map[string]any{"type": "string", "description": "the device path to write to (must be inside a working directory)"},
 				},
 				"required": []string{"device", "workspace", "source", "destination"},
 			},
@@ -200,12 +200,12 @@ func registerDeviceTools(r *ToolRegistry, a *Agent) error {
 		},
 		{
 			Name:        "device_pull",
-			Description: "Pull a file from a paired device to the user's environment: streams source on the device (restricted to the device's configured allowlisted directories) to destination in the user's environment (inside the data dir) in chunks — the large-file path (a build log, a screenshot, a model file); the bytes never pass through the conversation. device = the device's name, source = the device file path, destination = the local file path. Returns the total bytes written.",
+			Description: "Pull a file from a paired device to the user's environment: streams source on the device (restricted to the device's working directories) to destination in the user's environment (inside the data dir) in chunks — the large-file path (a build log, a screenshot, a model file); the bytes never pass through the conversation. device = the device's name, source = the device file path, destination = the local file path. Returns the total bytes written.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"device":      map[string]any{"type": "string", "description": "the device's name"},
-					"source":      map[string]any{"type": "string", "description": "the device file path to pull (must be inside the device's allowlisted dirs)"},
+					"source":      map[string]any{"type": "string", "description": "the device file path to pull (must be inside a working directory)"},
 					"destination": map[string]any{"type": "string", "description": "the local file path to write to (inside the user's data dir)"},
 				},
 				"required": []string{"device", "source", "destination"},
