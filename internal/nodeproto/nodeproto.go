@@ -58,23 +58,23 @@ const (
 // Capability names (the "cap" field of cmd frames). The node enforces its
 // own mask; the server filters its routing too (defense in depth).
 const (
-	CapStatus     = "status"
-	CapLaunch     = "launch"
-	CapApp        = "app"
-	CapScreen     = "screen"
-	CapFile       = "file"
-	CapShortcuts  = "shortcuts"
+	CapStatus      = "status"
+	CapLaunch      = "launch"
+	CapApp         = "app"
+	CapScreen      = "screen"
+	CapFile        = "file"
+	CapShortcuts   = "shortcuts"
 	CapWorkingDirs = "filepolicy"
 )
 
 // ValidCaps is the full set of grantable capabilities.
 var ValidCaps = map[string]bool{
-	CapStatus:     true,
-	CapLaunch:     true,
-	CapApp:        true,
-	CapScreen:     true,
-	CapFile:       true,
-	CapShortcuts:  true,
+	CapStatus:      true,
+	CapLaunch:      true,
+	CapApp:         true,
+	CapScreen:      true,
+	CapFile:        true,
+	CapShortcuts:   true,
 	CapWorkingDirs: true,
 }
 
