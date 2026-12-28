@@ -19,7 +19,7 @@ html = html.replace(
 );
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, placePulledUserRow: placePulledUserRow, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, placePulledUserRow: placePulledUserRow, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg, startNewChat: startNewChat };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -601,6 +601,67 @@ const scrollPull = model.pullNewUserRows();
 scrollTopValue = 0;
 await scrollPull;
 check("user-row pull finishing after scroll-up does not pull the reader", scrollTopValue, 0);
+window.mainView.setConvId(null);
+
+// ---- short history fills older pages ----
+window.mainView.setConvId("fill");
+window.mainView.resetCursors();
+log.innerHTML = "";
+scrollTopValue = 0;
+let fillBeforeCalls = 0;
+historyResponses.fill = (u) => {
+  if (u.includes("before=")) {
+    fillBeforeCalls++;
+    return { messages: [{ seq: 0, role: "user", content: "older fill", created_at: "2026-12-25T00:00:00Z" }], has_more: false, pending_agent_messages: [], state_version: 2 };
+  }
+  return { messages: [{ seq: 1, role: "user", content: "initial fill", created_at: "2026-12-25T00:00:00Z" }], has_more: true, pending_agent_messages: [], state_version: 1 };
+};
+await model.loadHistory();
+await sleep(50);
+check("a short initial page loads older history", fillBeforeCalls, 1);
+check("the older row is rendered", !!log.querySelector('[data-seq="0"]'), true);
+
+window.mainView.setConvId("noFill");
+window.mainView.resetCursors();
+log.innerHTML = "";
+let noFillBeforeCalls = 0;
+historyResponses.noFill = (u) => {
+  if (u.includes("before=")) {
+    noFillBeforeCalls++;
+    return { messages: [{ seq: 0, role: "user", content: "unexpected older", created_at: "2026-12-25T00:00:00Z" }], has_more: false, pending_agent_messages: [], state_version: 2 };
+  }
+  return { messages: [
+    { seq: 1, role: "user", content: "one", created_at: "2026-12-25T00:00:00Z" },
+    { seq: 2, role: "assistant", content: "two", created_at: "2026-12-25T00:00:00Z" },
+    { seq: 3, role: "user", content: "three", created_at: "2026-12-25T00:00:00Z" }
+  ], has_more: true, pending_agent_messages: [], state_version: 1 };
+};
+await model.loadHistory();
+await sleep(50);
+check("a scrollable initial page does not auto-fetch", noFillBeforeCalls, 0);
+
+// ---- notes do not block history or linger after New chat ----
+window.__chatModel.startNewChat();
+check("New chat leaves no note in the log", log.children.length, 0);
+const note = window.document.createElement("p");
+note.className = "muted";
+note.textContent = "note";
+log.appendChild(note);
+window.mainView.setConvId("noteGuard");
+window.mainView.resetCursors();
+historyResponses.noteGuard = { messages: [{ seq: 1, role: "user", content: "from note guard", created_at: "2026-12-25T00:00:00Z" }], has_more: false, pending_agent_messages: [], state_version: 1 };
+await model.loadHistory();
+check("a note does not block history initialization", !!log.querySelector('[data-seq="1"]'), true);
+
+window.mainView.setConvId("realRowGuard");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const realRow = window.document.createElement("div");
+realRow.className = "msg msg-user";
+log.appendChild(realRow);
+historyResponses.realRowGuard = { messages: [{ seq: 1, role: "user", content: "duplicate", created_at: "2026-12-25T00:00:00Z" }], has_more: false, pending_agent_messages: [], state_version: 1 };
+await model.loadHistory();
+check("a real row still suppresses duplicate history", !!log.querySelector('[data-seq="1"]'), false);
 window.mainView.setConvId(null);
 
 if (failures) {

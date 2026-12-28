@@ -5602,7 +5602,13 @@
         // wrapper keeps the tail invariant).
         var preExisting = 0;
         for (var hi = 0; hi < chatLog.children.length; hi++) {
-          if (!chatLog.children[hi].classList.contains("msg-queued")) { preExisting = 1; break; }
+          var hiEl = chatLog.children[hi];
+          if (hiEl.classList.contains("msg-queued")) continue;
+          // Notes are UI chrome, not conversation rows; real rows mean chat started.
+          if (hiEl.classList.contains("msg") || hiEl.classList.contains("msg-tool") || hiEl.classList.contains("msg-compaction")) {
+            preExisting = 1;
+            break;
+          }
         }
         if (preExisting) return; // chat started meanwhile
         setPullLastCarrierSeq(d.messages || []);
@@ -5625,6 +5631,7 @@
         historyHasMore = !!d.has_more;
         markConvSeen(); // opening the conversation reads its history (the unread dot clears)
         scrollChat();
+        await pumpOlderMessages();
         maybeShowThreadCoach(); // T3 — after the scroll settles, offer the one-time hint
       } catch (e) { /* history is a convenience — never block the chat */ }
     }
@@ -5679,6 +5686,20 @@
       } catch (e) { /* best-effort — the chat itself is unaffected */ } finally {
         noAutoScroll = false;
         historyLoading = false;
+      }
+    }
+
+    // Fill a short viewport instead of waiting for a scroll event that cannot
+    // happen when there is no overflow. Stop at the first scrollable page,
+    // a conversation switch, or a cursor that stops advancing.
+    async function pumpOlderMessages(expectedConvID) {
+      var pumpConvID = expectedConvID || convID;
+      if (convID !== pumpConvID || !chatScroll.clientHeight) return;
+      while (convID === pumpConvID && historyHasMore && !historyLoading && historyOldestSeq !== null &&
+             chatScroll.scrollHeight <= chatScroll.clientHeight + 1) {
+        var beforeSeq = historyOldestSeq;
+        await loadOlderMessages();
+        if (convID !== pumpConvID || historyOldestSeq === beforeSeq) break;
       }
     }
 
@@ -6475,7 +6496,6 @@
       currentWorkspaceID = ""; // a draft chat has no pointer — the chip must not keep showing the previous conversation's workspace
       buildWorkspaceChip();
       updateCtx(0, 0);
-      addNote("New conversation started.");
       setRoomLabel("");
       showPage("chat");
       refreshHistory();
@@ -6499,7 +6519,8 @@
     chatScroll.addEventListener("scroll", function () {
       var el = chatScroll;
       if (el.scrollTop < 100 && historyHasMore && !historyLoading) {
-        loadOlderMessages();
+        var olderConvID = convID;
+        loadOlderMessages().then(function () { return pumpOlderMessages(olderConvID); }).catch(function () {});
       }
       // The user returned to the bottom: apply a sync that was deferred
       // while they were reading older history.
