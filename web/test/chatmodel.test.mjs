@@ -19,7 +19,7 @@ html = html.replace(
 );
 html = html.replace(
   "    async function doSync() {",
-  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, placePulledUserRow: placePulledUserRow, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg, startNewChat: startNewChat };\n    async function doSync() {"
+  "    window.__chatModel = { applyChatSnapshot: applyChatSnapshot, diffChatLog: diffChatLog, loadHistory: loadHistory, loadOlderMessages: loadOlderMessages, doSync: doSync, pullNewUserRows: pullNewUserRows, renderQueuedRows: renderQueuedRows, placePulledUserRow: placePulledUserRow, base: function () { return chatBaseRows; }, version: function () { return chatAppliedVersion; }, startAssistantMsg: startAssistantMsg, startNewChat: startNewChat, pumpOlderMessages: pumpOlderMessages, maybeShowThreadCoach: maybeShowThreadCoach, historyState: function () { return { convID: convID, loading: historyLoading, oldestSeq: historyOldestSeq, hasMore: historyHasMore }; } };\n    async function doSync() {"
 );
 
 const vc = new VirtualConsole();
@@ -663,6 +663,123 @@ historyResponses.realRowGuard = { messages: [{ seq: 1, role: "user", content: "d
 await model.loadHistory();
 check("a real row still suppresses duplicate history", !!log.querySelector('[data-seq="1"]'), false);
 window.mainView.setConvId(null);
+
+// ---- a conversation switch during an older-page fill ----
+function deferredRace() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+const raceAOlder = deferredRace();
+const raceBOlder = deferredRace();
+const raceInitial = (prefix) => ({
+  messages: [
+    { seq: 1, id: 101, role: "user", content: prefix + " question", created_at: "2026-12-25T00:00:00Z" },
+    { seq: 2, id: 102, role: "assistant", content: prefix + " answer", created_at: "2026-12-25T00:00:01Z" }
+  ],
+  has_more: true,
+  pending_agent_messages: [],
+  state_version: 1
+});
+historyResponses.raceA = (u) => u.includes("before=") ? raceAOlder.promise : raceInitial("A");
+historyResponses.raceB = (u) => u.includes("before=") ? raceBOlder.promise : raceInitial("B");
+window.document.querySelectorAll(".thread-coach-toast").forEach((el) => el.remove());
+window.__threadCoachOffered = false;
+try { window.localStorage.removeItem("bevin.threadCoachV1"); } catch (e) {}
+window.mainView.setConvId("raceA");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const raceALoad = model.loadHistory();
+await sleep(60);
+check("race setup starts A older page", model.historyState().loading, true);
+window.mainView.setConvId("raceB");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const raceBLoad = model.loadHistory();
+await sleep(60);
+check("race setup starts B older page", model.historyState().loading, true);
+raceAOlder.resolve({
+  messages: [{ seq: 0, id: 100, role: "user", content: "stale A older", created_at: "2026-12-24T00:00:00Z" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+});
+await raceALoad;
+await sleep(60);
+check("stale A completion preserves B loading", model.historyState().loading, true);
+check("stale A row is not rendered", !!log.querySelector('[data-seq="0"]'), false);
+check("stale A completion does not show coach", !!window.document.querySelector(".thread-coach-toast"), false);
+raceBOlder.resolve({
+  messages: [{ seq: 0, id: 200, role: "user", content: "B older", created_at: "2026-12-24T00:00:00Z" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+});
+await raceBLoad;
+await sleep(60);
+check("current B coach still appears", !!window.document.querySelector(".thread-coach-toast"), true);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+window.document.querySelectorAll(".thread-coach-toast").forEach((el) => el.remove());
+
+// ---- reopening a conversation must also invalidate its older generation ----
+const generationFirstOlder = deferredRace();
+const generationSecondOlder = deferredRace();
+let generationAOlderCalls = 0;
+const generationInitial = {
+  messages: [
+    { seq: 11, id: 111, role: "user", content: "current A question", created_at: "2026-12-25T00:00:00Z" },
+    { seq: 12, id: 112, role: "assistant", content: "current A answer", created_at: "2026-12-25T00:00:01Z" }
+  ],
+  has_more: true,
+  pending_agent_messages: [],
+  state_version: 1
+};
+historyResponses.generationA = (u) => {
+  if (!u.includes("before=")) return generationInitial;
+  generationAOlderCalls++;
+  return generationAOlderCalls === 1 ? generationFirstOlder.promise : generationSecondOlder.promise;
+};
+historyResponses.generationB = { messages: [], has_more: false, pending_agent_messages: [], state_version: 1 };
+window.mainView.setConvId("generationA");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const generationFirstLoad = model.loadHistory();
+await sleep(60);
+check("generation setup starts first A older page", model.historyState().loading, true);
+window.mainView.setConvId("generationB");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const generationBLoad = model.loadHistory();
+await generationBLoad;
+window.mainView.setConvId("generationA");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const generationSecondLoad = model.loadHistory();
+await sleep(60);
+check("generation setup starts reopened A older page", model.historyState().loading, true);
+generationFirstOlder.resolve({
+  messages: [{ seq: 10, id: 110, role: "user", content: "stale first A older", created_at: "2026-12-24T00:00:00Z" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+});
+await generationFirstLoad;
+await sleep(60);
+check("reopened A preserves new loading", model.historyState().loading, true);
+check("reopened A rejects old row", !!log.querySelector('[data-seq="10"]'), false);
+generationSecondOlder.resolve({
+  messages: [{ seq: 10, id: 110, role: "user", content: "current A older", created_at: "2026-12-24T00:00:00Z" }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 2
+});
+await generationSecondLoad;
+await sleep(60);
+check("reopened A current older row renders", !!log.querySelector('[data-seq="10"]'), true);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+window.document.querySelectorAll(".thread-coach-toast").forEach((el) => el.remove());
 
 if (failures) {
   console.error(failures + " check(s) FAILED");

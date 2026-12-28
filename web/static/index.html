@@ -2571,7 +2571,8 @@
     // (the T2 hover label is desktop-only, so this is the mobile
     // teaching path too). Offered once per page load, dismissed by
     // tap or 10s, and never shown again (localStorage).
-    function maybeShowThreadCoach() {
+    function maybeShowThreadCoach(expectedConvID, expectedGeneration) {
+      if (!historyIsCurrent(expectedConvID, expectedGeneration)) return;
       if (isThreadView || window.__threadCoachOffered) return;
       try { if (localStorage.getItem("bevin.threadCoachV1")) return; } catch (e) { return; }
       var sr = chatScroll.getBoundingClientRect();
@@ -5142,7 +5143,24 @@
     var historyOldestSeq = null; // seq of the oldest loaded message (the scroll-up cursor)
     var historyHasMore = false;  // older messages still exist
     var historyLoading = false;  // a page load is in flight
+    var historyLoadingOwner = null; // identifies the request that owns the loading flag
+    var historyGeneration = 0;   // invalidates history work when the view is reset
     var noAutoScroll = false;    // suppress the per-message scroll-to-bottom (older-page prepend)
+
+    function resetHistoryState() {
+      historyGeneration++;
+      historyOldestSeq = null;
+      historyNewestSeq = null;
+      historyHasMore = false;
+      historyLoading = false;
+      historyLoadingOwner = null;
+      noAutoScroll = false;
+      pullLastCarrierSeq = null;
+    }
+
+    function historyIsCurrent(expectedConvID, expectedGeneration) {
+      return convID === expectedConvID && historyGeneration === expectedGeneration;
+    }
     // An inter-agent delivery row (agent messaging v2, spec §7): the
     // .msg-system CARD — the header is the identity line (from_display,
     // frozen at delivery) preceded by the 16px mark, then the kind chip
@@ -5590,11 +5608,12 @@
     async function loadHistory() {
       if (!convID) return;
       var historyConvID = convID;
+      var historyGenerationAtStart = historyGeneration;
       try {
         var r = await fetch("/api/conversations/" + historyConvID + "/messages?limit=" + HISTORY_PAGE_SIZE);
         if (!r.ok) return;
         var d = await r.json();
-        if (convID !== historyConvID) return; // the view switched while the pull was in flight
+        if (!historyIsCurrent(historyConvID, historyGenerationAtStart)) return; // the view switched while the pull was in flight
         // A queued row alone is not "the chat started": a conversation
         // opened with a non-empty queue (another device's queued row, or
         // this one's own pre-send render) must still get its history.
@@ -5631,9 +5650,8 @@
         historyHasMore = !!d.has_more;
         markConvSeen(); // opening the conversation reads its history (the unread dot clears)
         scrollChat();
-        await pumpOlderMessages();
-        if (convID !== historyConvID) return;
-        maybeShowThreadCoach(); // T3 — after the scroll settles, offer the one-time hint
+        await pumpOlderMessages(historyConvID, historyGenerationAtStart);
+        maybeShowThreadCoach(historyConvID, historyGenerationAtStart); // T3 — after the scroll settles, offer the one-time hint
       } catch (e) { /* history is a convenience — never block the chat */ }
     }
 
@@ -5643,16 +5661,20 @@
     // front), and preserve the user's current view (compensate for the
     // added height). Guarded so at most one page loads at a time and the
     // head of the conversation is not fetched twice.
-    async function loadOlderMessages() {
-      if (!convID || historyLoading || !historyHasMore || historyOldestSeq === null) return;
-      var olderConvID = convID;
+    async function loadOlderMessages(expectedConvID, expectedGeneration) {
+      var olderConvID = expectedConvID || convID;
+      var olderGeneration = expectedGeneration === undefined ? historyGeneration : expectedGeneration;
+      if (!historyIsCurrent(olderConvID, olderGeneration) || historyLoading || !historyHasMore || historyOldestSeq === null) return;
+      var beforeSeq = historyOldestSeq;
+      var loadOwner = {};
+      historyLoadingOwner = loadOwner;
       historyLoading = true;
       noAutoScroll = true; // the prepend must not scroll to the bottom
       try {
-        var r = await fetch("/api/conversations/" + olderConvID + "/messages?limit=" + HISTORY_PAGE_SIZE + "&before=" + historyOldestSeq);
+        var r = await fetch("/api/conversations/" + olderConvID + "/messages?limit=" + HISTORY_PAGE_SIZE + "&before=" + beforeSeq);
         if (!r.ok) return;
         var d = await r.json();
-        if (convID !== olderConvID) return; // the view switched while the page was in flight
+        if (!historyIsCurrent(olderConvID, olderGeneration)) return; // the view switched while the page was in flight
         var msgs = d.messages || [];
         if (!msgs.length) { historyHasMore = false; return; }
         var log = chatLog;
@@ -5685,22 +5707,26 @@
         historyHasMore = !!d.has_more;
         refreshThreadAffordances(); // the prepended rows carry their icons too
       } catch (e) { /* best-effort — the chat itself is unaffected */ } finally {
-        noAutoScroll = false;
-        historyLoading = false;
+        if (historyLoadingOwner === loadOwner) {
+          historyLoadingOwner = null;
+          historyLoading = false;
+          noAutoScroll = false;
+        }
       }
     }
 
     // Fill a short viewport instead of waiting for a scroll event that cannot
     // happen when there is no overflow. Stop at the first scrollable page,
     // a conversation switch, or a cursor that stops advancing.
-    async function pumpOlderMessages(expectedConvID) {
+    async function pumpOlderMessages(expectedConvID, expectedGeneration) {
       var pumpConvID = expectedConvID || convID;
-      if (convID !== pumpConvID || !chatScroll.clientHeight) return;
-      while (convID === pumpConvID && historyHasMore && !historyLoading && historyOldestSeq !== null &&
+      var pumpGeneration = expectedGeneration === undefined ? historyGeneration : expectedGeneration;
+      if (!historyIsCurrent(pumpConvID, pumpGeneration) || !chatScroll.clientHeight) return;
+      while (historyIsCurrent(pumpConvID, pumpGeneration) && historyHasMore && !historyLoading && historyOldestSeq !== null &&
              chatScroll.scrollHeight <= chatScroll.clientHeight + 1) {
         var beforeSeq = historyOldestSeq;
-        await loadOlderMessages();
-        if (convID !== pumpConvID || historyOldestSeq === beforeSeq) break;
+        await loadOlderMessages(pumpConvID, pumpGeneration);
+        if (!historyIsCurrent(pumpConvID, pumpGeneration) || historyOldestSeq === beforeSeq) break;
       }
     }
 
@@ -6486,10 +6512,7 @@
       try { localStorage.removeItem("bevin-conv"); } catch (e) {}
       chatLog.innerHTML = "";
       // A fresh conversation has no history: reset the lazy-load cursor.
-      historyOldestSeq = null;
-      historyNewestSeq = null;
-      historyHasMore = false;
-      historyLoading = false;
+      resetHistoryState();
       pendingModelID = "";
       pendingWorkspaceID = ""; // the pre-create picks belong to the abandoned draft
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
@@ -6521,7 +6544,8 @@
       var el = chatScroll;
       if (el.scrollTop < 100 && historyHasMore && !historyLoading) {
         var olderConvID = convID;
-        loadOlderMessages().then(function () { return pumpOlderMessages(olderConvID); }).catch(function () {});
+        var olderGeneration = historyGeneration;
+        loadOlderMessages(olderConvID, olderGeneration).then(function () { return pumpOlderMessages(olderConvID, olderGeneration); }).catch(function () {});
       }
       // The user returned to the bottom: apply a sync that was deferred
       // while they were reading older history.
@@ -6573,10 +6597,7 @@
       // Reset the lazy-load state for the new conversation (the cursor +
       // has-more carry over from the previous one otherwise — the scroll-up
       // would fetch the wrong conversation's older page).
-      historyOldestSeq = null;
-      historyNewestSeq = null;
-      historyHasMore = false;
-      historyLoading = false;
+      resetHistoryState();
       if (!transcriptMode) showPage("chat");
       // The history render resolves BEFORE the in-flight re-attach:
       // the live bubble must land BELOW the persisted tail, not above
@@ -6913,12 +6934,18 @@
     var view = {
       root: root,
       getConvId: function () { return convID; },
-      setConvId: function (id) { convID = id || null; },
+      setConvId: function (id) {
+        var next = id || null;
+        if (convID !== next) {
+          convID = next;
+          resetHistoryState();
+        }
+      },
       hasRow: function (seq) { return !!chatLog.querySelector('[data-seq="' + seq + '"]'); },
       newestSeq: function () { return historyNewestSeq; },
       open: openConversation,
       newChat: startNewChat,
-      prime: function (id) { convID = id || null; loadHistory(); },
+      prime: function (id) { resetHistoryState(); convID = id || null; loadHistory(); },
       clearLog: function () { chatLog.innerHTML = ""; },
       restoreConv: function (id) { convID = id; loadConvMeta(); },
       resetWithNote: function (text) {
@@ -6960,7 +6987,7 @@
       // The lazy-load cursors (the draft-thread open resets the pane to
       // a conversation with no rendered history — the stale cursors of
       // the view's previous conversation would point at the wrong rows).
-      resetCursors: function () { historyOldestSeq = null; historyNewestSeq = null; historyHasMore = false; historyLoading = false; },
+      resetCursors: function () { resetHistoryState(); },
       applyThreadMask: applyThreadMask,
       refreshThreadAffordances: refreshThreadAffordances,
     };
