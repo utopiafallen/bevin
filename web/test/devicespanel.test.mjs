@@ -135,7 +135,7 @@ function check(label, actual, want) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const panel = () => document.querySelector("#devList .dev-files-panel");
-const fileBtn = () => Array.from(document.querySelectorAll("#devList .dev-row-actions .btn")).find((b) => b.textContent === "File access");
+const fileBtn = () => Array.from(document.querySelectorAll("#devList .dev-row-actions .btn")).find((b) => b.textContent === "Working directories");
 const renameInput = () => document.querySelector("#devList .dev-rename");
 const flush = () => sleep(20);
 
