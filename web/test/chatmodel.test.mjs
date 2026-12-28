@@ -875,6 +875,68 @@ check("out-of-order queue fetch leaves one chip", log.querySelectorAll(".msg-que
 window.mainView.setConvId(null);
 window.mainView.resetCursors();
 
+// ---- compaction adoption and stale-snapshot handling ----
+function makeCompactionMarker(label) {
+  const marker = window.document.createElement("div");
+  marker.className = "msg-compaction";
+  marker.innerHTML = '<div class="cp-line"><span class="cp-label"></span></div>';
+  marker.querySelector(".cp-label").textContent = label;
+  log.appendChild(marker);
+  return marker;
+}
+window.marks = [];
+window.mainView.setConvId("compactionStale");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const staleMarker = makeCompactionMarker("Context compacted from 100 to 50 tokens");
+model.applyChatSnapshot(2, [{ seq: 99, role: "assistant", content: "newer" }], false);
+historyResponses.compactionStale = {
+  messages: [{ seq: 1, role: "summary", content: "summary", compacted_from: 100, compacted_to: 50 }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 1
+};
+await model.doSync();
+check("stale compaction does not duplicate marker", log.querySelectorAll(".msg-compaction").length, 1);
+check("stale marker remains untagged", staleMarker.getAttribute("data-seq"), null);
+
+window.mainView.setConvId("compactionCurrent");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const currentMarker = makeCompactionMarker("Context compacted from 100 to 50 tokens");
+historyResponses.compactionCurrent = {
+  messages: [{ seq: 1, role: "summary", content: "summary", compacted_from: 100, compacted_to: 50 }],
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 1
+};
+await model.doSync();
+check("current compaction adopts existing marker", log.querySelectorAll(".msg-compaction").length, 1);
+check("current marker receives sequence", currentMarker.getAttribute("data-seq"), "1");
+delete window.marks;
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
+// ---- same-version responses can still require a DOM rebuild ----
+window.mainView.setConvId("sameVersion");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const sameVersionMessages = [{ seq: 1, role: "user", content: "same version" }];
+model.applyChatSnapshot(1, sameVersionMessages, false);
+model.diffChatLog(false);
+log.innerHTML = "";
+historyResponses.sameVersion = {
+  messages: sameVersionMessages,
+  has_more: false,
+  pending_agent_messages: [],
+  state_version: 1
+};
+await model.doSync();
+check("same-version sync rebuilds cleared log", !!log.querySelector('[data-seq="1"]'), true);
+check("same-version sync does not duplicate row", log.querySelectorAll('[data-seq="1"]').length, 1);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

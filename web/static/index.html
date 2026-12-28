@@ -6171,6 +6171,26 @@
             return;
           }
         }
+        // Adopt an existing compaction marker before rendering a duplicate.
+        if (m.role === "summary") {
+          var compactionEls = log.querySelectorAll(".msg-compaction");
+          var compactionHit = null;
+          for (var ci = compactionEls.length - 1; ci >= 0; ci--) {
+            var compactionEl = compactionEls[ci];
+            if (compactionEl.getAttribute("data-seq")) continue;
+            if (!compactionHit) compactionHit = compactionEl;
+            var compactionLabelEl = compactionEl.querySelector(".cp-label");
+            if ((m.compacted_from || m.compacted_to) && compactionLabelEl && compactionLabelEl.textContent === compactionLabel(m.compacted_from, m.compacted_to)) {
+              compactionHit = compactionEl;
+              break;
+            }
+          }
+          if (compactionHit) {
+            compactionHit.setAttribute("data-seq", String(seq));
+            compactionHit._chatMsg = m;
+            return;
+          }
+        }
         pending.push({ seq: seq, m: m });
       });
 
@@ -6193,6 +6213,8 @@
         }
         // Any other diff leaves a scrolled-up reader's position alone.
       }
+      // Let doSync preserve post-sync bookkeeping without rendering these groups again.
+      return pending.length;
     }
 
     // Render a base row fresh and tag every element it added. Placement is
@@ -6245,6 +6267,8 @@
         var log = chatLog;
         var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
+        // Only an accepted snapshot has already rendered its base rows; other responses keep the legacy fallback.
+        var baseHandled = false;
         // The orphan-adoption gate (renderHistoryMessage's tool rows):
         // an untagged tool row can only belong to the NEWEST assistant
         // carrier in the batch — one in-flight turn per conversation,
@@ -6261,8 +6285,12 @@
         // an early tool row only into the NEWEST carrier.
         var snapshotPaged = fullSync ? false : !!d.has_more;
         if (typeof d.state_version === "number") {
-          applyChatSnapshot(d.state_version, msgs, snapshotPaged);
-          diffChatLog(snapshotPaged);
+          // Older snapshots are stale; same-version responses may still need a DOM rebuild.
+          var previousVersion = chatAppliedVersion;
+          var applied = applyChatSnapshot(d.state_version, msgs, snapshotPaged);
+          baseHandled = applied;
+          if (!applied && d.state_version < previousVersion) return;
+          appended = diffChatLog(snapshotPaged) || 0;
         }
         // One seq -> elements index for the whole pull: the per-message
         // querySelector scans below were O(n) each (the orphan /
@@ -6350,7 +6378,7 @@
               if (compactionMarks[mi].getAttribute("data-seq")) continue;
               if (!hit) hit = compactionMarks[mi];
               var lab = compactionMarks[mi].querySelector(".cp-label");
-              if ((m.compacted_from || m.compacted_to) && lab && lab.textContent === compactionLabel(m.compacted_from, m.compacted_to)) { hit = marks[mi]; break; }
+              if ((m.compacted_from || m.compacted_to) && lab && lab.textContent === compactionLabel(m.compacted_from, m.compacted_to)) { hit = compactionMarks[mi]; break; }
             }
             if (hit) { hit.setAttribute("data-seq", String(m.seq)); return; }
             renderAndPlace(m.seq, m, log); // no live marker on screen — this tab was away
@@ -6471,8 +6499,10 @@
               return;
             }
           }
-          renderAndPlace(m.seq, m, log);
-          appended++;
+          if (!baseHandled) {
+            renderAndPlace(m.seq, m, log);
+            appended++;
+          }
         });
         pullLastCarrierSeq = null;
         // The pending-queue reconciliation (agent messaging v2, spec
