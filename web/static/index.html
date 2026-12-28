@@ -5632,6 +5632,7 @@
         markConvSeen(); // opening the conversation reads its history (the unread dot clears)
         scrollChat();
         await pumpOlderMessages();
+        if (convID !== historyConvID) return;
         maybeShowThreadCoach(); // T3 — after the scroll settles, offer the one-time hint
       } catch (e) { /* history is a convenience — never block the chat */ }
     }
