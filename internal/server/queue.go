@@ -53,6 +53,7 @@ func (a *App) turnQueueRows(handle, convID string) []store.QueuedUserMessage {
 		return nil
 	}
 	for i := range rows {
+		rows[i].ClientToken = rows[i].DeliveryToken()
 		for j := range rows[i].Images {
 			im := &rows[i].Images[j]
 			if im.Path == "" || im.URL != "" {

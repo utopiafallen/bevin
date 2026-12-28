@@ -82,6 +82,15 @@ type QueuedUserMessage struct {
 	ClientToken string `json:"client_token,omitempty"`
 }
 
+// DeliveryToken returns the stable identity shared by a queued row and its
+// delivered message. Older/tokenless clients use the queue id as a fallback.
+func (m *QueuedUserMessage) DeliveryToken() string {
+	if m.ClientToken != "" {
+		return m.ClientToken
+	}
+	return fmt.Sprintf("queue-%d", m.ID)
+}
+
 // queuedSelect is the P27 row's column list (every reader uses it, so the
 // scan shape has one definition). delivered_at is COALESCEd: fresh rows
 // carry NULL (a NULL would not scan into a string).

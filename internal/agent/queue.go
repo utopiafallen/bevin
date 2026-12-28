@@ -158,7 +158,7 @@ func (a *Agent) persistDeliveredHead(ctx context.Context, us *store.UserStore, h
 	// chip's raw content doesn't, so image and location sends never
 	// solidified in place and their pulled rows mis-placed (stuck in the
 	// queue area until a later sync).
-	userMsg, err := us.AppendMessageWithClientToken(convID, roleUser, storedUserText(head.Content, images, loc), "", "", nil, head.ClientToken)
+	userMsg, err := us.AppendMessageWithClientToken(convID, roleUser, storedUserText(head.Content, images, loc), "", "", nil, head.DeliveryToken())
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,8 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 		t.Fatalf("userStore: %v", err)
 	}
 	// The queued row: the turn's final answer extends the turn for it.
-	if _, err := us.EnqueueUserMessage(convID, "and now the extension", nil, nil, ""); err != nil {
+	q, err := us.EnqueueUserMessage(convID, "and now the extension", nil, nil, "")
+	if err != nil {
 		t.Fatalf("EnqueueUserMessage: %v", err)
 	}
 
@@ -131,6 +133,19 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 	if len(msgs) != 5 {
 		t.Fatalf("messages = %d, want 5 (user, answer, header, delivered, extended final)", len(msgs))
 	}
+	var delivered *store.Message
+	for i := range msgs {
+		if msgs[i].Role == "user" && strings.Contains(msgs[i].Content, "and now the extension") {
+			delivered = &msgs[i]
+		}
+	}
+	if delivered == nil {
+		t.Fatal("mid-turn delivered user row not found")
+	}
+	wantToken := fmt.Sprintf("queue-%d", q.ID)
+	if delivered.ClientToken != wantToken {
+		t.Fatalf("mid-turn delivered token = %q, want %q", delivered.ClientToken, wantToken)
+	}
 	roles := ""
 	for _, m := range msgs {
 		switch m.Role {
@@ -157,8 +172,8 @@ func TestTurnStreamQueueExtensionRowEvents(t *testing.T) {
 // token the send POST named (on the queued row) must ride the "user"
 // chunk (Chunk.ClientToken) — the key the client binds its optimistic
 // row by — and persist on the user row (Message.ClientToken, the key
-// the pull/sync adoption binds by). An old client's send (no token)
-// echoes nothing (the omitempty keeps the wire field absent).
+// the pull/sync adoption binds by). An old client's send without a token
+// receives the deterministic queue-id fallback identity.
 func TestTurnStreamClientTokenEcho(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	defer a.Close()
@@ -225,13 +240,17 @@ func TestTurnStreamClientTokenEcho(t *testing.T) {
 		t.Fatalf("the persisted user row must carry the token: %q", m.ClientToken)
 	}
 
-	// A tokenless send (an old client): the chunk carries no token field
-	// (omitempty) and the row's token is empty.
+	// A tokenless send (an old client): the server supplies the queue-id
+	// fallback identity on both the chunk and the persisted row.
 	chunk2, m2 := run("")
-	if chunk2 == nil || chunk2.ClientToken != nil {
-		t.Fatalf("a tokenless send must echo no token: %+v", chunk2)
+	if chunk2 == nil || chunk2.ClientToken == nil || chunk2.QueueRowID == nil {
+		t.Fatalf("a tokenless send must echo its queue identity: %+v", chunk2)
 	}
-	if m2.ClientToken != "" {
-		t.Fatalf("a tokenless send must persist an empty token: %q", m2.ClientToken)
+	wantFallback := fmt.Sprintf("queue-%d", *chunk2.QueueRowID)
+	if *chunk2.ClientToken != wantFallback {
+		t.Fatalf("tokenless chunk token = %q, want %q", *chunk2.ClientToken, wantFallback)
+	}
+	if m2.ClientToken != wantFallback {
+		t.Fatalf("tokenless persisted token = %q, want %q", m2.ClientToken, wantFallback)
 	}
 }

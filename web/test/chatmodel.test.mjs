@@ -26,6 +26,7 @@ const vc = new VirtualConsole();
 vc.on("jsdomError", () => {});
 
 const historyResponses = {};
+const queueResponses = {};
 const fetchImpl = async (url) => {
   const u = String(url);
   if (u === "/api/me") return { ok: true, status: 200, json: async () => ({ handle: "tester", role: "admin" }) };
@@ -37,7 +38,12 @@ const fetchImpl = async (url) => {
     const response = (typeof configured === "function" ? configured(u) : configured) || { messages: [], has_more: false, pending_agent_messages: [] };
     return { ok: true, status: 200, json: async () => response };
   }
-  if (u.includes("/queue")) return { ok: true, status: 200, json: async () => ({ queue: [] }) };
+  if (u.includes("/queue")) {
+    const queueMatch = u.match(/^\/api\/conversations\/([^/?]+)\/queue$/);
+    const configured = queueMatch ? queueResponses[queueMatch[1]] : null;
+    const response = (typeof configured === "function" ? configured(u) : configured) || { queue: [] };
+    return { ok: true, status: 200, json: async () => response };
+  }
   return { ok: true, status: 200, json: async () => ({}) };
 };
 
@@ -780,6 +786,94 @@ check("reopened A current older row renders", !!log.querySelector('[data-seq="10
 window.mainView.setConvId(null);
 window.mainView.resetCursors();
 window.document.querySelectorAll(".thread-coach-toast").forEach((el) => el.remove());
+
+// ---- queue ordering regressions ----
+window.mainView.setConvId("orderLegacy");
+window.mainView.resetCursors();
+log.innerHTML = "";
+model.renderQueuedRows([{ id: 42, content: "queued image", client_token: "", images: [{ name: "x.png", url: "/x.png" }], location: null, held: false }], 1);
+model.applyChatSnapshot(1, [
+  { seq: 1, role: "user", content: "old user" },
+  { seq: 2, role: "assistant", content: "old answer" },
+  { seq: 3, role: "user", content: "queued image\n(1 image: uploads/x.png)", client_token: "queue-42", attachments: [{ kind: "image", name: "x.png", url: "/x.png" }] },
+  { seq: 4, role: "assistant", content: "new answer" }
+], false);
+model.diffChatLog();
+check("tokenless mismatch does not leave a duplicate queued row", log.querySelectorAll(".msg-queued").length, 0);
+check("tokenless mismatch preserves seq order", Array.from(log.querySelectorAll("[data-seq]")).map((el) => el.getAttribute("data-seq")).join(","), "1,2,3,4");
+
+window.mainView.setConvId("orderMissingPid");
+window.mainView.resetCursors();
+log.innerHTML = "";
+model.renderQueuedRows([{ id: 43, content: "queued image", client_token: "", images: [{ name: "x.png", url: "/x.png" }], location: null, held: false }], 1);
+log.querySelector('[data-qid="43"]').removeAttribute("data-pid");
+model.applyChatSnapshot(1, [
+  { seq: 1, role: "user", content: "old user" },
+  { seq: 2, role: "assistant", content: "old answer" },
+  { seq: 3, role: "user", content: "queued image\n(1 image: uploads/x.png)", client_token: "queue-43", attachments: [{ kind: "image", name: "x.png", url: "/x.png" }] },
+  { seq: 4, role: "assistant", content: "new answer" }
+], false);
+model.diffChatLog();
+check("missing chip token does not leave a duplicate queued row", log.querySelectorAll(".msg-queued").length, 0);
+check("missing chip token preserves seq order", Array.from(log.querySelectorAll("[data-seq]")).map((el) => el.getAttribute("data-seq")).join(","), "1,2,3,4");
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
+window.mainView.setConvId("orderVersions");
+window.mainView.resetCursors();
+log.innerHTML = "";
+model.renderQueuedRows([{ id: 51, content: "new queue row", client_token: "tok51", images: [], location: null, held: false }], 2);
+model.renderQueuedRows([{ id: 52, content: "stale queue row", client_token: "tok52", images: [], location: null, held: false }], 1);
+check("older queue snapshot is ignored", log.querySelectorAll(".msg-queued").length, 1);
+check("newer queue row remains", !!log.querySelector('[data-qid="51"]'), true);
+check("older queue row is absent", !log.querySelector('[data-qid="52"]'), true);
+
+window.mainView.setConvId("orderOverlays");
+window.mainView.resetCursors();
+log.innerHTML = "";
+model.renderQueuedRows([
+  { id: 61, content: "first queued", client_token: "tok61", images: [], location: null, held: false },
+  { id: 62, content: "second queued", client_token: "tok62", images: [], location: null, held: false }
+], 1);
+const liveOverlay = window.document.createElement("div");
+liveOverlay.className = "msg msg-assistant";
+liveOverlay.textContent = "unmatched live overlay";
+log.appendChild(liveOverlay);
+model.applyChatSnapshot(1, [
+  { seq: 1, role: "user", content: "old user" },
+  { seq: 2, role: "assistant", content: "old answer" },
+  { seq: 3, role: "user", content: "first queued", client_token: "tok61" },
+  { seq: 4, role: "user", content: "second queued", client_token: "tok62" },
+  { seq: 5, role: "assistant", content: "new answer" }
+], false);
+model.diffChatLog();
+check("multiple queued rows adopt by token", log.querySelectorAll(".msg-queued").length, 0);
+check("multiple queued rows preserve seq order", Array.from(log.querySelectorAll("[data-seq]")).map((el) => el.getAttribute("data-seq")).join(","), "1,2,3,4,5");
+check("unmatched live overlay remains after base rows", log.lastElementChild === liveOverlay, true);
+
+const staleFetch = deferredRace();
+const freshFetch = deferredRace();
+let orderFetchCalls = 0;
+queueResponses.orderFetch = () => {
+  orderFetchCalls++;
+  return orderFetchCalls === 1 ? staleFetch.promise : freshFetch.promise;
+};
+window.mainView.setConvId("orderFetch");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const staleLoad = model.renderQueuedRows();
+const freshLoad = model.renderQueuedRows();
+freshFetch.resolve({ queue: [{ id: 52, content: "fresh queue row", client_token: "tok52", images: [], location: null, held: false }], state_version: 2 });
+await freshLoad;
+await sleep(20);
+staleFetch.resolve({ queue: [{ id: 51, content: "stale queue row", client_token: "tok51", images: [], location: null, held: false }], state_version: 1 });
+await staleLoad;
+await sleep(20);
+check("out-of-order queue fetch keeps fresh row", !!log.querySelector('[data-qid="52"]'), true);
+check("out-of-order queue fetch rejects stale row", !log.querySelector('[data-qid="51"]'), true);
+check("out-of-order queue fetch leaves one chip", log.querySelectorAll(".msg-queued").length, 1);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
 
 if (failures) {
   console.error(failures + " check(s) FAILED");

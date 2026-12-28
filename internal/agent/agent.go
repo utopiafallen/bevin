@@ -2940,11 +2940,12 @@ type ConversationMessage struct {
 	// ID: the row's store id — the thread fork's target key (the
 	// "reply in thread" affordance POSTs it to /threads) and the badge's
 	// join key (the parent row its thread forked from).
-	ID        int64          `json:"id"`
-	Role      string         `json:"role"`
-	Content   string         `json:"content"`
-	Reasoning string         `json:"reasoning,omitempty"`
-	ToolCalls []ToolCallInfo `json:"tool_calls,omitempty"`
+	ID          int64          `json:"id"`
+	Role        string         `json:"role"`
+	ClientToken string         `json:"client_token,omitempty"`
+	Content     string         `json:"content"`
+	Reasoning   string         `json:"reasoning,omitempty"`
+	ToolCalls   []ToolCallInfo `json:"tool_calls,omitempty"`
 	// ThreadID / ThreadReplies: on a PARENT conversation's user/assistant
 	// row, the threads forked from it: ThreadID = the thread the badge OPENS (the most recently
 	// active one — forking the same row again opens it, not a sibling),
@@ -3047,7 +3048,7 @@ func displayMessages(us *store.UserStore, msgs []store.Message) []ConversationMe
 	for _, m := range msgs {
 		switch m.Role {
 		case roleUser, roleAssistant:
-			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, Content: m.Content, Reasoning: m.Reasoning, ToolCalls: callsByMsg[m.ID], Attachments: attsByMsg[m.ID], CreatedAt: m.CreatedAt, Seq: m.Seq})
+			out = append(out, ConversationMessage{ID: m.ID, Role: m.Role, ClientToken: m.ClientToken, Content: m.Content, Reasoning: m.Reasoning, ToolCalls: callsByMsg[m.ID], Attachments: attsByMsg[m.ID], CreatedAt: m.CreatedAt, Seq: m.Seq})
 		case roleSummary:
 			// A context-compaction event: the UI renders it as a persistent
 			// "Context compacted from X to Y tokens" marker in the flow,
@@ -3358,7 +3359,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			return conv.ID, "", errQueuedCanceled
 		}
 		queuedHeadID = head.ID
-		queuedHeadToken = head.ClientToken
+		queuedHeadToken = head.DeliveryToken()
 		userText = head.Content
 		images = queuedImagesToTurnImages(head.Images)
 		loc = queuedLocationToTurnLocation(head.Location)

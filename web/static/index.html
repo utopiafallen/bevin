@@ -4252,7 +4252,7 @@
       // Row identity: the send's client token (the optimistic twin's
       // data-pid) — the delivered row's client_token echo binds the
       // commit to this element by key, not by content match.
-      if (row.client_token) m.setAttribute("data-pid", row.client_token);
+      m.setAttribute("data-pid", row.client_token || ("queue-" + row.id));
       var head = document.createElement("div");
       head.className = "msg-head";
       var who = document.createElement("span");
@@ -6145,6 +6145,9 @@
         }
         if (m.client_token) {
           var pidEl = log.querySelector('[data-pid="' + m.client_token + '"]');
+          if (!pidEl && m.client_token.indexOf("queue-") === 0) {
+            pidEl = log.querySelector('.msg-queued[data-qid="' + m.client_token.slice(6) + '"]');
+          }
           if (pidEl && !pidEl.getAttribute("data-seq")) {
             if (pidEl.classList.contains("msg-queued")) solidifyQueuedRow(pidEl, m);
             else { pidEl.setAttribute("data-seq", String(seq)); clearUnconfirmed(pidEl); }
