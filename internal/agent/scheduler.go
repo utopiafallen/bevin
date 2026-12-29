@@ -513,9 +513,15 @@ func (s *Scheduler) migrateFromLocked(P string) {
 	// home's). A ROUTED job carries its dead endpoint's base URL
 	// (excludeBaseURL — the offer must not sit on the same dead server)
 	// and its failed pool (excludePool — never its destination); a plain
-	// migrator narrows nothing.
-	for _, pid := range s.satisfying(P, e.excludeBaseURL) {
-		if pid == P || pid == e.excludePool {
+	// migrator narrows nothing. The narrowing lifts once the excluded
+	// pool is routable again (health cleared it): the job may return to
+	// the pool it failed on.
+	excl := e.excludeBaseURL
+	if e.excludePool != "" && s.routableLocked(e.excludePool) {
+		excl = ""
+	}
+	for _, pid := range s.satisfying(P, excl) {
+		if pid == P || s.excludedLocked(e, pid) {
 			continue
 		}
 		if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
@@ -553,10 +559,10 @@ func (s *Scheduler) migrateIntoLocked(P string) {
 			if !s.eligibleLocked(w) {
 				continue
 			}
-			if w.excludePool == P {
+			if s.excludedLocked(w, P) {
 				continue // a re-routed job excludes the pool that just
-				// failed: it is not a candidate for it (the next
-				// grantable wait in the queue stands)
+				// failed: it is not a candidate for it while it is
+				// still down (the next grantable wait in the queue stands)
 			}
 			// The first grantable in a queue is that pool's oldest
 			// grantable wait (waits grow from the head).
@@ -582,7 +588,7 @@ func (s *Scheduler) migrateIntoLocked(P string) {
 		for _, qid := range ids {
 			q := s.pools[qid]
 			for _, w := range q.queue {
-				if !w.routed || !s.eligibleLocked(w) || w.excludePool == P {
+				if !w.routed || !s.eligibleLocked(w) || s.excludedLocked(w, P) {
 					continue
 				}
 				if !s.servesCandidateLocked(w, P) {
@@ -609,12 +615,27 @@ func (s *Scheduler) servesCandidateLocked(j *job, P string) bool {
 	if s.satisfying == nil || P == j.pool {
 		return false
 	}
-	for _, pid := range s.satisfying(j.pool, j.excludeBaseURL) {
+	excl := j.excludeBaseURL
+	if s.routableLocked(P) {
+		// The failed endpoint is routable again: the base-URL exclusion
+		// lifts for it — the job may return to the pool it failed on.
+		excl = ""
+	}
+	for _, pid := range s.satisfying(j.pool, excl) {
 		if pid == P {
 			return true
 		}
 	}
 	return false
+}
+
+// excludedLocked reports whether pid is the job's excluded pool while
+// that pool is still not routable. The exclusion only holds while the
+// endpoint is down: once health clears it, the job may return there (a
+// rate-limited or transiently failed pool must not park the job forever
+// behind a sibling that is also busy). Callers hold s.mu.
+func (s *Scheduler) excludedLocked(j *job, pid string) bool {
+	return pid == j.excludePool && !s.routableLocked(pid)
 }
 
 // eligibleLocked reports whether a queued job is eligible for the
@@ -750,8 +771,12 @@ func (s *Scheduler) rerouteLocked(j *job) bool {
 		}
 	}
 	if s.satisfying != nil {
-		for _, pid := range s.satisfying(j.pool, j.excludeBaseURL) {
-			if pid == j.pool || pid == j.excludePool {
+		excl := j.excludeBaseURL
+		if j.excludePool != "" && s.routableLocked(j.excludePool) {
+			excl = "" // the failed endpoint recovered: the exclusion lifts
+		}
+		for _, pid := range s.satisfying(j.pool, excl) {
+			if pid == j.pool || s.excludedLocked(j, pid) {
 				continue
 			}
 			if t, ok := s.pools[pid]; !ok || t.busy < s.slotsFor(pid) {
@@ -1162,7 +1187,11 @@ func (s *Scheduler) queuedJobDecision(j *job, now time.Time) QueuedJob {
 		Eligible: s.eligibleLocked(j),
 	}
 	if s.satisfying != nil {
-		for _, pid := range s.satisfying(j.pool, j.excludeBaseURL) {
+		excl := j.excludeBaseURL
+		if j.excludePool != "" && s.routableLocked(j.excludePool) {
+			excl = "" // the failed endpoint recovered: the exclusion lifts
+		}
+		for _, pid := range s.satisfying(j.pool, excl) {
 			if pid == j.pool {
 				continue
 			}

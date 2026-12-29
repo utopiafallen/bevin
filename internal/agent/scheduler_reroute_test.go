@@ -492,3 +492,87 @@ func TestLoadQueuedJobDecisionReasons(t *testing.T) {
 	}
 	close(releaseC)
 }
+
+// TestParkedJobReturnsToRecoveredExcludedPool pins the stale-exclusion
+// rule: a job re-routed away from a failed pool (excludePool /
+// excludeBaseURL set) may return there once the pool is routable again —
+// the exclusion only holds while the endpoint is down. A job parked in
+// home's queue after failing on sibling c is pulled back to c when c
+// recovers and frees, via the freeing event (inverse pass) and via the
+// migration timer (migrateFromLocked) alike.
+func TestParkedJobReturnsToRecoveredExcludedPool(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		poke bool
+	}{
+		{"freeing-event", true},
+		{"migration-timer", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRerouteHarness(t)
+			s := h.s
+			// Holders keep a and b busy so the re-route has nowhere to go
+			// and the job parks in a's queue.
+			releases := map[string]chan struct{}{}
+			for _, mid := range []string{"a", "b"} {
+				started := make(chan struct{})
+				release := make(chan struct{})
+				releases[mid] = release
+				go func(mid string) {
+					_ = s.Submit(context.Background(), JobInfo{Handle: "u0", ConvID: "h-" + mid, ModelID: mid}, func(context.Context) error {
+						close(started)
+						<-release
+						return nil
+					})
+				}(mid)
+				<-started
+			}
+			// The job's home is a; the migration timer grants it c (the
+			// only free satisfying pool), where it fails endpoint-down.
+			started := make(chan struct{})
+			failNow := make(chan struct{})
+			regrouted := make(chan string, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- s.Submit(context.Background(), JobInfo{Handle: "u1", ConvID: "c1", ModelID: "a"}, func(jobCtx context.Context) error {
+					close(started)
+					<-failNow
+					reroute := ReRouteFromContext(jobCtx)
+					if reroute == nil {
+						t.Error("no re-route function on the job context")
+						return nil
+					}
+					pool, err := reroute("u2")
+					regrouted <- pool
+					return err
+				})
+			}()
+			<-started // the job runs on c
+			h.setDown("c", "u2")
+			close(failNow)
+			// Parked in a's queue (a and b busy, c excluded).
+			waitRerouteLoad(t, s, "the job to park in a", func(l map[string]PoolLoad) bool {
+				return len(l["a"].Waiting) == 1 && l["a"].Waiting[0].Routed
+			})
+			// c recovers and is free.
+			h.setUp("c")
+			if tc.poke {
+				s.Poke("c")
+			}
+			select {
+			case p := <-regrouted:
+				if p != "c" {
+					t.Fatalf("re-route = %q, want c (the recovered pool it excluded)", p)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the parked job never returned to the recovered pool")
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("job: %v", err)
+			}
+			for _, r := range releases {
+				close(r)
+			}
+		})
+	}
+}
