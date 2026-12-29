@@ -183,20 +183,21 @@ func TestThreadFirstMessageCompacts(t *testing.T) {
 	}
 	calls := fp.allCalls()
 	if len(calls) < 2 {
-		t.Fatalf("first turn made %d model call(s), want >= 2 (checkpoint, then the lean reply)", len(calls))
+		t.Fatalf("first turn made %d model call(s), want >= 2 (checkpoint windows, then the lean reply)", len(calls))
 	}
-	// The compaction call first: the checkpoint (the main path) or the
-	// legacy meta-call — with the test's 1k context the checkpoint
-	// request itself overflows the model's context, so the force path's
-	// overflow backstop falls to the last resort (same summary,
-	// different carrier).
-	if !isCheckpointRequest(calls[0]) && !isSummarizeRequest(calls[0]) {
-		t.Fatalf("first model call is not a compaction call — the first message's compaction must run before the reply")
+	// Every call before the reply is a checkpoint window: the loop
+	// folds the copied prefix in budget-sized windows before the first
+	// reply call (the checkpoint rides the conversation's own prompt —
+	// there is no legacy meta-call any more).
+	for i, c := range calls[:len(calls)-1] {
+		if !isCheckpointRequest(c) {
+			t.Fatalf("call %d is not a checkpoint window — the first message's compaction must run before the reply", i)
+		}
 	}
 	// The reply call runs from lean context: the summary's framing is a
 	// second system part, and the messages are the verbatim tail — not
 	// the 13-row prefix (12 copied + the question).
-	reply := calls[1]
+	reply := calls[len(calls)-1]
 	if isCheckpointRequest(reply) || isSummarizeRequest(reply) {
 		t.Fatalf("second model call is a meta-call, want the reply")
 	}
@@ -218,13 +219,20 @@ func TestThreadFirstMessageCompacts(t *testing.T) {
 	if !questionInReply {
 		t.Fatalf("the first user message is not in the reply request (it rides the verbatim tail)")
 	}
-	// Every call after the reply (the post-turn compaction's hygiene
-	// pass, when the tail alone still exceeds the budget) is a
-	// checkpoint — never another raw-prefix reply.
-	for i := 2; i < len(calls); i++ {
-		if !isCheckpointRequest(calls[i]) {
-			t.Fatalf("call %d is not a checkpoint — only the first reply call sends raw history", i)
+	// Exactly one non-checkpoint call — the reply. Every other call
+	// (the fold's windows, and any post-turn compaction hygiene pass
+	// when the tail alone still exceeds the budget) is a checkpoint.
+	nonCheckpoint := 0
+	for i, c := range calls {
+		if !isCheckpointRequest(c) {
+			nonCheckpoint++
+			if i != len(calls)-1 {
+				t.Fatalf("call %d is a non-checkpoint call before the reply — the fold must finish first", i)
+			}
 		}
+	}
+	if nonCheckpoint != 1 {
+		t.Fatalf("%d non-checkpoint calls, want exactly 1 (the reply)", nonCheckpoint)
 	}
 	// The summary row landed on the thread (the full history is retained
 	// in the store; the summary only changes what the requests carry).

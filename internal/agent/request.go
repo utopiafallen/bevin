@@ -117,27 +117,6 @@ func modelFacingRole(role string) bool {
 	return false
 }
 
-// modelFacing is the STATE-ADMISSION version of modelFacingRole: a row
-// belongs in a model request when its role is admitted AND — for the
-// checkpoint directive rows — its lifecycle is still pending. A
-// consumed/failed directive must never ride a request again as a dangling
-// "write a checkpoint" user message: the tail-window fallback (the summary
-// is the latest row) would surface it, and stacked compactions would leave
-// several. The request builder's HISTORY selection uses the role level
-// (checkpoint rows are skipped there — the pending one renders separately,
-// always last, see buildRequest); this is the filter for the summary-chain
-// readers (latestSummaryAndMessages — the no-fold decision and the legacy
-// meta-call's input, which must never fold a directive row in as content).
-func modelFacing(m store.Message) bool {
-	if !modelFacingRole(m.Role) {
-		return false
-	}
-	if m.Role == roleCheckpoint && m.CheckpointState != store.CheckpointPending {
-		return false
-	}
-	return true
-}
-
 // estimateTokens is a rough prompt-size estimate. There is no local tokenizer
 // (the models are external); the profile's CharsPerToken factor (general:
 // ~4 chars/token, a reasonable rule of thumb for English) undercounts
@@ -425,26 +404,10 @@ const (
 //     the summary slot (the compaction loop's transient summary — a
 //     pointer so an empty override still replaces).
 //   - directive: see directiveMode.
-//   - tailCut: drops the last tailCut rows of the normal selection
-//     (the legacy force-path cut — the window builder subsumes it).
 type buildOpts struct {
 	window          []store.Message
 	summaryOverride *string
 	directive       directiveMode
-	tailCut         int
-}
-
-// buildRequestTailCut is buildRequest with the force-path overflow
-// backstop's tail cut (the design log's CONTEXT CHECKPOINT section — the
-// checkpoint call whose live request already exceeds the model's context):
-// tailCut > 0 drops the last tailCut model-facing rows from the selected
-// history before rendering. The verbatim tail sits at the END of the
-// selection (rows after the latest summary, seq order), so the cut request
-// is still a strict prefix of the live request — the KV cache hit survives
-// the cut and the size drops by the tail. The checkpoint directive
-// (rendered last, below) is never cut — it is the instruction.
-func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string, tailCut int) (provider.ChatRequest, int) {
-	return buildRequestCore(conv, msgs, prof, tcMap, skillBlock, buildOpts{directive: directiveFromPending, tailCut: tailCut})
 }
 
 // buildRequestWindow builds one compaction-loop window: the frozen prompt
@@ -518,15 +481,6 @@ func buildRequestCore(conv *store.Conversation, msgs []store.Message, prof profi
 			if len(messages) > prof.KeepLastMessages {
 				messages = messages[len(messages)-prof.KeepLastMessages:]
 			}
-		}
-		// The force-path overflow backstop's tail cut (see the func
-		// doc): the verbatim tail is the END of the selection, so
-		// dropping it keeps the cut request a strict prefix of the
-		// live one (the KV cache hit survives; the degenerate case —
-		// nothing left to summarize — surfaces as an empty selection
-		// the compaction flow handles).
-		if opts.tailCut > 0 && len(messages) > opts.tailCut {
-			messages = messages[:len(messages)-opts.tailCut]
 		}
 	}
 
@@ -623,11 +577,13 @@ func latestSummaryAndMessages(msgs []store.Message) (prevSummary string, message
 	}
 	messages = make([]store.Message, 0, len(msgs))
 	for _, m := range msgs {
-		// modelFacing (state-aware, not the role level): a settled
-		// checkpoint directive (consumed/failed) must never count as a
-		// foldable turn — it would inflate the no-fold decision and ride
-		// the legacy meta-call's input as a dangling instruction.
-		if !modelFacing(m) {
+		// A checkpoint directive is a harness instruction, never foldable
+		// content — it would inflate the no-fold decision and ride a
+		// compaction window as a dangling instruction. (The compaction
+		// loop renders its directive transiently, so no directive row
+		// should reach this path; stale rows from older builds are
+		// excluded regardless.)
+		if m.Role == roleCheckpoint || !modelFacingRole(m.Role) {
 			continue
 		}
 		if m.Seq > latestSummarySeq {

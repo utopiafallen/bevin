@@ -635,74 +635,12 @@ func TestTurnCarriesConversationID(t *testing.T) {
 	}
 }
 
-// TestSummarizeMetaCallCarriesNoConversationID pins the LEGACY summarization
-// meta-call's request shape (the overflow backstop's last resort, kept after
-// the CONTEXT CHECKPOINT took over the main path): a FOREIGN prompt (its own
-// system prompt + the trailing instruction as the last message) and NO
-// conversation id — its prompt is not a prefix of the conversation's prompt,
-// so a KV proxy keyed on the id would load a mismatched cache or save over
-// the conversation's reusable one. The checkpoint has NO such restriction —
-// it IS the conversation's request (TestTurnCarriesConversationID).
-func TestSummarizeMetaCallCarriesNoConversationID(t *testing.T) {
-	a, cfg, _ := newTestAgent(t)
-	defer a.Close()
-	if cfg.Models[0].MaxContext != 1000 {
-		t.Fatalf("test precondition: m1 MaxContext = %d, want 1000", cfg.Models[0].MaxContext)
-	}
-	fp := &fakeProvider{summarizeReply: "the legacy summary"}
-	a.providers["m1"] = fp
-	convID, err := a.EnsureConversation(context.Background(), "u1", "", "test")
-	if err != nil {
-		t.Fatalf("EnsureConversation: %v", err)
-	}
-	us, err := a.userStore("u1")
-	if err != nil {
-		t.Fatalf("userStore: %v", err)
-	}
-	conv, err := us.GetConversation(convID)
-	if err != nil {
-		t.Fatalf("GetConversation: %v", err)
-	}
-	// A few model-facing rows (the meta-call's input).
-	for i := 0; i < 3; i++ {
-		if _, err := us.AppendMessage(convID, roleUser, "a question", "", "", nil); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := us.AppendMessage(convID, roleAssistant, "an answer", "", "", &conv.ActiveModelID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	hist, err := us.ListMessages(convID)
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-	_, turns := latestSummaryAndMessages(hist)
-	summary, err := a.summarize(context.Background(), fp, a.modelAPIName(conv.ActiveModelID), "", profile.Default().ReasoningEffortFor(conv.ReasoningEffort), profile.Default(), turns, nil, nil)
-	if err != nil {
-		t.Fatalf("summarize: %v", err)
-	}
-	if summary != "the legacy summary" {
-		t.Fatalf("summary = %q, want the meta-call's reply verbatim (the legacy path takes any non-empty text)", summary)
-	}
-	req := fp.lastCall()
-	if !isSummarizeRequest(req) {
-		t.Fatalf("request is not the meta-call (no 'context summary' system prompt): System = %d part(s)", len(req.System))
-	}
-	if req.ConversationID != "" {
-		t.Fatalf("meta-call carries ConversationID %q, want empty (its foreign prompt is not a prefix of the conversation's prompt)", req.ConversationID)
-	}
-	if got := req.Messages[len(req.Messages)-1].Text; got != summarizeTrailingInstruction {
-		t.Fatalf("last message = %q, want the trailing instruction (user: %q)", got, summarizeTrailingInstruction)
-	}
-}
-
-// TestCheckpointReentryGuard pins the re-entry rule (at most ONE pending
-// directive row per conversation): a second live attempt would leave the
-// first's directive dangling (its response would never come). A pending row
-// here means a crashed run the boot sweep hasn't reached yet — the
-// compaction skips as a no-op (no error, nothing stored, no provider call;
-// the row is left for the sweep to settle).
-func TestCheckpointReentryGuard(t *testing.T) {
+// TestCompactionIgnoresStalePendingDirectiveRow pins the loop's transient
+// directive: compaction writes no directive rows, so a pending row left by
+// an older build (the boot sweep settles it at next start) must not block
+// a fold, and must not be folded in as content. The fold writes exactly
+// one summary row and no new checkpoint rows.
+func TestCompactionIgnoresStalePendingDirectiveRow(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
 	if cfg.Models[0].MaxContext != 1000 {
@@ -723,41 +661,49 @@ func TestCheckpointReentryGuard(t *testing.T) {
 		t.Fatalf("GetConversation: %v", err)
 	}
 	seedTurns(t, us, convID, conv.ActiveModelID, 3)
-	// A crashed run's leftover: a pending directive row (AppendMessage
-	// births checkpoint rows pending — the row the boot sweep settles).
+	// A stale pending directive row (older builds wrote one per
+	// compaction attempt; the loop never does).
 	if _, err := us.AppendMessage(convID, roleCheckpoint, checkpointDirective(), "", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	// Over budget (the usage floor) — the compaction WOULD fire without
-	// the guard.
 	_, _, compacted, err := a.compactIfNeeded(context.Background(), us, "u1", conv, fp, "m1", 9999, profile.Default(), false, nil, nil)
 	if err != nil {
-		t.Fatalf("compactIfNeeded: %v (the guard skips as a no-op, never an error)", err)
+		t.Fatalf("compactIfNeeded: %v", err)
 	}
-	if compacted {
-		t.Fatal("compacted = true — the re-entry guard must skip (a second live attempt would leave the first's directive dangling)")
+	if !compacted {
+		t.Fatal("compacted = false — a stale pending row must not block the loop")
 	}
-	if n := fp.callCount(); n != 0 {
-		t.Fatalf("%d provider calls, want 0 (the guard skips before any call)", n)
+	if n := fp.callCount(); n != 1 {
+		t.Fatalf("%d provider calls, want 1 (the single-window fold)", n)
 	}
 	msgs, err := us.ListMessages(convID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var pending, summaries int
+	var checkpointRows, summaries int
 	for _, m := range msgs {
-		if m.Role == roleCheckpoint && m.CheckpointState == store.CheckpointPending {
-			pending++
+		if m.Role == roleCheckpoint {
+			checkpointRows++
 		}
 		if m.Role == roleSummary {
 			summaries++
 		}
 	}
-	if pending != 1 {
-		t.Fatalf("pending directive rows = %d, want 1 (the crashed run's row is left for the boot sweep)", pending)
+	if checkpointRows != 1 {
+		t.Fatalf("checkpoint rows = %d, want 1 (only the seeded stale row — the loop writes none)", checkpointRows)
 	}
-	if summaries != 0 {
-		t.Fatalf("summaries = %d, want 0 (nothing was stored)", summaries)
+	if summaries != 1 {
+		t.Fatalf("summaries = %d, want 1 (the single final append)", summaries)
+	}
+	// The stale directive must not ride the fold's input as content: the
+	// checkpoint call's messages end in the harness directive, and no
+	// message before it carries the directive text.
+	for _, c := range fp.calls {
+		for _, m := range c.Messages[:len(c.Messages)-1] {
+			if strings.Contains(m.Text, "CONTEXT CHECKPOINT") {
+				t.Fatalf("stale directive rode the fold input: %+v", m)
+			}
+		}
 	}
 }
 

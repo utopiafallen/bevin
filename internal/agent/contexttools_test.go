@@ -642,20 +642,29 @@ func TestCheckpointDirectiveEndsTheRequest(t *testing.T) {
 	if _, _, err := a.Turn(context.Background(), "u1", convID, "go", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
+	// The FIRST checkpoint call: the loop's first window (later windows
+	// chain the transient summary in the summary slot).
 	var chkReq *provider.ChatRequest
 	for i := range fp.allCalls() {
 		c := fp.allCalls()[i]
 		if isCheckpointRequest(c) {
 			chkReq = &c
+			break
 		}
 	}
 	if chkReq == nil {
 		t.Fatal("no checkpoint call recorded")
 	}
-	// D1: the checkpoint rides the conversation's OWN frozen system prompt
-	// (the KV-cached prefix) — no foreign summarization system prompt.
+	// D1: the first window rides the conversation's OWN frozen system
+	// prompt only (the KV-cached prefix) — no foreign summarization
+	// system prompt, no summary slot yet.
 	if isSummarizeRequest(*chkReq) || len(chkReq.System) != 1 {
-		t.Fatalf("checkpoint call System = %d part(s) (summarizer=%v) — it must run under the conversation's own frozen prompt (D1)", len(chkReq.System), isSummarizeRequest(*chkReq))
+		t.Fatalf("first checkpoint call System = %d part(s) (summarizer=%v) — it must run under the conversation's own frozen prompt (D1)", len(chkReq.System), isSummarizeRequest(*chkReq))
+	}
+	// The first window folds the OLDEST history (a prefix of the live
+	// request), not the tail.
+	if len(chkReq.Messages) < 2 || !strings.Contains(chkReq.Messages[0].Text, "seeded question") {
+		t.Fatalf("first window starts with %+v, want the oldest seeded question", chkReq.Messages[:1])
 	}
 	// The LAST message is the complete directive contract (D6) — the "do
 	// NOT answer the last question" wording the live failure made mandatory,
@@ -669,16 +678,34 @@ func TestCheckpointDirectiveEndsTheRequest(t *testing.T) {
 	if !strings.Contains(last.Text, "Do NOT answer the last user question") || !strings.Contains(last.Text, "INPUT DATA") {
 		t.Fatal("the directive lacks the no-answer contract or the input-data framing (D6)")
 	}
-	// The trailing user question is still in the transcript (BEFORE the
-	// directive) — the fix is the directive, not dropping the tail.
-	var sawQuestion bool
-	for _, m := range chkReq.Messages[:len(chkReq.Messages)-1] {
-		if strings.Contains(m.Text, "what is your take on the recall tool?") { // the user turn is timestamp-stamped on the wire
-			sawQuestion = true
+	// The trailing user question rides the VERBATIM TAIL (the last
+	// KeepLastMessages) — it must not appear in ANY checkpoint window;
+	// windows fold only the history older than the tail. The directive,
+	// not dropping history, is what stops the fold answering it.
+	for i := range fp.allCalls() {
+		c := fp.allCalls()[i]
+		if !isCheckpointRequest(c) {
+			continue
+		}
+		for _, m := range c.Messages[:len(c.Messages)-1] {
+			if strings.Contains(m.Text, "what is your take on the recall tool?") {
+				t.Fatalf("trailing question rode a checkpoint window — the verbatim tail must stay out of the fold")
+			}
 		}
 	}
-	if !sawQuestion {
-		t.Fatal("the trailing user question is missing from the checkpoint transcript (the tail must be folded, not dropped)")
+	// The fold stored exactly one summary row.
+	msgs, err := us.ListMessages(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summaries int
+	for _, m := range msgs {
+		if m.Role == roleSummary {
+			summaries++
+		}
+	}
+	if summaries != 1 {
+		t.Fatalf("summaries = %d, want 1", summaries)
 	}
 }
 
