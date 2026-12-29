@@ -1842,6 +1842,48 @@ func (a *Agent) kvBackendFor(modelID string) string {
 	return ""
 }
 
+// kvHolderPoolFor resolves the conversation's tracked KV-cache holder
+// (SetConversationKVBackend — the llama backend that ran its last
+// completed call) to the pool the next turn should queue in: a healthy,
+// available entry serving the pin's display name on that base URL, other
+// than the pin itself. "" when there is no tracking, the holder's
+// server is gone from the config, the pin has no display name (no
+// satisfying set to prefer within), or no other entry on the holder
+// qualifies. The scheduler queues on the returned pool (JobInfo.
+// PreferredModelID) so the next prefill loads the cache file instead of
+// recomputing it on the pin's backend.
+func (a *Agent) kvHolderPoolFor(handle, convID, pinModelID string) string {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return ""
+	}
+	tracked, terr := us.GetConversationKVBackend(convID)
+	if terr != nil || tracked == "" {
+		return ""
+	}
+	a.cfgMu.Lock()
+	models := make([]config.Model, len(a.cfg.Models))
+	copy(models, a.cfg.Models)
+	a.cfgMu.Unlock()
+	var pin *config.Model
+	for i := range models {
+		if models[i].ID == pinModelID {
+			pin = &models[i]
+			break
+		}
+	}
+	if pin == nil || pin.DisplayName == "" {
+		return ""
+	}
+	for i := range models {
+		m := &models[i]
+		if m.ID != pin.ID && m.DisplayName == pin.DisplayName && m.BaseURL == tracked && a.modelHealthyNow(*m) {
+			return m.ID
+		}
+	}
+	return ""
+}
+
 // backendInConfig reports whether any model in the live config points at the
 // base URL (the tracked KV-cache holder's server is still configured —
 // possibly temporarily unavailable, in which case the tracking is kept).
@@ -4761,7 +4803,11 @@ func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText strin
 		reply  string
 		retErr error
 	)
-	jerr := a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: conv.ActiveModelID}, func(jobCtx context.Context) error {
+	// Queue on the KV-cache holder's pool when the conversation's last
+	// completed call ran elsewhere (a reroute/migration): the next
+	// prefill then loads the cache file instead of recomputing it on
+	// the pin's backend. "" = the pin (the scheduler's default).
+	jerr := a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: conv.ActiveModelID, PreferredModelID: a.kvHolderPoolFor(handle, convID, conv.ActiveModelID)}, func(jobCtx context.Context) error {
 		_, reply, retErr = a.runTurn(jobCtx, handle, convID, userText, images, loc, queueID, emit)
 		return retErr
 	})

@@ -83,7 +83,15 @@ import (
 type JobInfo struct {
 	Handle  string // the user's handle
 	ConvID  string // the conversation id
-	ModelID string // the pool (the conversation's active model)
+	ModelID string // the pool (the conversation's active model — the pin)
+	// PreferredModelID, when set and different from ModelID, is the
+	// pool to queue in instead of the pin: the KV-cache holder's pool
+	// (the backend that holds the conversation's cache file, so the
+	// next prefill loads it instead of recomputing). The job still
+	// satisfies its pin's model — migration and re-route key on the
+	// queue pool, whose satisfying set is the same model's. A holder
+	// pool that cannot serve falls back to the pin at Submit.
+	PreferredModelID string
 }
 
 // QueuedJob is one waiting job in a pool (admin dashboard).
@@ -228,40 +236,52 @@ func (s *Scheduler) poolFor(modelID string) *pool {
 	return q
 }
 
-// Submit queues a job into the pool of info.ModelID and blocks until the job
-// completes (or ctx is canceled), returning the job's error. If a slot is free
-// the job runs immediately — unless the pool is not routable (the host's
-// route check: it is known-down): the job is marked routed (package doc),
-// queues in its pool's queue (the dashboard shows it where the pin says), and
-// is offered a free slot in a satisfying pool at once. While waiting in the
-// queue, canceling ctx removes the job from the queue; if a slot is granted at
-// the same moment, the slot is returned without running. The job's context
-// carries its cooperative-yield function (YieldFromContext) and its re-route
-// function (ReRouteFromContext) — see jobYielder.
+// Submit queues a job into the pool of info.ModelID — or
+// info.PreferredModelID (the KV-cache holder's pool) when set and
+// routable — and blocks until the job completes (or ctx is canceled),
+// returning the job's error. If a slot is free the job runs immediately —
+// unless the pool is not routable (the host's route check: it is
+// known-down): the job is marked routed (package doc), queues in its
+// pool's queue (the dashboard shows it where it waits), and is offered a
+// free slot in a satisfying pool at once. While waiting in the queue,
+// canceling ctx removes the job from the queue; if a slot is granted at
+// the same moment, the slot is returned without running. The job's
+// context carries its cooperative-yield function (YieldFromContext) and
+// its re-route function (ReRouteFromContext) — see jobYielder.
 func (s *Scheduler) Submit(ctx context.Context, info JobInfo, run func(context.Context) error) error {
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	j := &job{info: info, run: run, ctx: jobCtx, cancel: cancel, waitCh: make(chan struct{}), queuedAt: time.Now(), pool: info.ModelID}
 	runCtx := context.WithValue(jobCtx, yieldKey{}, &jobYielder{s: s, j: j})
 	s.mu.Lock()
-	q := s.poolFor(info.ModelID)
+	// The queue pool: the holder's pool when the submitter named one
+	// and it can serve, else the pin. A holder pool that cannot serve
+	// falls back to the pin (its own routability logic below owns
+	// that case). routableLocked is nil-safe (no route check = all
+	// pools routable).
+	queuePool := info.ModelID
+	if info.PreferredModelID != "" && info.PreferredModelID != info.ModelID && s.routableLocked(info.PreferredModelID) {
+		queuePool = info.PreferredModelID
+	}
+	j.pool = queuePool
+	q := s.poolFor(queuePool)
 	if s.routeInfo != nil {
-		if routable, exclURL := s.routeInfo(info.ModelID); !routable {
+		if routable, exclURL := s.routeInfo(queuePool); !routable {
 			// The pool cannot serve (known-down): the job is routed — it
 			// skips the pool's own grant and is offered a satisfying
 			// pool at once (the 10-second wait never applies to it).
 			// Only when a candidate can take it (rerouteCandidateLocked):
 			// with none, it runs in its pool as usual — the call will
 			// fail, and the turn's failover owns it.
-			if s.rerouteCandidateLocked(info.ModelID, exclURL) {
+			if s.rerouteCandidateLocked(queuePool, exclURL) {
 				j.routed = true
 				j.parkedWhileDown = true
-				j.excludePool = info.ModelID
+				j.excludePool = queuePool
 				j.excludeBaseURL = exclURL
 			}
 		}
 	}
-	if !j.routed && q.busy < s.slotsFor(info.ModelID) && !s.isFrozen(info.Handle) {
+	if !j.routed && q.busy < s.slotsFor(queuePool) && !s.isFrozen(info.Handle) {
 		// A slot is free AND the user is not frozen: take it now.
 		q.busy++
 		j.held = true
@@ -1162,7 +1182,9 @@ func (s *Scheduler) Load() map[string]PoolLoad {
 	for id, q := range s.pools {
 		run := []RunningJob{}
 		for _, j := range q.running {
-			run = append(run, RunningJob{j.info.Handle, j.info.ConvID, j.info.ModelID})
+			// The pool the job actually holds (a migrated or holder-born
+			// job's pool differs from its pin).
+			run = append(run, RunningJob{j.info.Handle, j.info.ConvID, j.pool})
 		}
 		wait := []QueuedJob{}
 		for _, j := range q.queue {
@@ -1181,9 +1203,11 @@ func (s *Scheduler) Load() map[string]PoolLoad {
 // hold s.mu.
 func (s *Scheduler) queuedJobDecision(j *job, now time.Time) QueuedJob {
 	out := QueuedJob{
-		Handle:   j.info.Handle,
-		ConvID:   j.info.ConvID,
-		ModelID:  j.info.ModelID,
+		Handle: j.info.Handle,
+		ConvID: j.info.ConvID,
+		// The pool the job waits in (a holder-born job's pool differs
+		// from its pin).
+		ModelID:  j.pool,
 		WaitSecs: int(now.Sub(j.queuedAt).Seconds()),
 		Routed:   j.routed,
 		Frozen:   s.isFrozen(j.info.Handle) && !j.yielded,
