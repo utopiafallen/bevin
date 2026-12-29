@@ -516,11 +516,7 @@ func (s *Scheduler) migrateFromLocked(P string) {
 	// migrator narrows nothing. The narrowing lifts once the excluded
 	// pool is routable again (health cleared it): the job may return to
 	// the pool it failed on.
-	excl := e.excludeBaseURL
-	if e.excludePool != "" && s.routableLocked(e.excludePool) {
-		excl = ""
-	}
-	for _, pid := range s.satisfying(P, excl) {
+	for _, pid := range s.satisfying(P, s.exclusionURLLocked(e)) {
 		if pid == P || s.excludedLocked(e, pid) {
 			continue
 		}
@@ -636,6 +632,17 @@ func (s *Scheduler) servesCandidateLocked(j *job, P string) bool {
 // behind a sibling that is also busy). Callers hold s.mu.
 func (s *Scheduler) excludedLocked(j *job, pid string) bool {
 	return pid == j.excludePool && !s.routableLocked(pid)
+}
+
+// exclusionURLLocked returns the job's base-URL exclusion for a
+// satisfying() scan, lifted once the excluded pool is routable again —
+// the same rule as excludedLocked, in the form a scan needs (one
+// exclusion for the whole candidate list). Callers hold s.mu.
+func (s *Scheduler) exclusionURLLocked(j *job) string {
+	if j.excludePool == "" || s.routableLocked(j.excludePool) {
+		return ""
+	}
+	return j.excludeBaseURL
 }
 
 // eligibleLocked reports whether a queued job is eligible for the
@@ -771,11 +778,7 @@ func (s *Scheduler) rerouteLocked(j *job) bool {
 		}
 	}
 	if s.satisfying != nil {
-		excl := j.excludeBaseURL
-		if j.excludePool != "" && s.routableLocked(j.excludePool) {
-			excl = "" // the failed endpoint recovered: the exclusion lifts
-		}
-		for _, pid := range s.satisfying(j.pool, excl) {
+		for _, pid := range s.satisfying(j.pool, s.exclusionURLLocked(j)) {
 			if pid == j.pool || s.excludedLocked(j, pid) {
 				continue
 			}
@@ -1187,11 +1190,7 @@ func (s *Scheduler) queuedJobDecision(j *job, now time.Time) QueuedJob {
 		Eligible: s.eligibleLocked(j),
 	}
 	if s.satisfying != nil {
-		excl := j.excludeBaseURL
-		if j.excludePool != "" && s.routableLocked(j.excludePool) {
-			excl = "" // the failed endpoint recovered: the exclusion lifts
-		}
-		for _, pid := range s.satisfying(j.pool, excl) {
+		for _, pid := range s.satisfying(j.pool, s.exclusionURLLocked(j)) {
 			if pid == j.pool {
 				continue
 			}
