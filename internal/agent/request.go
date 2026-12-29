@@ -58,21 +58,22 @@ const (
 	// not a "thread"; that word is reserved for the conversation-fork
 	// feature).
 	roleAgentMsg = "agentmsg"
-	// roleCheckpoint is the CONTEXT CHECKPOINT COMPACTION's directive row
+	// roleCheckpoint is the CONTEXT CHECKPOINT COMPACTION's directive
 	// (the design log's CONTEXT CHECKPOINT section — summarize.go): the
-	// compaction appends ONE such row to the conversation's own request so
-	// the summarization call rides the conversation's KV-cached prefix
-	// (the old meta-call's foreign prompt re-prefilled the whole history).
-	// Stored + admitted to model requests — but the request builder
-	// renders it SEPARATELY, always as the LAST wire message (a USER
-	// message like the check-in: universally supported mid-transcript,
-	// tail-appended, prefix-safe), and ONLY while its checkpoint_state is
-	// pending (a consumed/failed directive must never re-surface in a later
-	// request as a dangling "write a checkpoint" message). Filtered from
-	// the UI (a harness instruction, not user content — like the check-in).
-	// Its response is NOT stored as a model-facing row (the parsed block
-	// becomes the next summary row; an assistant row would leave dangling
-	// text + unpaired tool_calls).
+	// compaction renders it on the conversation's OWN request so the
+	// summarization call rides the conversation's KV-cached prefix
+	// instead of a foreign prompt re-prefilling the whole history.
+	// The loop renders it transiently (buildRequestWindow, no DB row);
+	// rows written by older builds render SEPARATELY, always as the LAST
+	// wire message (a USER message like the check-in: universally
+	// supported mid-transcript, tail-appended, prefix-safe), and ONLY
+	// while their checkpoint_state is pending (a consumed/failed
+	// directive must never re-surface in a later request as a dangling
+	// "write a checkpoint" message). Filtered from the UI (a harness
+	// instruction, not user content — like the check-in). Its response
+	// is NOT stored as a model-facing row (the parsed block becomes the
+	// next summary row; an assistant row would leave dangling text +
+	// unpaired tool_calls).
 	roleCheckpoint = "checkpoint"
 	// roleTask is the TASK WORK turn's opening row (tasks.go's
 	// taskWorkMessage — "You are working a background task to
