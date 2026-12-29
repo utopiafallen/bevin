@@ -180,7 +180,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 		// (the live request carries the skill block — count it).
 		_, tokens = buildRequest(conv, hist, prof, tcMap, a.activeSkillBlock(us, handle, conv.ID))
 	}
-	if !force && tokens <= summarizeBudget(a.modelMaxContext(conv.ActiveModelID), prof) {
+	if !force && tokens <= summarizeBudget(a.modelMaxContext(modelID), prof) {
 		// Under budget (and not a forced overflow backstop) — nothing to do.
 		return 0, 0, false, nil
 	}
@@ -250,7 +250,7 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	// latestSummaryAndMessages, which excludes settled rows).
 	legacy := false
 	if force {
-		maxContext := a.modelMaxContext(conv.ActiveModelID)
+		maxContext := a.modelMaxContext(modelID)
 		if maxContext > 0 && est > maxContext {
 			cutReq, cutEst := buildRequestTailCut(conv, hist2, prof, tcMap2, skillBlock, prof.KeepLastMessages)
 			if cutEst <= maxContext {
