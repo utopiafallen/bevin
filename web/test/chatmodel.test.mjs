@@ -937,6 +937,94 @@ check("same-version sync does not duplicate row", log.querySelectorAll('[data-se
 window.mainView.setConvId(null);
 window.mainView.resetCursors();
 
+// ---- lazy-load cursor: a sync/stream that renders first must not strand it ----
+window.mainView.setConvId("pgPre");
+window.mainView.resetCursors();
+log.innerHTML = "";
+historyResponses.pgPre = {
+  messages: [
+    { seq: 30, role: "user", content: "pgPre newest page", created_at: "2026-12-24T00:00:00Z" },
+    { seq: 31, role: "assistant", content: "pgPre newest page reply", created_at: "2026-12-24T00:00:00Z" }
+  ],
+  has_more: true,
+  pending_agent_messages: [],
+  state_version: 1
+};
+const preRendered = window.document.createElement("div");
+preRendered.className = "msg msg-user";
+preRendered.setAttribute("data-seq", "31");
+log.appendChild(preRendered);
+await model.loadHistory();
+check("loadHistory adopts the cursor when rows rendered first", model.historyState().oldestSeq, 30);
+check("loadHistory adopts hasMore when rows rendered first", model.historyState().hasMore, true);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
+// ---- lazy-load cursor: a full reconnect sync covers the whole history ----
+window.mainView.setConvId("pgFull");
+window.mainView.resetCursors();
+log.innerHTML = "";
+historyResponses.pgFull = (u) => {
+  if (u.includes("before=")) return {
+    messages: [{ seq: 29, role: "user", content: "pgFull older", created_at: "2026-12-24T00:00:00Z" }],
+    has_more: false, pending_agent_messages: [], state_version: 5
+  };
+  if (u.includes("limit=")) return {
+    messages: [
+      { seq: 30, role: "user", content: "pgFull newest page", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 31, role: "assistant", content: "pgFull newest page reply", created_at: "2026-12-24T00:00:00Z" }
+    ],
+    has_more: true, pending_agent_messages: [], state_version: 5
+  };
+  return {
+    messages: [
+      { seq: 28, role: "user", content: "pgFull head", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 29, role: "user", content: "pgFull older", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 30, role: "user", content: "pgFull newest page", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 31, role: "assistant", content: "pgFull newest page reply", created_at: "2026-12-24T00:00:00Z" }
+    ],
+    has_more: false, pending_agent_messages: [], state_version: 5
+  };
+};
+await model.loadHistory(); // the short jsdom viewport pumps one older page too
+check("pgFull initial load reaches the older page", model.historyState().oldestSeq, 29);
+check("pgFull initial load exhausts the older page", model.historyState().hasMore, false);
+window.mainView.scheduleSync(true); // the reconnect catch-up: a full sync
+await sleep(450);
+check("full sync renders the head row", !!log.querySelector('[data-seq="28"]'), true);
+check("full sync moves the cursor to the head", model.historyState().oldestSeq, 28);
+check("full sync reports no more pages", model.historyState().hasMore, false);
+await model.loadOlderMessages();
+check("no older page is fetched after a full sync", model.historyState().oldestSeq, 28);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
+// ---- lazy-load pump: a reader already at the top gets the next page ----
+window.mainView.setConvId("pgPump");
+window.mainView.resetCursors();
+log.innerHTML = "";
+historyResponses.pgPump = (u) => u.includes("before=") ? {
+  messages: [{ seq: 29, role: "user", content: "pgPump older", created_at: "2026-12-24T00:00:00Z" }],
+  has_more: false, pending_agent_messages: [], state_version: 7
+} : {
+  messages: [
+    { seq: 30, role: "user", content: "pgPump newest page", created_at: "2026-12-24T00:00:00Z" },
+    { seq: 31, role: "assistant", content: "pgPump newest page reply", created_at: "2026-12-24T00:00:00Z" }
+  ],
+  has_more: true, pending_agent_messages: [], state_version: 7
+};
+const pumpScroll = window.document.querySelector(".chat-scroll");
+Object.defineProperty(pumpScroll, "scrollHeight", { value: 1000, configurable: true });
+Object.defineProperty(pumpScroll, "clientHeight", { value: 200, configurable: true });
+await model.loadHistory();
+pumpScroll.scrollTop = 0; // the reader is at the top of an overflowing log
+await model.pumpOlderMessages();
+check("pump loads the next page when the reader is at the top", !!log.querySelector('[data-seq="29"]'), true);
+delete pumpScroll.scrollHeight;
+delete pumpScroll.clientHeight;
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
 if (failures) {
   console.error(failures + " check(s) FAILED");
   process.exit(1);

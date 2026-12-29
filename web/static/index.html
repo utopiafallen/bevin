@@ -5629,6 +5629,15 @@
             break;
           }
         }
+        // The newest page's cursor is valid even when another path
+        // rendered the rows first (a sync or live stream beat this
+        // pull): without it, scroll-up has nothing to page from. Only
+        // adopt when no page has loaded yet — older pages already
+        // loaded own a lower cursor.
+        if (historyOldestSeq === null && d.messages && d.messages.length) {
+          historyOldestSeq = d.messages[0].seq;
+          historyHasMore = !!d.has_more;
+        }
         if (preExisting) return; // chat started meanwhile
         setPullLastCarrierSeq(d.messages || []);
         var snapshotPaged = !!d.has_more;
@@ -5703,6 +5712,10 @@
           scrollEl.scrollTop = scrollEl.scrollHeight - oldHeight + oldTop;
         }
         pullLastCarrierSeq = null;
+        // A page at or above the cursor is already on screen (a stale
+        // cursor left by a full sync): refetching it would spin
+        // without advancing, so the head is reached.
+        if (msgs[0].seq >= beforeSeq) { historyHasMore = false; return; }
         historyOldestSeq = msgs[0].seq;
         historyHasMore = !!d.has_more;
         refreshThreadAffordances(); // the prepended rows carry their icons too
@@ -5716,14 +5729,17 @@
     }
 
     // Fill a short viewport instead of waiting for a scroll event that cannot
-    // happen when there is no overflow. Stop at the first scrollable page,
-    // a conversation switch, or a cursor that stops advancing.
+    // happen when there is no overflow, and pick up a reader already at
+    // the top when a page lands (their scroll event fired before the
+    // cursor existed or while a page was in flight). Stop at the first
+    // scrollable page below the reader, a conversation switch, or a
+    // cursor that stops advancing.
     async function pumpOlderMessages(expectedConvID, expectedGeneration) {
       var pumpConvID = expectedConvID || convID;
       var pumpGeneration = expectedGeneration === undefined ? historyGeneration : expectedGeneration;
       if (!historyIsCurrent(pumpConvID, pumpGeneration) || !chatScroll.clientHeight) return;
       while (historyIsCurrent(pumpConvID, pumpGeneration) && historyHasMore && !historyLoading && historyOldestSeq !== null &&
-             chatScroll.scrollHeight <= chatScroll.clientHeight + 1) {
+             (chatScroll.scrollHeight <= chatScroll.clientHeight + 1 || chatScroll.scrollTop < 100)) {
         var beforeSeq = historyOldestSeq;
         await loadOlderMessages(pumpConvID, pumpGeneration);
         if (!historyIsCurrent(pumpConvID, pumpGeneration) || historyOldestSeq === beforeSeq) break;
@@ -6265,7 +6281,6 @@
         var stillAtBottom = chatAtBottom(80);
         var msgs = d.messages || [];
         var log = chatLog;
-        var wasEmpty = !log.querySelector("[data-seq]"); // no persisted rows on screen yet
         var appended = 0;
         // Only an accepted snapshot has already rendered its base rows; other responses keep the legacy fallback.
         var baseHandled = false;
@@ -6510,13 +6525,21 @@
         // (the solid delivery row just rendered above is the record);
         // a new queue entry appends a faded row.
         renderPendingAgentQueue(d.pending_agent_messages);
-        if (appended) {
-          if (wasEmpty) {
-            // The log had no persisted rows at all: this pull IS the
-            // initial page — set the lazy-load cursor with it.
+        // The lazy-load cursor: a full snapshot covers the whole
+        // conversation (the head is on screen — no more pages); a
+        // paged pull only seeds it when no page has loaded yet, so a
+        // sync that beats loadHistory still leaves scroll-up working
+        // without ever rewinding a cursor older pages advanced.
+        if (msgs.length) {
+          if (fullSync) {
+            historyOldestSeq = msgs[0].seq;
+            historyHasMore = false;
+          } else if (historyOldestSeq === null) {
             historyOldestSeq = msgs[0].seq;
             historyHasMore = !!d.has_more;
           }
+        }
+        if (appended) {
           var last = msgs[msgs.length - 1];
           if (last.seq > (historyNewestSeq || 0)) historyNewestSeq = last.seq;
           markConvSeen(); // the new rows are on screen: the watermark advances
