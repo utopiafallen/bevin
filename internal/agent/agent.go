@@ -1782,16 +1782,18 @@ func (a *Agent) idleSlotsFor(m config.Model) int {
 	return 0
 }
 
-// resolveModelRefTracked is resolveModelRef with the bevin-side KV-cache
-// backend preference: when the reference is a display name
-// served by several providers, the provider on trackedBackend — the llama
-// backend whose --slot-save-path holds the conversation's KV cache file — is
-// preferred over the least-loaded one, so long as it is still available: the
-// conversation's next model call then loads its cache and prefills only the
-// delta instead of a full prefill. A stale tracking (no provider on that base
-// URL, or the provider no longer available) falls back to the normal
-// least-loaded resolution. Concrete model IDs resolve to themselves, as in
-// resolveModelRef. trackedBackend "" = plain resolveModelRef.
+// resolveModelRefTracked is resolveModelRef with the bevin-side
+// cache-holder preference: when the reference is a display name served
+// by several providers, the provider on trackedBackend — the backend
+// whose prompt-prefix cache (a llama slot-save file or a hosted
+// provider's server-side prefix cache) holds the conversation's last
+// call — is preferred over the least-loaded one, so long as it is still
+// available: the conversation's next model call then reuses the cached
+// prefix and prefills only the delta instead of a full prefill. A stale
+// tracking (no provider on that base URL, or the provider no longer
+// available) falls back to the normal least-loaded resolution. Concrete
+// model IDs resolve to themselves, as in resolveModelRef.
+// trackedBackend "" = plain resolveModelRef.
 func (a *Agent) resolveModelRefTracked(ref, trackedBackend string) (string, bool) {
 	a.cfgMu.Lock()
 	models := make([]config.Model, len(a.cfg.Models))
@@ -1827,23 +1829,27 @@ func (a *Agent) resolveModelRefTracked(ref, trackedBackend string) (string, bool
 	return "", false
 }
 
-// kvBackendFor returns the base URL of the llama backend to record as the
-// holder of a conversation's KV cache file after a model call on modelID
-// completes — "" for a non-llama model (its backend holds no bevin-managed
-// KV file) or an unknown model.
-func (a *Agent) kvBackendFor(modelID string) string {
+// cacheHolderFor returns the base URL to record as the holder of a
+// conversation's prompt-prefix cache after a model call on modelID
+// completes — "" for an unknown model. The holder concept is
+// provider-agnostic: llama holds a bevin-managed slot-save file, while
+// hosted providers hold a server-side prompt-prefix cache keyed on the
+// prompt itself (cheaper on a hit) — either way, routing the next call
+// back to the same backend reuses the cached prefix instead of
+// recomputing it.
+func (a *Agent) cacheHolderFor(modelID string) string {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
 	for _, m := range a.cfg.Models {
-		if m.ID == modelID && m.Provider == "llama" {
+		if m.ID == modelID {
 			return m.BaseURL
 		}
 	}
 	return ""
 }
 
-// kvHolderPoolFor resolves the conversation's tracked KV-cache holder
-// (SetConversationKVBackend — the llama backend that ran its last
+// kvHolderPoolFor resolves the conversation's tracked cache holder
+// (SetConversationKVBackend — the backend that ran its last
 // completed call) to the pool the next turn should queue in: a healthy,
 // available entry serving the pin's display name on that base URL, other
 // than the pin itself. "" when there is no tracking, the holder's
@@ -2717,8 +2723,8 @@ func (a *Agent) Conversation(handle, convID string) (*ConversationSummary, error
 // conversation's KV cache (the KV-CACHE HYGIENE rule): every llama provider
 // deletes its slot cache entry for the conversation (the delete path's
 // cleanup — best-effort, a no-op when never pinned on that server this run)
-// and the holder tracking is cleared (the file it points at is gone; a
-// restore + next llama completion re-records a live holder). Returns the
+// and the holder tracking is cleared (the cache it points at is gone;
+// a restore + next completion re-records a live holder). Returns the
 // updated summary. store.ErrNotFound when the conversation is not in the
 // user's store.
 func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, modelID, title, reasoningEffort, workspaceID *string, archived *bool) (*ConversationSummary, error) {
@@ -3981,16 +3987,18 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				}
 			}
 		}
-		// Bevin-side KV-cache backend tracking: a completed
-		// model call on a llama backend means the conversation's KV cache
-		// file belongs to that backend (the release-save rule keeps the
-		// file current there, at every slot release). Record the holder
-		// durably so model resolution can route the conversation back to
-		// it (cache locality beats least-loaded). Every conversation records its holder —
-		// system-owned ones included (the old exclusion is gone; their
-		// cache is released when the owning task settles). Best-effort: a
+		// Bevin-side cache-holder tracking: a completed model call
+		// means the conversation's prompt-prefix cache lives on that
+		// backend — a llama slot-save file (the release-save rule
+		// keeps it current there, at every slot release) or a hosted
+		// provider's server-side prefix cache. Record the holder
+		// durably so model resolution and the scheduler can route the
+		// conversation back to it (cache locality beats least-loaded).
+		// Every conversation records its holder — system-owned ones
+		// included (the old exclusion is gone; their cache is
+		// released when the owning task settles). Best-effort: a
 		// tracking write failure never affects the turn.
-		if kb := a.kvBackendFor(usedModelID); kb != "" {
+		if kb := a.cacheHolderFor(usedModelID); kb != "" {
 			if cerr := us.SetConversationKVBackend(convID, kb); cerr != nil {
 				log.Printf("bevin: kv-cache backend tracking %s: %v", convID, cerr)
 			}

@@ -93,8 +93,9 @@ func TestAgentSatisfyingPools(t *testing.T) {
 // turn's job waits past the (shortened) threshold, and the scheduler
 // migrates it to the SAME upstream model's other endpoint's free slot — the
 // turn runs on the other endpoint, a harness notice names it, the
-// conversation keeps its original model pin, and the NEXT turn (the holder
-// gone) runs on the home endpoint again (the migration is per-turn).
+// conversation keeps its original model pin, and the NEXT turn queues
+// on the cache holder (the endpoint that ran the first turn) for prefix
+// reuse, not the pin.
 func TestTurnQueueMigratesEndpoint(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
@@ -187,35 +188,46 @@ func TestTurnQueueMigratesEndpoint(t *testing.T) {
 	if !sawReply {
 		t.Fatalf("no reply row:\n%+v", msgs)
 	}
-	// The holder goes: the NEXT turn runs on the home endpoint again
-	// (per-turn migration — the pin was never changed), with no second
-	// notice.
+	// The holder goes: the NEXT turn queues on the cache holder (m2 —
+	// the endpoint that ran the first turn, whose prefix cache the
+	// second turn reuses) instead of retaking the pin, with a notice
+	// naming the endpoint. The pin itself is still m1.
 	close(releaseHolder)
 	<-doneHolder
 	if _, _, err := a.Turn(context.Background(), "u1", convID, "again", nil, nil, 0); err != nil {
-		t.Fatalf("second Turn: %v (the home pool is free — it must run on m1)", err)
+		t.Fatalf("second Turn: %v", err)
 	}
-	if n := home.chatCount(); n != 1 {
-		t.Fatalf("m1 called %d times, want 1 (the second turn runs on the home endpoint)", n)
+	if n := home.chatCount(); n != 0 {
+		t.Fatalf("m1 called %d times, want 0 (the second turn queues on the cache holder)", n)
+	}
+	if n := live.chatCount(); n != 2 {
+		t.Fatalf("m2 called %d times, want 2 (both turns ran on the holder)", n)
 	}
 	msgs, err = us.ListMessages(convID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	notices, secondOnM1 := 0, false
+	notices, secondOnM2 := 0, false
 	for _, m := range msgs {
 		if m.Role == roleHarnessNotice {
 			notices++
 		}
-		if m.Role == roleAssistant && m.Content == "ok" && m.ModelID != nil && *m.ModelID == "m1" {
-			secondOnM1 = true
+		if m.Role == roleAssistant && m.Content == "ok" && m.ModelID != nil && *m.ModelID == "m2" {
+			secondOnM2 = true
 		}
 	}
-	if notices != 1 {
-		t.Fatalf("harness notices = %d, want 1 (the second turn ran on the home endpoint — no new migration)", notices)
+	if notices != 2 {
+		t.Fatalf("harness notices = %d, want 2 (the migration, then the holder grant)", notices)
 	}
-	if !secondOnM1 {
-		t.Fatalf("the second turn did not run on m1 (the home endpoint):\n%+v", msgs)
+	if !secondOnM2 {
+		t.Fatalf("the second turn did not run on m2 (the cache holder):\n%+v", msgs)
+	}
+	conv, err = us.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.ActiveModelID != "m1" {
+		t.Fatalf("active model = %q, want m1 (the holder preference must not repin the conversation)", conv.ActiveModelID)
 	}
 }
 

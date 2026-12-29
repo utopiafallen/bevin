@@ -618,10 +618,11 @@ func (s *UserStore) SetConversationModel(id, modelID string) error {
 	return nil
 }
 
-// GetConversationKVBackend returns the base URL of the llama backend that
-// holds the conversation's KV cache file (the v12 column) — empty when no
-// holder is recorded (a new conversation, a non-llama model, or a cleared
-// stale tracking). store.ErrNotFound when the conversation is missing.
+// GetConversationKVBackend returns the base URL of the backend holding
+// the conversation's prompt-prefix cache (a llama slot-save file or a
+// hosted provider's server-side prefix cache; the v12 column) — empty
+// when no holder is recorded (a new conversation or a cleared stale
+// tracking). store.ErrNotFound when the conversation is missing.
 func (s *UserStore) GetConversationKVBackend(id string) (string, error) {
 	var backend string
 	err := s.db.QueryRow(`SELECT kv_cache_backend FROM conversations WHERE id = ?`, id).Scan(&backend)
@@ -634,13 +635,13 @@ func (s *UserStore) GetConversationKVBackend(id string) (string, error) {
 	return backend, nil
 }
 
-// SetConversationKVBackend records ("" clears) the llama backend that holds
-// the conversation's KV cache file. Written after every completed model call
-// on a llama backend (the release-save rule keeps the file current there, at
-// every slot release) and cleared when the tracked backend disappears from
-// the config; model resolution prefers a provider on the recorded holder
-// (cache locality over least-loaded). store.ErrNotFound when the
-// conversation is missing.
+// SetConversationKVBackend records ("" clears) the backend holding the
+// conversation's prompt-prefix cache. Written after every completed
+// model call on any provider (for llama the release-save rule keeps
+// the file current there, at every slot release) and cleared when the
+// tracked backend disappears from the config; model resolution and the
+// scheduler prefer a pool on the recorded holder (cache locality over
+// least-loaded). store.ErrNotFound when the conversation is missing.
 func (s *UserStore) SetConversationKVBackend(id, backend string) error {
 	res, err := s.db.Exec(`UPDATE conversations SET kv_cache_backend = ? WHERE id = ?`, backend, id)
 	if err != nil {

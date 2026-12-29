@@ -109,12 +109,13 @@ func TestUpdateConversationKVBackendPreference(t *testing.T) {
 	}
 }
 
-// TestTurnRecordsKVBackend verifies the turn-side half of bevin's explicit
-// KV management: after a completed model call on a llama backend, the
-// conversation's KV-cache holder is recorded durably (the release-save rule
-// writes the file on that backend, at every slot release), so model
-// resolution can route the conversation back to it. A turn on a non-llama
-// model records nothing (its backend holds no bevin-managed KV file).
+// TestTurnRecordsKVBackend verifies the turn-side half of bevin's
+// cache-holder tracking: after a completed model call, the
+// conversation's cache holder is recorded durably (for llama the
+// release-save rule writes the file on that backend, at every slot
+// release; for hosted providers the holder is their server-side
+// prompt-prefix cache), so model resolution and the scheduler can
+// route the conversation back to it. The tracking is provider-agnostic.
 func TestTurnRecordsKVBackend(t *testing.T) {
 	a, cfg, _ := newTestAgent(t)
 	defer a.Close()
@@ -140,7 +141,9 @@ func TestTurnRecordsKVBackend(t *testing.T) {
 		t.Fatalf("kv backend = (%q, %v), want (\"http://llama-a:8080/v1\", nil)", b, err)
 	}
 
-	// A conversation switched to the non-llama model: no holder is recorded.
+	// A conversation switched to the non-llama (openai) model: the
+	// holder is recorded too — its server-side prompt-prefix cache
+	// lives on that backend, and the next turn should reuse it.
 	convID2, err := a.EnsureConversation(ctx, "u1", "", "openai conv")
 	if err != nil {
 		t.Fatalf("EnsureConversation: %v", err)
@@ -152,7 +155,7 @@ func TestTurnRecordsKVBackend(t *testing.T) {
 	if _, _, err := a.Turn(ctx, "u1", convID2, "hi", nil, nil, 0); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
-	if b, err := us.GetConversationKVBackend(convID2); err != nil || b != "" {
-		t.Fatalf("kv backend (non-llama) = (%q, %v), want (\"\", nil)", b, err)
+	if b, err := us.GetConversationKVBackend(convID2); err != nil || b != "http://u" {
+		t.Fatalf("kv backend (openai) = (%q, %v), want (\"http://u\", nil)", b, err)
 	}
 }
