@@ -397,7 +397,41 @@ func pendingCheckpointRow(msgs []store.Message) *store.Message {
 // tail) all come from it, so a model-specific profile changes the request
 // without the harness special-casing the model.
 func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string) (provider.ChatRequest, int) {
-	return buildRequestTailCut(conv, msgs, prof, tcMap, skillBlock, 0)
+	return buildRequestCore(conv, msgs, prof, tcMap, skillBlock, buildOpts{directive: directiveFromPending})
+}
+
+// directiveMode selects how buildRequestCore renders the checkpoint
+// directive (the compaction instruction) — always the last wire message.
+type directiveMode int
+
+const (
+	// directiveNone renders no directive.
+	directiveNone directiveMode = iota
+	// directiveFromPending renders a pending role=checkpoint row from
+	// msgs, when one exists — the live-request behavior for directive
+	// rows written by older builds (the boot sweep settles them).
+	directiveFromPending
+	// directiveExplicit renders the harness directive directly,
+	// transiently — the compaction loop's windows, which never write a
+	// directive row to the store.
+	directiveExplicit
+)
+
+// buildOpts shapes buildRequestCore away from the live request:
+//   - window (non-nil): an explicit message selection (one compaction
+//     loop window) replacing the normal after-latest-summary selection;
+//     the selection is used as given, in order.
+//   - summaryOverride (non-nil): replaces the latest stored summary in
+//     the summary slot (the compaction loop's transient summary — a
+//     pointer so an empty override still replaces).
+//   - directive: see directiveMode.
+//   - tailCut: drops the last tailCut rows of the normal selection
+//     (the legacy force-path cut — the window builder subsumes it).
+type buildOpts struct {
+	window          []store.Message
+	summaryOverride *string
+	directive       directiveMode
+	tailCut         int
 }
 
 // buildRequestTailCut is buildRequest with the force-path overflow
@@ -410,6 +444,21 @@ func buildRequest(conv *store.Conversation, msgs []store.Message, prof profile.P
 // the cut and the size drops by the tail. The checkpoint directive
 // (rendered last, below) is never cut — it is the instruction.
 func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string, tailCut int) (provider.ChatRequest, int) {
+	return buildRequestCore(conv, msgs, prof, tcMap, skillBlock, buildOpts{directive: directiveFromPending, tailCut: tailCut})
+}
+
+// buildRequestWindow builds one compaction-loop window: the frozen prompt
+// + summaryOverride (or the latest stored summary when nil) + the given
+// window of raw messages + the checkpoint directive last. The window is
+// the caller's responsibility (it sizes the window against the budget);
+// this builder only renders it. A window that is a prefix of the live
+// selection renders as a strict prefix of the live request (the KV hit
+// survives), with only the directive appended.
+func buildRequestWindow(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string, summaryOverride *string, window []store.Message) (provider.ChatRequest, int) {
+	return buildRequestCore(conv, msgs, prof, tcMap, skillBlock, buildOpts{window: window, summaryOverride: summaryOverride, directive: directiveExplicit})
+}
+
+func buildRequestCore(conv *store.Conversation, msgs []store.Message, prof profile.Profile, tcMap map[int64][]store.ToolCall, skillBlock string, opts buildOpts) (provider.ChatRequest, int) {
 	// Latest summary (role=summary) — the last one in seq order (summaries are
 	// chained; the builder uses only the latest, which already folds in the rest).
 	latestSummarySeq := -1
@@ -428,45 +477,57 @@ func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof pr
 	// exactly where it left off). When there's no summary, all the raw
 	// messages are sent.
 	messages := make([]store.Message, 0, len(msgs))
-	for _, m := range msgs {
-		if m.Role == roleCheckpoint {
-			// The directive row renders separately, always LAST (see
-			// below) — the tail cut may drop history but never the
-			// instruction, and its wire position must be the tail in
-			// every selection shape.
-			continue
-		}
-		if !modelFacingRole(m.Role) {
-			continue
-		}
-		if m.Seq > latestSummarySeq {
-			messages = append(messages, m)
-		}
-	}
-	if latestSummary != nil && len(messages) == 0 {
-		// The summary is the latest (stored after all the raw messages).
-		// Send the last KeepLastMessages verbatim (the chat resumes exactly
-		// where it left off).
-		for _, m := range msgs {
-			if m.Role == roleCheckpoint {
-				continue // rendered separately, always last (see below)
-			}
-			if !modelFacingRole(m.Role) {
+	if opts.window != nil {
+		// An explicit compaction window: used as given, in order (the
+		// directive row and card rows never ride a window).
+		for _, m := range opts.window {
+			if m.Role == roleCheckpoint || !modelFacingRole(m.Role) {
 				continue
 			}
 			messages = append(messages, m)
 		}
-		if len(messages) > prof.KeepLastMessages {
-			messages = messages[len(messages)-prof.KeepLastMessages:]
+	} else {
+		for _, m := range msgs {
+			if m.Role == roleCheckpoint {
+				// The directive row renders separately, always LAST
+				// (see below) — the tail cut may drop history but
+				// never the instruction, and its wire position must
+				// be the tail in every selection shape.
+				continue
+			}
+			if !modelFacingRole(m.Role) {
+				continue
+			}
+			if m.Seq > latestSummarySeq {
+				messages = append(messages, m)
+			}
 		}
-	}
-	// The force-path overflow backstop's tail cut (see the func doc): the
-	// verbatim tail is the END of the selection, so dropping it keeps the
-	// cut request a strict prefix of the live one (the KV cache hit
-	// survives; the degenerate case — nothing left to summarize — surfaces
-	// as an empty selection the compaction flow handles).
-	if tailCut > 0 && len(messages) > tailCut {
-		messages = messages[:len(messages)-tailCut]
+		if latestSummary != nil && len(messages) == 0 {
+			// The summary is the latest (stored after all the raw
+			// messages). Send the last KeepLastMessages verbatim (the
+			// chat resumes exactly where it left off).
+			for _, m := range msgs {
+				if m.Role == roleCheckpoint {
+					continue // rendered separately, always last (see below)
+				}
+				if !modelFacingRole(m.Role) {
+					continue
+				}
+				messages = append(messages, m)
+			}
+			if len(messages) > prof.KeepLastMessages {
+				messages = messages[len(messages)-prof.KeepLastMessages:]
+			}
+		}
+		// The force-path overflow backstop's tail cut (see the func
+		// doc): the verbatim tail is the END of the selection, so
+		// dropping it keeps the cut request a strict prefix of the
+		// live one (the KV cache hit survives; the degenerate case —
+		// nothing left to summarize — surfaces as an empty selection
+		// the compaction flow handles).
+		if opts.tailCut > 0 && len(messages) > opts.tailCut {
+			messages = messages[:len(messages)-opts.tailCut]
+		}
 	}
 
 	var sysParts []provider.ContentPart
@@ -474,7 +535,11 @@ func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof pr
 	if conv.FrozenSystemPrompt != "" {
 		sysParts = append(sysParts, provider.ContentPart{Text: conv.FrozenSystemPrompt})
 	}
-	if latestSummary != nil {
+	if opts.summaryOverride != nil {
+		fr := prof.SummaryFraming(*opts.summaryOverride)
+		sysParts = append(sysParts, provider.ContentPart{Text: fr})
+		tokens += estimateTokens(fr, prof)
+	} else if latestSummary != nil {
 		fr := prof.SummaryFraming(latestSummary.Content)
 		sysParts = append(sysParts, provider.ContentPart{Text: fr})
 		tokens += estimateTokens(fr, prof)
@@ -506,8 +571,13 @@ func buildRequestTailCut(conv *store.Conversation, msgs []store.Message, prof pr
 	// outside the tail cut (above) so the force-path request still ends
 	// with the instruction. A settled row (consumed/failed) renders
 	// nothing. The token loop below counts it — it is in the request.
-	if cp := pendingCheckpointRow(msgs); cp != nil {
-		reqMsgs = append(reqMsgs, assistantFacing(*cp, includeReasoning))
+	switch opts.directive {
+	case directiveFromPending:
+		if cp := pendingCheckpointRow(msgs); cp != nil {
+			reqMsgs = append(reqMsgs, assistantFacing(*cp, includeReasoning))
+		}
+	case directiveExplicit:
+		reqMsgs = append(reqMsgs, assistantFacing(store.Message{Role: roleCheckpoint, Content: checkpointDirective()}, includeReasoning))
 	}
 	for _, pm := range reqMsgs {
 		tokens += estimateTokens(pm.Text+pm.Reasoning, prof)
