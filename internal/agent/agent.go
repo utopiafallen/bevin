@@ -1580,7 +1580,8 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 	if err != nil {
 		return nil, 0, err
 	}
-	ptxt, err := us.ProfileTextForSnapshot(parent.Snapshot())
+	snap := parent.Snapshot()
+	ptxt, err := us.ProfileTextForSnapshot(snap)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1596,7 +1597,7 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 		}
 		modelID = resolved
 	}
-	forked, originSeq, err := us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt), modelID, effort)
+	forked, originSeq, err := us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPromptWithPersona(ptxt, snap.Style, snap.Autonomy), modelID, effort)
 	if err != nil {
 		return nil, 0, err
 	}

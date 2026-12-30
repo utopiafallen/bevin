@@ -31,7 +31,7 @@ const ProfileSectionHeader = "About the user (current):"
 // coreEnv (the UI + per-platform runtime-environment paragraph) is
 // platform-specific — see prompt_<os>.go.
 const (
-	coreIdentity = `You are Bevin, a personal assistant. By default, be warm, calm, and friendly: direct and concise, never cold or corporate and never loud. A tone or style the user prefers — in this conversation or in their profile — supersedes this default.`
+	coreIdentity = `You are Bevin, a personal assistant. By default, be warm, calm, and friendly: direct and concise, never cold or corporate and never loud. A tone or style the user prefers — in this conversation, in their profile, or in the active persona — supersedes this default.`
 
 	corePersona = `Personas are about the user, never your identity: you are always Bevin. A persona is a disclosure ceiling — which facets of the user's life may be revealed, whether cross-conversation history may be used, plus style and autonomy posture in prose — chosen when a conversation, job, or room is created and frozen for its life; editing a persona affects only future ones. Private 1:1 chats default to core (all facets, history on); multi-party rooms never default to core, and jobs never run under core (they default to the restricted persona: history off, minimal facets). Before creating work that acts outward, contacts others, or runs unattended, check whether a named persona fits — if none does, draft one and confirm it with the user before spawning; never self-activate a persona.`
 
@@ -135,6 +135,12 @@ Do the work, don't just describe it: if you can act with a tool, act — a promi
 // paste-rule — descriptions carry mechanics only.
 const Base = coreIdentity + "\n\n" + corePersona + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreEnvAsset + "\n\n" + coreWork + "\n\n" + coreContext + "\n\n" + coreVault + "\n\n" + coreKnowledge
 
+// PersonaSectionHeader frames the active persona's soft guidance
+// (style / autonomy) in the system prompt. The persona is frozen at
+// creation, so this section — like the profile — is re-baked from the
+// snapshot, never from the live persona definition.
+const PersonaSectionHeader = "Active persona (frozen at creation):"
+
 // SystemPrompt assembles a conversation's frozen system prompt: the core
 // base text + the user-profile section (absent when profileText is empty —
 // a profile-less conversation's prompt is exactly Base). The core is a
@@ -142,9 +148,34 @@ const Base = coreIdentity + "\n\n" + corePersona + "\n\n" + coreTranscript + "\n
 // new prompts share the whole core as a byte prefix (see
 // prompt.ProfileSectionHeader for the section's framing).
 func SystemPrompt(profileText string) string {
-	profileText = strings.TrimSpace(profileText)
-	if profileText == "" {
-		return Base
+	return SystemPromptWithPersona(profileText, "", "")
+}
+
+// SystemPromptWithPersona assembles the frozen system prompt with the
+// active persona's soft guidance: Base + the persona section (absent
+// when both style and autonomy are empty — the core and restricted
+// built-ins carry neither, so their prompts stay byte-identical to
+// SystemPrompt's) + the profile section. Style and autonomy are soft
+// guidance only: they never widen the persona's disclosure gates.
+// The persona section precedes the profile, whose entries are already
+// filtered under the persona's snapshot.
+func SystemPromptWithPersona(profileText, style, autonomy string) string {
+	out := Base
+	style = strings.TrimSpace(style)
+	autonomy = strings.TrimSpace(autonomy)
+	if style != "" || autonomy != "" {
+		var b strings.Builder
+		b.WriteString(PersonaSectionHeader)
+		if style != "" {
+			b.WriteString("\nStyle: " + style)
+		}
+		if autonomy != "" {
+			b.WriteString("\nAutonomy: " + autonomy)
+		}
+		out += "\n\n" + b.String()
 	}
-	return Base + "\n\n" + ProfileSectionHeader + "\n" + profileText
+	if profileText = strings.TrimSpace(profileText); profileText != "" {
+		out += "\n\n" + ProfileSectionHeader + "\n" + profileText
+	}
+	return out
 }

@@ -92,6 +92,46 @@ func TestPersonaFilteredBake(t *testing.T) {
 	}
 }
 
+// TestPersonaVoiceBaked: a named persona's style and autonomy reach
+// the frozen prompt at creation, and editing the definition
+// afterwards does not move the frozen voice — the re-bake reads the
+// snapshot, not the live persona row.
+func TestPersonaVoiceBaked(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approveAgentFacets(t, us, "work")
+	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "formal", "ask first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	convID, err := a.CreateConversationWithPersona(context.Background(), "u1", "work chat", "", "", p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Active persona (frozen at creation):", "Style: formal", "Autonomy: ask first"} {
+		if !strings.Contains(conv.FrozenSystemPrompt, want) {
+			t.Fatalf("frozen prompt missing %q: %q", want, conv.FrozenSystemPrompt)
+		}
+	}
+	if _, err := a.UpdatePersona("u1", p.ID, "Work", []string{"work"}, false, "plain", "decide alone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bakeFrozenPrompt(us, conv); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(conv.FrozenSystemPrompt, "Style: formal") || strings.Contains(conv.FrozenSystemPrompt, "Style: plain") {
+		t.Fatalf("re-bake moved the frozen voice with the edit: %q", conv.FrozenSystemPrompt)
+	}
+}
+
 // TestSearchAllWithPersonaGates: a gated memory/profile entry and a
 // disallowed/untagged workspace's files never reach a search result
 // under a non-core persona; core sees them all.

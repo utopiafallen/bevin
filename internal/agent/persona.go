@@ -21,16 +21,19 @@ import (
 // restricted), and the persona editor's agent surface.
 
 // bakeFrozenPrompt freezes (or re-freezes) a conversation's system
-// prompt from the persona-filtered profile view of its frozen
-// snapshot. It mirrors the store write into the in-memory row so the
-// next request (and the compaction "to" estimate) carries the fresh
-// prompt. Used by every creation path and the compaction re-bake.
+// prompt from its frozen snapshot: the persona-filtered profile view
+// plus the snapshot's style and autonomy, so the persona's soft
+// guidance reaches the model from the first turn. It mirrors the
+// store write into the in-memory row so the next request (and the
+// compaction "to" estimate) carries the fresh prompt. Used by every
+// creation path and the compaction re-bake.
 func bakeFrozenPrompt(us *store.UserStore, conv *store.Conversation) error {
-	ptxt, err := us.ProfileTextForSnapshot(conv.Snapshot())
+	snap := conv.Snapshot()
+	ptxt, err := us.ProfileTextForSnapshot(snap)
 	if err != nil {
 		return err
 	}
-	fresh := prompt.SystemPrompt(ptxt)
+	fresh := prompt.SystemPromptWithPersona(ptxt, snap.Style, snap.Autonomy)
 	if fresh == conv.FrozenSystemPrompt {
 		return nil
 	}

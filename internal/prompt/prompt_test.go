@@ -42,6 +42,7 @@ func TestCoreIdentityTone(t *testing.T) {
 		"never cold or corporate",
 		"never loud",
 		"A tone or style the user prefers",
+		"in the active persona",
 		"supersedes this default",
 	} {
 		if !strings.Contains(coreIdentity, want) {
@@ -50,6 +51,51 @@ func TestCoreIdentityTone(t *testing.T) {
 	}
 	if !strings.Contains(Base, coreIdentity) {
 		t.Error("Base missing coreIdentity")
+	}
+}
+
+// TestSystemPromptWithPersona pins the active-persona section: style
+// and autonomy render from the frozen snapshot, either field alone
+// still renders the section, and empty style+autonomy (core and
+// restricted) leaves the prompt byte-identical to SystemPrompt's —
+// no empty section, no trailing blank line.
+func TestSystemPromptWithPersona(t *testing.T) {
+	both := SystemPromptWithPersona("preferences: prefers terse answers", "formal", "ask first")
+	for _, want := range []string{
+		PersonaSectionHeader,
+		"Style: formal",
+		"Autonomy: ask first",
+		ProfileSectionHeader,
+		"preferences: prefers terse answers",
+	} {
+		if !strings.Contains(both, want) {
+			t.Errorf("SystemPromptWithPersona missing %q: %q", want, both)
+		}
+	}
+	if pi, fi := strings.Index(both, PersonaSectionHeader), strings.Index(both, ProfileSectionHeader); pi < 0 || fi < 0 || pi > fi {
+		t.Errorf("persona section must precede the profile section (persona=%d profile=%d)", pi, fi)
+	}
+	if !strings.HasPrefix(both, Base) {
+		t.Error("persona prompt does not start with the base core")
+	}
+	styleOnly := SystemPromptWithPersona("", "warm", "")
+	if !strings.Contains(styleOnly, "Style: warm") || strings.Contains(styleOnly, "Autonomy:") {
+		t.Errorf("style-only prompt = %q", styleOnly)
+	}
+	autonomyOnly := SystemPromptWithPersona("", "", "decide alone")
+	if !strings.Contains(autonomyOnly, "Autonomy: decide alone") || strings.Contains(autonomyOnly, "Style:") {
+		t.Errorf("autonomy-only prompt = %q", autonomyOnly)
+	}
+	for _, got := range []string{
+		SystemPromptWithPersona("", "", ""),
+		SystemPromptWithPersona("  ", "  ", "  "),
+	} {
+		if got != SystemPrompt("") {
+			t.Errorf("empty persona guidance = %q, want byte-identical to SystemPrompt(\"\")", got)
+		}
+	}
+	if got := SystemPromptWithPersona("k: v", "", ""); got != SystemPrompt("k: v") {
+		t.Errorf("empty persona guidance with profile = %q, want SystemPrompt(\"k: v\")", got)
 	}
 }
 
