@@ -105,7 +105,33 @@ func (a *Agent) ensureHarnessWorkspace(handle string, us *store.UserStore) {
 			return
 		}
 	}
-	_ = us.SetUserState(store.UserStateKeyHarnessWorkspace, id)
+	if err := us.SetUserState(store.UserStateKeyHarnessWorkspace, id); err != nil {
+		return
+	}
+	// The stored-state invariant, repaired for legacy rows: any
+	// conversation still carrying "" (created before the invariant, or
+	// pointed at the harness workspace when it was deleted) attaches
+	// to the harness workspace just seeded. Best-effort like the rest
+	// of the seed — the next boot retries; the count is not surfaced.
+	_, _ = us.BackfillEmptyConversationWorkspaces(id)
+}
+
+// attachHarnessDefault stores the harness workspace id on a freshly
+// created conversation whose pointer is still "" (the raw store insert
+// leaves it empty) and returns the id stored. A no-op (returns "")
+// when the harness workspace cannot be resolved yet (the seed has
+// not run) — ensureHarnessWorkspace's backfill attaches the row on
+// the next seed instead of leaving the invariant unmet forever.
+// Returns an error only when a resolved default cannot be stored.
+func attachHarnessDefault(us *store.UserStore, convID string) (string, error) {
+	def := ActiveWorkspaceID(us, "")
+	if def == "" {
+		return "", nil
+	}
+	if err := us.SetConversationWorkspace(convID, def); err != nil {
+		return "", err
+	}
+	return def, nil
 }
 
 // harnessWorkspaceID reads the reserved workspace's remembered id (the
@@ -119,12 +145,16 @@ func harnessWorkspaceID(us *store.UserStore) (string, bool) {
 }
 
 // ActiveWorkspaceID resolves the workspace a conversation is ACTIVE in:
-// the explicit pointer, or — when the pointer is empty — the reserved
+// the stored pointer, or — when the pointer is empty — the reserved
 // harness workspace (the always-active default: no conversation works in
 // "no workspace"; the bevin workspace's docs are the standing reference
-// and every conversation's default file scope). "" only when the fallback
-// cannot resolve (the seed not yet run, or the row deleted out from under
-// the remembered id).
+// and every conversation's default file scope). Stored rows are never
+// "" (creation attaches the harness default and ensureHarnessWorkspace
+// backfills legacy rows), so the fallback is defense-in-depth for
+// unseeded fixtures and the window before a seed repairs a row — it
+// should be unreachable for stored rows. "" only when the fallback
+// cannot resolve (the seed not yet run, or the row deleted out from
+// under the remembered id).
 func ActiveWorkspaceID(us *store.UserStore, wsID string) string {
 	if wsID != "" {
 		return wsID

@@ -939,7 +939,8 @@ func TestConversationManagement(t *testing.T) {
 
 	// The workspace pointer:
 	// an existing workspace sets it, a bad id is a 400 (the row would 404
-	// the.SKILLS read — it is validated, not stored), and "" clears it.
+	// the .SKILLS read — it is validated, not stored), and "" is a 400
+	// (the stored pointer is never empty — the default is a real id).
 	wsRec := httptest.NewRecorder()
 	a.ServeHTTP(wsRec, newRequestAs(http.MethodPost, "/api/workspaces", "tok-bob", map[string]any{"title": "W"}))
 	if wsRec.Code != http.StatusCreated {
@@ -985,13 +986,34 @@ func TestConversationManagement(t *testing.T) {
 	}
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPatch, "/api/conversations/"+cNew, "tok-bob", map[string]any{"workspace_id": ""}))
-	if w.Code != http.StatusOK {
-		t.Fatalf("clear workspace code = %d body=%s", w.Code, w.Body.String())
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty workspace_id code = %d, want 400 body=%s", w.Code, w.Body.String())
 	}
-	// The clear evicted the loaded workspace's key; the global survives.
+	// The rejected "" left the pointer and the skill set untouched.
 	row, _ := bobUs.GetConversation(cNew)
+	if row.WorkspaceID != wsid {
+		t.Fatalf("pointer after rejected empty write = %q, want %q", row.WorkspaceID, wsid)
+	}
+	if keys := store.ParseSkillSet(row.SkillSet); len(keys) != 2 {
+		t.Fatalf("skill set after rejected empty write = %v, want both keys", keys)
+	}
+	// Switching to the harness workspace (the default, by id) evicts
+	// the loaded workspace's key; the global survives.
+	harnessID, _, herr := bobUs.GetUserState(store.UserStateKeyHarnessWorkspace)
+	if herr != nil || harnessID == "" {
+		t.Fatalf("harness workspace id: %q, %v", harnessID, herr)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPatch, "/api/conversations/"+cNew, "tok-bob", map[string]any{"workspace_id": harnessID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("switch-to-default code = %d body=%s", w.Code, w.Body.String())
+	}
+	row, _ = bobUs.GetConversation(cNew)
+	if row.WorkspaceID != harnessID {
+		t.Fatalf("pointer after switch-to-default = %q, want %q", row.WorkspaceID, harnessID)
+	}
 	if keys := store.ParseSkillSet(row.SkillSet); len(keys) != 1 || keys[0] != "global:keep" {
-		t.Fatalf("skill set after clear = %v, want [global:keep]", keys)
+		t.Fatalf("skill set after switch-to-default = %v, want [global:keep]", keys)
 	}
 	// A blank title is rejected.
 	w = httptest.NewRecorder()
@@ -1505,6 +1527,32 @@ func TestCreateConversationWithWorkspace(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &one)
 	if one.Conversation.WorkspaceID != wsid {
 		t.Fatalf("created row workspace = %q, want %q", one.Conversation.WorkspaceID, wsid)
+	}
+
+	// No pick: the STORED pointer is the harness workspace id (read
+	// from the store, not the resolution-time summary).
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob",
+		map[string]any{"title": "no-pick"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("no-pick create code = %d body=%s", w.Code, w.Body.String())
+	}
+	var noPick map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &noPick)
+	bobUs, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harnessID, _, herr := bobUs.GetUserState(store.UserStateKeyHarnessWorkspace)
+	if herr != nil || harnessID == "" {
+		t.Fatalf("harness workspace id: %q, %v", harnessID, herr)
+	}
+	stored, err := bobUs.GetConversation(noPick["id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.WorkspaceID != harnessID {
+		t.Fatalf("no-pick stored pointer = %q, want the harness workspace %q", stored.WorkspaceID, harnessID)
 	}
 
 	// A bad workspace id: 400, nothing created.

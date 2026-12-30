@@ -1114,20 +1114,23 @@ func (a *App) createConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	// The workspace pointer (the chat's pre-create pick — a brand-new
 	// chat has no conversation to PATCH, so the pick rides on the create):
-	// validated the same way as the PATCH (a dangling pointer would 404
-	// the .SKILLS read), applied as soon as the row exists.
-	var wsStore *store.UserStore
-	if req.WorkspaceID != "" {
-		var err error
-		wsStore, err = a.ag.UserStoreFor(u.Handle)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
-			return
-		}
-		if _, err := wsStore.GetWorkspace(req.WorkspaceID); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("workspace %s does not exist", req.WorkspaceID)})
-			return
-		}
+	// an explicit pick is validated the same way as the PATCH (a
+	// dangling pointer would 404 the .SKILLS read); with no pick the
+	// pointer defaults to the harness workspace (the stored pointer
+	// is never "" — ActiveWorkspaceID resolves the default, and the
+	// agent's creation path attaches it too). Applied as soon as the
+	// row exists.
+	wsStore, err := a.ag.UserStoreFor(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
+		return
+	}
+	targetWS := req.WorkspaceID
+	if targetWS == "" {
+		targetWS = agent.ActiveWorkspaceID(wsStore, "")
+	} else if _, err := wsStore.GetWorkspace(targetWS); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("workspace %s does not exist", targetWS)})
+		return
 	}
 	if req.ReasoningEffort != "" {
 		// The effort is validated against the model the conversation will
@@ -1160,10 +1163,12 @@ func (a *App) createConversation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if wsStore != nil {
-		// The pre-create pick applied now — the conversation is born
-		// loaded into the workspace (no PATCH round trip).
-		if err := wsStore.SetConversationWorkspace(id, req.WorkspaceID); err != nil {
+	if targetWS != "" {
+		// The pre-create pick (or the harness default) applied now —
+		// the conversation is born loaded into the workspace (no PATCH
+		// round trip). An unresolvable default (seed not yet run)
+		// leaves the agent's attach/backfill to settle the row.
+		if err := wsStore.SetConversationWorkspace(id, targetWS); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -1234,9 +1239,15 @@ func (a *App) updateConversation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide model_id and/or title and/or reasoning_effort and/or workspace_id and/or archived"})
 		return
 	}
-	if req.WorkspaceID != nil && *req.WorkspaceID != "" {
-		// The pointer names a real workspace or clears ("") — a dangling
-		// pointer would 404 the.SKILLS read (WORKSPACE LOADING section).
+	if req.WorkspaceID != nil && *req.WorkspaceID == "" {
+		// The stored pointer is never "": returning to the default
+		// means pointing at the harness workspace's id, not clearing.
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workspace_id must not be empty"})
+		return
+	}
+	if req.WorkspaceID != nil {
+		// The pointer names a real workspace — a dangling pointer
+		// would 404 the .SKILLS read (WORKSPACE LOADING section).
 		if us, err := a.ag.UserStoreFor(u.Handle); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not open the user's store"})
 			return

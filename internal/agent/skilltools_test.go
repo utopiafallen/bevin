@@ -267,15 +267,16 @@ func TestSkillSearchLoadUnload(t *testing.T) {
 		t.Fatalf("unload of an unloaded skill = %s", out)
 	}
 
-	// CLEAR: the pointer goes empty and the loaded workspace skills are
-	// evicted too.
+	// CLEAR: the pointer goes to the stored default (the harness
+	// workspace) and the loaded workspace skills are evicted too.
 	skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"w2-note"}`)
 	out = skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":""}`)
-	if !strings.Contains(out, "cleared") || !strings.Contains(out, "unloaded") {
+	if !strings.Contains(out, "default workspace") || !strings.Contains(out, "unloaded") {
 		t.Fatalf("clear = %s", out)
 	}
-	if row, _ := us.GetConversation(convID); row.WorkspaceID != "" {
-		t.Fatalf("pointer = %q after clear, want empty", row.WorkspaceID)
+	defID, _ := harnessWorkspaceID(us)
+	if row, _ := us.GetConversation(convID); row.WorkspaceID != defID {
+		t.Fatalf("pointer = %q after clear, want the stored default %q", row.WorkspaceID, defID)
 	}
 	if n := len(a.activeSkillKeys("u1", convID)); n != 0 {
 		t.Fatalf("keys after clear = %d, want 0", n)
@@ -448,8 +449,10 @@ func TestSetWorkspaceTool(t *testing.T) {
 
 	a.ensureHarnessWorkspace("u1", us) // the always-active default
 	defID, _ := harnessWorkspaceID(us)
+	// The seed's backfill stored the default on this fixture, so the
+	// report names the stored pointer.
 	out := skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{}`)
-	if !strings.Contains(out, "default workspace "+defID) {
+	if !strings.Contains(out, "works in workspace "+defID) {
 		t.Fatalf("report (none) = %s", out)
 	}
 	out = skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"nope"}`)
@@ -609,16 +612,15 @@ func TestSkillBlockPrunesUnresolvable(t *testing.T) {
 	}
 	skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"temp"}`)
 	skToolRun(t, a, ctx, a.execWorkspaceCreate, "u1", `{"title":"W1","description":""}`)
-	wss, _ := us.ListWorkspaces()
-	w1 := wss[0].ID
+	w1 := workspaceIDByTitle(t, us, "W1")
 	if err := writeWsSkill(a.wsSkillsDir("u1", w1), wsSkillFile{Name: "note", Description: "a note", Content: "note body"}); err != nil {
 		t.Fatal(err)
 	}
 	skToolRun(t, a, ctx, a.execSetWorkspace, "u1", `{"workspace_id":"`+w1+`"}`)
 	skToolRun(t, a, ctx, a.execSkillLoad, "u1", `{"name":"note"}`)
 
-	// Delete the workspace: the cascade clears the pointer AND scrubs
-	// the ws key from the set (same tx).
+	// Delete the workspace: the cascade reassigns the pointer to the
+	// harness workspace AND scrubs the ws key from the set (same tx).
 	if err := us.DeleteWorkspace(w1); err != nil {
 		t.Fatal(err)
 	}
@@ -626,8 +628,9 @@ func TestSkillBlockPrunesUnresolvable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.WorkspaceID != "" {
-		t.Fatalf("pointer not cleared by the cascade: %q", row.WorkspaceID)
+	defID, _ := harnessWorkspaceID(us)
+	if row.WorkspaceID != defID {
+		t.Fatalf("pointer not reassigned by the cascade: %q, want the harness workspace %q", row.WorkspaceID, defID)
 	}
 	if keys := store.ParseSkillSet(row.SkillSet); len(keys) != 1 || keys[0] != "global:temp" {
 		t.Fatalf("cascade did not scrub the ws key: %v", keys)

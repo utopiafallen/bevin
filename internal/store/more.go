@@ -445,17 +445,32 @@ func (s *UserStore) SetWorkspaceEmbedding(id string, emb []float32) error {
 }
 
 // DeleteWorkspace removes the workspace (its file metadata rows cascade
-// via the FK) and clears the pointer on every conversation loaded into it
-// (a dangling pointer would 404 the.SKILLS read — the folder is the
-// source of truth, the workspace-create precedent). Both halves run in one
-// transaction. The on-disk folder is the server's job (it owns the
-// filesystem); this is the database half of a delete.
+// via the FK) and reassigns every conversation loaded into it to the
+// harness workspace (a dangling pointer would 404 the.SKILLS read, and
+// the stored pointer is never "": the harness workspace is the default
+// attachment). The reassignment target is read from the remembered
+// harness id inside the transaction and must still exist and not be
+// the workspace being deleted; only when the harness workspace itself
+// is deleted (or not yet seeded) do pointers fall back to "" — the
+// next harness seed backfills them (ensureHarnessWorkspace). Both
+// halves run in one transaction. The on-disk folder is the server's
+// job (it owns the filesystem); this is the database half of a delete.
 func (s *UserStore) DeleteWorkspace(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Resolve the reassignment target BEFORE deleting: the remembered
+	// harness id, if it names a live workspace other than this one.
+	fallback := ""
+	var remembered string
+	if err := tx.QueryRow(`SELECT value FROM user_state WHERE key = ?`, UserStateKeyHarnessWorkspace).Scan(&remembered); err == nil && remembered != "" && remembered != id {
+		var live int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM workspaces WHERE id = ?`, remembered).Scan(&live); err == nil && live > 0 {
+			fallback = remembered
+		}
+	}
 	res, err := tx.Exec(`DELETE FROM workspaces WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -463,11 +478,11 @@ func (s *UserStore) DeleteWorkspace(id string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET workspace_id = '' WHERE workspace_id = ?`, id); err != nil {
+	if _, err := tx.Exec(`UPDATE conversations SET workspace_id = ? WHERE workspace_id = ?`, fallback, id); err != nil {
 		return err
 	}
 	// Scrub the deleted workspace's skills from those conversations'
-	// ACTIVE SKILL SETS (the pointer is cleared above): a
+	// ACTIVE SKILL SETS (the pointer is reassigned above): a
 	// "ws:<id>:<name>" key can never resolve again. (The block render
 	// prunes stale keys lazily too — this keeps the stored set true.)
 	rows, err := tx.Query(`SELECT id, skill_set FROM conversations WHERE skill_set != ''`)

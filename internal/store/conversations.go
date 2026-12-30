@@ -32,9 +32,14 @@ type Conversation struct {
 	Topic            string `json:"topic"`
 	PurposeUpdatedAt string `json:"purpose_updated_at"`
 	// WorkspaceID: the workspace LOADED into this conversation — the pointer the conversation works
-	// in. "" = no workspace. Loading is the pointer, not an event: its
-	// derived effects are the workspace-local skill availability and the
-	// search tool's default workspace scope.
+	// in. Stored-state invariant: never "" — every conversation is
+	// attached to a workspace, the harness workspace when no pick was
+	// made. (The raw CreateConversation insert leaves "" for test
+	// fixtures; the agent layer attaches the harness default
+	// immediately, and ensureHarnessWorkspace backfills legacy "" rows.)
+	// Loading is the pointer, not an event: its derived effects are the
+	// workspace-local skill availability and the search tool's default
+	// workspace scope.
 	WorkspaceID string `json:"workspace_id"`
 	// SkillSet: the conversation's ACTIVE SKILL SET — the identifiers of the skills the
 	// conversation has loaded (a JSON array of "global:<name>" /
@@ -119,6 +124,11 @@ type Conversation struct {
 
 // ErrNotFound is returned when a row is missing.
 var ErrNotFound = errors.New("not found")
+
+// ErrEmptyWorkspaceID is returned when a conversation workspace pointer
+// write would store "" — a conversation is always attached to a
+// workspace (the harness workspace is the default), never to none.
+var ErrEmptyWorkspaceID = errors.New("workspace_id must not be empty")
 
 func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversation, error) {
 	id := newID()
@@ -944,11 +954,16 @@ func (s *UserStore) SetConversationReasoningEffort(id, effort string) error {
 	return nil
 }
 
-// SetConversationWorkspace points the conversation at a workspace or
-// clears the pointer ("" = no workspace). The value is validated by the
-// caller (a non-empty id must be one of the user's workspaces); the store
-// stores what it is told.
+// SetConversationWorkspace points the conversation at a workspace.
+// "" is rejected (ErrEmptyWorkspaceID): a conversation is always
+// attached, never unattached — callers that mean "the default" must
+// resolve and pass the harness workspace's id. The value is otherwise
+// validated by the caller (the id must be one of the user's
+// workspaces); the store stores what it is told.
 func (s *UserStore) SetConversationWorkspace(id, workspaceID string) error {
+	if workspaceID == "" {
+		return ErrEmptyWorkspaceID
+	}
 	res, err := s.db.Exec(`UPDATE conversations SET workspace_id = ? WHERE id = ?`, workspaceID, id)
 	if err != nil {
 		return err
@@ -957,6 +972,24 @@ func (s *UserStore) SetConversationWorkspace(id, workspaceID string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// BackfillEmptyConversationWorkspaces attaches every conversation
+// whose stored pointer is still "" (rows created before the
+// stored-state invariant, or fixtures) to workspaceID — the harness
+// workspace, resolved by the caller. Returns how many rows were
+// converted. "" is rejected: a backfill must never re-introduce the
+// state it exists to remove. Idempotent: a second call converts 0.
+func (s *UserStore) BackfillEmptyConversationWorkspaces(workspaceID string) (int, error) {
+	if workspaceID == "" {
+		return 0, ErrEmptyWorkspaceID
+	}
+	res, err := s.db.Exec(`UPDATE conversations SET workspace_id = ? WHERE workspace_id = ''`, workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 // SetConversationSkillSet stores the conversation's ACTIVE SKILL SET (the

@@ -722,11 +722,11 @@ func registerSkillTools(r *ToolRegistry, a *Agent) error {
 	}
 	if err := r.Register(Tool{
 		Name:        "set_workspace",
-		Description: "Point this conversation at a workspace (load it) or clear the pointer. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string clears it back to the default (the harness bevin workspace — always the active workspace when no other is pointed). Switching unloads the previous workspace's loaded skills. File placement rules: user_data_search \"workspace layout\" before placing files.",
+		Description: "Point this conversation at a workspace (load it) or return it to the default. A loaded workspace makes its skills available and is the search tool's default file scope. Omit workspace_id to report the current pointer; an empty string sets the pointer to the default (the harness bevin workspace — stored as that workspace's id, never an empty pointer). Switching unloads the previous workspace's loaded skills. File placement rules: user_data_search \"workspace layout\" before placing files.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"workspace_id": map[string]any{"type": "string", "description": "the workspace id to load, or empty to clear (omit to report)"},
+				"workspace_id": map[string]any{"type": "string", "description": "the workspace id to load, or empty for the default (omit to report)"},
 			},
 		},
 		Execute: a.execSetWorkspace,
@@ -1168,14 +1168,20 @@ func (a *Agent) execSkillCreate(ctx context.Context, handle string, args json.Ra
 	tier, wsID := ca.Tier, ca.Workspace
 	if tier == "" {
 		if wsID == "" {
-			// The default: workspace-local while a workspace is POINTED,
-			// else global (the Skills decision's reflection preference).
-			// The always-active default is a read-side scope (search,
-			// availability, the UI) — writes need the explicit pointer,
-			// so an unscoped conversation's ad-hoc skill stays global,
-			// never a skill of the reserved workspace.
+			// The default: workspace-local while a workspace is
+			// explicitly POINTED, else global (the Skills decision's
+			// reflection preference). The harness default is now a
+			// stored pointer like any other, so "explicit" means a
+			// pointer other than the harness workspace — writes
+			// need an explicit workspace, so a default-attached
+			// conversation's ad-hoc skill stays global, never a
+			// skill of the reserved workspace.
 			if conv, cerr := us.GetConversation(convID); cerr == nil && conv.WorkspaceID != "" {
-				tier, wsID = "workspace", conv.WorkspaceID
+				if harnessID, ok := harnessWorkspaceID(us); !ok || conv.WorkspaceID != harnessID {
+					tier, wsID = "workspace", conv.WorkspaceID
+				} else {
+					tier = "global"
+				}
 			} else {
 				tier = "global"
 			}
@@ -1446,17 +1452,21 @@ func (a *Agent) execSetWorkspace(ctx context.Context, handle string, args json.R
 		return "no workspace is loaded in this conversation", nil
 	}
 	target := strings.TrimSpace(*ca.WorkspaceID)
-	if target != "" {
-		if _, err := us.GetWorkspace(target); err != nil {
-			return fmt.Sprintf("workspace %s does not exist — name one of the user's workspaces", target), nil
+	wasDefault := target == ""
+	if wasDefault {
+		// "" means "the default" — stored as the harness workspace's
+		// id, never as an empty pointer (the stored-state invariant).
+		target = defaultWS
+		if target == "" {
+			return "the default workspace is not available yet — name a workspace explicitly (no change)", nil
 		}
 	}
+	if _, err := us.GetWorkspace(target); err != nil {
+		return fmt.Sprintf("workspace %s does not exist — name one of the user's workspaces", target), nil
+	}
 	if target == conv.WorkspaceID {
-		if target == "" {
-			if defaultWS != "" {
-				return fmt.Sprintf("this conversation already works in the default workspace %s (\"%s\") — no change", defaultWS, wsTitle(defaultWS)), nil
-			}
-			return "no workspace is loaded in this conversation (no change)", nil
+		if wasDefault {
+			return fmt.Sprintf("this conversation already works in the default workspace %s (\"%s\") — no change", target, wsTitle(target)), nil
 		}
 		return fmt.Sprintf("this conversation already works in workspace %s (\"%s\") — no change", target, wsTitle(target)), nil
 	}
@@ -1471,15 +1481,8 @@ func (a *Agent) execSetWorkspace(ctx context.Context, handle string, args json.R
 			return "could not update this conversation's loaded skills: " + err.Error(), nil
 		}
 	}
-	if target == "" {
-		if defaultWS != "" {
-			out := fmt.Sprintf("the pointer was cleared — this conversation now works in the default workspace %s (\"%s\")", defaultWS, wsTitle(defaultWS))
-			if len(evicted) > 0 {
-				out += fmt.Sprintf("; its previously loaded skills were unloaded (%s)", strings.Join(evicted, ", "))
-			}
-			return out + ".", nil
-		}
-		out := "the workspace was cleared — this conversation now has no workspace"
+	if wasDefault {
+		out := fmt.Sprintf("this conversation now works in the default workspace %s (\"%s\") — the pointer was set to the default, not cleared", target, wsTitle(target))
 		if len(evicted) > 0 {
 			out += fmt.Sprintf("; its previously loaded skills were unloaded (%s)", strings.Join(evicted, ", "))
 		}

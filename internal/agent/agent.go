@@ -1444,6 +1444,14 @@ func (a *Agent) newUserConversation(us *store.UserStore, handle, title, modelID,
 	if err != nil {
 		return nil, err
 	}
+	// The stored-state invariant: a conversation is born attached —
+	// the harness workspace when no pick was made (the caller that
+	// carries a pick, server createConversation, overwrites it).
+	if def, err := attachHarnessDefault(us, c.ID); err != nil {
+		return nil, err
+	} else {
+		c.WorkspaceID = def
+	}
 	// Freeze the system prompt at conversation start — the compaction path
 	// re-bakes it (summarize.go), so a deployed base-prompt change reaches
 	// old conversations at their next compaction.
@@ -1548,7 +1556,21 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 		}
 		modelID = resolved
 	}
-	return us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt), modelID, effort)
+	forked, originSeq, err := us.ForkConversation(parentID, originMessageID, threadTitle(origin.Content), prompt.SystemPrompt(ptxt), modelID, effort)
+	if err != nil {
+		return nil, 0, err
+	}
+	// The fork inherits the parent's pointer; a legacy parent still
+	// carrying "" would propagate the empty state, so attach the
+	// default to the child instead.
+	if forked.WorkspaceID == "" {
+		if def, aerr := attachHarnessDefault(us, forked.ID); aerr != nil {
+			return nil, 0, aerr
+		} else {
+			forked.WorkspaceID = def
+		}
+	}
+	return forked, originSeq, nil
 }
 
 // EnsureConversation returns a conversation id, creating it (with the
@@ -1657,6 +1679,10 @@ func (a *Agent) Onboard(ctx context.Context, handle, modelID, welcome string) (s
 	// before recording completion (the title lookup is best-effort
 	// recovery here — NOT the idempotency key).
 	if conv, err := us.FindConversationByTitle(onboardingTitle); err == nil {
+		// A pre-invariant adoption still carrying "" attaches now.
+		if conv.WorkspaceID == "" {
+			_, _ = attachHarnessDefault(us, conv.ID)
+		}
 		if has, herr := us.HasMessages(conv.ID); herr == nil && !has && welcome != "" {
 			if m, aerr := us.AppendMessage(conv.ID, "assistant", welcome, "", "", nil); aerr == nil {
 				a.indexMessage(ctx, handle, m, onboardingTitle)
@@ -1679,6 +1705,10 @@ func (a *Agent) Onboard(ctx context.Context, handle, modelID, welcome string) (s
 	}
 	c, err := us.CreateConversation(onboardingTitle, resolved)
 	if err != nil {
+		return "", err
+	}
+	// Born attached, like every conversation (see newUserConversation).
+	if _, err := attachHarnessDefault(us, c.ID); err != nil {
 		return "", err
 	}
 	// Same freeze as every conversation — the compaction path re-bakes it
@@ -2580,10 +2610,10 @@ type ConversationSummary struct {
 	// check lands).
 	Purpose string `json:"purpose"`
 	// WorkspaceID: the workspace this conversation is ACTIVE in (the
-	// WORKSPACE LOADING section) — the explicit pointer, or the
-	// always-active default (the seeded bevin workspace) when the
-	// pointer is empty; the UI renders it on the list row + the
-	// conversation's workspace picker.
+	// WORKSPACE LOADING section) — the stored pointer (never "":
+	// the harness workspace is the default attachment). The UI
+	// renders it on the list row + the conversation's workspace
+	// picker.
 	WorkspaceID string `json:"workspace_id"`
 	// ArchivedAt: when the conversation was closed into the list's
 	// archived section (the CHAT ARCHIVE section) — "" = active.
@@ -2630,11 +2660,12 @@ type ConversationSummary struct {
 // conversationSummary builds a ConversationSummary from a store
 // conversation, resolving the display name (the user-facing model
 // identity) from the concrete active model ID. activeWS is the
-// conversation's ACTIVE workspace (the explicit pointer, or the default
-// harness workspace — the always-active default), resolved by the
-// caller: the list passes one fallback resolution for every default
-// row instead of re-querying the seed per row. The row's message stats
-// are filled by the callers (Conversations batches them, Conversation
+// conversation's ACTIVE workspace (its stored pointer; the
+// ActiveWorkspaceID fallback to the default harness workspace is
+// defense-in-depth for legacy "" rows), resolved by the caller: the
+// list passes one fallback resolution for every default row instead
+// of re-querying the seed per row. The row's message stats are
+// filled by the callers (Conversations batches them, Conversation
 // fetches its one).
 func (a *Agent) conversationSummary(c store.Conversation, activeWS string) ConversationSummary {
 	archivedAt := ""
@@ -2815,10 +2846,15 @@ func (a *Agent) UpdateConversation(ctx context.Context, handle, convID string, m
 		}
 	}
 	// The workspace pointer (WORKSPACE LOADING section): the caller
-	// validated existence ("" clears). A change away from a workspace
-	// evicts that workspace's loaded skills from this conversation's
-	// active set (the skill_set column — the switch rule, the user's
+	// validated existence. "" is rejected — the stored pointer is
+	// never empty; returning to the default means pointing at the
+	// harness workspace's id. A change away from a workspace evicts
+	// that workspace's loaded skills from this conversation's active
+	// set (the skill_set column — the switch rule, the user's
 	// decision).
+	if workspaceID != nil && *workspaceID == "" {
+		return nil, fmt.Errorf("workspace_id must not be empty")
+	}
 	if workspaceID != nil && *workspaceID != cur.WorkspaceID {
 		if err := us.SetConversationWorkspace(convID, *workspaceID); err != nil {
 			return nil, err

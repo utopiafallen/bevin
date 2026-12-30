@@ -143,10 +143,13 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 	},
 	{
 		// v10: conversations.workspace_id — the workspace
-		// LOADED into the conversation: the pointer the conversation works in. Empty =
-		// no workspace. Loading IS the pointer — no runtime event; its
-		// derived effects are the workspace-local skill availability and
-		// the search tool's default workspace scope.
+		// LOADED into the conversation: the pointer the conversation works in. The
+		// column default was '' at introduction; stored pointers are
+		// since never empty (the harness workspace is the default —
+		// see BackfillEmptyConversationWorkspaces). Loading IS the
+		// pointer — no runtime event; its derived effects are the
+		// workspace-local skill availability and the search tool's
+		// default workspace scope.
 		version: 10,
 		up: `
 		ALTER TABLE conversations ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
