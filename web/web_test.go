@@ -204,9 +204,11 @@ func TestProfileDefaultModelWiring(t *testing.T) {
 }
 
 // TestPersonaEditorWiring pins the profile page's persona editor
-// (Stage 2): the formerly disabled + Add persona button is enabled,
-// the editor asks only disclosure (facets + history, default off),
-// style, and autonomy, and saves via POST/PUT /api/personas.
+// (Section 8a): the formerly disabled + Add persona button is
+// enabled, the editor is a confirm-overlay modal (explicit close
+// only), history is a segmented On/Off control, facets are a
+// combobox over GET /api/facets, style is optional, and the draft
+// handoff prefills a new chat. Saves go via POST/PUT /api/personas.
 func TestPersonaEditorWiring(t *testing.T) {
 	f, err := FS.Open("static/index.html")
 	if err != nil {
@@ -220,13 +222,22 @@ func TestPersonaEditorWiring(t *testing.T) {
 	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
 	for _, want := range []string{
 		`id="addPersonaBtn" type="button">+ Add persona</button>`,
-		`id="personaEditor"`,
+		`<div class="confirm-overlay" id="personaEditor" hidden>`,
 		`id="personaFacetsInput"`,
-		`id="personaHistoryInput"`,
+		`id="personaFacetsList"`,
+		`id="personaFacetsChips"`,
+		`id="personaHistoryOnBtn"`,
+		`id="personaHistoryOffBtn"`,
+		`aria-pressed="true"`,
 		`id="personaStyleInput"`,
 		`id="personaAutonomyInput"`,
+		`id="personaDraftBtn"`,
 		`$("addPersonaBtn").addEventListener("click", function () { openPersonaEditor(null); });`,
 		`function renderPersonaList(ps)`,
+		`function renderPersonaFacetList()`,
+		`function draftPersonaWithBevin()`,
+		`"/api/facets"`,
+		`mainView.newChat();`,
 		`"/api/personas/" + encodeURIComponent(editingPersonaID) : "/api/personas"`,
 		`editingPersonaID ? "PUT" : "POST"`,
 	} {
@@ -236,6 +247,12 @@ func TestPersonaEditorWiring(t *testing.T) {
 	}
 	if bytes.Contains(page, []byte(`id="addPersonaBtn" type="button" disabled`)) {
 		t.Error("the + Add persona button must not be disabled")
+	}
+	if bytes.Contains(page, []byte(`id="personaHistoryInput"`)) {
+		t.Error("the history checkbox is gone: history is a segmented On/Off control")
+	}
+	if bytes.Contains(page, []byte(`$("personaEditor").addEventListener`)) {
+		t.Error("the persona modal must not close on backdrop/overlay click")
 	}
 }
 

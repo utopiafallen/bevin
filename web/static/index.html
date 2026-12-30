@@ -989,21 +989,40 @@
               <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">A persona is a disclosure ceiling for a context — what bevin may reveal about you, and how it sounds — chosen when a conversation or job is created and frozen for its life. Editing one affects only future conversations and jobs.</p>
               <div id="personaList" class="persona-list"></div>
               <button class="btn btn-ghost" id="addPersonaBtn" type="button">+ Add persona</button>
-              <div id="personaEditor" hidden style="margin-top:.6rem; border:1px solid var(--border); border-radius:8px; padding:.6rem .5rem;">
-                <label for="personaNameInput">Name</label>
-                <input id="personaNameInput" type="text" placeholder="e.g. Work" style="display:block; width:100%; margin:.2rem 0 .5rem;">
-                <label for="personaFacetsInput">Allowed facets <span class="muted">(comma-separated, at most 3 — disclosure ceiling)</span></label>
-                <input id="personaFacetsInput" type="text" placeholder="e.g. work, calendar" style="display:block; width:100%; margin:.2rem 0 .5rem;">
-                <label style="display:flex; gap:.4rem; align-items:center; margin-bottom:.5rem;"><input id="personaHistoryInput" type="checkbox"> Cross-conversation history allowed <span class="muted">(default off)</span></label>
-                <label for="personaStyleInput">Style / tone</label>
-                <input id="personaStyleInput" type="text" placeholder="e.g. formal, concise" style="display:block; width:100%; margin:.2rem 0 .5rem;">
-                <label for="personaAutonomyInput">Autonomy posture <span class="muted">(stakes in prose)</span></label>
-                <textarea id="personaAutonomyInput" rows="3" placeholder="e.g. Low-stakes reversible work: decide alone. Anything binding me or costing money: ask first." style="display:block; width:100%; margin:.2rem 0 .5rem;"></textarea>
-                <div style="display:flex; gap:.5rem; flex-wrap:wrap;">
-                  <button class="btn" id="personaSaveBtn" type="button">Save persona</button>
-                  <button class="btn btn-ghost" id="personaCancelBtn" type="button">Cancel</button>
+              <!-- The persona editor as a modal (Section 8a): confirm-overlay
+                   shape, closable ONLY by Save, Cancel, or the explicit
+                   "Draft with Bevin" handoff — no Escape, no backdrop
+                   click, no close ×. Focus lands on the Name input. -->
+              <div class="confirm-overlay" id="personaEditor" hidden>
+                <div class="confirm-card" role="dialog" aria-modal="true" aria-labelledby="personaEditorTitle">
+                  <div class="confirm-title" id="personaEditorTitle">New persona</div>
+                  <div class="confirm-msg">A persona is a disclosure ceiling for a context. Editing one affects only future conversations and jobs.</div>
+                  <label for="personaNameInput">Name</label>
+                  <input id="personaNameInput" type="text" placeholder="e.g. Work" style="display:block; width:100%; margin:.2rem 0 .5rem;">
+                  <label for="personaFacetsInput">Allowed facets <span class="muted">(at most 3 — disclosure ceiling)</span></label>
+                  <div id="personaFacetsChips" style="display:flex; gap:.35rem; flex-wrap:wrap; margin:.2rem 0 .35rem;"></div>
+                  <input id="personaFacetsInput" type="text" role="combobox" aria-expanded="false" aria-controls="personaFacetsList" aria-autocomplete="list" placeholder="Type to filter approved facets…" autocomplete="off" style="display:block; width:100%; margin:.2rem 0 .25rem;">
+                  <ul id="personaFacetsList" role="listbox" aria-label="Approved facets" hidden style="list-style:none; margin:0 0 .35rem; padding:0; border:1px solid var(--border); border-radius:8px; max-height:10rem; overflow:auto;"></ul>
+                  <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">Pick from the approved facet vocabulary — you can't invent new facets here. Selected facets show as chips; remove a chip to drop it.</p>
+                  <span id="personaHistoryLabel" style="display:block; margin-bottom:.3rem;">Cross-conversation history allowed</span>
+                  <div role="group" aria-labelledby="personaHistoryLabel" style="display:flex; gap:.4rem; margin-bottom:.25rem;">
+                    <button class="btn persona-history-btn" id="personaHistoryOffBtn" type="button" aria-pressed="true">Off</button>
+                    <button class="btn persona-history-btn" id="personaHistoryOnBtn" type="button" aria-pressed="false">On</button>
+                  </div>
+                  <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">Default Off. On lets bevin use other conversations' history under this persona.</p>
+                  <label for="personaStyleInput">Style / tone <span class="muted">(optional)</span></label>
+                  <input id="personaStyleInput" type="text" placeholder="e.g. formal, concise" style="display:block; width:100%; margin:.2rem 0 .25rem;">
+                  <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">Optional — leave empty for bevin's default voice.</p>
+                  <label for="personaAutonomyInput">Autonomy posture <span class="muted">(optional — stakes in prose)</span></label>
+                  <textarea id="personaAutonomyInput" rows="3" placeholder="e.g. Low-stakes reversible work: decide alone. Anything binding me or costing money: ask first." style="display:block; width:100%; margin:.2rem 0 .25rem;"></textarea>
+                  <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">Optional — leave empty, or use Draft with Bevin below to have bevin help write one.</p>
+                  <span id="personaMsg" class="muted" style="font-size:.85rem;"></span>
+                  <div class="confirm-btns" style="margin-top:.6rem; flex-wrap:wrap;">
+                    <button class="btn" id="personaDraftBtn" type="button">Draft with Bevin</button>
+                    <button class="btn btn-ghost" id="personaCancelBtn" type="button">Cancel</button>
+                    <button class="btn btn-primary" id="personaSaveBtn" type="button">Save persona</button>
+                  </div>
                 </div>
-                <span id="personaMsg" class="muted" style="font-size:.85rem;"></span>
               </div>
               <div id="personaProposals" style="margin-top:.8rem;"></div>
             </div>
@@ -9597,22 +9616,112 @@ if (threadPaneEl) {
         await loadProfilePage();
       } catch (e) { /* the batch reloads on next profile open */ }
     }
+    // Persona editor state (Section 8a): history is a segmented
+    // On/Off control (default Off), facets are chips chosen only
+    // from the approved vocabulary (GET /api/facets) — no free-form
+    // invention, max 3.
+    var personaHistoryAllowed = false;
+    var personaFacetVocab = [];
+    var personaFacetsSelected = [];
+    function setPersonaHistory(on) {
+      personaHistoryAllowed = !!on;
+      $("personaHistoryOnBtn").setAttribute("aria-pressed", personaHistoryAllowed ? "true" : "false");
+      $("personaHistoryOffBtn").setAttribute("aria-pressed", personaHistoryAllowed ? "false" : "true");
+    }
+    function renderPersonaFacetChips() {
+      var box = $("personaFacetsChips");
+      box.innerHTML = "";
+      personaFacetsSelected.forEach(function (name) {
+        var chip = document.createElement("span");
+        chip.className = "persona-facet-chip";
+        chip.textContent = name;
+        var removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "persona-facet-chip-remove";
+        removeBtn.textContent = "×";
+        removeBtn.setAttribute("aria-label", "Remove facet " + name);
+        removeBtn.addEventListener("click", function () {
+          personaFacetsSelected = personaFacetsSelected.filter(function (f) { return f !== name; });
+          renderPersonaFacetChips();
+          renderPersonaFacetList();
+        });
+        chip.appendChild(removeBtn);
+        box.appendChild(chip);
+      });
+    }
+    function renderPersonaFacetList() {
+      var input = $("personaFacetsInput");
+      var list = $("personaFacetsList");
+      var q = input.value.trim().toLowerCase();
+      var options = personaFacetVocab.filter(function (name) {
+        return name.toLowerCase().indexOf(q) !== -1 && personaFacetsSelected.indexOf(name) === -1;
+      });
+      list.innerHTML = "";
+      options.forEach(function (name) {
+        var item = document.createElement("li");
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", "false");
+        item.textContent = name;
+        item.style.cssText = "padding:.35rem .5rem; cursor:pointer;";
+        item.addEventListener("mousedown", function (e) { e.preventDefault(); selectPersonaFacet(name); });
+        item.addEventListener("click", function () { selectPersonaFacet(name); });
+        list.appendChild(item);
+      });
+      list.hidden = options.length === 0;
+      input.setAttribute("aria-expanded", options.length ? "true" : "false");
+    }
+    function selectPersonaFacet(name) {
+      if (personaFacetsSelected.indexOf(name) !== -1 || personaFacetsSelected.length >= 3) return;
+      personaFacetsSelected.push(name);
+      $("personaFacetsInput").value = "";
+      renderPersonaFacetChips();
+      renderPersonaFacetList();
+    }
+    // Enter selects only an exact (case-insensitive) vocabulary
+    // match; unlisted text does nothing — facets cannot be invented.
+    function addPersonaFacetFromInput() {
+      var typed = $("personaFacetsInput").value.trim();
+      if (!typed) return;
+      var match = null;
+      personaFacetVocab.forEach(function (name) {
+        if (name.toLowerCase() === typed.toLowerCase()) match = name;
+      });
+      if (match) selectPersonaFacet(match);
+    }
+    async function loadPersonaFacets() {
+      try {
+        var r = await fetch("/api/facets");
+        if (!r.ok) return;
+        var d = await r.json();
+        personaFacetVocab = (d.facets || []).map(function (f) { return typeof f === "string" ? f : f.name; }).filter(Boolean);
+        renderPersonaFacetList();
+      } catch (e) { /* the combobox stays empty until facets load */ }
+    }
+    function closePersonaEditor() {
+      $("personaEditor").hidden = true;
+      editingPersonaID = "";
+    }
     function openPersonaEditor(p) {
       editingPersonaID = (p && p.id) || "";
+      $("personaEditorTitle").textContent = editingPersonaID ? "Edit persona" : "New persona";
       $("personaNameInput").value = (p && p.name) || "";
-      $("personaFacetsInput").value = (p && p.allowed_facets) ? p.allowed_facets.join(", ") : "";
-      $("personaHistoryInput").checked = !!(p && p.history_allowed);
+      personaFacetsSelected = (p && p.allowed_facets) ? p.allowed_facets.slice() : [];
+      setPersonaHistory(!!(p && p.history_allowed));
       $("personaStyleInput").value = (p && p.style) || "";
       $("personaAutonomyInput").value = (p && p.autonomy) || "";
       $("personaMsg").textContent = "";
+      $("personaFacetsInput").value = "";
       $("personaEditor").hidden = false;
+      renderPersonaFacetChips();
+      renderPersonaFacetList();
+      loadPersonaFacets();
+      $("personaNameInput").focus();
     }
     async function savePersonaEditor() {
-      var facets = $("personaFacetsInput").value.split(",").map(function (f) { return f.trim(); }).filter(Boolean);
       var body = {
         name: $("personaNameInput").value.trim(),
-        allowed_facets: facets,
-        history_allowed: $("personaHistoryInput").checked,
+        allowed_facets: personaFacetsSelected.slice(),
+        history_allowed: personaHistoryAllowed,
         style: $("personaStyleInput").value.trim(),
         autonomy: $("personaAutonomyInput").value.trim()
       };
@@ -9621,11 +9730,33 @@ if (threadPaneEl) {
         var url = editingPersonaID ? "/api/personas/" + encodeURIComponent(editingPersonaID) : "/api/personas";
         var r = await fetch(url, { method: editingPersonaID ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
         if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
-        $("personaMsg").textContent = "saved. Existing conversations keep their frozen persona.";
-        editingPersonaID = "";
+        closePersonaEditor();
         await loadProfilePage();
       } catch (e) {
+        // A failed save keeps the modal open with the error.
         $("personaMsg").textContent = "could not save: " + e.message;
+      }
+    }
+    // Draft with Bevin (Section 8a): hand the current draft to a new
+    // chat as a prefilled composer — never auto-sent. Bevin helps
+    // write the autonomy stakes descriptor and calls persona_define
+    // only after the user confirms.
+    function draftPersonaWithBevin() {
+      var draftName = $("personaNameInput").value.trim() || "(unnamed)";
+      var facetsText = personaFacetsSelected.length ? personaFacetsSelected.join(", ") : "(none selected)";
+      var styleText = $("personaStyleInput").value.trim() || "(empty — bevin's default voice)";
+      var prompt = "Help me draft a persona. Draft so far: name: " + draftName
+        + "; allowed facets: " + facetsText
+        + "; cross-conversation history: " + (personaHistoryAllowed ? "on" : "off")
+        + "; style/tone: " + styleText + "."
+        + (editingPersonaID ? " This edits the existing persona " + editingPersonaID + "." : " This is a new persona.")
+        + " Please help me write a good autonomy stakes descriptor (reversibility, cost, externality, exposure, uncertainty) for it. Do not create or edit anything yet — only call persona_define after I confirm the draft with you.";
+      closePersonaEditor();
+      mainView.newChat();
+      var composer = document.querySelector("#chatCard .msg-input");
+      if (composer) {
+        composer.value = prompt;
+        composer.focus();
       }
     }
     async function loadProfilePage() {
@@ -9709,7 +9840,18 @@ if (threadPaneEl) {
     }
     $("addPersonaBtn").addEventListener("click", function () { openPersonaEditor(null); });
     $("personaSaveBtn").addEventListener("click", savePersonaEditor);
-    $("personaCancelBtn").addEventListener("click", function () { $("personaEditor").hidden = true; editingPersonaID = ""; });
+    $("personaCancelBtn").addEventListener("click", closePersonaEditor);
+    $("personaDraftBtn").addEventListener("click", draftPersonaWithBevin);
+    $("personaHistoryOnBtn").addEventListener("click", function () { setPersonaHistory(true); });
+    $("personaHistoryOffBtn").addEventListener("click", function () { setPersonaHistory(false); });
+    $("personaFacetsInput").addEventListener("input", renderPersonaFacetList);
+    $("personaFacetsInput").addEventListener("focus", renderPersonaFacetList);
+    $("personaFacetsInput").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); addPersonaFacetFromInput(); }
+    });
+    $("personaFacetsInput").addEventListener("blur", function () {
+      setTimeout(function () { $("personaFacetsList").hidden = true; }, 120);
+    });
     $("emailSaveBtn").addEventListener("click", async function () {
       var email = $("emailInput").value.trim();
       $("emailMsg").textContent = "saving…";
