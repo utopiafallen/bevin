@@ -999,7 +999,7 @@
                   <div class="confirm-msg">A persona is a disclosure ceiling for a context. Editing one affects only future conversations and jobs.</div>
                   <label for="personaNameInput">Name</label>
                   <input id="personaNameInput" type="text" placeholder="e.g. Work" style="display:block; width:100%; margin:.2rem 0 .5rem;">
-                  <label for="personaFacetsInput">Allowed facets <span class="muted">(at most 3 — disclosure ceiling)</span></label>
+                  <label for="personaFacetsInput">Allowed facets <span class="muted">(any number — disclosure ceiling)</span></label>
                   <div id="personaFacetsChips" style="display:flex; gap:.35rem; flex-wrap:wrap; margin:.2rem 0 .35rem;"></div>
                   <input id="personaFacetsInput" type="text" role="combobox" aria-expanded="false" aria-controls="personaFacetsList" aria-autocomplete="list" placeholder="Type to filter approved facets…" autocomplete="off" style="display:block; width:100%; margin:.2rem 0 .25rem;">
                   <ul id="personaFacetsList" role="listbox" aria-label="Approved facets" hidden style="list-style:none; margin:0 0 .35rem; padding:0; border:1px solid var(--border); border-radius:8px; max-height:10rem; overflow:auto;"></ul>
@@ -9619,7 +9619,8 @@ if (threadPaneEl) {
     // Persona editor state (Section 8a): history is a segmented
     // On/Off control (default Off), facets are chips chosen only
     // from the approved vocabulary (GET /api/facets) — no free-form
-    // invention, max 3.
+    // invention. A persona may enable any number of facets (the
+    // <=3 cap is on facets attached to entries, not here).
     var personaHistoryAllowed = false;
     var personaFacetVocab = [];
     var personaFacetsSelected = [];
@@ -9671,7 +9672,7 @@ if (threadPaneEl) {
       input.setAttribute("aria-expanded", options.length ? "true" : "false");
     }
     function selectPersonaFacet(name) {
-      if (personaFacetsSelected.indexOf(name) !== -1 || personaFacetsSelected.length >= 3) return;
+      if (personaFacetsSelected.indexOf(name) !== -1) return;
       personaFacetsSelected.push(name);
       $("personaFacetsInput").value = "";
       renderPersonaFacetChips();

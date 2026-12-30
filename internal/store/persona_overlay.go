@@ -42,13 +42,10 @@ type OverlayDefinition struct {
 }
 
 // Validate checks an overlay definition's shape (not its base).
-// Facet lists obey the same <=3 cap as every other facet list.
+// An overlay's AllowedFacets is a subset of a persona's allowed
+// list, which is uncapped (Section 8a) — there is no shape error
+// left to reject; resolution clamps against the base.
 func (d OverlayDefinition) Validate() error {
-	if d.AllowedFacets != nil {
-		if _, err := ValidateFacetList(d.AllowedFacets); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 

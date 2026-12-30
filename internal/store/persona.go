@@ -194,10 +194,12 @@ func WorkspaceTagsVisible(tags []string, snap *PersonaSnapshot) bool {
 	return snap.Allows(tags)
 }
 
-// ValidateFacetList normalizes an entry facet list: trims, drops
-// empties, dedupes (first occurrence wins), and enforces the <=3 cap.
-// An empty result is valid (unfaceted).
-func ValidateFacetList(facets []string) ([]string, error) {
+// NormalizeFacetList normalizes a facet list: trims, drops empties,
+// dedupes (first occurrence wins). No cap — used for persona
+// allowed-facet lists, which may enable any number of facets
+// (Section 3/8a: the <=3 cap is on facets attached to an entry,
+// never on a persona's allowed list).
+func NormalizeFacetList(facets []string) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, f := range facets {
@@ -208,6 +210,15 @@ func ValidateFacetList(facets []string) ([]string, error) {
 		seen[f] = true
 		out = append(out, f)
 	}
+	return out
+}
+
+// ValidateFacetList normalizes an ENTRY facet list (memory, profile
+// KV, workspace tags) and enforces the <=3 cap on facets attached
+// to taggable data. An empty result is valid (unfaceted). Persona
+// allowed lists must use NormalizeFacetList instead.
+func ValidateFacetList(facets []string) ([]string, error) {
+	out := NormalizeFacetList(facets)
 	if len(out) > MaxFacetList {
 		return nil, fmt.Errorf("facet list has %d entries, max %d", len(out), MaxFacetList)
 	}
@@ -332,10 +343,9 @@ func (s *UserStore) CreatePersona(name string, allowedFacets []string, historyAl
 	if name == "" {
 		return nil, errors.New("persona name is required")
 	}
-	facets, err := ValidateFacetList(allowedFacets)
-	if err != nil {
-		return nil, err
-	}
+	// A persona's allowed list is uncapped (NormalizeFacetList, not
+	// ValidateFacetList's entry cap); only approval is enforced.
+	facets := NormalizeFacetList(allowedFacets)
 	if err := s.validateApprovedFacets(facets); err != nil {
 		return nil, err
 	}
@@ -361,10 +371,7 @@ func (s *UserStore) UpdatePersona(id string, name string, allowedFacets []string
 	if name == "" {
 		return nil, errors.New("persona name is required")
 	}
-	facets, err := ValidateFacetList(allowedFacets)
-	if err != nil {
-		return nil, err
-	}
+	facets := NormalizeFacetList(allowedFacets)
 	if err := s.validateApprovedFacets(facets); err != nil {
 		return nil, err
 	}

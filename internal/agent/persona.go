@@ -215,14 +215,14 @@ type personaDefineArgs struct {
 func registerPersonaTools(r *ToolRegistry, a *Agent) error {
 	return r.Register(Tool{
 		Name:        "persona_define",
-		Description: "Create or edit a persona (a disclosure + style envelope for the user — never an identity you assume). Ask the user only three things, in prose: disclosure — which facets may be revealed (allowed_facets, at most 3, and allowed_facets must come from the approved vocabulary only — never invent a facet; unapproved facets are rejected) and whether cross-conversation history is allowed (history_allowed, default off); style/tone; and autonomy posture in stakes terms (reversibility, cost, externality, exposure, uncertainty). 'create' needs a name; 'update' needs persona_id (from a list — ask first if you do not know it). Confirm the draft with the user before calling. Editing affects only future conversations and jobs — never the current one.",
+		Description: "Create or edit a persona (a disclosure + style envelope for the user — never an identity you assume). Ask the user only three things, in prose: disclosure — which facets may be revealed (allowed_facets, any number — the <=3 cap is on facets attached to entries, not on a persona's allowed list; and allowed_facets must come from the approved vocabulary only — never invent a facet; unapproved facets are rejected) and whether cross-conversation history is allowed (history_allowed, default off); style/tone; and autonomy posture in stakes terms (reversibility, cost, externality, exposure, uncertainty). 'create' needs a name; 'update' needs persona_id (from a list — ask first if you do not know it). Confirm the draft with the user before calling. Editing affects only future conversations and jobs — never the current one.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"op":              map[string]any{"type": "string", "enum": []string{"create", "update"}, "description": "'create' = a new persona (needs name); 'update' = an existing persona (needs persona_id)"},
 				"persona_id":      map[string]any{"type": "string", "description": "update: the persona's id"},
 				"name":            map[string]any{"type": "string", "description": "the persona's name (e.g. Work, Family)"},
-				"allowed_facets":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "disclosure ceiling: the facets this persona may reveal (at most 3; empty = nothing beyond the current conversation). Must come from the approved vocabulary only — never invent a facet; unapproved facets are rejected."},
+				"allowed_facets":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "disclosure ceiling: the facets this persona may reveal (any number; empty = nothing beyond the current conversation). Must come from the approved vocabulary only — never invent a facet; unapproved facets are rejected."},
 				"history_allowed": map[string]any{"type": "boolean", "description": "whether cross-conversation history may be used (default off)"},
 				"style":           map[string]any{"type": "string", "description": "your voice/register in this context, in prose"},
 				"autonomy":        map[string]any{"type": "string", "description": "autonomy posture in stakes terms (reversibility, cost, externality, exposure, uncertainty), in prose"},

@@ -206,10 +206,8 @@ func (s *UserStore) prepareProposal(kind string, p *CurationProposalPayload) (ta
 		if prop.Name == "" {
 			return "", false, errors.New("persona_edit needs a non-empty name")
 		}
-		to, verr := ValidateFacetList(prop.AllowedFacets)
-		if verr != nil {
-			return "", false, verr
-		}
+		// A persona's allowed list is uncapped (Section 8a).
+		to := NormalizeFacetList(prop.AllowedFacets)
 		prop.AllowedFacets = to
 		*p.Persona = prop
 		if prop.Name == cur.Name && facetListEqual(to, cur.AllowedFacets) && prop.HistoryAllowed == cur.HistoryAllowed && prop.Style == cur.Style && prop.Autonomy == cur.Autonomy {

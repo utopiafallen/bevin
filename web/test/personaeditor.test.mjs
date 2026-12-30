@@ -1,7 +1,7 @@
 // The profile page's persona editor (Section 8a): the formerly
 // disabled + Add persona button opens a confirm-overlay modal
 // (explicit close only) asking only disclosure (facet combobox over
-// the approved vocabulary, max 3; history segmented On/Off, default
+// the approved vocabulary, any number; history segmented On/Off, default
 // Off), optional style, and optional autonomy; Save POSTs a new
 // persona, Edit PUTs it back, a failed save keeps the modal open,
 // and Draft with Bevin prefills a new chat without sending.
@@ -168,12 +168,12 @@ pressEnter();
 check("third facet selects", chipNames(), ["family", "home", "work"]);
 setFilter("calendar");
 pressEnter();
-check("max 3 facets: fourth is refused", chipNames(), ["family", "home", "work"]);
+check("no max-3 on a persona: fourth facet selects", chipNames(), ["family", "home", "work", "calendar"]);
 document.querySelector('[aria-label="Remove facet work"]')?.click();
-check("chip removal drops the facet", chipNames(), ["family", "home"]);
-setFilter("calendar");
+check("chip removal drops the facet", chipNames(), ["family", "home", "calendar"]);
+setFilter("work");
 pressEnter();
-check("removal frees a slot", chipNames(), ["family", "home", "calendar"]);
+check("removed facet can be re-selected", chipNames(), ["family", "home", "calendar", "work"]);
 // Segmented control is keyboard-operable (native buttons).
 document.getElementById("personaHistoryOnBtn").click();
 check("On button presses On", [document.getElementById("personaHistoryOnBtn").getAttribute("aria-pressed"), document.getElementById("personaHistoryOffBtn").getAttribute("aria-pressed")], ["true", "false"]);
@@ -183,7 +183,7 @@ document.getElementById("personaAutonomyInput").value = "decide alone on reversi
 document.getElementById("personaSaveBtn").click();
 await sleep(50);
 check("create POSTs to /api/personas", [state.savedMethod, state.savedUrl], ["POST", "/api/personas"]);
-check("create body asks only disclosure/style/autonomy", state.savedBody, { name: "Family", allowed_facets: ["family", "home", "calendar"], history_allowed: true, style: "warm", autonomy: "decide alone on reversible things" });
+check("create body asks only disclosure/style/autonomy", state.savedBody, { name: "Family", allowed_facets: ["family", "home", "calendar", "work"], history_allowed: true, style: "warm", autonomy: "decide alone on reversible things" });
 check("successful save closes the modal", document.getElementById("personaEditor").hidden, true);
 
 // A failed save keeps the modal open with the error.

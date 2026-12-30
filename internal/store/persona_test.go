@@ -53,6 +53,10 @@ func TestValidateFacetListCapAndDedupe(t *testing.T) {
 	if _, err := ValidateFacetList([]string{"a", "b", "c", "d"}); err == nil {
 		t.Fatal("4 facets must exceed the <=3 cap")
 	}
+	// NormalizeFacetList (persona allowed lists) has no cap.
+	if got := NormalizeFacetList([]string{" a ", "a", "b", "c", "d", ""}); !reflect.DeepEqual(got, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("NormalizeFacetList = %v, want uncapped deduped [a b c d]", got)
+	}
 }
 
 func TestCreateConversationStampsCoreSnapshot(t *testing.T) {
@@ -260,22 +264,29 @@ func TestRestrictedDefaultAndMostRestrictive(t *testing.T) {
 	}
 }
 
-// TestUpdatePersonaAndFacetCap pins the editor's update path and the
-// <=3 facet validation on create/update.
-func TestUpdatePersonaAndFacetCap(t *testing.T) {
+// TestUpdatePersonaAndUncappedAllowedFacets pins the editor's
+// update path and Section 8a's split cap: a persona's allowed
+// list is uncapped (any number of approved facets), while the
+// <=3 entry cap lives in ValidateFacetList (TestValidateFacetListCapAndDedupe).
+func TestUpdatePersonaAndUncappedAllowedFacets(t *testing.T) {
 	dir := t.TempDir()
 	s, err := OpenUser(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err := s.CreatePersona("TooBroad", []string{"a", "b", "c", "d"}, false, "", ""); err == nil {
-		t.Fatal("CreatePersona with 4 facets must error")
-	}
-	for _, name := range []string{"work", "family"} {
+	for _, name := range []string{"a", "b", "c", "d", "work", "family", "home"} {
 		if _, err := s.EnsureFacet(name, true); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Four approved facets: no entry cap on a persona's allowed list.
+	broad, err := s.CreatePersona("Broad", []string{"a", "b", "c", "d"}, false, "", "")
+	if err != nil {
+		t.Fatalf("CreatePersona with 4 approved facets must not hit the entry cap: %v", err)
+	}
+	if len(broad.AllowedFacets) != 4 {
+		t.Fatalf("broad persona facets = %v, want 4", broad.AllowedFacets)
 	}
 	// Unapproved facets are rejected, naming the unapproved ones.
 	if _, err := s.CreatePersona("Bad", []string{"work", "bogus"}, false, "", ""); err == nil || !strings.Contains(err.Error(), `"bogus"`) || strings.Contains(err.Error(), `"work"`) {
@@ -291,6 +302,11 @@ func TestUpdatePersonaAndFacetCap(t *testing.T) {
 	}
 	if updated.Name != "Work+" || !updated.HistoryAllowed || !reflect.DeepEqual(updated.AllowedFacets, []string{"work", "family"}) {
 		t.Fatalf("updated persona = %+v", updated)
+	}
+	// Update to five approved facets is likewise uncapped.
+	updated, err = s.UpdatePersona(p.ID, "Work+", []string{"work", "family", "home", "a", "b"}, false, "", "")
+	if err != nil || len(updated.AllowedFacets) != 5 {
+		t.Fatalf("update to 5 approved facets = %+v err=%v", updated, err)
 	}
 	if _, err := s.UpdatePersona(p.ID, "Work+", []string{"work", "nope"}, false, "", ""); err == nil || !strings.Contains(err.Error(), `"nope"`) {
 		t.Fatalf("unapproved update err = %v, want naming nope", err)
