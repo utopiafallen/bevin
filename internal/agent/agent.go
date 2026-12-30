@@ -4550,6 +4550,20 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// trajectory).
 			np = newNoProgress(a.npCfgFor(ctx))
 		}
+		// Mid-loop agent-message delivery, at the SAME tool-batch
+		// boundary (after every P7 row is persisted, before the yield):
+		// wakeable pending agent messages land as agentmsg rows and
+		// ride the next iteration's re-read history. Best-effort — a
+		// delivery hiccup never fails the turn; undelivered messages
+		// fall back to turn start / wakeAfterTurn. DELIBERATELY no
+		// no-progress reset here (unlike the queued user message
+		// above): peer input is not a new user instruction, and the
+		// accumulator's stop is the ping-pong guard — mid-loop
+		// delivery bypasses wake spacing, so resetting on it would
+		// make a peer ping-pong loop immortal.
+		if _, derr := a.deliverPendingAgentMessagesMidLoop(us, convID); derr != nil {
+			log.Printf("bevin: mid-loop agent-message delivery %s: %v", convID, derr)
+		}
 		// Tier-2 cooperative yield: the tool batch is done and
 		// every P7 row is persisted — the transcript is durable through this
 		// step, and nothing in the turn is blocked on the model. If other work

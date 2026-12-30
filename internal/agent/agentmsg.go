@@ -14,9 +14,13 @@ import (
 // Every delivered agent message becomes a first-class row in the TARGET
 // conversation (role agentmsg — the row IS the delivery: the user's
 // system-class bubble AND the model's self-describing wire message).
-// Delivery is the harness's job at the two points the policy matrix
+// Delivery is the harness's job at the points the policy matrix
 // names: the target's turn start (announceTurnStart — a user turn or a
-// wake turn) and, for an R1 result, IMMEDIATELY at send. The queue row
+// wake turn), for an R1 result IMMEDIATELY at send, and mid-loop at a
+// tool-batch boundary (deliverPendingAgentMessagesMidLoop — wakeable
+// kinds only, so a peer's message reaches a running turn without
+// waiting for it to end; turn-start and the wake deferral stay as
+// fallbacks for idle conversations). The queue row
 // is marked delivered only AFTER the delivery row is persisted (a failed
 // append leaves it pending for the next trigger).
 
@@ -52,13 +56,15 @@ func agentMsgFromDisplay(sender *store.Conversation, senderID string) string {
 
 // deliverVia marks on a queue row's delivery_ref: the PATH the delivery
 // took (send = the R1 result's immediate at-send append; turn = a user
-// turn's turn-start delivery; wake = a wake turn's turn-start delivery)
+// turn's turn-start delivery; wake = a wake turn's turn-start delivery;
+// midloop = a tool-batch-boundary delivery mid-turn)
 // + the consuming row's id ("msg:<id>"). The receipt renders the path
 // ("delivered (wake)") and the id is the audit join.
 const (
-	deliverViaSend = "send"
-	deliverViaTurn = "turn"
-	deliverViaWake = "wake"
+	deliverViaSend    = "send"
+	deliverViaTurn    = "turn"
+	deliverViaWake    = "wake"
+	deliverViaMidloop = "midloop"
 )
 
 // deliverAgentMessage appends the delivery row for one queue message to
@@ -83,6 +89,65 @@ func (a *Agent) deliverAgentMessage(us *store.UserStore, m *store.AgentMessage, 
 	// before the close, and the queue row keeps its audit state.
 	_ = us.MarkAgentMessageDelivered(m.ID, via+":msg:"+fmt.Sprint(row.ID))
 	return row, nil
+}
+
+// agentMsgMidLoopDeliverable reports whether a pending message of the
+// given kind may be delivered at a tool-batch boundary mid-turn. It
+// mirrors the wake policy (maybeWake step 2) exactly: a wakeable kind
+// for this recipient type. R2 (task-owned, OwnerTaskID != nil):
+// note/question/result; R1 (human-facing): result/question only — a
+// note keeps the user-turn gate. Heartbeat NEVER delivers mid-loop
+// (ephemeral status; the turn-start path still takes it, as before).
+// The restriction matters because mid-loop delivery bypasses the wake
+// spacing guard: only kinds that would have woken the conversation
+// anyway may interrupt it.
+func agentMsgMidLoopDeliverable(ownerTaskID *string, kind string) bool {
+	if kind == store.AgentMsgHeartbeat {
+		return false
+	}
+	if ownerTaskID == nil {
+		return kind == store.AgentMsgResult || kind == store.AgentMsgQuestion
+	}
+	return kind == store.AgentMsgNote || kind == store.AgentMsgQuestion || kind == store.AgentMsgResult
+}
+
+// deliverPendingAgentMessagesMidLoop delivers, at a tool-batch
+// boundary, the wakeable pending agent messages for convID through
+// deliverAgentMessage (append-then-mark-delivered, via=midloop) in
+// queue order. The next iteration re-reads history from the store, so
+// a delivered row rides the next model call as a strict prefix
+// extension. Non-wakeable kinds stay pending for the turn-start /
+// wake fallbacks. Best-effort per message: a failed append leaves
+// that message pending (it never fails the turn). The caller must NOT
+// reset the no-progress accumulator on delivery — peer input is not
+// a new user instruction, and the accumulator's stop is the
+// ping-pong guard for delivery that bypasses wake spacing.
+func (a *Agent) deliverPendingAgentMessagesMidLoop(us *store.UserStore, convID string) (int, error) {
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		return 0, err
+	}
+	// The lazy expiry (same rule as announceTurnStart / maybeWake):
+	// an expired pending bounces and never delivers mid-loop.
+	_, _ = us.SweepExpiredAgentMessages()
+	pending, err := us.PendingAgentMessages(convID)
+	if err != nil {
+		return 0, err
+	}
+	delivered := 0
+	for i := range pending {
+		if !agentMsgMidLoopDeliverable(conv.OwnerTaskID, pending[i].Kind) {
+			continue
+		}
+		if _, derr := a.deliverAgentMessage(us, &pending[i], deliverViaMidloop); derr != nil {
+			// Best-effort: it stays pending for the next trigger
+			// (turn start / wake), exactly as a failed turn-start
+			// append does.
+			continue
+		}
+		delivered++
+	}
+	return delivered, nil
 }
 
 // replyState is one question's resolution (spec §3): resolved by an
