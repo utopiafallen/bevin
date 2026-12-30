@@ -1928,6 +1928,22 @@ func (a *Agent) displayNameFor(concreteModelID string) string {
 	return ""
 }
 
+// modelUnavailable reports whether a concrete model ID has no enabled
+// provider — the turn entry's providerFor lookup fails for it. Providers
+// are built exactly for Enabled models (New/Reload), so this is the
+// Enabled check, NOT Available(): an auto-disabled model keeps its
+// provider and stays usable for its existing pins.
+func (a *Agent) modelUnavailable(concreteModelID string) bool {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	for _, m := range a.cfg.Models {
+		if m.ID == concreteModelID {
+			return !m.Enabled
+		}
+	}
+	return true
+}
+
 // DefaultModelDisplayName returns the server default model's display name —
 // the /api/models "default" field, the client's new-conversation preview
 // fallback when the user has no per-user default (now a display name, to
@@ -2544,6 +2560,14 @@ type ConversationSummary struct {
 	// how the picker (keyed by display name) highlights the active model.
 	// "" when the model was removed from the config.
 	DisplayName string `json:"display_name"`
+	// ModelUnavailable: the pin names no enabled provider (removed from
+	// the config, or admin-disabled — providerFor fails, so every turn
+	// errors "no enabled provider for active model"). Auto-disabled
+	// models are NOT flagged: they keep a provider so in-flight pins
+	// can still attempt + re-enable them. The composer uses this to
+	// apply the model it is showing instead of displaying a fallback
+	// while the stored pin keeps failing.
+	ModelUnavailable bool `json:"model_unavailable"`
 	// ReasoningEffort: the conversation's stored reasoning-effort choice
 	// ("" = the model's own default — the UI's dropdown then shows the
 	// default).
@@ -2625,7 +2649,7 @@ func (a *Agent) conversationSummary(c store.Conversation, activeWS string) Conve
 	if c.OriginMessageID != nil {
 		originMsgID = *c.OriginMessageID
 	}
-	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: activeWS, ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
+	return ConversationSummary{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, LastActivityAt: c.LastActivityAt, ActiveModelID: c.ActiveModelID, DisplayName: a.displayNameFor(c.ActiveModelID), ModelUnavailable: a.modelUnavailable(c.ActiveModelID), ReasoningEffort: c.ReasoningEffort, Purpose: c.Purpose, WorkspaceID: activeWS, ArchivedAt: archivedAt, ParentConversationID: parentID, OriginMessageID: originMsgID, OriginSeq: c.OriginSeq, MaxDisplaySeq: -1}
 }
 
 // Conversations lists the user's conversations, most recently active

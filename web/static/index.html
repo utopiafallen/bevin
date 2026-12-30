@@ -3052,6 +3052,20 @@
           // usage bar) — the server's resolved active set.
           renderSkillsPop(j.context.skills || []);
         }
+        // The stored pin has no enabled provider (removed from the
+        // config, or admin-disabled): buildModelSelect above fell back
+        // to the new-chat default for display, but the pin itself is
+        // unchanged — the next send would still try the dead model.
+        // Apply the fallback the way a picker toggle does (PATCH via
+        // selectModel), so the shown selection is the one that runs.
+        // The re-pull selectModel triggers sees an available pin and
+        // does not heal again.
+        if (c.model_unavailable) {
+          var healFallback = newChatModelID();
+          if (healFallback && cid === convID) {
+            await selectModel(healFallback);
+          }
+        }
       } catch (e) { /* best-effort — the chat itself still works */ }
     }
 
