@@ -356,6 +356,12 @@ type JobSpec struct {
 	TaskSignal     string `json:"task_signal"`     // "nonempty" (default) | "always" | "exit:<n>" | "marker:<text>"
 	OriginConv     string `json:"origin_conv"`
 	HookSource     string `json:"hook_source"`
+	// Interactive marks a task job spawned by interactive_exec (the pty
+	// driver). Internal only: the agent-facing surface never sets it.
+	// It raises the no-progress detector's repeat threshold for the
+	// run (see npCfgFor) — a long pty session's repeated session
+	// management is not a stuck loop.
+	Interactive bool `json:"-"`
 	// DependsOnJobs: the one-shot dependency SET (one-shot jobs only —
 	// the validation lives in validateJobDependencies): the job waits
 	// for ALL of these jobs to complete before it fires (the task-graph
@@ -466,6 +472,9 @@ func jobActionConfig(spec JobSpec) (string, error) {
 		cfg = map[string]string{"title": spec.TaskTitle, "description": spec.TaskDescription}
 		if spec.OriginConv != "" {
 			cfg["origin_conv_id"] = spec.OriginConv
+		}
+		if spec.Interactive {
+			cfg["interactive"] = "1"
 		}
 	case "notify":
 		if strings.TrimSpace(spec.NotifyTitle) == "" || strings.TrimSpace(spec.NotifyBody) == "" {

@@ -3269,6 +3269,26 @@ func (a *Agent) ConversationMessagesPaged(handle, convID string, limit, beforeSe
 	return out, hasMore, nil
 }
 
+// interactiveRepeatN is the L0 repeat threshold for interactive_exec
+// jobs (vs the admin-configured N for every other turn). A pty session
+// legitimately repeats session management — start/wait/close cycles
+// around a long-running command — so the repeat bar is higher there.
+const interactiveRepeatN = 10
+
+// npCfgFor returns the detector configuration for the turn on ctx.
+// Interactive_exec jobs get the raised repeat threshold; everything
+// else gets npCfg unchanged.
+func (a *Agent) npCfgFor(ctx context.Context) npCfg {
+	cfg := a.npCfg()
+	if interactiveTaskFromContext(ctx) {
+		cfg.N = interactiveRepeatN
+		if cfg.W < cfg.N {
+			cfg.W = cfg.N // N is clamped to W by newNoProgress; keep L0 reachable
+		}
+	}
+	return cfg
+}
+
 // npCfg returns the no-progress detector's configuration for a turn. The
 // DETECTION params (N, W, K) come from the admin config (server.toml
 // [no_progress] — read fresh each turn, so an admin edit applies on the next
@@ -3716,7 +3736,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// stops when the accumulated no-progress CONFIDENCE crosses a threshold
 	// (the model is stuck), not at an arbitrary count (which cut "long but
 	// progressing" and "stuck" alike). Fresh each turn.
-	np := newNoProgress(a.npCfg())
+	np := newNoProgress(a.npCfgFor(ctx))
 	stopped := false         // the turn ended on the no-progress confidence threshold
 	persistedInLoop := false // the reply row was persisted inside the loop (runaway)
 	for iter := 0; ; iter++ {
@@ -3731,7 +3751,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				a.persistTurnFailure(us, conv, derr)
 				return conv.ID, "", derr
 			} else if delivered {
-				np = newNoProgress(a.npCfg())
+				np = newNoProgress(a.npCfgFor(ctx))
 			}
 		}
 		if np.stopped() {
@@ -4318,7 +4338,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// The user's new input resets the trajectory (the window is
 			// about the model's actions; a new instruction is a new
 			// trajectory).
-			np = newNoProgress(a.npCfg())
+			np = newNoProgress(a.npCfgFor(ctx))
 		}
 		// Tier-2 cooperative yield: the tool batch is done and
 		// every P7 row is persisted — the transcript is durable through this

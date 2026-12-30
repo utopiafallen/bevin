@@ -264,6 +264,7 @@ func (a *Agent) execInteractiveExec(ctx context.Context, handle string, args jso
 		TaskTitle:       title,
 		TaskDescription: interactiveTaskMission(ia.Command, cwd),
 		OriginConv:      convID,
+		Interactive:     true,
 	})
 	if err != nil {
 		return "the background job could not be started: " + err.Error(), nil

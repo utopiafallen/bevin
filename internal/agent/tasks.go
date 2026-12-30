@@ -44,6 +44,9 @@ type TaskSpec struct {
 	// memories arriving mid-run wait for the next pass.
 	MemStart int64
 	MemEnd   int64
+	// Interactive marks an interactive_exec job (the pty driver): its
+	// run gets the raised no-progress repeat threshold (see npCfgFor).
+	Interactive bool
 }
 
 // taskSystem is the Agent's tier-2 dispatcher: one goroutine per task, each
@@ -159,7 +162,7 @@ func (a *Agent) spawnTask(ctx context.Context, handle string, spec TaskSpec) (*s
 			return nil, err
 		}
 	}
-	a.tasks.dispatch(handle, task)
+	a.tasks.dispatch(handle, task, spec.Interactive)
 	return task, nil
 }
 
@@ -203,8 +206,8 @@ func (a *Agent) StopTask(ctx context.Context, handle, taskID string) error {
 
 // dispatch runs one task on its own goroutine (spawnTask stays
 // non-blocking).
-func (ts *taskSystem) dispatch(handle string, task *store.Task) {
-	go ts.run(handle, task.ID)
+func (ts *taskSystem) dispatch(handle string, task *store.Task, interactive bool) {
+	go ts.run(handle, task.ID, interactive)
 }
 
 // modelAvailable reports whether modelID is one of the user's available
@@ -268,7 +271,7 @@ var taskRunDeadline = time.Hour
 // work as a normal agent turn, and settle the terminal state (done /
 // blocked / canceled) + post the completion summary to the origin when one
 // exists.
-func (ts *taskSystem) run(handle, taskID string) {
+func (ts *taskSystem) run(handle, taskID string, interactive bool) {
 	a := ts.a
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -370,7 +373,7 @@ func (ts *taskSystem) run(handle, taskID string) {
 			log.Printf("bevin: security review: freezing the review prompt for %s: %v", convID, err)
 		}
 	}
-	_, reply, terr := a.Turn(withTaskWork(ctx), handle, convID, taskWorkMessage(task), nil, nil, 0)
+	_, reply, terr := a.Turn(withTaskWorkFlags(ctx, interactive), handle, convID, taskWorkMessage(task), nil, nil, 0)
 	// The model's own outcome report (advance_task) — consumed once here
 	// (even on the error/cancel paths, so a failed run's report never
 	// leaks into a later re-run).
@@ -530,9 +533,28 @@ func (ts *taskSystem) run(handle, taskID string) {
 // task's indexed opening).
 type taskWorkCtxKey struct{}
 
+type interactiveTaskCtxKey struct{}
+
 // withTaskWork marks the turn as a task work turn.
 func withTaskWork(ctx context.Context) context.Context {
 	return context.WithValue(ctx, taskWorkCtxKey{}, true)
+}
+
+// withTaskWorkFlags marks the turn as a task work turn, carrying whether
+// it is an interactive_exec job (its no-progress threshold differs).
+func withTaskWorkFlags(ctx context.Context, interactive bool) context.Context {
+	ctx = withTaskWork(ctx)
+	if interactive {
+		ctx = context.WithValue(ctx, interactiveTaskCtxKey{}, true)
+	}
+	return ctx
+}
+
+// interactiveTaskFromContext reports whether the turn is an
+// interactive_exec job's run.
+func interactiveTaskFromContext(ctx context.Context) bool {
+	_, ok := ctx.Value(interactiveTaskCtxKey{}).(bool)
+	return ok
 }
 
 // taskWorkFromContext reports whether the turn is a task work turn.
@@ -589,7 +611,7 @@ func (ts *taskSystem) resetStaleOnBoot() {
 				continue
 			}
 			if fresh, err := us.GetTask(t.ID); err == nil {
-				ts.dispatch(handle, fresh)
+				ts.dispatch(handle, fresh, false) // recovery re-dispatch: the interactive flag is not persisted
 			}
 		}
 	}

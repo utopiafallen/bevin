@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -246,5 +247,38 @@ func TestNoProgressCfgSanitize(t *testing.T) {
 	np3 := newNoProgress(npCfg{Decay: 1.5, W: 5}) // Decay >= 1 -> default
 	if np3.cfg.Decay != 0.7 {
 		t.Errorf("Decay >= 1 should fall back to 0.7, got %v", np3.cfg.Decay)
+	}
+}
+
+// Interactive_exec jobs run with N raised to 10: five consecutive identical
+// calls (the default N) must not fire L0, and the turn must not stop on them.
+func TestNoProgressInteractiveThreshold(t *testing.T) {
+	cfg := defaultNPCfg()
+	cfg.N = interactiveRepeatN
+	if cfg.W < cfg.N {
+		cfg.W = cfg.N
+	}
+	np := newNoProgress(cfg)
+	// Varying results: only L0 (same call) can fire, not L1.
+	for iter := 0; iter < 20; iter++ {
+		np.observe("env_pty_start", npJSON(t, map[string]any{"command": "build.bat"}), fmt.Sprintf("session %d", iter), true)
+		stop, _ := np.settle(iter)
+		if iter < 12 && stop {
+			t.Fatalf("interactive threshold should not stop before 10 repeats (stopped at iter %d)", iter)
+		}
+		if iter == 12 && !stop {
+			t.Fatal("single-layer L0 at N=10 should stop at iter 12")
+		}
+	}
+	// The ctx flag round-trips: withTaskWorkFlags marks interactive only
+	// when asked, and keeps the task-work mark either way.
+	if !interactiveTaskFromContext(withTaskWorkFlags(context.Background(), true)) {
+		t.Error("interactive flag should be set")
+	}
+	if interactiveTaskFromContext(withTaskWorkFlags(context.Background(), false)) {
+		t.Error("interactive flag should be clear for non-interactive tasks")
+	}
+	if !taskWorkFromContext(withTaskWorkFlags(context.Background(), true)) {
+		t.Error("interactive flag must keep the task-work mark")
 	}
 }
