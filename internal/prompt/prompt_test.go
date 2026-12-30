@@ -75,3 +75,26 @@ func TestCoreEnvAsset(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreContextCompaction(t *testing.T) {
+	for _, want := range []string{
+		"Context compaction",
+		"topic or task changes",
+		"actual, stated, or measured size",
+		"automatic-compaction threshold",
+		"context_usage",
+		"Do not predict the whole task's context cost",
+	} {
+		if !strings.Contains(coreContext, want) {
+			t.Errorf("coreContext missing %q", want)
+		}
+	}
+	if !strings.Contains(Base, coreContext) {
+		t.Fatal("Base missing coreContext")
+	}
+	for _, unwanted := range []string{"upcoming work", "when in doubt"} {
+		if strings.Contains(coreContext, unwanted) {
+			t.Errorf("coreContext must not contain %q", unwanted)
+		}
+	}
+}

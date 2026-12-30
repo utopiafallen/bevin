@@ -727,3 +727,22 @@ func TestCompactContextToolNoConversation(t *testing.T) {
 		t.Fatalf("result = %q, want the no-conversation note", out)
 	}
 }
+
+func TestCompactContextToolDescriptionFunctional(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	tool, ok := a.tools.Get("compact_context")
+	if !ok {
+		t.Fatal("compact_context is not registered")
+	}
+	for _, want := range []string{"folds older turns", "most recent messages verbatim", "write it first"} {
+		if !strings.Contains(tool.Description, want) {
+			t.Errorf("description missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"topic or task changes", "context_usage", "upcoming work", "when in doubt", "proactively"} {
+		if strings.Contains(tool.Description, unwanted) {
+			t.Errorf("description must not contain policy text %q", unwanted)
+		}
+	}
+}

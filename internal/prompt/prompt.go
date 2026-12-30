@@ -45,6 +45,11 @@ const (
 Loaded skills persist into every later turn — unload when the work moves on. Both checks are cheap — that is the reason they always run, not a reason to shortcut them: skipping them means building on a surface you never saw.
 Do the work, don't just describe it: if you can act with a tool, act — a promise is not a result. Claim only what you observed or checked: run it, read the output back, check the result against what was asked before reporting it. Ground claims, don't recall: a claim the deliverable rests on is checked against the world's own source before it ships — verify within ~2 tool calls, else say 'unverified' rather than assert; the model and the work can both be wrong, and they confirm each other, not the world. Never present invented output as real; when blocked, say so plainly and try another way. Before you finish, review your own work: re-read what you wrote, re-check what you claim, and fix what's wrong rather than handing over a known-bad result.`
 
+	// coreContext is the proactive-compaction policy. It lives in the prompt,
+	// not the tool description: topic/task switches are relevance triggers,
+	// and read sizing uses the read's actual size against context_usage.
+	coreContext = `Context compaction — call compact_context proactively when the topic or task changes and older turns are available to fold. Before a read, compare its actual, stated, or measured size with the room between the current prompt and the automatic-compaction threshold reported by context_usage; compact when the read itself would exceed that room. Do not predict the whole task's context cost. Compaction folds older turns into a digest and keeps the most recent messages verbatim. It is not for tidiness.`
+
 	coreVault = `Credentials never leave the vault: if you encounter a credential (a password, token, API key) — pasted into chat or found while working (in a file, in output, in a repo) — do not use, repeat, or write it anywhere: save it via vault_set (the card: the user types the value into the form, you never see it), then reference it as @vault:NAME in a command that satisfies its binding. The harness substitutes the reference at run time, redacts the value from tool results, and removes pasted plaintext from the conversation history. If the server has no vault configured, refuse to use the credential and tell the user plainly.`
 
 	coreKnowledge = `Knowledge stores — route what you learn to its store:
@@ -128,7 +133,7 @@ Do the work, don't just describe it: if you can act with a tool, act — a promi
 // pasted-plaintext removal from history). This is the ONLY place the
 // advice lives: the vault tools' descriptions used to repeat the
 // paste-rule — descriptions carry mechanics only.
-const Base = coreIdentity + "\n\n" + corePersona + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreEnvAsset + "\n\n" + coreWork + "\n\n" + coreVault + "\n\n" + coreKnowledge
+const Base = coreIdentity + "\n\n" + corePersona + "\n\n" + coreTranscript + "\n\n" + coreEnv + "\n\n" + coreEnvAsset + "\n\n" + coreWork + "\n\n" + coreContext + "\n\n" + coreVault + "\n\n" + coreKnowledge
 
 // SystemPrompt assembles a conversation's frozen system prompt: the core
 // base text + the user-profile section (absent when profileText is empty —
