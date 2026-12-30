@@ -458,16 +458,26 @@ func (a *Agent) perceiveImage(ctx context.Context, aux config.AuxModel, img Turn
 }
 
 // perceptionRun runs one perception request (image_analyze's description
-// pass or image_regions' box pass) under the aux pool's scheduling — the
-// pool choice is the file header's rule: submit to the aux's pool id,
-// EXCEPT the self-deadlock case (the aux exactly matches the
-// conversation's active model and that pool has 1 slot: the turn holds the
-// pool's only slot, so the perception runs inline in the turn instead).
+// pass or image_regions' box pass) under the aux pool's scheduling —
+// see auxRun for the pool choice.
 func (a *Agent) perceptionRun(ctx context.Context, handle string, aux config.AuxModel, run func(ctx context.Context) (string, error)) (string, error) {
-	var (
-		desc string
-		err  error
-	)
+	var desc string
+	err := a.auxRun(ctx, handle, aux, func(jobCtx context.Context) error {
+		var runErr error
+		desc, runErr = run(jobCtx)
+		return runErr
+	})
+	return desc, err
+}
+
+// auxRun runs one aux-model call under the aux's own pool scheduling —
+// the pool choice is the file header's rule: submit to the aux's pool
+// id, EXCEPT the self-deadlock case (the aux exactly matches the
+// conversation's active model and that pool has 1 slot: the turn holds
+// the pool's only slot, so the call runs inline in the turn instead).
+// Each aux keeps its own pool (AssignAuxPoolIDs); generation never
+// shares a perception aux's pool.
+func (a *Agent) auxRun(ctx context.Context, handle string, aux config.AuxModel, run func(ctx context.Context) error) error {
 	convID := conversationFromContext(ctx)
 	inline := convID == ""
 	if !inline {
@@ -479,14 +489,11 @@ func (a *Agent) perceptionRun(ctx context.Context, handle string, aux config.Aux
 		} else if aux.PoolID == conv.ActiveModelID && a.modelSlots(aux.PoolID) == 1 {
 			inline = true // the turn holds the pool's only slot (see above)
 		} else {
-			err = a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: aux.PoolID}, func(jobCtx context.Context) error {
-				desc, err = run(jobCtx)
-				return err
-			})
+			return a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: aux.PoolID}, run)
 		}
 	}
 	if inline {
-		desc, err = run(ctx)
+		return run(ctx)
 	}
-	return desc, err
+	return nil
 }

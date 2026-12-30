@@ -540,6 +540,15 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerImageRegionsTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register image_regions: %w", err)
 	}
+	// image_generate / image_edit (the aux image surface's write side,
+	// see imagegen.go): registered unconditionally; OFFERED only while
+	// the live config has a matching image aux (the wireTools filter).
+	if err := registerImageGenerateTool(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register image_generate: %w", err)
+	}
+	if err := registerImageEditTool(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register image_edit: %w", err)
+	}
 	// The device tools (the BEVIN NODE design): the user's paired
 	// machines. Registered unconditionally like the others; OFFERED only
 	// while the user has a paired device (the wireTools filter — devicetools.go).
@@ -670,7 +679,9 @@ func (a *Agent) SetQuotaCounter(c geo.QuotaCounter) {
 // report the outcome of the task the conversation is working — one offered
 // in a chat conversation could only be refused), image_analyze is filtered
 // out while the live config has no vision-capable aux model (the same
-// live-config pattern as web_search — see imagetools.go), and the
+// live-config pattern as web_search — see imagetools.go), image_generate /
+// image_edit while the live config has no matching image aux (see
+// imagegen.go), and the
 // web_browser description carries a per-turn SEARCH note matching the
 // web_search state (prefer web_search when it is on the wire; when it is
 // not, search-engine tabs: the agent uses web_browser to
@@ -679,6 +690,8 @@ func (a *Agent) SetQuotaCounter(c geo.QuotaCounter) {
 func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle string) []provider.Tool {
 	wsOn := a.webSearchState().Configured()
 	visionOn := a.HasVisionAux()
+	imageGenOn := a.HasImageGenAux()
+	imageEditOn := a.HasImageEditAux()
 	// devices (the BEVIN NODE design): offered only while the bridge is
 	// installed AND the user has a paired device — same live-state
 	// pattern as the other filters (pairing/removing a device applies
@@ -728,6 +741,12 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 			continue
 		}
 		if !visionOn && (t.Name == "image_analyze" || t.Name == "image_regions") {
+			continue
+		}
+		if !imageGenOn && t.Name == "image_generate" {
+			continue
+		}
+		if !imageEditOn && t.Name == "image_edit" {
 			continue
 		}
 		if isGeoToolName(t.Name) && (geoCaps == nil || !geoCaps[t.Name]) {
