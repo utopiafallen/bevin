@@ -157,7 +157,7 @@ async function detectModel(){ const m=S.modelDraft; if(m._detecting) return; if(
   catch(e){ S.formError="Detect failed: "+e.message+" — "+suggestedFix(e.message); }
   finally{ m._detecting=false; render(); }
 }
-function freshAux(){ return {kinds:[], provider:"", base_url:"", api_key:"", model_id:"", profile:"general", slots:1}; }
+function freshAux(){ return {kinds:[], provider:"", base_url:"", api_key:"", model_id:"", profile:"general", slots:1, license:""}; }
 // auxSharedMain — the main model this aux model EXACTLY matches (same
 // provider + base URL + model id — the server's pool-sharing rule, mirrored
 // client-side with the same endpoint normalization): when found, the aux has
@@ -442,24 +442,26 @@ function renderAuxCard(i){
 }
 function renderAuxPerception(i){
   const m = S.aux[i];
-  const ph = el("div", {class:"config-half"}, el("h4",{}, "Perception model"));
+  const ph = el("div", {class:"config-half"}, el("h4",{}, "Aux model"));
   const sel = el("select", {id:"a_sel_"+i});
   const allModels = m._models || [];
   if(!allModels.length){ sel.append(el("option", {value:""}, "— press Detect —")); }
   else { allModels.forEach(mm => { const mods = modalitiesFromModel(mm); const hint = mods.length ? "  ("+mods.join(", ")+")" : ""; const o = el("option", {value:mm.ID}, mm.ID + hint); if(m.model_id===mm.ID) o.selected=true; sel.append(o); }); }
   sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x=>x.ID===sel.value); const mods = modalitiesFromModel(mm); if(mods.length) m.kinds = mods; render(); });
   const modWrap = el("div", {class:"modality-checks"});
-  ["vision","audio","video"].forEach(v => {
+  ["vision","audio","video","image-generation","image-edit"].forEach(v => {
     const cb = el("input", {type:"checkbox", id:"a_mod_"+i+"_"+v});
     if((m.kinds||[]).includes(v)) cb.checked = true;
     cb.addEventListener("change", () => { const s=new Set(m.kinds||[]); if(cb.checked) s.add(v); else s.delete(v); m.kinds=[...s]; });
     modWrap.append(el("label", {class:"modality-check"}, cb, v));
   });
+  const licInp = el("input", {id:"a_license_"+i, value:m.license||"", placeholder:"e.g. Apache 2.0"});
+  licInp.addEventListener("input", () => { m.license = licInp.value; });
   ph.append(
     field("Model", sel),
-    field("Modalities (input)", modWrap),
-    el("p",{class:"field-help"},"Which sense(s) this model perceives — pick one or more. Auto-filled from the model where the provider exposes them (llama-server does); set them manually otherwise. Its output is text."),
-    el("div",{class:"row"}, auxSlotsField("a_slots_"+i, m), profileField("a_prof_"+i, m, false, null))
+    field("Kinds", modWrap),
+    el("p",{class:"field-help"},"Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Input kinds are auto-filled from the model where the provider exposes them; set them manually otherwise."),
+    el("div",{class:"row"}, field("License (optional)", licInp), auxSlotsField("a_slots_"+i, m), profileField("a_prof_"+i, m, false, null))
   );
   return ph;
 }
