@@ -170,8 +170,13 @@ func (s *UserStore) CreateConversationWithPersona(title, activeModelID string, s
 // conversation. Stage 1 only stamps at creation; this exists for the
 // creation paths that resolve the snapshot after the row exists
 // (and for tests simulating a non-core creation). It is not a live
-// persona-switch API — a switch means a new conversation.
+// persona-switch API — a switch means a new conversation. Once the
+// conversation has any message, the snapshot is immutable: the
+// transcript cannot be re-gated retroactively (Section 7).
 func (s *UserStore) SetConversationPersona(id string, snap *PersonaSnapshot) error {
+	if has, err := s.HasMessages(id); err == nil && has {
+		return errors.New("persona is frozen: the conversation already has messages — a persona switch requires a new conversation")
+	}
 	if snap == nil {
 		s := CoreSnapshot()
 		snap = &s

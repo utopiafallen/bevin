@@ -535,6 +535,7 @@ func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.Cro
 			MemStart    any    `json:"mem_start"`
 			MemEnd      any    `json:"mem_end"`
 			Interactive string `json:"interactive"`
+			Persona     string `json:"persona"`
 		}
 		if err := json.Unmarshal([]byte(j.ActionConfig), &cfg); err != nil {
 			return "", fmt.Errorf("task action config: %w", err)
@@ -563,7 +564,9 @@ func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.Cro
 		if err != nil {
 			return "", err
 		}
-		spec := TaskSpec{Title: title, Description: description, Model: model, OriginConvID: origin, Interactive: cfg.Interactive == "1"}
+		// Persona: stored at definition time (already confirmed there);
+		// "" / legacy = restricted default at spawn, never core.
+		spec := TaskSpec{Title: title, Description: description, Model: model, OriginConvID: origin, Interactive: cfg.Interactive == "1", Persona: cfg.Persona, PersonaConfirmed: cfg.Persona != ""}
 		if ms, ok := toInt64ContextValue(memStart); ok {
 			spec.MemStart = ms
 		}

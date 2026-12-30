@@ -173,6 +173,9 @@ func actionConfigLines(actionConfig string) string {
 	if o := cfg["origin_conv_id"]; o != "" {
 		b.WriteString("origin conversation: " + o + "\n")
 	}
+	if p := cfg["persona"]; p != "" {
+		b.WriteString("persona: " + p + "\n")
+	}
 	return b.String()
 }
 
@@ -238,6 +241,15 @@ type cronDefineArgs struct {
 	DependsOnJobs  []string `json:"depends_on_jobs"`
 	DependsOnJobID string   `json:"depends_on_job_id"`
 	HookSource     string   `json:"hook_source"`
+	// Persona (Section 10): "" / "restricted" = the built-in restricted
+	// default (history off, minimal facets — never core). A named
+	// persona (id or name) requires persona_confirmed=true: draft it
+	// and confirm with the user before calling. acts_outward marks a
+	// task that contacts others / uses external channels: it needs a
+	// named, confirmed persona.
+	Persona          string `json:"persona"`
+	PersonaConfirmed bool   `json:"persona_confirmed"`
+	ActsOutward      bool   `json:"acts_outward"`
 }
 
 type cronJobIDArgs struct {
@@ -292,28 +304,32 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 			Description: "Create a job or update an existing job's definition. 'create' — arm a new job: schedule + optional trigger hook + action; pass ONLY the fields the action kind needs (name, schedule_kind, schedule_value, action_kind are required). 'update' — pass job_id plus only the fields to change (REPLACE-OR-KEEP — a field you omit is kept); a schedule change re-arms the clock; a hook change re-runs the dry-run gate; depends_on_jobs REPLACES the set when passed (a list of one-shot job ids, or [] to CLEAR it); built-in jobs refuse edits — pause them instead.\n" +
 				"action_kind: 'task' — run agent work; its result posts back to the conversation you create it from (needs task_title + task_description). 'notify' — push a notification (needs notify_title + notify_body). 'log' — append one line to a file (needs log_path). 'command' — run a FIXED command in the user's environment, no model turn (needs command; the command, cwd, and timeout are locked in at creation — the hook may only gate the fire). For command, output_policy routes the captured output: 'log' (default; appended to log_path), 'notify' (web-push; notify_title/notify_body may use {{output}}), or 'task' (spawn a model task only when task_signal matches; the output rides the task's prompt via {{output}} in task_description; needs task_title).\n" +
 				"depends_on_jobs (one-shot 'at' jobs only): the ids of EXISTING one-shot jobs that must all complete before this job fires — create the upstream jobs first (a join node: one job may wait on several; diamonds are fine; cycles and self-dependencies are refused). A dep that ends without a successful action (hook declined, run errored, task blocked/canceled, deleted/disabled before firing) TERMINALLY SKIPS this job — one audit row naming it, then disabled. While waiting, this job's due tick is not consumed — it fires on the first tick after the last dep completes. cron_action's 'run' on a waiting job overrides the wait.\n" +
+				"persona: the task's disclosure persona — omitted or 'restricted' = the built-in restricted default (history off, minimal facets; jobs NEVER run under core). A named persona (id or name) needs pre-start confirmation: draft it, confirm with the user, then re-call with persona_confirmed=true. A task that will act outward (contact others, external channels) needs a named, confirmed persona — set acts_outward=true to say so; the restricted default alone is refused for it. Internal notify/log/command jobs need no persona.\n" +
 				cronHookContract,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"op":               map[string]any{"type": "string", "enum": []string{"create", "update"}, "description": "'create' = a new job (needs name, schedule_kind, schedule_value, action_kind); 'update' = an existing job (needs job_id + only the fields to change)"},
-					"job_id":           map[string]any{"type": "string", "description": "update: the job's id (from cron_view's list)"},
-					"name":             map[string]any{"type": "string", "description": "short job name (shown on the board)"},
-					"schedule_kind":    map[string]any{"type": "string", "enum": []string{"interval", "at"}, "description": "interval (repeats) or at (one-shot, fires once and disables itself)"},
-					"schedule_value":   map[string]any{"type": "string", "description": "for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds"},
-					"action_kind":      map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
-					"task_title":       map[string]any{"type": "string", "description": "task action: the run's title; command (output_policy 'task'): the conditional task's title"},
-					"task_description": map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command (output_policy 'task'): may use {{output}} and {{context.path}}"},
-					"notify_title":     map[string]any{"type": "string", "description": "notify action: the notification title; command action (output_policy 'notify'): the push title (default: the job name)"},
-					"notify_body":      map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
-					"log_path":         map[string]any{"type": "string", "description": "a file INSIDE the user's data dir — relative to it, or absolute inside the container under its data dir (C:\\data\\… on windows, /data/… on linux — the container sees the file at that same path). log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
-					"command":          map[string]any{"type": "string", "description": "command action: the command line (the environment's shell interprets it) — fixed at creation"},
-					"cwd":              map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute path; default: the mapped data dir)"},
-					"timeout_seconds":  map[string]any{"type": "integer", "description": fmt.Sprintf("command action: max run time in seconds (default %d, max %d)", commandTimeoutDefaultSec, commandTimeoutMaxSec)},
-					"output_policy":    map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
-					"task_signal":      map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},
-					"hook_source":      map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
-					"depends_on_jobs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "one-shot ('at') jobs only: the ids of the one-shot jobs this job waits for to complete before firing (a join node — one job may wait on several; see the tool description). On update: REPLACES the set when passed — [] clears it"},
+					"op":                map[string]any{"type": "string", "enum": []string{"create", "update"}, "description": "'create' = a new job (needs name, schedule_kind, schedule_value, action_kind); 'update' = an existing job (needs job_id + only the fields to change)"},
+					"job_id":            map[string]any{"type": "string", "description": "update: the job's id (from cron_view's list)"},
+					"name":              map[string]any{"type": "string", "description": "short job name (shown on the board)"},
+					"schedule_kind":     map[string]any{"type": "string", "enum": []string{"interval", "at"}, "description": "interval (repeats) or at (one-shot, fires once and disables itself)"},
+					"schedule_value":    map[string]any{"type": "string", "description": "for interval, a Go duration ('5m', '1h') or a day count ('2d'); for at, an RFC3339 time ('2026-11-29T15:00:00Z') or unix seconds"},
+					"action_kind":       map[string]any{"type": "string", "enum": []string{"task", "notify", "log", "command"}},
+					"task_title":        map[string]any{"type": "string", "description": "task action: the run's title; command (output_policy 'task'): the conditional task's title"},
+					"task_description":  map[string]any{"type": "string", "description": "task action: the mission the run works (the hook's context is injected); command (output_policy 'task'): may use {{output}} and {{context.path}}"},
+					"notify_title":      map[string]any{"type": "string", "description": "notify action: the notification title; command action (output_policy 'notify'): the push title (default: the job name)"},
+					"notify_body":       map[string]any{"type": "string", "description": "notify action: the notification body; command action (output_policy 'notify'): may use {{output}} (default: the output itself)"},
+					"log_path":          map[string]any{"type": "string", "description": "a file INSIDE the user's data dir — relative to it, or absolute inside the container under its data dir (C:\\data\\… on windows, /data/… on linux — the container sees the file at that same path). log action: the file to append to; command action (output_policy 'log'): the file the captured output is appended to (default: cron/<job-id>.command.log)"},
+					"command":           map[string]any{"type": "string", "description": "command action: the command line (the environment's shell interprets it) — fixed at creation"},
+					"cwd":               map[string]any{"type": "string", "description": "command action: working directory inside the environment (absolute path; default: the mapped data dir)"},
+					"timeout_seconds":   map[string]any{"type": "integer", "description": fmt.Sprintf("command action: max run time in seconds (default %d, max %d)", commandTimeoutDefaultSec, commandTimeoutMaxSec)},
+					"output_policy":     map[string]any{"type": "string", "enum": []string{"log", "notify", "task"}, "description": "command action: what the captured output is for (default 'log')"},
+					"task_signal":       map[string]any{"type": "string", "description": "command action (output_policy 'task'): when to spawn the model task — 'nonempty' (default), 'always', 'exit:<n>', or 'marker:<text>'"},
+					"hook_source":       map[string]any{"type": "string", "description": "optional Starlark trigger hook — see the tool description; the \"cron-hooks\" harness skill carries the full authoring contract"},
+					"depends_on_jobs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "one-shot ('at') jobs only: the ids of the one-shot jobs this job waits for to complete before firing (a join node — one job may wait on several; see the tool description). On update: REPLACES the set when passed — [] clears it"},
+					"persona":           map[string]any{"type": "string", "description": "task-spawning actions only: a persona id or name. Omitted or 'restricted' = the built-in restricted default (history off, minimal facets); jobs never run under core. A named persona needs persona_confirmed=true (draft + confirm before spawn)."},
+					"persona_confirmed": map[string]any{"type": "boolean", "description": "set true only after the user confirmed the drafted named persona in conversation — the pre-start confirmation gate for a named persona."},
+					"acts_outward":      map[string]any{"type": "boolean", "description": "true when a task-spawning job will contact others or use external channels — it then requires a named, confirmed persona (the restricted default alone is refused)."},
 				},
 				"required": []string{"op"},
 			},
@@ -419,9 +435,12 @@ func jobSpecFromDefine(da cronDefineArgs) JobSpec {
 		NotifyTitle: da.NotifyTitle, NotifyBody: da.NotifyBody, LogPath: da.LogPath,
 		Command: da.Command, Cwd: da.Cwd, TimeoutSeconds: da.TimeoutSeconds,
 		OutputPolicy: da.OutputPolicy, TaskSignal: da.TaskSignal,
-		DependsOnJobs:  da.DependsOnJobs,
-		DependsOnJobID: da.DependsOnJobID,
-		HookSource:     da.HookSource,
+		DependsOnJobs:    da.DependsOnJobs,
+		DependsOnJobID:   da.DependsOnJobID,
+		HookSource:       da.HookSource,
+		Persona:          da.Persona,
+		PersonaConfirmed: da.PersonaConfirmed,
+		ActsOutward:      da.ActsOutward,
 	}
 }
 

@@ -83,6 +83,7 @@ type commandActionConfig struct {
 	TaskDescription string // task policy ("" = a default that carries {{output}})
 	TaskSignal      commandSignal
 	OriginConv      string // task policy: the completion summary's destination
+	Persona         string // task policy: resolved + confirmed at definition time; "" = restricted
 }
 
 // commandSignal is the task policy's "something's here" detector (the
@@ -162,6 +163,7 @@ func parseCommandActionConfig(actionConfig, jobID string) (commandActionConfig, 
 		TaskDescription string `json:"task_description"`
 		TaskSignal      string `json:"task_signal"`
 		OriginConv      string `json:"origin_conv_id"`
+		Persona         string `json:"persona"`
 	}
 	if strings.TrimSpace(actionConfig) != "" {
 		if err := json.Unmarshal([]byte(actionConfig), &raw); err != nil {
@@ -216,6 +218,7 @@ func parseCommandActionConfig(actionConfig, jobID string) (commandActionConfig, 
 		TaskDescription: raw.TaskDescription,
 		TaskSignal:      sig,
 		OriginConv:      raw.OriginConv,
+		Persona:         raw.Persona,
 	}, nil
 }
 
@@ -427,6 +430,7 @@ func (cs *cronSystem) commandSpawnTask(handle string, cfg commandActionConfig, r
 	}
 	task, err := cs.a.spawnTask(context.Background(), handle, TaskSpec{
 		Title: title, Description: description, OriginConvID: origin,
+		Persona: cfg.Persona, PersonaConfirmed: cfg.Persona != "",
 	})
 	if err != nil {
 		return "", err

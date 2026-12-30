@@ -203,6 +203,42 @@ func TestProfileDefaultModelWiring(t *testing.T) {
 	}
 }
 
+// TestPersonaEditorWiring pins the profile page's persona editor
+// (Stage 2): the formerly disabled + Add persona button is enabled,
+// the editor asks only disclosure (facets + history, default off),
+// style, and autonomy, and saves via POST/PUT /api/personas.
+func TestPersonaEditorWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		`id="addPersonaBtn" type="button">+ Add persona</button>`,
+		`id="personaEditor"`,
+		`id="personaFacetsInput"`,
+		`id="personaHistoryInput"`,
+		`id="personaStyleInput"`,
+		`id="personaAutonomyInput"`,
+		`$("addPersonaBtn").addEventListener("click", function () { openPersonaEditor(null); });`,
+		`function renderPersonaList(ps)`,
+		`"/api/personas/" + encodeURIComponent(editingPersonaID) : "/api/personas"`,
+		`editingPersonaID ? "PUT" : "POST"`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the persona editor wiring: %s", want)
+		}
+	}
+	if bytes.Contains(page, []byte(`id="addPersonaBtn" type="button" disabled`)) {
+		t.Error("the + Add persona button must not be disabled")
+	}
+}
+
 // TestJobsFinishedFilterWiring pins the jobs board's finished-one-shots
 // filter: completed one-shots are hidden by default behind the Show
 // finished toggle (a view filter only — the audit rows stay server-side).

@@ -560,6 +560,10 @@ func (a *App) routes() {
 	// The user's profile page: what bevin currently knows about them + their
 	// user-level settings (the chat UI's user-name button lands here).
 	mux.HandleFunc("GET /api/profile", a.requireAuth(a.userProfile))
+	// Persona editor (Stage 2): create / edit a persona definition.
+	// Edits affect only future conversations and jobs.
+	mux.HandleFunc("POST /api/personas", a.requireAuth(a.createPersona))
+	mux.HandleFunc("PUT /api/personas/{id}", a.requireAuth(a.updatePersona))
 
 	// The BEVIN NODE device surface (the user's paired machines): the
 	// pairing flow (pair-request under the session; pair is public — the
@@ -1106,6 +1110,9 @@ func (a *App) createConversation(w http.ResponseWriter, r *http.Request) {
 		ModelID         string `json:"model_id"`
 		ReasoningEffort string `json:"reasoning_effort"`
 		WorkspaceID     string `json:"workspace_id"`
+		// PersonaID (Stage 2): the creation-time persona (id or
+		// name; "" = the 1:1 core default). Frozen at creation.
+		PersonaID string `json:"persona_id"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	if req.ModelID != "" && !a.ag.ModelAvailable(req.ModelID) {
@@ -1158,8 +1165,15 @@ func (a *App) createConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id, err := a.ag.CreateConversation(r.Context(), u.Handle, req.Title, req.ModelID, req.ReasoningEffort)
-	if err != nil {
+	var id string
+	if req.PersonaID != "" {
+		var perr error
+		id, perr = a.ag.CreateConversationWithPersona(r.Context(), u.Handle, req.Title, req.ModelID, req.ReasoningEffort, req.PersonaID)
+		if perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": perr.Error()})
+			return
+		}
+	} else if id, err = a.ag.CreateConversation(r.Context(), u.Handle, req.Title, req.ModelID, req.ReasoningEffort); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -2583,10 +2597,8 @@ func (a *App) setEmail(w http.ResponseWriter, r *http.Request) {
 // userProfile is the user's profile page data: what bevin currently knows
 // about them (their stored profile — the durable KVs injected into the
 // system prompt, so this is literally the profile bevin has of the user) +
-// their email + the learned facts (active memories) + the persona list.
-// Personas are a STUB for now (the persona editor ships later); the shape
-// exists so the profile page renders its full layout from day one (empty
-// states, not missing sections).
+// their email + the learned facts (active memories) + the persona list
+// (Stage 2: the real personas table, edited via /api/personas).
 func (a *App) userProfile(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	prof, facts, personas, err := a.ag.UserProfileData(u.Handle)
@@ -2600,8 +2612,63 @@ func (a *App) userProfile(w http.ResponseWriter, r *http.Request) {
 		"email":        u.Email,
 		"profile":      prof,     // bevin's profile of the user (key: value)
 		"facts":        facts,    // bevin's learned notes (active memories)
-		"personas":     personas, // the persona editor ships later
+		"personas":     personas, // the persona editor's rows
 	})
+}
+
+// personaRequest is the profile editor's shape: disclosure (allowed
+// facets + history, default off), style, and autonomy in prose only.
+type personaRequest struct {
+	Name           string   `json:"name"`
+	AllowedFacets  []string `json:"allowed_facets"`
+	HistoryAllowed *bool    `json:"history_allowed"`
+	Style          string   `json:"style"`
+	Autonomy       string   `json:"autonomy"`
+}
+
+func decodePersonaRequest(w http.ResponseWriter, r *http.Request) (personaRequest, bool) {
+	var req personaRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return personaRequest{}, false
+	}
+	return req, true
+}
+
+func (a *App) createPersona(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	req, ok := decodePersonaRequest(w, r)
+	if !ok {
+		return
+	}
+	history := false
+	if req.HistoryAllowed != nil {
+		history = *req.HistoryAllowed
+	}
+	p, err := a.ag.CreatePersona(u.Handle, req.Name, req.AllowedFacets, history, req.Style, req.Autonomy)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
+}
+
+func (a *App) updatePersona(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	req, ok := decodePersonaRequest(w, r)
+	if !ok {
+		return
+	}
+	history := false
+	if req.HistoryAllowed != nil {
+		history = *req.HistoryAllowed
+	}
+	p, err := a.ag.UpdatePersona(u.Handle, r.PathValue("id"), req.Name, req.AllowedFacets, history, req.Style, req.Autonomy)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
 }
 
 // clientIP reads the client IP from X-Forwarded-For (fallback X-Real-IP), else

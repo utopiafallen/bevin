@@ -218,6 +218,99 @@ func TestPersonaAndFacetVocabularyCRUD(t *testing.T) {
 	}
 }
 
+// TestRestrictedDefaultAndMostRestrictive pins Stage 2's defaults:
+// restricted is non-core with history off and no facets, and the
+// multi-party default picks the most restrictive persona — never
+// core, and restricted when there is no persona to pick.
+func TestRestrictedDefaultAndMostRestrictive(t *testing.T) {
+	rs := RestrictedSnapshot()
+	if rs.IsCore() || rs.IsRestricted() != true || rs.HistoryOK() || len(rs.AllowedFacets) != 0 || rs.BeyondRestricted() {
+		t.Fatalf("restricted snapshot = %+v", rs)
+	}
+	core := CoreSnapshot()
+	if !core.BeyondRestricted() || !nonCoreSnap().BeyondRestricted() {
+		t.Fatal("core / facet-bearing snapshots must be beyond restricted")
+	}
+	if got := MostRestrictiveSnapshot(nil); !got.IsRestricted() {
+		t.Fatalf("empty persona list default = %+v, want restricted", got)
+	}
+	pick := MostRestrictiveSnapshot([]Persona{
+		{ID: "broad", Name: "Broad", AllowedFacets: []string{"work", "family"}, HistoryAllowed: true},
+		{ID: "narrow", Name: "Narrow", AllowedFacets: []string{"work"}, HistoryAllowed: false},
+	})
+	if pick.PersonaID != "narrow" || pick.IsCore() {
+		t.Fatalf("most restrictive pick = %+v, want narrow", pick)
+	}
+	// Tie on facets: history off beats history on.
+	pick = MostRestrictiveSnapshot([]Persona{
+		{ID: "hist", Name: "Hist", AllowedFacets: []string{"work"}, HistoryAllowed: true},
+		{ID: "nohist", Name: "NoHist", AllowedFacets: []string{"work"}, HistoryAllowed: false},
+	})
+	if pick.PersonaID != "nohist" {
+		t.Fatalf("history tie-break pick = %+v, want nohist", pick)
+	}
+}
+
+// TestUpdatePersonaAndFacetCap pins the editor's update path and the
+// <=3 facet validation on create/update.
+func TestUpdatePersonaAndFacetCap(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenUser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.CreatePersona("TooBroad", []string{"a", "b", "c", "d"}, false, "", ""); err == nil {
+		t.Fatal("CreatePersona with 4 facets must error")
+	}
+	p, err := s.CreatePersona("Work", []string{"work"}, false, "formal", "ask first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.UpdatePersona(p.ID, "Work+", []string{"work", "family"}, true, "plain", "decide alone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "Work+" || !updated.HistoryAllowed || !reflect.DeepEqual(updated.AllowedFacets, []string{"work", "family"}) {
+		t.Fatalf("updated persona = %+v", updated)
+	}
+	if _, err := s.UpdatePersona(CorePersonaID, "X", nil, false, "", ""); err == nil {
+		t.Fatal("core must refuse edits")
+	}
+	if _, err := s.UpdatePersona("no-such", "X", nil, false, "", ""); err == nil {
+		t.Fatal("updating a missing persona must error")
+	}
+}
+
+// TestSetConversationPersonaImmutableAfterFirstMessage pins the
+// creation-only freeze: a fresh conversation may be stamped, a
+// conversation with a message may not.
+func TestSetConversationPersonaImmutableAfterFirstMessage(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenUser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c, err := s.CreateConversation("hello", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetConversationPersona(c.ID, nonCoreSnap()); err != nil {
+		t.Fatalf("fresh conversation stamp: %v", err)
+	}
+	if _, err := s.AppendMessage(c.ID, "user", "first", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	core := CoreSnapshot()
+	if err := s.SetConversationPersona(c.ID, &core); err == nil {
+		t.Fatal("persona must be immutable after the first message")
+	}
+	if got, _ := s.GetConversation(c.ID); got.Snapshot().PersonaID != "work" {
+		t.Fatalf("snapshot after refused restamp = %+v, want work", got.Snapshot())
+	}
+}
+
 // TestMigrationV37WrapsLegacyFacet simulates a pre-v37 store (all
 // migrations through v36, a memory written with only the legacy
 // facet column) and asserts v37 wraps it as a 1-element facets list.

@@ -209,3 +209,56 @@ func TestReflectionNudgeIdleSweepDelivery(t *testing.T) {
 		t.Fatalf("second sweep duplicated the nudge: %d rows", len(lines))
 	}
 }
+
+// TestReflectionNudgePersonaCheckOnlyForOutwardTurns pins Section
+// 10: the persona check rides only turns that created a job,
+// contacted externally, or opened a new audience — ordinary private
+// 1:1 work stays silent on personas, and the check never
+// self-activates.
+func TestReflectionNudgePersonaCheckOnlyForOutwardTurns(t *testing.T) {
+	if personaCheckNeeded([]string{"remember", "user_data_search", "exec"}) {
+		t.Fatal("ordinary private 1:1 tools must not trigger the persona check")
+	}
+	for _, tools := range [][]string{{"cron_define"}, {"send_agent_mail"}, {"agent_message"}, {"interactive_exec"}} {
+		if !personaCheckNeeded(tools) {
+			t.Fatalf("%v must trigger the persona check", tools)
+		}
+	}
+	plain := renderReflectionNudge(reflectionNudgePayload{Calls: 9, Reply: "done"}, false)
+	if strings.Contains(strings.ToLower(plain), "persona") {
+		t.Fatalf("ordinary nudge must stay silent on personas: %q", plain)
+	}
+	flagged := renderReflectionNudge(reflectionNudgePayload{Calls: 9, Reply: "done", PersonaCheck: true}, false)
+	if !strings.Contains(flagged, "Persona check") || !strings.Contains(flagged, "never self-activate") {
+		t.Fatalf("flagged nudge missing the draft-only persona check: %q", flagged)
+	}
+	// Stamp-level: a private turn's payload carries no persona_check.
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	a.ReflectionNudgeMinToolCalls = 2
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("private", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.maybeStampReflectionNudge(us, conv, false, 5, 1, "done", []string{"remember", "exec"})
+	row, err := us.GetConversation(conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p reflectionNudgePayload
+	if err := json.Unmarshal([]byte(row.ReflectionNudge), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.PersonaCheck {
+		t.Fatalf("private turn stamped with persona_check: %+v", p)
+	}
+	a.maybeStampReflectionNudge(us, conv, false, 5, 1, "done", []string{"cron_define"})
+	row, _ = us.GetConversation(conv.ID)
+	if err := json.Unmarshal([]byte(row.ReflectionNudge), &p); err != nil || !p.PersonaCheck {
+		t.Fatalf("job-creation turn must stamp persona_check: %+v err=%v", p, err)
+	}
+}

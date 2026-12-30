@@ -19,6 +19,11 @@ import (
 // before personas existed (and every Stage 1 creation) carry it.
 const CorePersonaID = "core"
 
+// RestrictedPersonaID is the built-in job default's id (persona core
+// Stage 2, Section 10): history off, no facets allowed. It is a
+// constant, not a row, and no job ever runs under core instead.
+const RestrictedPersonaID = "restricted"
+
 // MaxFacetList is the cap on an entry's facet list (memory facets,
 // profile KV facets, workspace tags): at most three.
 const MaxFacetList = 3
@@ -84,6 +89,54 @@ func CorePersona() Persona {
 // is created with.
 func CoreSnapshot() PersonaSnapshot {
 	return PersonaSnapshot{PersonaID: CorePersonaID, Name: "Core", Core: true, HistoryAllowed: true, Version: 1}
+}
+
+// RestrictedPersona returns the built-in job default: history off,
+// minimal disclosure (no facets allowed). It is a constant, not a row.
+func RestrictedPersona() Persona {
+	return Persona{ID: RestrictedPersonaID, Name: "Restricted", HistoryAllowed: false}
+}
+
+// RestrictedSnapshot returns the frozen snapshot every autonomous job
+// is created with unless a named, confirmed persona replaces it
+// (Section 10: no job ever runs under core).
+func RestrictedSnapshot() PersonaSnapshot {
+	return PersonaSnapshot{PersonaID: RestrictedPersonaID, Name: "Restricted", HistoryAllowed: false, Version: 1}
+}
+
+// IsRestricted reports whether the snapshot is the built-in job
+// default. Nil is core, not restricted.
+func (s *PersonaSnapshot) IsRestricted() bool {
+	return s != nil && !s.Core && s.PersonaID == RestrictedPersonaID
+}
+
+// BeyondRestricted reports whether the snapshot discloses more than
+// the restricted default: any allowed facet or cross-conversation
+// history. Core is beyond restricted by definition.
+func (s *PersonaSnapshot) BeyondRestricted() bool {
+	if s == nil {
+		return true
+	}
+	return s.IsCore() || len(s.AllowedFacets) > 0 || s.HistoryAllowed
+}
+
+// MostRestrictiveSnapshot picks the most restrictive persona from a
+// list (Section 7 multi-party default): fewest allowed facets, then
+// history off over history on, then name/id for determinism. An
+// empty list resolves to the restricted default — never core.
+func MostRestrictiveSnapshot(personas []Persona) PersonaSnapshot {
+	if len(personas) == 0 {
+		return RestrictedSnapshot()
+	}
+	best := personas[0]
+	for _, p := range personas[1:] {
+		if len(p.AllowedFacets) < len(best.AllowedFacets) ||
+			(len(p.AllowedFacets) == len(best.AllowedFacets) && !p.HistoryAllowed && best.HistoryAllowed) ||
+			(len(p.AllowedFacets) == len(best.AllowedFacets) && p.HistoryAllowed == best.HistoryAllowed && (p.Name < best.Name || (p.Name == best.Name && p.ID < best.ID))) {
+			best = p
+		}
+	}
+	return SnapshotFromPersona(best)
 }
 
 // IsCore reports whether the snapshot is the built-in core persona. A
@@ -242,14 +295,47 @@ func (s *UserStore) CreatePersona(name string, allowedFacets []string, historyAl
 	if name == "" {
 		return nil, errors.New("persona name is required")
 	}
+	facets, err := ValidateFacetList(allowedFacets)
+	if err != nil {
+		return nil, err
+	}
 	id := newID()
 	now := nowUTC()
 	if _, err := s.db.Exec(
 		`INSERT INTO personas (id, name, allowed_facets, history_allowed, style, autonomy, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)`,
-		id, name, MarshalFacetList(allowedFacets), boolInt(historyAllowed), style, autonomy, now, now); err != nil {
+		id, name, MarshalFacetList(facets), boolInt(historyAllowed), strings.TrimSpace(style), strings.TrimSpace(autonomy), now, now); err != nil {
 		return nil, err
 	}
-	return &Persona{ID: id, Name: name, AllowedFacets: allowedFacets, HistoryAllowed: historyAllowed, Style: style, Autonomy: autonomy, CreatedAt: now, UpdatedAt: now}, nil
+	return &Persona{ID: id, Name: name, AllowedFacets: facets, HistoryAllowed: historyAllowed, Style: strings.TrimSpace(style), Autonomy: strings.TrimSpace(autonomy), CreatedAt: now, UpdatedAt: now}, nil
+}
+
+// UpdatePersona edits a persona definition. Built-in personas (core,
+// restricted) are not rows and refuse edits. Editing affects only
+// future conversations/jobs: existing conversations keep their frozen
+// snapshot (Section 7).
+func (s *UserStore) UpdatePersona(id string, name string, allowedFacets []string, historyAllowed bool, style, autonomy string) (*Persona, error) {
+	if id == CorePersonaID || id == RestrictedPersonaID {
+		return nil, fmt.Errorf("persona %q is built-in and not editable", id)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("persona name is required")
+	}
+	facets, err := ValidateFacetList(allowedFacets)
+	if err != nil {
+		return nil, err
+	}
+	now := nowUTC()
+	res, err := s.db.Exec(
+		`UPDATE personas SET name = ?, allowed_facets = ?, history_allowed = ?, style = ?, autonomy = ?, updated_at = ? WHERE id = ?`,
+		name, MarshalFacetList(facets), boolInt(historyAllowed), strings.TrimSpace(style), strings.TrimSpace(autonomy), now, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetPersona(id)
 }
 
 func (s *UserStore) GetPersona(id string) (*Persona, error) {

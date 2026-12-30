@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -200,5 +201,234 @@ func TestExecSearchUsesActivePersona(t *testing.T) {
 	}
 	if strings.Contains(out, "zephyr family secret") {
 		t.Fatalf("execSearch leaked a gated memory under a non-core active conversation:\n%s", out)
+	}
+}
+
+// TestPersonaImmutableAfterFirstMessage: a conversation frozen under
+// a named persona cannot be restamped once it has a message, and
+// editing the persona definition leaves the frozen snapshot alone.
+func TestPersonaImmutableAfterFirstMessage(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "formal", "ask first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	convID, err := a.CreateConversationWithPersona(context.Background(), "u1", "work chat", "", "", p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.Snapshot().IsCore() || conv.Snapshot().PersonaID != p.ID {
+		t.Fatalf("creation snapshot = %+v, want named persona %s", conv.Snapshot(), p.ID)
+	}
+	if _, err := us.AppendMessage(convID, "user", "first", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := us.SetConversationPersona(convID, workOnlySnapshot()); err == nil {
+		t.Fatal("persona must be immutable after the first message")
+	}
+	// Editing the definition does not move the frozen snapshot.
+	if _, err := a.UpdatePersona("u1", p.ID, "Work", []string{"work", "family"}, true, "plain", "decide alone"); err != nil {
+		t.Fatal(err)
+	}
+	conv, _ = us.GetConversation(convID)
+	if conv.Snapshot().HistoryAllowed || len(conv.Snapshot().AllowedFacets) != 1 {
+		t.Fatalf("frozen snapshot moved with the edit: %+v", conv.Snapshot())
+	}
+	// A new conversation takes the edited definition.
+	convID2, err := a.CreateConversationWithPersona(context.Background(), "u1", "work 2", "", "", p.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv2, _ := us.GetConversation(convID2)
+	if !conv2.Snapshot().HistoryAllowed || len(conv2.Snapshot().AllowedFacets) != 2 {
+		t.Fatalf("new conversation snapshot = %+v, want edited definition", conv2.Snapshot())
+	}
+	// Unknown persona refuses creation (no silent core widening).
+	if _, err := a.CreateConversationWithPersona(context.Background(), "u1", "bad", "", "", "no-such-persona"); err == nil {
+		t.Fatal("unknown persona must refuse creation")
+	}
+}
+
+// TestRoomDefaultNeverCore: the multi-party default is the most
+// restrictive persona, restricted when there is none — never core.
+func TestRoomDefaultNeverCore(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := roomDefaultSnapshot(us); err != nil || snap.IsCore() || !snap.IsRestricted() {
+		t.Fatalf("empty room default = %+v err=%v, want restricted", snap, err)
+	}
+	if _, err := a.CreatePersona("u1", "Broad", []string{"work", "family"}, true, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CreatePersona("u1", "Narrow", []string{"work"}, false, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := roomDefaultSnapshot(us)
+	if err != nil || snap.IsCore() || snap.Name != "Narrow" {
+		t.Fatalf("room default = %+v err=%v, want Narrow", snap, err)
+	}
+}
+
+// TestNoJobSpawnsUnderCore: spawnTask defaults to restricted, refuses
+// core outright, and refuses an unconfirmed named persona.
+func TestNoJobSpawnsUnderCore(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	// Default: restricted snapshot pending for dispatch.
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "default", Description: "d", Model: "m2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.tasks.mu.Lock()
+	snap, ok := a.tasks.pendingPersonas[task.ID]
+	a.tasks.mu.Unlock()
+	if !ok || !snap.IsRestricted() || snap.IsCore() {
+		t.Fatalf("default job persona = %+v ok=%v, want restricted", snap, ok)
+	}
+	_ = a.StopTask(context.Background(), "u1", task.ID)
+	// Core refused, nothing created.
+	if _, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "core", Description: "d", Persona: "core"}); err == nil {
+		t.Fatal("spawn under core must be refused")
+	}
+	// Unconfirmed named persona refused; confirmed accepted.
+	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "draft", Description: "d", Persona: p.ID}); err == nil {
+		t.Fatal("unconfirmed named persona must refuse the spawn")
+	}
+	task2, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "confirmed", Description: "d", Persona: p.ID, PersonaConfirmed: true})
+	if err != nil {
+		t.Fatalf("confirmed named persona spawn: %v", err)
+	}
+	_ = a.StopTask(context.Background(), "u1", task2.ID)
+}
+
+// TestCronDefinePersonaConfirmation: cron_define refuses core and
+// unconfirmed named personas (job not armed), accepts the restricted
+// default, and requires a named confirmed persona for outward jobs.
+func TestCronDefinePersonaConfirmation(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	// newTestAgent may not run the cron engine; guard like other
+	// CreateJob tests do via a.crons check inside CreateJob.
+	if a.crons == nil {
+		t.Skip("cron engine not running in this harness")
+	}
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Built-in jobs are pre-seeded; count relative to the baseline.
+	before, _ := us.ListCronJobs()
+	base := JobSpec{Name: "t", ScheduleKind: "interval", ScheduleValue: "1h", ActionKind: "task", TaskTitle: "t", TaskDescription: "d"}
+	id, _, err := a.CreateJob(context.Background(), "u1", base)
+	if err != nil {
+		t.Fatalf("restricted-default create: %v", err)
+	}
+	// The stored config carries the restricted default.
+	stored, err := us.GetCronJob(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]string
+	if err := json.Unmarshal([]byte(stored.ActionConfig), &cfg); err != nil || cfg["persona"] != "restricted" {
+		t.Fatalf("stored persona = %v err=%v, want restricted", cfg, err)
+	}
+	jobs, _ := us.ListCronJobs()
+	if len(jobs) != len(before)+1 {
+		t.Fatalf("jobs after default create = %d, want baseline+1 (%d)", len(jobs), len(before)+1)
+	}
+	coreSpec := base
+	coreSpec.Name, coreSpec.Persona = "core", "core"
+	if _, _, err := a.CreateJob(context.Background(), "u1", coreSpec); err == nil {
+		t.Fatal("core job must be refused")
+	}
+	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft := base
+	draft.Name, draft.Persona = "draft", p.ID
+	if _, _, err := a.CreateJob(context.Background(), "u1", draft); err == nil {
+		t.Fatal("unconfirmed named persona must refuse the job")
+	}
+	confirmed := draft
+	confirmed.Name, confirmed.PersonaConfirmed = "confirmed", true
+	if _, _, err := a.CreateJob(context.Background(), "u1", confirmed); err != nil {
+		t.Fatalf("confirmed named persona create: %v", err)
+	}
+	outward := base
+	outward.Name, outward.ActsOutward = "outward", true
+	if _, _, err := a.CreateJob(context.Background(), "u1", outward); err == nil {
+		t.Fatal("outward job under the restricted default must be refused")
+	}
+	jobs, _ = us.ListCronJobs()
+	if len(jobs) != len(before)+2 {
+		t.Fatalf("jobs after refused creates = %d, want baseline+2 (only the two accepted)", len(jobs))
+	}
+}
+
+// TestSpawnedTaskConversationIsRestricted: a default spawn's owned
+// conversation is frozen restricted at dispatch (never core), so its
+// profile bake and history gate already apply.
+func TestSpawnedTaskConversationIsRestricted(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	fp := &fakeProvider{replies: []string{"done"}}
+	a.providers["m2"] = fp
+	task, err := a.spawnTask(context.Background(), "u1", TaskSpec{Title: "restricted check", Description: "d", Model: "m2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitTaskState(t, a, "u1", task.ID, "done")
+	if done.ConversationID == nil {
+		t.Fatal("task has no owned conversation")
+	}
+	us, _ := a.userStore("u1")
+	conv, err := us.GetConversation(*done.ConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conv.Snapshot().IsCore() || !conv.Snapshot().IsRestricted() || conv.Snapshot().HistoryOK() {
+		t.Fatalf("task conversation snapshot = %+v, want restricted, history off", conv.Snapshot())
+	}
+}
+
+// TestPersonaDefineTool: the conversational editor creates with
+// history defaulting off and updates by id.
+func TestPersonaDefineTool(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	tl, ok := a.tools.Get("persona_define")
+	if !ok {
+		t.Fatal("persona_define not registered")
+	}
+	out, err := tl.Execute(context.Background(), "u1", []byte(`{"op":"create","name":"Family","allowed_facets":["family"],"style":"warm","autonomy":"decide alone on reversible, low-cost things"}`))
+	if err != nil || !strings.Contains(out, "created persona") {
+		t.Fatalf("create: out=%q err=%v", out, err)
+	}
+	us, _ := a.userStore("u1")
+	all, _ := us.ListPersonas()
+	if len(all) != 1 || all[0].HistoryAllowed {
+		t.Fatalf("created persona = %+v, want history off by default", all)
+	}
+	out, err = tl.Execute(context.Background(), "u1", []byte(`{"op":"update","persona_id":"`+all[0].ID+`","name":"Family","allowed_facets":["family"],"history_allowed":true,"style":"warm","autonomy":"ask first"}`))
+	if err != nil || !strings.Contains(out, "updated persona") {
+		t.Fatalf("update: out=%q err=%v", out, err)
 	}
 }

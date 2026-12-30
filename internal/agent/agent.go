@@ -526,6 +526,11 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerSetProfileTool(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register the set profile tool: %w", err)
 	}
+	// The persona editor (persona_define): the conversational surface
+	// for creating/editing personas (disclosure, style, autonomy only).
+	if err := registerPersonaTools(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register the persona tools: %w", err)
+	}
 	// image_analyze (the aux perception loop, stage 1): the vision aux
 	// model's chat-attachment surface. Registered unconditionally like the
 	// others; OFFERED only while the live config has a vision-capable aux
@@ -1436,6 +1441,11 @@ func (a *Agent) NewConversationModel(handle string) string {
 // conversation's turns). effort "" = the model's profile default; a pinned
 // effort must be one of the model's profile levels.
 func (a *Agent) newUserConversation(us *store.UserStore, handle, title, modelID, effort string) (*store.Conversation, error) {
+	core := store.CoreSnapshot()
+	return a.newUserConversationWithPersona(us, handle, title, modelID, effort, &core)
+}
+
+func (a *Agent) newUserConversationWithPersona(us *store.UserStore, handle, title, modelID, effort string, snap *store.PersonaSnapshot) (*store.Conversation, error) {
 	if modelID == "" {
 		modelID = a.NewConversationModel(handle)
 	}
@@ -1459,7 +1469,7 @@ func (a *Agent) newUserConversation(us *store.UserStore, handle, title, modelID,
 	if title == "" {
 		title = "New conversation"
 	}
-	c, err := us.CreateConversation(title, modelID)
+	c, err := us.CreateConversationWithPersona(title, modelID, snap)
 	if err != nil {
 		return nil, err
 	}
@@ -2305,8 +2315,8 @@ func (a *Agent) discardOrphanHits(ctx context.Context, handle string, hits []Sea
 // UserProfileData returns the user's profile-page data: bevin's profile of
 // them (the durable profile KVs that are injected into the system prompt —
 // what bevin knows about the user), the learned facts (active memories), and
-// the persona list. Personas are a STUB for now (no table, no editor yet) —
-// the shape exists so the page renders its full layout from day one.
+// the persona list (the editor's rows — Stage 2 wires the list to the
+// personas table).
 func (a *Agent) UserProfileData(handle string) (map[string]string, []store.Memory, []any, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -2323,7 +2333,15 @@ func (a *Agent) UserProfileData(handle string) (map[string]string, []store.Memor
 	if facts == nil {
 		facts = []store.Memory{}
 	}
-	return prof, facts, []any{}, nil
+	personas, err := us.ListPersonas()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	out := make([]any, 0, len(personas))
+	for _, p := range personas {
+		out = append(out, p)
+	}
+	return prof, facts, out, nil
 }
 
 // ftsQuery sanitizes raw user search text into a safe FTS5 query: each
@@ -3572,6 +3590,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// work" bar, it stamps the conversation for the next turn start
 	// (or the idle sweep).
 	turnToolCalls := 0
+	var turnToolNames []string
 	var queuedHeadID int64
 	var queuedHeadToken string // the delivered row's client token (the ROW-IDENTITY contract)
 	if queueID != 0 {
@@ -4334,6 +4353,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// belong to the turn (the runaway stop and the normal path
 		// both — the len==0 branch above has already taken its way).
 		turnToolCalls += len(res.ToolCalls)
+		for _, tc := range res.ToolCalls {
+			turnToolNames = append(turnToolNames, tc.Name)
+		}
 		if np.stopped() {
 			// The stop: the model returned tool calls after the no-progress
 			// threshold. Executing them would defeat the stop — the turn ends
@@ -4375,7 +4397,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// The reflection nudge's signal (the runaway stop ends the
 			// turn here — the stamp rides the reply row this branch
 			// just persisted).
-			a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text)
+			a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text, turnToolNames)
 			persistedInLoop = true
 			break
 		}
@@ -4580,7 +4602,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// cleared the "real work" bar — stamp the conversation so the next
 	// turn start (or the idle sweep, if the user doesn't return within
 	// the deadline) rides the capture check.
-	a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text)
+	a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text, turnToolNames)
 	// Post-compact: if the prompt (now including the reply) exceeds the
 	// budget, compact the older turns so the next call fits. Use the LARGER
 	// of the char/4 estimate (of the now-persisted reply) and the real

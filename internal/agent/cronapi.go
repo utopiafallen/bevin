@@ -356,6 +356,15 @@ type JobSpec struct {
 	TaskSignal     string `json:"task_signal"`     // "nonempty" (default) | "always" | "exit:<n>" | "marker:<text>"
 	OriginConv     string `json:"origin_conv"`
 	HookSource     string `json:"hook_source"`
+	// Persona (Section 10): the job's persona reference (id or name).
+	// "" or "restricted" = the built-in restricted default (history
+	// off, minimal facets) — never core. A named persona requires
+	// PersonaConfirmed (draft + confirm before spawn). ActsOutward
+	// marks a task that will contact others or use external channels:
+	// such a job requires a named, confirmed persona.
+	Persona          string `json:"persona"`
+	PersonaConfirmed bool   `json:"persona_confirmed"`
+	ActsOutward      bool   `json:"acts_outward"`
 	// Interactive marks a task job spawned by interactive_exec (the pty
 	// driver). Internal only: the agent-facing surface never sets it.
 	// It raises the no-progress detector's repeat threshold for the
@@ -476,6 +485,12 @@ func jobActionConfig(spec JobSpec) (string, error) {
 		if spec.Interactive {
 			cfg["interactive"] = "1"
 		}
+		// Persona (resolved by CreateJob/UpdateJob): restricted default,
+		// or a named, confirmed persona. Absent on legacy configs =
+		// restricted at spawn.
+		if spec.Persona != "" {
+			cfg["persona"] = spec.Persona
+		}
 	case "notify":
 		if strings.TrimSpace(spec.NotifyTitle) == "" || strings.TrimSpace(spec.NotifyBody) == "" {
 			return "", errors.New("a notify action needs notify_title and notify_body")
@@ -554,6 +569,9 @@ func jobActionConfig(spec JobSpec) (string, error) {
 			if spec.TaskSignal != "" {
 				cfg["task_signal"] = spec.TaskSignal
 			}
+			if spec.Persona != "" {
+				cfg["persona"] = spec.Persona
+			}
 		}
 		if spec.OriginConv != "" {
 			cfg["origin_conv_id"] = spec.OriginConv
@@ -566,6 +584,47 @@ func jobActionConfig(spec JobSpec) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// resolveJobPersona validates a job definition's persona under
+// Section 10 and returns the resolved reference to store in the
+// action config ("" for legacy notify/log/command-log jobs, which
+// spawn no conversation). Rules: core is always refused; "" or
+// "restricted" is the restricted default (no confirmation); a named
+// persona requires PersonaConfirmed (draft + confirm before spawn);
+// a task-spawning job flagged ActsOutward requires a named,
+// confirmed persona. Internal/system jobs never pass through here
+// (their configs carry no persona) — they spawn restricted.
+func resolveJobPersona(us *store.UserStore, spec JobSpec) (string, error) {
+	spawnsTask := spec.ActionKind == "task" ||
+		(spec.ActionKind == "command" && strings.TrimSpace(spec.OutputPolicy) == "task")
+	raw := strings.TrimSpace(spec.Persona)
+	if raw == "" || strings.EqualFold(raw, store.RestrictedPersonaID) {
+		if spawnsTask && spec.ActsOutward {
+			return "", errors.New("a job that acts outward (contacts others, external channels) needs a named persona — draft one, confirm it with the user, and re-call with persona + persona_confirmed=true")
+		}
+		if spawnsTask {
+			return store.RestrictedPersonaID, nil
+		}
+		return "", nil
+	}
+	if strings.EqualFold(raw, store.CorePersonaID) {
+		return "", errors.New("a job may never run under core — use the restricted default or a named, confirmed persona")
+	}
+	snap, err := resolvePersonaByIDOrName(us, raw)
+	if err != nil {
+		return "", err
+	}
+	if snap.IsCore() {
+		return "", errors.New("a job may never run under core — use the restricted default or a named, confirmed persona")
+	}
+	if !spec.PersonaConfirmed {
+		return "", fmt.Errorf("persona %q is drafted but not confirmed — confirm it with the user, then re-call with persona_confirmed=true; the job was NOT armed", snap.Name)
+	}
+	if !spawnsTask {
+		return "", nil
+	}
+	return snap.PersonaID, nil
 }
 
 // CreateJob validates + arms a USER-owned job (cron_define's create). The next
@@ -589,11 +648,18 @@ func (a *Agent) CreateJob(ctx context.Context, handle string, spec JobSpec) (job
 	if err := validateJobSchedule(spec.ScheduleKind, spec.ScheduleValue); err != nil {
 		return "", "", err
 	}
-	cfg, err := jobActionConfig(spec)
+	us, err := a.userStore(handle)
 	if err != nil {
 		return "", "", err
 	}
-	us, err := a.userStore(handle)
+	// Persona gate before the row exists: a core or unconfirmed job is
+	// never armed (Section 10).
+	if resolved, perr := resolveJobPersona(us, spec); perr != nil {
+		return "", "", perr
+	} else {
+		spec.Persona = resolved
+	}
+	cfg, err := jobActionConfig(spec)
 	if err != nil {
 		return "", "", err
 	}
@@ -645,6 +711,9 @@ func (a *Agent) CreateJob(ctx context.Context, handle string, spec JobSpec) (job
 	a.jobChanged(handle, job.ID)
 	report = fmt.Sprintf("created job %q (id %s): %s %s, action %s — next run due in %s",
 		job.Name, job.ID, job.ScheduleKind, job.ScheduleValue, job.ActionKind, humanDueDelta(now, nextDue))
+	if spec.Persona != "" {
+		report += fmt.Sprintf(" — persona %s", spec.Persona)
+	}
 	if n := len(store.ParseDependsOnJobs(job.DependsOnJobs)); n > 0 {
 		report += fmt.Sprintf(" — waits for job %s to complete first (its due tick is not consumed while waiting)",
 			strings.Join(store.ParseDependsOnJobs(job.DependsOnJobs), ", "))
@@ -713,6 +782,24 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 	if j.ActionConfig != "" {
 		_ = json.Unmarshal([]byte(j.ActionConfig), &oldCfg)
 	}
+	// Persona (replace-or-keep like every other field): an explicit
+	// persona (or an acts_outward claim) goes through the same gate
+	// as create — core refused, named requires confirmation. An
+	// update that does not name a persona keeps the stored one
+	// ("" on legacy jobs = restricted at spawn).
+	persona := oldCfg["persona"]
+	if spec.Persona != "" || spec.ActsOutward {
+		effective := spec
+		effective.ActionKind = actKind
+		if effective.OutputPolicy == "" {
+			effective.OutputPolicy = oldCfg["output_policy"]
+		}
+		resolved, perr := resolveJobPersona(us, effective)
+		if perr != nil {
+			return "", perr
+		}
+		persona = resolved
+	}
 	var newCfg map[string]string
 	switch actKind {
 	case "task":
@@ -734,6 +821,9 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 		newCfg = map[string]string{"title": title, "description": desc}
 		if origin != "" {
 			newCfg["origin_conv_id"] = origin
+		}
+		if persona != "" {
+			newCfg["persona"] = persona
 		}
 	case "notify":
 		title := spec.NotifyTitle
@@ -865,6 +955,9 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 		}
 		if signal != "" {
 			newCfg["task_signal"] = signal
+		}
+		if policy == "task" && persona != "" {
+			newCfg["persona"] = persona
 		}
 		if origin != "" {
 			newCfg["origin_conv_id"] = origin

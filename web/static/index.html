@@ -986,8 +986,25 @@
             </div>
             <div class="profile-section">
               <h4>Personas</h4>
+              <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">A persona is a disclosure ceiling for a context — what bevin may reveal about you, and how it sounds — chosen when a conversation or job is created and frozen for its life. Editing one affects only future conversations and jobs.</p>
               <div id="personaList" class="persona-list"></div>
-              <button class="btn btn-ghost" id="addPersonaBtn" type="button" disabled title="The persona editor is on its way">+ Add persona</button>
+              <button class="btn btn-ghost" id="addPersonaBtn" type="button">+ Add persona</button>
+              <div id="personaEditor" hidden style="margin-top:.6rem; border:1px solid var(--border); border-radius:8px; padding:.6rem .5rem;">
+                <label for="personaNameInput">Name</label>
+                <input id="personaNameInput" type="text" placeholder="e.g. Work" style="display:block; width:100%; margin:.2rem 0 .5rem;">
+                <label for="personaFacetsInput">Allowed facets <span class="muted">(comma-separated, at most 3 — disclosure ceiling)</span></label>
+                <input id="personaFacetsInput" type="text" placeholder="e.g. work, calendar" style="display:block; width:100%; margin:.2rem 0 .5rem;">
+                <label style="display:flex; gap:.4rem; align-items:center; margin-bottom:.5rem;"><input id="personaHistoryInput" type="checkbox"> Cross-conversation history allowed <span class="muted">(default off)</span></label>
+                <label for="personaStyleInput">Style / tone</label>
+                <input id="personaStyleInput" type="text" placeholder="e.g. formal, concise" style="display:block; width:100%; margin:.2rem 0 .5rem;">
+                <label for="personaAutonomyInput">Autonomy posture <span class="muted">(stakes in prose)</span></label>
+                <textarea id="personaAutonomyInput" rows="3" placeholder="e.g. Low-stakes reversible work: decide alone. Anything binding me or costing money: ask first." style="display:block; width:100%; margin:.2rem 0 .5rem;"></textarea>
+                <div style="display:flex; gap:.5rem; flex-wrap:wrap;">
+                  <button class="btn" id="personaSaveBtn" type="button">Save persona</button>
+                  <button class="btn btn-ghost" id="personaCancelBtn" type="button">Cancel</button>
+                </div>
+                <span id="personaMsg" class="muted" style="font-size:.85rem;"></span>
+              </div>
             </div>
             </div>
           </section>
@@ -9500,7 +9517,63 @@ if (threadPaneEl) {
     // ---- the profile page: the profile bevin has of the user (the durable
     // KVs injected into its system prompt — literally what it knows), the
     // user's own settings (email + default model), and the persona list
-    // (stubbed: the editor ships later, the section renders its empty state).
+    // (the Stage 2 editor: add/edit disclosure, style, and autonomy).
+    var editingPersonaID = "";
+    function renderPersonaList(ps) {
+      var personas = $("personaList");
+      personas.innerHTML = "";
+      if (!ps.length) {
+        personas.innerHTML = '<p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">No personas yet — use + Add persona, or ask bevin in chat.</p>';
+        return;
+      }
+      ps.forEach(function (p) {
+        var row = document.createElement("div");
+        row.style.cssText = "padding:.4rem .5rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; font-size:.92rem;";
+        var detail = (p.allowed_facets && p.allowed_facets.length) ? "facets: " + p.allowed_facets.join(", ") : "no facets";
+        detail += " · history: " + (p.history_allowed ? "on" : "off");
+        if (p.style) detail += " · style: " + p.style;
+        row.textContent = (p.name || String(p)) + " (" + detail + ")";
+        var editBtn = document.createElement("button");
+        editBtn.className = "btn btn-ghost";
+        editBtn.type = "button";
+        editBtn.textContent = "Edit";
+        editBtn.style.marginLeft = ".5rem";
+        editBtn.addEventListener("click", function () { openPersonaEditor(p); });
+        row.appendChild(editBtn);
+        personas.appendChild(row);
+      });
+    }
+    function openPersonaEditor(p) {
+      editingPersonaID = (p && p.id) || "";
+      $("personaNameInput").value = (p && p.name) || "";
+      $("personaFacetsInput").value = (p && p.allowed_facets) ? p.allowed_facets.join(", ") : "";
+      $("personaHistoryInput").checked = !!(p && p.history_allowed);
+      $("personaStyleInput").value = (p && p.style) || "";
+      $("personaAutonomyInput").value = (p && p.autonomy) || "";
+      $("personaMsg").textContent = "";
+      $("personaEditor").hidden = false;
+    }
+    async function savePersonaEditor() {
+      var facets = $("personaFacetsInput").value.split(",").map(function (f) { return f.trim(); }).filter(Boolean);
+      var body = {
+        name: $("personaNameInput").value.trim(),
+        allowed_facets: facets,
+        history_allowed: $("personaHistoryInput").checked,
+        style: $("personaStyleInput").value.trim(),
+        autonomy: $("personaAutonomyInput").value.trim()
+      };
+      $("personaMsg").textContent = "saving…";
+      try {
+        var url = editingPersonaID ? "/api/personas/" + encodeURIComponent(editingPersonaID) : "/api/personas";
+        var r = await fetch(url, { method: editingPersonaID ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
+        $("personaMsg").textContent = "saved. Existing conversations keep their frozen persona.";
+        editingPersonaID = "";
+        await loadProfilePage();
+      } catch (e) {
+        $("personaMsg").textContent = "could not save: " + e.message;
+      }
+    }
     async function loadProfilePage() {
       try {
         // An honest wait: the facts render only after the fetch resolves.
@@ -9546,19 +9619,7 @@ if (threadPaneEl) {
             facts.appendChild(row);
           });
         }
-        var personas = $("personaList");
-        personas.innerHTML = "";
-        var ps = d.personas || [];
-        if (!ps.length) {
-          personas.innerHTML = '<p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">No personas yet — a persona is a named way bevin can talk to you. The editor is on its way.</p>';
-        } else {
-          ps.forEach(function (p) {
-            var row = document.createElement("div");
-            row.style.cssText = "padding:.4rem .5rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; font-size:.92rem;";
-            row.textContent = p.name || String(p);
-            personas.appendChild(row);
-          });
-        }
+        renderPersonaList(d.personas || []);
         var er = await fetch("/api/email");
         if (er.ok) {
           var ej = await er.json();
@@ -9591,6 +9652,9 @@ if (threadPaneEl) {
         await refreshPushRow();
       } catch (e) { /* the page renders its empty states */ }
     }
+    $("addPersonaBtn").addEventListener("click", function () { openPersonaEditor(null); });
+    $("personaSaveBtn").addEventListener("click", savePersonaEditor);
+    $("personaCancelBtn").addEventListener("click", function () { $("personaEditor").hidden = true; editingPersonaID = ""; });
     $("emailSaveBtn").addEventListener("click", async function () {
       var email = $("emailInput").value.trim();
       $("emailMsg").textContent = "saving…";

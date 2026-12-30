@@ -31,6 +31,32 @@ func TestCoreWorkOrientation(t *testing.T) {
 	}
 }
 
+// TestCorePersona pins the Section 10 persona policy, assembled
+// immediately after coreIdentity: Bevin/user separation, creation-only
+// freezing, private-1:1 core default, multi-party and job defaults
+// never core, and draft-and-confirm before outward/unattended work.
+func TestCorePersona(t *testing.T) {
+	for _, want := range []string{
+		"Personas are about the user, never your identity",
+		"chosen when a conversation, job, or room is created and frozen",
+		"Private 1:1 chats default to core",
+		"multi-party rooms never default to core",
+		"jobs never run under core",
+		"draft one and confirm it with the user before spawning",
+		"never self-activate a persona",
+	} {
+		if !strings.Contains(Base, want) {
+			t.Errorf("Base missing %q — the persona policy must stay (Section 10)", want)
+		}
+	}
+	if idx := strings.Index(Base, coreIdentity); idx != 0 {
+		t.Errorf("Base must start with coreIdentity (got prefix %q)", Base[:min(idx+10, len(Base))])
+	}
+	if pi, ti := strings.Index(Base, corePersona), strings.Index(Base, coreTranscript); pi < 0 || ti < 0 || pi > ti {
+		t.Errorf("corePersona must be assembled after coreIdentity and before coreTranscript (persona=%d transcript=%d)", pi, ti)
+	}
+}
+
 // TestCoreEnvAsset pins the environment-asset policy: the environment is
 // persistent and shared, so a capability install is priced by its
 // lifetime, not the current task; the check-before-install/record loop;

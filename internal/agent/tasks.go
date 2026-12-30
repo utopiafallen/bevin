@@ -47,6 +47,15 @@ type TaskSpec struct {
 	// Interactive marks an interactive_exec job (the pty driver): its
 	// run gets the raised no-progress repeat threshold (see npCfgFor).
 	Interactive bool
+	// Persona is the job's persona reference (id or name): "" or
+	// "restricted" = the built-in restricted default (Section 10 —
+	// never core); a named persona requires PersonaConfirmed (the
+	// pre-start draft confirmation at cron_define time). PersonaSnapshot
+	// is the internal override (already-resolved); when set it is
+	// checked the same way (core refused, unconfirmed named refused).
+	Persona          string
+	PersonaConfirmed bool
+	PersonaSnapshot  *store.PersonaSnapshot
 }
 
 // taskSystem is the Agent's tier-2 dispatcher: one goroutine per task, each
@@ -57,6 +66,12 @@ type taskSystem struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // taskID -> its live run's cancel (StopTask)
+	// pendingPersonas carries a spawn's resolved persona snapshot to
+	// its dispatch (the owned conversation is created at dispatch).
+	// Absent = restricted default, never core. A boot-reset re-run of
+	// a task that already owns a conversation reuses that frozen
+	// snapshot instead.
+	pendingPersonas map[string]store.PersonaSnapshot
 
 	// wakes: the wake runner's in-memory accounting (agent messaging
 	// v2 — spec §5; see wake.go). Ephemeral: a restart drops in-flight
@@ -73,7 +88,7 @@ type taskSystem struct {
 }
 
 func newTaskSystem(a *Agent) *taskSystem {
-	return &taskSystem{a: a, running: map[string]context.CancelFunc{}, terminal: map[string]terminalIntent{}, wakes: newWakeState()}
+	return &taskSystem{a: a, running: map[string]context.CancelFunc{}, terminal: map[string]terminalIntent{}, wakes: newWakeState(), pendingPersonas: map[string]store.PersonaSnapshot{}}
 }
 
 // terminalIntent is what advance_task reports: the state the model picked
@@ -112,11 +127,51 @@ func (ts *taskSystem) takeTerminalIntent(convID string) (terminalIntent, bool) {
 // with the resolved model at that point; a todo task is a row in tasks,
 // not yet a conversation. Non-blocking: the run happens on its own
 // goroutine through the model's slot pool.)
+// resolveTaskPersona resolves a spawn's persona under Section 10:
+// no job ever runs under core; the default is restricted; a named
+// persona (or an explicit non-restricted snapshot) requires the
+// pre-start confirmation (PersonaConfirmed) — an unconfirmed draft
+// refuses the spawn before any task row exists.
+func resolveTaskPersona(us *store.UserStore, spec TaskSpec) (store.PersonaSnapshot, error) {
+	if spec.PersonaSnapshot != nil {
+		snap := *spec.PersonaSnapshot
+		if snap.IsCore() {
+			return store.PersonaSnapshot{}, fmt.Errorf("a job may never run under core — use the restricted default or a named, confirmed persona")
+		}
+		if !snap.IsRestricted() && !spec.PersonaConfirmed {
+			return store.PersonaSnapshot{}, fmt.Errorf("persona %q is drafted but not confirmed — confirm it with the user before spawning the job", snap.Name)
+		}
+		return snap, nil
+	}
+	if strings.TrimSpace(spec.Persona) == "" || strings.EqualFold(strings.TrimSpace(spec.Persona), store.RestrictedPersonaID) {
+		return jobDefaultSnapshot(), nil
+	}
+	if strings.EqualFold(strings.TrimSpace(spec.Persona), store.CorePersonaID) {
+		return store.PersonaSnapshot{}, fmt.Errorf("a job may never run under core — use the restricted default or a named, confirmed persona")
+	}
+	snap, err := resolvePersonaByIDOrName(us, spec.Persona)
+	if err != nil {
+		return store.PersonaSnapshot{}, err
+	}
+	if snap.IsCore() {
+		return store.PersonaSnapshot{}, fmt.Errorf("a job may never run under core — use the restricted default or a named, confirmed persona")
+	}
+	if !snap.IsRestricted() && !spec.PersonaConfirmed {
+		return store.PersonaSnapshot{}, fmt.Errorf("persona %q is drafted but not confirmed — confirm it with the user before spawning the job", snap.Name)
+	}
+	return snap, nil
+}
+
 func (a *Agent) spawnTask(ctx context.Context, handle string, spec TaskSpec) (*store.Task, error) {
 	if spec.Title == "" || spec.Description == "" {
 		return nil, fmt.Errorf("a task needs a title and a description")
 	}
 	us, err := a.userStore(handle)
+	if err != nil {
+		return nil, err
+	}
+	// Persona gate first: a core or unconfirmed spawn creates nothing.
+	snap, err := resolveTaskPersona(us, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +217,9 @@ func (a *Agent) spawnTask(ctx context.Context, handle string, spec TaskSpec) (*s
 			return nil, err
 		}
 	}
+	a.tasks.mu.Lock()
+	a.tasks.pendingPersonas[task.ID] = snap
+	a.tasks.mu.Unlock()
 	a.tasks.dispatch(handle, task, spec.Interactive)
 	return task, nil
 }
@@ -344,6 +402,11 @@ func (ts *taskSystem) run(handle, taskID string, interactive bool) {
 	}()
 	switch {
 	case task.ConversationID != nil && *task.ConversationID != "":
+		// Reusing the frozen conversation: drop any pending entry so
+		// it cannot leak into a later run.
+		ts.mu.Lock()
+		delete(ts.pendingPersonas, taskID)
+		ts.mu.Unlock()
 		convID = *task.ConversationID
 	default:
 		modelID := ts.resolveTaskModel(task)
@@ -351,7 +414,17 @@ func (ts *taskSystem) run(handle, taskID string, interactive bool) {
 			fail() // no available model: it can't run
 			return
 		}
-		id, err := a.CreateConversation(ctx, handle, "task: "+task.Title, modelID, "")
+		// Persona: the spawn's resolved snapshot (restricted default,
+		// never core); a missing entry (boot-reset re-dispatch of a
+		// task with no conversation yet) falls back to restricted.
+		ts.mu.Lock()
+		snap, ok := ts.pendingPersonas[taskID]
+		delete(ts.pendingPersonas, taskID)
+		ts.mu.Unlock()
+		if !ok {
+			snap = jobDefaultSnapshot()
+		}
+		id, err := a.createTaskConversation(ctx, handle, "task: "+task.Title, modelID, snap)
 		if err != nil {
 			fail()
 			return

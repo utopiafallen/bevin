@@ -1377,6 +1377,75 @@ func reasoningModelApp(t *testing.T) (*App, *store.ServerStore) {
 	return a, srv
 }
 
+// TestPersonaEndpointsAndCreateWithPersona pins Stage 2's HTTP
+// surface: POST /api/personas creates (history default off), PUT
+// edits, GET /api/profile lists them, and POST /api/conversations
+// with persona_id freezes that persona (unknown persona = 400).
+func TestPersonaEndpointsAndCreateWithPersona(t *testing.T) {
+	a, _ := reasoningModelApp(t)
+	// Create via HTTP.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/personas", "tok-bob", map[string]any{
+		"name": "Work", "allowed_facets": []string{"work"}, "style": "formal", "autonomy": "ask first",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("create persona code = %d body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Persona struct {
+			ID             string   `json:"id"`
+			Name           string   `json:"name"`
+			AllowedFacets  []string `json:"allowed_facets"`
+			HistoryAllowed bool     `json:"history_allowed"`
+		} `json:"persona"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Persona.Name != "Work" || created.Persona.HistoryAllowed {
+		t.Fatalf("created persona = %+v, want Work, history off", created.Persona)
+	}
+	// Edit via HTTP.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPut, "/api/personas/"+created.Persona.ID, "tok-bob", map[string]any{
+		"name": "Work", "allowed_facets": []string{"work", "family"}, "history_allowed": true, "style": "plain", "autonomy": "decide alone",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("update persona code = %d body=%s", w.Code, w.Body.String())
+	}
+	// Profile lists it.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/profile", "tok-bob", nil))
+	var prof struct {
+		Personas []struct {
+			Name           string `json:"name"`
+			HistoryAllowed bool   `json:"history_allowed"`
+		} `json:"personas"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &prof); err != nil {
+		t.Fatal(err)
+	}
+	if len(prof.Personas) != 1 || prof.Personas[0].Name != "Work" || !prof.Personas[0].HistoryAllowed {
+		t.Fatalf("profile personas = %+v, want edited Work", prof.Personas)
+	}
+	// Create a conversation under it by name.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]any{
+		"title": "work", "persona_id": "Work",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("persona create code = %d body=%s", w.Code, w.Body.String())
+	}
+	// Unknown persona: 400, no conversation.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/conversations", "tok-bob", map[string]any{
+		"title": "bad", "persona_id": "no-such-persona",
+	}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown persona create code = %d, want 400", w.Code)
+	}
+}
+
 // TestCreateConversationWithModelAndEffort — the new-conversation create
 // carries the UI's pre-first-send choice: an explicit available model + a
 // supported effort are persisted to the row; an unavailable model and an

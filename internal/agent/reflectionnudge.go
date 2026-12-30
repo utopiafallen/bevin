@@ -75,6 +75,11 @@ type reflectionNudgePayload struct {
 	At    string `json:"at"`
 	Calls int    `json:"calls"`
 	Reply string `json:"reply,omitempty"`
+	// PersonaCheck (Stage 2, Section 10): the turn involved job
+	// creation, external contact, or a new audience/context, so the
+	// persona check rides alongside capture/align. Ordinary private
+	// 1:1 work leaves it false — the nudge stays silent on personas.
+	PersonaCheck bool `json:"persona_check,omitempty"`
 }
 
 // reflectionNudgeMin — the "real work" bar (the test/admin override,
@@ -92,11 +97,26 @@ func (a *Agent) reflectionNudgeMin() int {
 // conversations (task-owned, security review) are out — the nudge is
 // for the user's work sessions. Best-effort: a blip is a missed
 // nudge, never a failed turn.
-func (a *Agent) maybeStampReflectionNudge(us *store.UserStore, conv *store.Conversation, reviewConv bool, turnToolCalls int, seq int, replyText string) {
+// personaCheckNeeded reports whether a turn's tool calls involved
+// job creation, external contact, or a new audience/context — the
+// only turns whose reflection nudge carries the persona check
+// (Section 10). Ordinary private 1:1 work (remember, search, exec…)
+// is silent.
+func personaCheckNeeded(toolNames []string) bool {
+	for _, name := range toolNames {
+		switch name {
+		case "cron_define", "interactive_exec", "send_agent_mail", "agent_message":
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) maybeStampReflectionNudge(us *store.UserStore, conv *store.Conversation, reviewConv bool, turnToolCalls int, seq int, replyText string, toolNames []string) {
 	if conv.OwnerTaskID != nil || reviewConv || turnToolCalls < a.reflectionNudgeMin() {
 		return
 	}
-	p := reflectionNudgePayload{Seq: seq, At: nowUTC(), Calls: turnToolCalls, Reply: reflectionReplySnippet(replyText)}
+	p := reflectionNudgePayload{Seq: seq, At: nowUTC(), Calls: turnToolCalls, Reply: reflectionReplySnippet(replyText), PersonaCheck: personaCheckNeeded(toolNames)}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		return
@@ -135,6 +155,9 @@ func renderReflectionNudge(p reflectionNudgePayload, delayed bool) string {
 		b.WriteString(" If that work is no longer in your context, re-read it from the conversation's history before deciding.")
 	}
 	b.WriteString(" Before addressing the user's request, spend at most 4 tool calls on two checks — capture: apply the knowledge-store policy to the work just done: a skill (a repeatable procedure), a workspace doc (how the project works), or a memory (a durable fact); align: load a skill the request needs that is not loaded, unload any it no longer calls for (the loaded set should fit the work ahead, not what just finished). If nothing is reusable and the surface already fits, proceed silently — do not mention the checks.")
+	if p.PersonaCheck {
+		b.WriteString(" Persona check: that turn created a job, contacted someone externally, or opened a new audience/context — was it run under the restricted default or core when a specific persona was needed, and does this new context deserve a persona? If so, draft one for the user to confirm; never self-activate a persona, and never change this conversation's frozen persona.")
+	}
 	return b.String()
 }
 
