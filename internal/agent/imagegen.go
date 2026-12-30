@@ -64,11 +64,11 @@ func registerImageGenerateTool(r *ToolRegistry, a *Agent) error {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"prompt":         map[string]any{"type": "string", "description": "what to generate"},
-				"size":           map[string]any{"type": "string", "description": "optional: WIDTHxHEIGHT, e.g. \"1024x1024\" (omit for the model's default)"},
-				"n":              map[string]any{"type": "integer", "description": "optional: number of images (default 1, max 10)"},
-				"output_format":  map[string]any{"type": "string", "enum": []string{"png", "jpeg", "webp"}, "description": "optional: png, jpeg, or webp"},
-				"seed":           map[string]any{"type": "integer", "description": "optional: reproducibility seed"},
+				"prompt":        map[string]any{"type": "string", "description": "what to generate"},
+				"size":          map[string]any{"type": "string", "description": "optional: WIDTHxHEIGHT, e.g. \"1024x1024\" (omit for the model's default)"},
+				"n":             map[string]any{"type": "integer", "description": "optional: number of images (default 1, max 10)"},
+				"output_format": map[string]any{"type": "string", "enum": []string{"png", "jpeg", "webp"}, "description": "optional: png, jpeg, or webp"},
+				"seed":          map[string]any{"type": "integer", "description": "optional: reproducibility seed"},
 			},
 			"required": []string{"prompt"},
 		},

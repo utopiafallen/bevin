@@ -17,13 +17,13 @@ import (
 // empty = text-to-image generation; non-empty = reference edit (in
 // order). Mask is an edit mask, optional.
 type ImageGenRequest struct {
-	Prompt        string
-	Size          string // "WIDTHxHEIGHT"; "" = provider default
-	N             int    // 0 = provider default (1)
-	OutputFormat  string // png | jpeg | webp; "" = provider default
-	Seed          *int
-	Images        [][]byte
-	Mask          []byte
+	Prompt       string
+	Size         string // "WIDTHxHEIGHT"; "" = provider default
+	N            int    // 0 = provider default (1)
+	OutputFormat string // png | jpeg | webp; "" = provider default
+	Seed         *int
+	Images       [][]byte
+	Mask         []byte
 }
 
 // ImageGenResult is one or more generated images (one per requested n).
