@@ -148,6 +148,14 @@ type Agent struct {
 	// can overlap (a wake landing while a turn runs).
 	turnPending map[string]map[string]int
 	pendingMu   sync.Mutex
+	// turnLocks: handle -> convID -> the per-conversation turn mutex
+	// (see lockTurn): at most one turn of a conversation runs at a
+	// time. The scheduler serializes by model SLOT, not by
+	// conversation, so without this a wake landing mid-turn runs its
+	// loop concurrently with the running turn â€” both re-read the same
+	// history and both persist the same final answer.
+	turnLocks   map[string]map[string]*sync.Mutex
+	turnLocksMu sync.Mutex
 
 	// tasks is the minimal task system (tier 2): harness-spawned units of
 	// work the agent works done in owned conversations, through the same
@@ -553,6 +561,7 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// correct for a cold start).
 	a.roster = newRosterState()
 	a.turnPending = map[string]map[string]int{}
+	a.turnLocks = map[string]map[string]*sync.Mutex{}
 	// The minimal task system (tier 2). Its boot reset re-works tasks that
 	// were in-progress when the process last died (runtime state is
 	// in-memory by design — see tasks.go).
@@ -4807,6 +4816,11 @@ func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText strin
 	// — strict FIFO behind any survivor).
 	a.turnPendingInc(handle, convID)
 	defer a.turnPendingDec(handle, convID)
+	// One turn of a conversation at a time (see lockTurn): a wake
+	// landing mid-turn waits here instead of running its loop
+	// concurrently with the running turn.
+	unlockTurn := a.lockTurn(handle, convID)
+	defer unlockTurn()
 	var (
 		reply  string
 		retErr error

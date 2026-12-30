@@ -125,6 +125,29 @@ func (a *Agent) TurnPending(handle, convID string) bool {
 	return a.turnPending[handle][convID] > 0
 }
 
+// lockTurn blocks until no other turn of the conversation is running,
+// then holds the conversation's turn mutex for the caller. runScheduled
+// takes it around Submit: the scheduler serializes by model slot, not
+// by conversation, so without it a wake landing mid-turn runs its loop
+// concurrently with the running turn — both re-read the same history
+// and both persist the same final answer. The returned unlock releases
+// the mutex; a second turn waits here and re-reads history only after
+// the first settles.
+func (a *Agent) lockTurn(handle, convID string) func() {
+	a.turnLocksMu.Lock()
+	if a.turnLocks[handle] == nil {
+		a.turnLocks[handle] = map[string]*sync.Mutex{}
+	}
+	m, ok := a.turnLocks[handle][convID]
+	if !ok {
+		m = &sync.Mutex{}
+		a.turnLocks[handle][convID] = m
+	}
+	a.turnLocksMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
 // waitBackground blocks (up to bound) until the agent's background work
 // is quiescent — no turn in flight, no wake scheduled/running, no live
 // task run. Close uses it so nothing writes into the stores after they
