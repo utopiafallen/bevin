@@ -322,10 +322,15 @@ func (m Model) Available() bool { return m.Enabled && !m.AutoDisabled }
 // perceive multiple modalities (e.g. a VLM that takes both image + audio), so
 // Kinds is a set, not a single value.
 type AuxModel struct {
-	Kinds    []string `toml:"kinds" json:"kinds"` // vision/audio/video — one or more
+	Kinds    []string `toml:"kinds" json:"kinds"` // vision/audio/video/image-generation/image-edit — one or more
 	Provider string   `toml:"provider" json:"provider"`
 	BaseURL  string   `toml:"base_url" json:"base_url"`
 	APIKey   string   `toml:"api_key" json:"api_key"`
+	// License is admin-supplied metadata (e.g. "Apache 2.0", "FLUX
+	// Kommunity — commercial under $5M") surfaced in tool results so the
+	// agent can flag commercial-use constraints. Metadata only — the
+	// harness does not enforce it.
+	License string `toml:"license" json:"license"`
 	// HasAPIKey — the masked-secret flag (see Model.HasAPIKey).
 	HasAPIKey bool   `toml:"-" json:"has_api_key"`
 	ModelID   string `toml:"model_id" json:"model_id"`
@@ -793,6 +798,9 @@ func (c *ServerConfig) Validate() error {
 		if c.Aux[i].Slots < 1 {
 			c.Aux[i].Slots = 1 // every aux model has at least one execution slot
 		}
+		if err := validateAuxKinds(fmt.Sprintf("aux[%d]", i), c.Aux[i]); err != nil {
+			return err
+		}
 		// The same profile resolution as the main models (uniform surface —
 		// see the models loop above).
 		if p, err := ResolveProfileName(fmt.Sprintf("aux[%d]", i), c.Aux[i].Profile); err != nil {
@@ -933,6 +941,33 @@ func assignModelIDs(models []Model) {
 		models[i].ID = id
 		seen[id] = true
 	}
+}
+
+// validateAuxKinds checks an aux model's Kinds set: non-empty, every
+// kind known, and image kinds on a provider that can serve them (only
+// "openai" implements ImageGenerator — a typo or a wrong provider is a
+// loud config error at save/load, never a surprise at generation time).
+func validateAuxKinds(where string, a AuxModel) error {
+	if len(a.Kinds) == 0 {
+		return fmt.Errorf("server.toml: %s: at least one kind is required (vision, audio, video, image-generation, image-edit)", where)
+	}
+	seen := map[string]bool{}
+	for _, k := range a.Kinds {
+		switch k {
+		case "vision", "audio", "video":
+		case "image-generation", "image-edit":
+			if a.Provider != "openai" {
+				return fmt.Errorf("server.toml: %s: kind %q requires provider \"openai\" (got %q)", where, k, a.Provider)
+			}
+		default:
+			return fmt.Errorf("server.toml: %s: unknown kind %q (vision, audio, video, image-generation, image-edit)", where, k)
+		}
+		if seen[k] {
+			return fmt.Errorf("server.toml: %s: duplicate kind %q", where, k)
+		}
+		seen[k] = true
+	}
+	return nil
 }
 
 // AssignAuxPoolIDs derives each aux model's execution-slot pool id (the

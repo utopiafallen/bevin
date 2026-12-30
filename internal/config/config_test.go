@@ -890,3 +890,35 @@ func TestAgentMailNormalizeCooldownDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateAuxImageKinds(t *testing.T) {
+	base := func() *ServerConfig {
+		return &ServerConfig{
+			Auth:   Auth{Mode: "internal", SessionSecret: "x"},
+			Models: []Model{{ID: "m1", Provider: "openai", BaseURL: "https://api.openai.com/v1", ModelID: "m", Enabled: true}},
+		}
+	}
+	// Image kinds on the openai provider are accepted.
+	c := base()
+	c.Aux = []AuxModel{{Kinds: []string{"image-generation", "image-edit"}, Provider: "openai", BaseURL: "http://127.0.0.1:8090/v1", ModelID: "flux3-klein", License: "FLUX Kommunity — commercial under $5M"}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("image kinds on openai: %v", err)
+	}
+	// Image kinds on a chat-only provider are a loud error.
+	c = base()
+	c.Aux = []AuxModel{{Kinds: []string{"image-edit"}, Provider: "llama", BaseURL: "http://127.0.0.1:8081/v1", ModelID: "qwen-edit"}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("image-edit on llama accepted")
+	}
+	// Unknown and empty kind sets are errors.
+	c = base()
+	c.Aux = []AuxModel{{Kinds: []string{"hologram"}, Provider: "openai", BaseURL: "http://h:1/v1", ModelID: "x"}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("unknown kind accepted")
+	}
+	c = base()
+	c.Aux = []AuxModel{{Provider: "openai", BaseURL: "http://h:1/v1", ModelID: "x"}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("empty kinds accepted")
+	}
+}
