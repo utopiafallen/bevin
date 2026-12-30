@@ -321,7 +321,8 @@ func TestMigrationV37WrapsLegacyFacet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateSchema(raw, userSchema, userMigrations[:len(userMigrations)-1], "bevin.db"); err != nil {
+	// Up to v36: v37 (and v38) are the pending migrations OpenUser applies.
+	if err := migrateSchema(raw, userSchema, userMigrations[:len(userMigrations)-2], "bevin.db"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := raw.Exec(`INSERT INTO memories (facet, statement, subject, confidence, status, provenance, created_at, updated_at) VALUES ('work', 'the user works at Acme', NULL, 1.0, 'active', 'test', 'x', 'x')`); err != nil {

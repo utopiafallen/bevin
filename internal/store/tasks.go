@@ -47,6 +47,11 @@ type Task struct {
 	// fires at the next natural trigger (the loop guard — no cap, by
 	// design).
 	LastWakeAt string `json:"last_wake_at,omitempty"`
+	// PersonaSnapshot: the resolved persona JSON pinned at spawn
+	// (persona core Stage 3 — including any overlay, intersected
+	// at spawn). "" = unpinned (legacy / direct CreateTask callers):
+	// dispatch falls back to the restricted default, never core.
+	PersonaSnapshot string `json:"persona_snapshot,omitempty"`
 }
 
 // The task states. "canceled" (code-only; the columns are unconstrained
@@ -60,16 +65,16 @@ var taskTerminal = map[string]bool{"done": true, "blocked": true, "canceled": tr
 // TaskStateValid reports whether s is a known task state.
 func TaskStateValid(s string) bool { return taskStates[s] }
 
-const taskCols = `id, title, description, state, created_at, updated_at, conversation_id, origin_conversation_id, model, memory_start, memory_end, owner, last_wake_at`
+const taskCols = `id, title, description, state, created_at, updated_at, conversation_id, origin_conversation_id, model, memory_start, memory_end, owner, last_wake_at, persona_snapshot`
 
 func scanTask(rs interface{ Scan(...any) error }, t *Task) error {
-	return rs.Scan(&t.ID, &t.Title, &t.Description, &t.State, &t.CreatedAt, &t.UpdatedAt, &t.ConversationID, &t.OriginConversationID, &t.Model, &t.MemoryStart, &t.MemoryEnd, &t.Owner, &t.LastWakeAt)
+	return rs.Scan(&t.ID, &t.Title, &t.Description, &t.State, &t.CreatedAt, &t.UpdatedAt, &t.ConversationID, &t.OriginConversationID, &t.Model, &t.MemoryStart, &t.MemoryEnd, &t.Owner, &t.LastWakeAt, &t.PersonaSnapshot)
 }
 
 // taskOwners are the valid values of tasks.owner (Refinement B).
 var taskOwners = map[string]bool{"user": true, "system": true}
 
-func (s *UserStore) createTaskTx(tx *sql.Tx, title, description, state, owner string, deps []string, model *string, memStart, memEnd *int64) (*Task, error) {
+func (s *UserStore) createTaskTx(tx *sql.Tx, title, description, state, owner string, deps []string, model *string, memStart, memEnd *int64, personaSnapshot string) (*Task, error) {
 	if !taskStates[state] {
 		return nil, fmt.Errorf("invalid task state %q", state)
 	}
@@ -78,8 +83,8 @@ func (s *UserStore) createTaskTx(tx *sql.Tx, title, description, state, owner st
 	}
 	id := newID()
 	now := nowUTC()
-	if _, err := tx.Exec(`INSERT INTO tasks (id, title, description, state, created_at, updated_at, model, memory_start, memory_end, owner) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		id, title, description, state, now, now, model, memStart, memEnd, owner); err != nil {
+	if _, err := tx.Exec(`INSERT INTO tasks (id, title, description, state, created_at, updated_at, model, memory_start, memory_end, owner, persona_snapshot) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		id, title, description, state, now, now, model, memStart, memEnd, owner, personaSnapshot); err != nil {
 		return nil, err
 	}
 	for _, p := range deps {
@@ -87,7 +92,7 @@ func (s *UserStore) createTaskTx(tx *sql.Tx, title, description, state, owner st
 			return nil, err
 		}
 	}
-	return &Task{ID: id, Title: title, Description: description, State: state, Owner: owner, CreatedAt: now, UpdatedAt: now, Model: model, MemoryStart: memStart, MemoryEnd: memEnd, Dependencies: deps}, nil
+	return &Task{ID: id, Title: title, Description: description, State: state, Owner: owner, CreatedAt: now, UpdatedAt: now, Model: model, MemoryStart: memStart, MemoryEnd: memEnd, Dependencies: deps, PersonaSnapshot: personaSnapshot}, nil
 }
 
 // CreateTask creates a task with (0..N) parent dependencies. A cycle-forming
@@ -113,6 +118,9 @@ type TaskNew struct {
 	Model    *string // explicit model target (nil = any available main model)
 	MemStart *int64  // curation range, inclusive (nil on non-curation tasks)
 	MemEnd   *int64
+	// PersonaSnapshot: the resolved persona JSON pinned at spawn
+	// ("" = unpinned). Set by spawnTask after resolveTaskPersona.
+	PersonaSnapshot string
 }
 
 // CreateTaskNew creates a task with an optional explicit model target and
@@ -129,7 +137,7 @@ func (s *UserStore) CreateTaskNew(n TaskNew) (*Task, error) {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	t, err := s.createTaskTx(tx, n.Title, n.Description, n.State, n.Owner, n.Deps, n.Model, n.MemStart, n.MemEnd)
+	t, err := s.createTaskTx(tx, n.Title, n.Description, n.State, n.Owner, n.Deps, n.Model, n.MemStart, n.MemEnd, n.PersonaSnapshot)
 	if err != nil {
 		return nil, err
 	}

@@ -239,6 +239,33 @@ func TestPersonaEditorWiring(t *testing.T) {
 	}
 }
 
+// TestPersonaProposalWiring pins Stage 3's profile-page pending
+// curation-approval batch: the proposals container, its render,
+// and the approve/reject POSTs.
+func TestPersonaProposalWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		`id="personaProposals"`,
+		`function renderPersonaProposals(list)`,
+		`function decideProposal(id, verb)`,
+		`"/api/persona-proposals/" + encodeURIComponent(id) + "/" + verb`,
+		`renderPersonaProposals(d.proposals || []);`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the curation proposal wiring: %s", want)
+		}
+	}
+}
+
 // TestJobsFinishedFilterWiring pins the jobs board's finished-one-shots
 // filter: completed one-shots are hidden by default behind the Show
 // finished toggle (a view filter only — the audit rows stay server-side).

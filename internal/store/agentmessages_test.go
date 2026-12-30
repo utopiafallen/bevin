@@ -308,6 +308,9 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 		`ALTER TABLE workspaces DROP COLUMN tags`,
 		`ALTER TABLE conversations DROP COLUMN persona_id`,
 		`ALTER TABLE conversations DROP COLUMN persona_snapshot`,
+		// v38 (persona curation): tasks.persona_snapshot is an ALTER
+		// (the proposals table is a CREATE TABLE — idempotent).
+		`ALTER TABLE tasks DROP COLUMN persona_snapshot`,
 	} {
 		if _, err := us.db.Exec(drop); err != nil {
 			t.Fatal(err)

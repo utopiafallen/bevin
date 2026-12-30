@@ -1005,6 +1005,7 @@
                 </div>
                 <span id="personaMsg" class="muted" style="font-size:.85rem;"></span>
               </div>
+              <div id="personaProposals" style="margin-top:.8rem;"></div>
             </div>
             </div>
           </section>
@@ -9543,6 +9544,59 @@ if (threadPaneEl) {
         personas.appendChild(row);
       });
     }
+    function describeProposal(p) {
+      var pl = p.payload || {};
+      if (p.kind === "facet_assignment") {
+        var where = pl.memory_id ? ("memory #" + pl.memory_id) : ("profile: " + (pl.profile_key || ""));
+        return where + " facets " + ((pl.from_facets || []).join(", ") || "(none)") + " → " + ((pl.to_facets || []).join(", ") || "(none)");
+      }
+      if (p.kind === "facet_rename" || p.kind === "facet_merge") {
+        return (p.kind === "facet_merge" ? "merge facet " : "rename facet ") + (pl.from_facet || "") + " → " + (pl.to_facet || "");
+      }
+      if (p.kind === "persona_edit" && pl.persona) {
+        return "edit persona " + (pl.persona.name || "") + ": facets → " + ((pl.persona.allowed_facets || []).join(", ") || "(none)") + ", history: " + (pl.persona.history_allowed ? "on" : "off");
+      }
+      return p.kind + " (" + (p.target || "") + ")";
+    }
+    function renderPersonaProposals(list) {
+      var box = $("personaProposals");
+      if (!box) return;
+      box.innerHTML = "";
+      if (!list || !list.length) return;
+      var h = document.createElement("div");
+      h.style.cssText = "font-weight:700; font-size:.85rem; margin-bottom:.3rem;";
+      h.textContent = "Pending curation approvals (widening — needs your OK)";
+      box.appendChild(h);
+      list.forEach(function (p) {
+        var row = document.createElement("div");
+        row.style.cssText = "padding:.4rem .5rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; font-size:.92rem;";
+        row.textContent = describeProposal(p) + (p.payload && p.payload.reason ? " — " + p.payload.reason : "");
+        var approveBtn = document.createElement("button");
+        approveBtn.className = "btn";
+        approveBtn.type = "button";
+        approveBtn.textContent = "Approve";
+        approveBtn.style.marginLeft = ".5rem";
+        approveBtn.setAttribute("data-proposal-approve", String(p.id));
+        approveBtn.addEventListener("click", function () { decideProposal(p.id, "approve"); });
+        var rejectBtn = document.createElement("button");
+        rejectBtn.className = "btn btn-ghost";
+        rejectBtn.type = "button";
+        rejectBtn.textContent = "Reject";
+        rejectBtn.style.marginLeft = ".3rem";
+        rejectBtn.setAttribute("data-proposal-reject", String(p.id));
+        rejectBtn.addEventListener("click", function () { decideProposal(p.id, "reject"); });
+        row.appendChild(approveBtn);
+        row.appendChild(rejectBtn);
+        box.appendChild(row);
+      });
+    }
+    async function decideProposal(id, verb) {
+      try {
+        var r = await fetch("/api/persona-proposals/" + encodeURIComponent(id) + "/" + verb, { method: "POST" });
+        if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
+        await loadProfilePage();
+      } catch (e) { /* the batch reloads on next profile open */ }
+    }
     function openPersonaEditor(p) {
       editingPersonaID = (p && p.id) || "";
       $("personaNameInput").value = (p && p.name) || "";
@@ -9620,6 +9674,7 @@ if (threadPaneEl) {
           });
         }
         renderPersonaList(d.personas || []);
+        renderPersonaProposals(d.proposals || []);
         var er = await fetch("/api/email");
         if (er.ok) {
           var ej = await er.json();

@@ -531,6 +531,11 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	if err := registerPersonaTools(a.tools, a); err != nil {
 		return nil, fmt.Errorf("register the persona tools: %w", err)
 	}
+	// facet_propose: the curation task's single-writer facet surface
+	// (Stage 3). Offered only in the curation conversation (wireTools).
+	if err := registerFacetProposeTool(a.tools, a); err != nil {
+		return nil, fmt.Errorf("register the facet propose tool: %w", err)
+	}
 	// image_analyze (the aux perception loop, stage 1): the vision aux
 	// model's chat-attachment surface. Registered unconditionally like the
 	// others; OFFERED only while the live config has a vision-capable aux
@@ -773,6 +778,9 @@ func (a *Agent) wireTools(us *store.UserStore, conv *store.Conversation, handle 
 			continue
 		}
 		if !curationConv && t.Name == "set_profile" {
+			continue
+		}
+		if !curationConv && t.Name == "facet_propose" {
 			continue
 		}
 		// The pty split: interactive_exec

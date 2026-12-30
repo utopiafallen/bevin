@@ -250,6 +250,10 @@ type cronDefineArgs struct {
 	Persona          string `json:"persona"`
 	PersonaConfirmed bool   `json:"persona_confirmed"`
 	ActsOutward      bool   `json:"acts_outward"`
+	// Overlay: a job-scoped narrowing layer on Persona (Stage 3).
+	// Same shape as store.OverlayDefinition; facets_set=true with
+	// an empty allowed_facets means "no facets at all".
+	Overlay *store.OverlayDefinition `json:"overlay,omitempty"`
 }
 
 type cronJobIDArgs struct {
@@ -330,6 +334,7 @@ func registerCronTools(r *ToolRegistry, a *Agent) error {
 					"persona":           map[string]any{"type": "string", "description": "task-spawning actions only: a persona id or name. Omitted or 'restricted' = the built-in restricted default (history off, minimal facets); jobs never run under core. A named persona needs persona_confirmed=true (draft + confirm before spawn)."},
 					"persona_confirmed": map[string]any{"type": "boolean", "description": "set true only after the user confirmed the drafted named persona in conversation — the pre-start confirmation gate for a named persona."},
 					"acts_outward":      map[string]any{"type": "boolean", "description": "true when a task-spawning job will contact others or use external channels — it then requires a named, confirmed persona (the restricted default alone is refused)."},
+					"overlay":           map[string]any{"type": "object", "description": "task-spawning actions only: a job-scoped narrowing layer on persona (Stage 3). Fields: base_persona_id, allowed_facets + facets_set (a facet subset of the base — facets_set=true with allowed_facets [] means no facets), history_allowed (false narrows; true clamps to the base), style, autonomy, task_instructions (guidance only, no action grants). Resolved as an intersection at spawn; it can never widen the base."},
 				},
 				"required": []string{"op"},
 			},
@@ -441,6 +446,7 @@ func jobSpecFromDefine(da cronDefineArgs) JobSpec {
 		Persona:          da.Persona,
 		PersonaConfirmed: da.PersonaConfirmed,
 		ActsOutward:      da.ActsOutward,
+		Overlay:          da.Overlay,
 	}
 }
 

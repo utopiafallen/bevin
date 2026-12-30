@@ -56,6 +56,10 @@ type TaskSpec struct {
 	Persona          string
 	PersonaConfirmed bool
 	PersonaSnapshot  *store.PersonaSnapshot
+	// Overlay is a job-scoped narrowing layer on the resolved base
+	// persona (Stage 3, Section 2): resolved as intersection at
+	// spawn and pinned with the job. It can never widen the base.
+	Overlay *store.OverlayDefinition
 }
 
 // taskSystem is the Agent's tier-2 dispatcher: one goroutine per task, each
@@ -133,31 +137,50 @@ func (ts *taskSystem) takeTerminalIntent(convID string) (terminalIntent, bool) {
 // pre-start confirmation (PersonaConfirmed) — an unconfirmed draft
 // refuses the spawn before any task row exists.
 func resolveTaskPersona(us *store.UserStore, spec TaskSpec) (store.PersonaSnapshot, error) {
-	if spec.PersonaSnapshot != nil {
-		snap := *spec.PersonaSnapshot
-		if snap.IsCore() {
-			return store.PersonaSnapshot{}, fmt.Errorf("a job may never run under core — use the restricted default or a named, confirmed persona")
+	// An overlay declared without a persona reference takes its base
+	// from the overlay itself; a base that disagrees with the
+	// persona reference is refused rather than guessed at.
+	if spec.Overlay != nil && strings.TrimSpace(spec.Overlay.BasePersonaID) != "" {
+		if spec.PersonaSnapshot != nil {
+			if spec.PersonaSnapshot.PersonaID != spec.Overlay.BasePersonaID {
+				return store.PersonaSnapshot{}, fmt.Errorf("overlay base %q does not match the spawn's persona %q", spec.Overlay.BasePersonaID, spec.PersonaSnapshot.PersonaID)
+			}
+		} else if strings.TrimSpace(spec.Persona) != "" && !strings.EqualFold(strings.TrimSpace(spec.Persona), spec.Overlay.BasePersonaID) {
+			return store.PersonaSnapshot{}, fmt.Errorf("overlay base %q does not match the spawn's persona %q", spec.Overlay.BasePersonaID, spec.Persona)
+		} else if strings.TrimSpace(spec.Persona) == "" {
+			spec.Persona = spec.Overlay.BasePersonaID
 		}
-		if !snap.IsRestricted() && !spec.PersonaConfirmed {
-			return store.PersonaSnapshot{}, fmt.Errorf("persona %q is drafted but not confirmed — confirm it with the user before spawning the job", snap.Name)
-		}
-		return snap, nil
 	}
-	if strings.TrimSpace(spec.Persona) == "" || strings.EqualFold(strings.TrimSpace(spec.Persona), store.RestrictedPersonaID) {
-		return jobDefaultSnapshot(), nil
-	}
-	if strings.EqualFold(strings.TrimSpace(spec.Persona), store.CorePersonaID) {
+	var snap store.PersonaSnapshot
+	switch {
+	case spec.PersonaSnapshot != nil:
+		snap = *spec.PersonaSnapshot
+	case strings.TrimSpace(spec.Persona) == "" || strings.EqualFold(strings.TrimSpace(spec.Persona), store.RestrictedPersonaID):
+		snap = jobDefaultSnapshot()
+	case strings.EqualFold(strings.TrimSpace(spec.Persona), store.CorePersonaID):
 		return store.PersonaSnapshot{}, fmt.Errorf("a job may never run under core — use the restricted default or a named, confirmed persona")
-	}
-	snap, err := resolvePersonaByIDOrName(us, spec.Persona)
-	if err != nil {
-		return store.PersonaSnapshot{}, err
+	default:
+		resolved, err := resolvePersonaByIDOrName(us, spec.Persona)
+		if err != nil {
+			return store.PersonaSnapshot{}, err
+		}
+		snap = resolved
 	}
 	if snap.IsCore() {
 		return store.PersonaSnapshot{}, fmt.Errorf("a job may never run under core — use the restricted default or a named, confirmed persona")
 	}
 	if !snap.IsRestricted() && !spec.PersonaConfirmed {
 		return store.PersonaSnapshot{}, fmt.Errorf("persona %q is drafted but not confirmed — confirm it with the user before spawning the job", snap.Name)
+	}
+	// Stage 3: an overlay layers on the resolved base as an
+	// intersection — it can only narrow (store.ResolveOverlay
+	// clamps any widening ask to the base).
+	if spec.Overlay != nil {
+		overlaid, err := store.ResolveOverlay(snap, *spec.Overlay)
+		if err != nil {
+			return store.PersonaSnapshot{}, err
+		}
+		return overlaid, nil
 	}
 	return snap, nil
 }
@@ -208,6 +231,10 @@ func (a *Agent) spawnTask(ctx context.Context, handle string, spec TaskSpec) (*s
 		// creation path, and it spawns through here).
 		Owner: "system",
 		Model: model, MemStart: memStart, MemEnd: memEnd,
+		// Pin the resolved persona (overlay included) on the task
+		// row at spawn: a boot re-dispatch reuses it instead of
+		// falling back to restricted.
+		PersonaSnapshot: store.MarshalSnapshot(snap),
 	})
 	if err != nil {
 		return nil, err
@@ -415,14 +442,19 @@ func (ts *taskSystem) run(handle, taskID string, interactive bool) {
 			return
 		}
 		// Persona: the spawn's resolved snapshot (restricted default,
-		// never core); a missing entry (boot-reset re-dispatch of a
-		// task with no conversation yet) falls back to restricted.
+		// never core); a missing pending entry falls back to the
+		// snapshot pinned on the task row at spawn (Stage 3), and
+		// only an unpinned task falls back to restricted.
 		ts.mu.Lock()
 		snap, ok := ts.pendingPersonas[taskID]
 		delete(ts.pendingPersonas, taskID)
 		ts.mu.Unlock()
 		if !ok {
-			snap = jobDefaultSnapshot()
+			if pinned, perr := store.ParseSnapshot(task.PersonaSnapshot); perr == nil && pinned != nil && !pinned.IsCore() {
+				snap = *pinned
+			} else {
+				snap = jobDefaultSnapshot()
+			}
 		}
 		id, err := a.createTaskConversation(ctx, handle, "task: "+task.Title, modelID, snap)
 		if err != nil {

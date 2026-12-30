@@ -365,6 +365,12 @@ type JobSpec struct {
 	Persona          string `json:"persona"`
 	PersonaConfirmed bool   `json:"persona_confirmed"`
 	ActsOutward      bool   `json:"acts_outward"`
+	// Overlay (Stage 3, Section 2): a job-scoped narrowing layer
+	// on Persona, resolved as intersection at spawn and pinned
+	// with the job. Nil = no overlay. An overlay on a named
+	// persona needs the same pre-start confirmation as the
+	// persona itself; it can never widen it.
+	Overlay *store.OverlayDefinition `json:"overlay,omitempty"`
 	// Interactive marks a task job spawned by interactive_exec (the pty
 	// driver). Internal only: the agent-facing surface never sets it.
 	// It raises the no-progress detector's repeat threshold for the
@@ -491,6 +497,9 @@ func jobActionConfig(spec JobSpec) (string, error) {
 		if spec.Persona != "" {
 			cfg["persona"] = spec.Persona
 		}
+		if overlay := store.MarshalOverlayDefinition(spec.Overlay); overlay != "" {
+			cfg["overlay"] = overlay
+		}
 	case "notify":
 		if strings.TrimSpace(spec.NotifyTitle) == "" || strings.TrimSpace(spec.NotifyBody) == "" {
 			return "", errors.New("a notify action needs notify_title and notify_body")
@@ -572,6 +581,9 @@ func jobActionConfig(spec JobSpec) (string, error) {
 			if spec.Persona != "" {
 				cfg["persona"] = spec.Persona
 			}
+			if overlay := store.MarshalOverlayDefinition(spec.Overlay); overlay != "" {
+				cfg["overlay"] = overlay
+			}
 		}
 		if spec.OriginConv != "" {
 			cfg["origin_conv_id"] = spec.OriginConv
@@ -598,7 +610,15 @@ func jobActionConfig(spec JobSpec) (string, error) {
 func resolveJobPersona(us *store.UserStore, spec JobSpec) (string, error) {
 	spawnsTask := spec.ActionKind == "task" ||
 		(spec.ActionKind == "command" && strings.TrimSpace(spec.OutputPolicy) == "task")
+	if spec.Overlay != nil {
+		if err := spec.Overlay.Validate(); err != nil {
+			return "", fmt.Errorf("overlay: %w", err)
+		}
+	}
 	raw := strings.TrimSpace(spec.Persona)
+	if raw == "" && spec.Overlay != nil {
+		raw = strings.TrimSpace(spec.Overlay.BasePersonaID)
+	}
 	if raw == "" || strings.EqualFold(raw, store.RestrictedPersonaID) {
 		if spawnsTask && spec.ActsOutward {
 			return "", errors.New("a job that acts outward (contacts others, external channels) needs a named persona — draft one, confirm it with the user, and re-call with persona + persona_confirmed=true")
@@ -788,11 +808,16 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 	// update that does not name a persona keeps the stored one
 	// ("" on legacy jobs = restricted at spawn).
 	persona := oldCfg["persona"]
-	if spec.Persona != "" || spec.ActsOutward {
+	if spec.Persona != "" || spec.ActsOutward || spec.Overlay != nil {
 		effective := spec
 		effective.ActionKind = actKind
 		if effective.OutputPolicy == "" {
 			effective.OutputPolicy = oldCfg["output_policy"]
+		}
+		if effective.Persona == "" {
+			// Keep the stored persona as the overlay's base
+			// reference when the update only changes the overlay.
+			effective.Persona = persona
 		}
 		resolved, perr := resolveJobPersona(us, effective)
 		if perr != nil {
@@ -824,6 +849,13 @@ func (a *Agent) UpdateJob(ctx context.Context, handle, jobID string, spec JobSpe
 		}
 		if persona != "" {
 			newCfg["persona"] = persona
+		}
+		// Overlay: replace when the update names one, else keep the
+		// stored one (replace-or-keep, like the persona).
+		if overlay := store.MarshalOverlayDefinition(spec.Overlay); overlay != "" {
+			newCfg["overlay"] = overlay
+		} else if oldCfg["overlay"] != "" {
+			newCfg["overlay"] = oldCfg["overlay"]
 		}
 	case "notify":
 		title := spec.NotifyTitle

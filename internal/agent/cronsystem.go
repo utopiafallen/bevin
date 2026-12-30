@@ -536,6 +536,7 @@ func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.Cro
 			MemEnd      any    `json:"mem_end"`
 			Interactive string `json:"interactive"`
 			Persona     string `json:"persona"`
+			Overlay     string `json:"overlay"`
 		}
 		if err := json.Unmarshal([]byte(j.ActionConfig), &cfg); err != nil {
 			return "", fmt.Errorf("task action config: %w", err)
@@ -567,6 +568,16 @@ func (cs *cronSystem) runAction(handle string, us *store.UserStore, j *store.Cro
 		// Persona: stored at definition time (already confirmed there);
 		// "" / legacy = restricted default at spawn, never core.
 		spec := TaskSpec{Title: title, Description: description, Model: model, OriginConvID: origin, Interactive: cfg.Interactive == "1", Persona: cfg.Persona, PersonaConfirmed: cfg.Persona != ""}
+		// Overlay (Stage 3): a narrowing layer on the persona above,
+		// resolved as intersection at spawn. Stored as JSON in the
+		// action config at definition time.
+		if strings.TrimSpace(cfg.Overlay) != "" {
+			var def store.OverlayDefinition
+			if err := json.Unmarshal([]byte(cfg.Overlay), &def); err != nil {
+				return "", fmt.Errorf("overlay action config: %w", err)
+			}
+			spec.Overlay = &def
+		}
 		if ms, ok := toInt64ContextValue(memStart); ok {
 			spec.MemStart = ms
 		}

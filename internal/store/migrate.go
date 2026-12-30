@@ -769,6 +769,32 @@ ALTER TABLE conversations ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'core';
 ALTER TABLE conversations ADD COLUMN persona_snapshot TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		// v38: persona core Stage 3 (persona-design-core.md Section 8).
+		// P29 persona_curation_proposals: the curation task's
+		// facet-assignment / rename / merge / persona-edit batch.
+		// Widening proposals queue as pending for user approval on
+		// the profile page; narrowing ones auto-apply. And tasks
+		// gain persona_snapshot: the resolved persona (including
+		// any overlay, intersected) pinned at spawn, so a boot
+		// re-dispatch of a not-yet-dispatched task reuses the
+		// pinned resolution instead of falling back to restricted.
+		version: 38,
+		up: `
+CREATE TABLE IF NOT EXISTS persona_curation_proposals (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	batch_id   TEXT NOT NULL DEFAULT '',
+	kind       TEXT NOT NULL,
+	target     TEXT NOT NULL,
+	payload    TEXT NOT NULL,
+	widening   INTEGER NOT NULL DEFAULT 0,
+	status     TEXT NOT NULL DEFAULT 'pending',
+	created_at TEXT NOT NULL,
+	decided_at TEXT
+);
+ALTER TABLE tasks ADD COLUMN persona_snapshot TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

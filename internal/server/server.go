@@ -564,6 +564,12 @@ func (a *App) routes() {
 	// Edits affect only future conversations and jobs.
 	mux.HandleFunc("POST /api/personas", a.requireAuth(a.createPersona))
 	mux.HandleFunc("PUT /api/personas/{id}", a.requireAuth(a.updatePersona))
+	// Curation proposals (Stage 3): the pending-approval batch is
+	// listed by GET /api/profile; approving/rejecting a widening
+	// proposal is the user's decision (narrowing ones auto-apply
+	// at filing time and never appear here).
+	mux.HandleFunc("POST /api/persona-proposals/{id}/approve", a.requireAuth(a.approveCurationProposal))
+	mux.HandleFunc("POST /api/persona-proposals/{id}/reject", a.requireAuth(a.rejectCurationProposal))
 
 	// The BEVIN NODE device surface (the user's paired machines): the
 	// pairing flow (pair-request under the session; pair is public — the
@@ -2606,13 +2612,24 @@ func (a *App) userProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// Stage 3: the curation task's pending-approval batch. A failure
+	// here must not blank the whole profile page — the batch is
+	// additive, so degrade to empty rather than 500.
+	pending, perr := a.ag.ListPendingCurationProposals(u.Handle)
+	proposals := make([]any, 0)
+	if perr == nil {
+		for _, p := range pending {
+			proposals = append(proposals, p)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"handle":       u.Handle,
 		"display_name": u.DisplayName,
 		"email":        u.Email,
-		"profile":      prof,     // bevin's profile of the user (key: value)
-		"facts":        facts,    // bevin's learned notes (active memories)
-		"personas":     personas, // the persona editor's rows
+		"profile":      prof,      // bevin's profile of the user (key: value)
+		"facts":        facts,     // bevin's learned notes (active memories)
+		"personas":     personas,  // the persona editor's rows
+		"proposals":    proposals, // pending curation approvals (widening only)
 	})
 }
 
@@ -2669,6 +2686,43 @@ func (a *App) updatePersona(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
+}
+
+func parseProposalID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proposal id"})
+		return 0, false
+	}
+	return id, true
+}
+
+func (a *App) approveCurationProposal(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, ok := parseProposalID(w, r)
+	if !ok {
+		return
+	}
+	p, err := a.ag.ApproveCurationProposal(u.Handle, id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"proposal": p})
+}
+
+func (a *App) rejectCurationProposal(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	id, ok := parseProposalID(w, r)
+	if !ok {
+		return
+	}
+	p, err := a.ag.RejectCurationProposal(u.Handle, id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"proposal": p})
 }
 
 // clientIP reads the client IP from X-Forwarded-For (fallback X-Real-IP), else
