@@ -15,6 +15,17 @@ func openCurationStore(t *testing.T) *UserStore {
 	return s
 }
 
+// approveFacets seeds the P28 vocabulary as approved (Section 8a:
+// persona creation rejects unapproved facets).
+func approveFacets(t *testing.T, s *UserStore, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := s.EnsureFacet(name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestFacetAssignmentWideningRequiresApproval: adding a facet to an
 // entry queues pending and does not apply; approval applies it and
 // approves the new vocabulary facet; rejection leaves it untouched.
@@ -105,11 +116,14 @@ func TestFacetAssignmentNarrowingAutoApplies(t *testing.T) {
 	}
 }
 
-// TestFacetRenameWideningAndNarrowing: a rename into a facet a
-// persona allows (but the source does not) widens and queues; a
-// rename no persona gains from auto-applies.
+// TestFacetRenameWideningAndNarrowing: under Section 8a a persona
+// may only allow approved facets, so a target a persona allows is
+// already a vocabulary row — moving into it is a merge (widening,
+// pending), not a rename; a rename to a brand-new name no persona
+// gains from auto-applies.
 func TestFacetRenameWideningAndNarrowing(t *testing.T) {
 	s := openCurationStore(t)
+	approveFacets(t, s, "work", "family")
 	if _, err := s.CreatePersona("Work", []string{"work"}, false, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -123,22 +137,27 @@ func TestFacetRenameWideningAndNarrowing(t *testing.T) {
 	if _, err := s.EnsureFacet("fam", false); err != nil {
 		t.Fatal(err)
 	}
-	// fam -> family: Family persona gains the entry. Widening.
-	p, err := s.CreateCurationProposal("", ProposalKindFacetRename, CurationProposalPayload{FromFacet: "fam", ToFacet: "family"})
+	// fam -> family as a rename: refused (family already exists).
+	if _, err := s.CreateCurationProposal("", ProposalKindFacetRename, CurationProposalPayload{FromFacet: "fam", ToFacet: "family"}); err == nil {
+		t.Fatal("rename onto an existing approved facet must be refused (use merge)")
+	}
+	// fam -> family as a merge: Family persona gains the entry.
+	// Widening, pending until approved.
+	p, err := s.CreateCurationProposal("", ProposalKindFacetMerge, CurationProposalPayload{FromFacet: "fam", ToFacet: "family"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !p.Widening || p.Status != ProposalStatusPending {
-		t.Fatalf("rename into a persona's facet = %+v, want pending widening", p)
+		t.Fatalf("merge into a persona's facet = %+v, want pending widening", p)
 	}
 	if got, _ := s.GetMemory(m.ID); got.Facets[0] != "fam" {
-		t.Fatalf("pending rename applied early: %v", got.Facets)
+		t.Fatalf("pending merge applied early: %v", got.Facets)
 	}
 	if _, err := s.ApproveProposal(p.ID); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.GetMemory(m.ID); !reflect.DeepEqual(got.Facets, []string{"family"}) {
-		t.Fatalf("approved rename facets = %v", got.Facets)
+		t.Fatalf("approved merge facets = %v", got.Facets)
 	}
 	// family -> fam2: no persona allows fam2. Narrowing, auto.
 	p2, err := s.CreateCurationProposal("", ProposalKindFacetRename, CurationProposalPayload{FromFacet: "family", ToFacet: "fam2"})
@@ -164,6 +183,7 @@ func TestFacetRenameWideningAndNarrowing(t *testing.T) {
 // one another persona allows broadens that persona's reach.
 func TestFacetMergeBroadeningRequiresApproval(t *testing.T) {
 	s := openCurationStore(t)
+	approveFacets(t, s, "work")
 	if _, err := s.CreatePersona("Work", []string{"work"}, false, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +227,7 @@ func TestFacetMergeBroadeningRequiresApproval(t *testing.T) {
 // turning history on queues; removing a facet auto-applies.
 func TestPersonaEditProposalWideningNarrowing(t *testing.T) {
 	s := openCurationStore(t)
+	approveFacets(t, s, "work")
 	pers, err := s.CreatePersona("Work", []string{"work"}, false, "formal", "ask first")
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +274,7 @@ func TestPersonaEditProposalWideningNarrowing(t *testing.T) {
 // persona are stale; persona-allowed ones are not.
 func TestListStaleFacets(t *testing.T) {
 	s := openCurationStore(t)
+	approveFacets(t, s, "work")
 	if _, err := s.CreatePersona("Work", []string{"work"}, false, "", ""); err != nil {
 		t.Fatal(err)
 	}

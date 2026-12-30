@@ -1383,6 +1383,16 @@ func reasoningModelApp(t *testing.T) (*App, *store.ServerStore) {
 // with persona_id freezes that persona (unknown persona = 400).
 func TestPersonaEndpointsAndCreateWithPersona(t *testing.T) {
 	a, _ := reasoningModelApp(t)
+	// Section 8a: personas may only name approved facets.
+	us, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"work", "family"} {
+		if _, err := us.EnsureFacet(name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Create via HTTP.
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/personas", "tok-bob", map[string]any{
@@ -1443,6 +1453,74 @@ func TestPersonaEndpointsAndCreateWithPersona(t *testing.T) {
 	}))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("unknown persona create code = %d, want 400", w.Code)
+	}
+}
+
+// TestFacetsEndpointAndUnapprovedPersonaRejection pins Section 8a:
+// GET /api/facets returns the approved vocabulary only, and POST/PUT
+// /api/personas reject facets outside it, naming the unapproved ones.
+func TestFacetsEndpointAndUnapprovedPersonaRejection(t *testing.T) {
+	a, _ := reasoningModelApp(t)
+	us, err := a.ag.UserStoreFor("bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.EnsureFacet("work", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.EnsureFacet("family", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.EnsureFacet("secret", false); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodGet, "/api/facets", "tok-bob", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/facets code=%d body=%s", w.Code, w.Body.String())
+	}
+	var listed struct {
+		Facets []struct {
+			Name     string `json:"name"`
+			Approved bool   `json:"approved"`
+		} `json:"facets"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Facets) != 1 || listed.Facets[0].Name != "work" || !listed.Facets[0].Approved {
+		t.Fatalf("facets = %+v, want only approved work", listed.Facets)
+	}
+	// Unapproved facets are rejected on create, naming them.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/personas", "tok-bob", map[string]any{
+		"name": "Work", "allowed_facets": []string{"work", "family", "invented"},
+	}))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "family") || !strings.Contains(w.Body.String(), "invented") {
+		t.Fatalf("unapproved create code=%d body=%s, want 400 naming family and invented", w.Code, w.Body.String())
+	}
+	// Approved-only create succeeds; an unapproved update is rejected.
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/personas", "tok-bob", map[string]any{
+		"name": "Work", "allowed_facets": []string{"work"},
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("approved create code=%d body=%s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Persona struct {
+			ID string `json:"id"`
+		} `json:"persona"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.Persona.ID == "" {
+		t.Fatalf("created = %+v err=%v", created, err)
+	}
+	w = httptest.NewRecorder()
+	a.ServeHTTP(w, newRequestAs(http.MethodPut, "/api/personas/"+created.Persona.ID, "tok-bob", map[string]any{
+		"name": "Work", "allowed_facets": []string{"secret"},
+	}))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "secret") {
+		t.Fatalf("unapproved update code=%d body=%s, want 400 naming secret", w.Code, w.Body.String())
 	}
 }
 

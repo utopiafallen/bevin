@@ -90,6 +90,7 @@ func TestSpawnOverlayIntersectionPinned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	approveAgentFacets(t, us, "work", "calendar")
 	p, err := a.CreatePersona("u1", "Work", []string{"work", "calendar"}, true, "formal", "ask first")
 	if err != nil {
 		t.Fatal(err)
@@ -159,6 +160,7 @@ func TestCronOverlayStoredOnJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	approveAgentFacets(t, us, "work", "calendar")
 	p, err := a.CreatePersona("u1", "Work", []string{"work", "calendar"}, true, "", "")
 	if err != nil {
 		t.Fatal(err)

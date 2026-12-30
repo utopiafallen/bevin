@@ -339,6 +339,16 @@ func (s *UserStore) applyProposal(p *CurationProposal, approve bool) error {
 		if !facetListEqual(cur.AllowedFacets, pl.FromFacets) {
 			return fmt.Errorf("stale persona_edit proposal: %q now has facets %v (proposed from %v) — re-propose against current state", cur.Name, cur.AllowedFacets, pl.FromFacets)
 		}
+		// A user-approved widening approves its facets FIRST: UpdatePersona
+		// (Section 8a) rejects facets outside the approved vocabulary, and
+		// the approval is exactly what puts them in it. Narrowing edits
+		// carry only facets the persona already allowed, so they pass
+		// without new approvals.
+		if approve {
+			if err := s.ensureAndMaybeApprove(pl.Persona.AllowedFacets, true); err != nil {
+				return err
+			}
+		}
 		if _, err := s.UpdatePersona(pl.PersonaID, pl.Persona.Name, pl.Persona.AllowedFacets, pl.Persona.HistoryAllowed, pl.Persona.Style, pl.Persona.Autonomy); err != nil {
 			return err
 		}

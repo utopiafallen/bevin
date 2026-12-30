@@ -187,6 +187,10 @@ func TestPersonaAndFacetVocabularyCRUD(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	// Section 8a: a persona may only name approved facets.
+	if _, err := s.EnsureFacet("work", true); err != nil {
+		t.Fatal(err)
+	}
 	p, err := s.CreatePersona("Work", []string{"work"}, false, "formal", "ask first")
 	if err != nil {
 		t.Fatal(err)
@@ -201,12 +205,17 @@ func TestPersonaAndFacetVocabularyCRUD(t *testing.T) {
 	if !reflect.DeepEqual(got.AllowedFacets, []string{"work"}) || got.Name != "Work" {
 		t.Fatalf("re-read persona = %+v", got)
 	}
-	f, err := s.EnsureFacet("work", false)
+	// A facet first seen unapproved stays unapproved until approved.
+	f, err := s.EnsureFacet("home", false)
 	if err != nil || f.Approved {
 		t.Fatalf("EnsureFacet unapproved = %+v err=%v", f, err)
 	}
-	if err := s.ApproveFacet("work"); err != nil {
+	if err := s.ApproveFacet("home"); err != nil {
 		t.Fatal(err)
+	}
+	f, err = s.GetFacet("home")
+	if err != nil || !f.Approved {
+		t.Fatalf("approved facet = %+v err=%v", f, err)
 	}
 	f, err = s.GetFacet("work")
 	if err != nil || !f.Approved {
@@ -263,6 +272,15 @@ func TestUpdatePersonaAndFacetCap(t *testing.T) {
 	if _, err := s.CreatePersona("TooBroad", []string{"a", "b", "c", "d"}, false, "", ""); err == nil {
 		t.Fatal("CreatePersona with 4 facets must error")
 	}
+	for _, name := range []string{"work", "family"} {
+		if _, err := s.EnsureFacet(name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unapproved facets are rejected, naming the unapproved ones.
+	if _, err := s.CreatePersona("Bad", []string{"work", "bogus"}, false, "", ""); err == nil || !strings.Contains(err.Error(), `"bogus"`) || strings.Contains(err.Error(), `"work"`) {
+		t.Fatalf("unapproved create err = %v, want naming only bogus", err)
+	}
 	p, err := s.CreatePersona("Work", []string{"work"}, false, "formal", "ask first")
 	if err != nil {
 		t.Fatal(err)
@@ -273,6 +291,9 @@ func TestUpdatePersonaAndFacetCap(t *testing.T) {
 	}
 	if updated.Name != "Work+" || !updated.HistoryAllowed || !reflect.DeepEqual(updated.AllowedFacets, []string{"work", "family"}) {
 		t.Fatalf("updated persona = %+v", updated)
+	}
+	if _, err := s.UpdatePersona(p.ID, "Work+", []string{"work", "nope"}, false, "", ""); err == nil || !strings.Contains(err.Error(), `"nope"`) {
+		t.Fatalf("unapproved update err = %v, want naming nope", err)
 	}
 	if _, err := s.UpdatePersona(CorePersonaID, "X", nil, false, "", ""); err == nil {
 		t.Fatal("core must refuse edits")

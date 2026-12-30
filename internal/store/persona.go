@@ -290,6 +290,43 @@ func SnapshotFromPersona(p Persona) PersonaSnapshot {
 
 // ---- P27 persona rows ----
 
+// validateApprovedFacets rejects facets that are not in the P28
+// approved vocabulary (Section 8a): a persona's disclosure ceiling
+// may only name facets the user has approved. The error names every
+// unapproved facet so the editor / persona_define can report them.
+// An empty list is valid (nothing beyond the current conversation).
+func (s *UserStore) validateApprovedFacets(facets []string) error {
+	if len(facets) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT name FROM facets WHERE approved = 1`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	approved := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		approved[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var bad []string
+	for _, f := range facets {
+		if !approved[f] {
+			bad = append(bad, fmt.Sprintf("%q", f))
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("unapproved facets (not in the approved vocabulary): %s", strings.Join(bad, ", "))
+	}
+	return nil
+}
+
 func (s *UserStore) CreatePersona(name string, allowedFacets []string, historyAllowed bool, style, autonomy string) (*Persona, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -297,6 +334,9 @@ func (s *UserStore) CreatePersona(name string, allowedFacets []string, historyAl
 	}
 	facets, err := ValidateFacetList(allowedFacets)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.validateApprovedFacets(facets); err != nil {
 		return nil, err
 	}
 	id := newID()
@@ -323,6 +363,9 @@ func (s *UserStore) UpdatePersona(id string, name string, allowedFacets []string
 	}
 	facets, err := ValidateFacetList(allowedFacets)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.validateApprovedFacets(facets); err != nil {
 		return nil, err
 	}
 	now := nowUTC()
@@ -421,6 +464,31 @@ func (s *UserStore) ListFacets() ([]Facet, error) {
 		}
 		f.Approved = ap != 0
 		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// ListApprovedFacets returns only the approved P28 vocabulary rows
+// (Section 8a: the editor's combobox and GET /api/facets see
+// approved facets only — unapproved rows stay fail-closed).
+func (s *UserStore) ListApprovedFacets() ([]Facet, error) {
+	rows, err := s.db.Query(`SELECT name, created_at, approved FROM facets WHERE approved = 1 ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Facet
+	for rows.Next() {
+		var f Facet
+		var ap int
+		if err := rows.Scan(&f.Name, &f.CreatedAt, &ap); err != nil {
+			return nil, err
+		}
+		f.Approved = ap != 0
+		out = append(out, f)
+	}
+	if out == nil {
+		out = []Facet{}
 	}
 	return out, rows.Err()
 }

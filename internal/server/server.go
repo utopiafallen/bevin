@@ -564,6 +564,9 @@ func (a *App) routes() {
 	// Edits affect only future conversations and jobs.
 	mux.HandleFunc("POST /api/personas", a.requireAuth(a.createPersona))
 	mux.HandleFunc("PUT /api/personas/{id}", a.requireAuth(a.updatePersona))
+	// The approved facet vocabulary (P28, Section 8a): the persona
+	// editor's combobox sees approved facets only.
+	mux.HandleFunc("GET /api/facets", a.requireAuth(a.listFacets))
 	// Curation proposals (Stage 3): the pending-approval batch is
 	// listed by GET /api/profile; approving/rejecting a widening
 	// proposal is the user's decision (narrowing ones auto-apply
@@ -2668,6 +2671,19 @@ func (a *App) createPersona(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
+}
+
+// listFacets returns the approved facet vocabulary only (Section
+// 8a): the editor's combobox cannot offer — or accept — facets
+// the user has not approved.
+func (a *App) listFacets(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	facets, err := a.ag.ListApprovedFacets(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"facets": facets})
 }
 
 func (a *App) updatePersona(w http.ResponseWriter, r *http.Request) {

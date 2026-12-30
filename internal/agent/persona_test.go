@@ -13,6 +13,17 @@ func workOnlySnapshot() *store.PersonaSnapshot {
 	return &store.PersonaSnapshot{PersonaID: "work", BasePersonaID: "work", Name: "Work", AllowedFacets: []string{"work"}, HistoryAllowed: false, Version: 1}
 }
 
+// approveAgentFacets seeds the P28 vocabulary as approved (Section
+// 8a: persona creation rejects unapproved facets).
+func approveAgentFacets(t *testing.T, us *store.UserStore, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := us.EnsureFacet(name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestPersonaFilteredBake: a gated profile entry never reaches the
 // frozen prompt under a non-core snapshot, an allowed one does, an
 // unfaceted one does not; core (the default creation) sees all.
@@ -214,6 +225,7 @@ func TestPersonaImmutableAfterFirstMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	approveAgentFacets(t, us, "work", "family")
 	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "formal", "ask first")
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +282,7 @@ func TestRoomDefaultNeverCore(t *testing.T) {
 	if snap, err := roomDefaultSnapshot(us); err != nil || snap.IsCore() || !snap.IsRestricted() {
 		t.Fatalf("empty room default = %+v err=%v, want restricted", snap, err)
 	}
+	approveAgentFacets(t, us, "work", "family")
 	if _, err := a.CreatePersona("u1", "Broad", []string{"work", "family"}, true, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -304,6 +317,11 @@ func TestNoJobSpawnsUnderCore(t *testing.T) {
 		t.Fatal("spawn under core must be refused")
 	}
 	// Unconfirmed named persona refused; confirmed accepted.
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approveAgentFacets(t, us, "work")
 	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -358,6 +376,7 @@ func TestCronDefinePersonaConfirmation(t *testing.T) {
 	if _, _, err := a.CreateJob(context.Background(), "u1", coreSpec); err == nil {
 		t.Fatal("core job must be refused")
 	}
+	approveAgentFacets(t, us, "work")
 	p, err := a.CreatePersona("u1", "Work", []string{"work"}, false, "", "")
 	if err != nil {
 		t.Fatal(err)
@@ -418,9 +437,17 @@ func TestPersonaDefineTool(t *testing.T) {
 	if !ok {
 		t.Fatal("persona_define not registered")
 	}
+	if us0, err := a.userStore("u1"); err == nil {
+		approveAgentFacets(t, us0, "family")
+	}
 	out, err := tl.Execute(context.Background(), "u1", []byte(`{"op":"create","name":"Family","allowed_facets":["family"],"style":"warm","autonomy":"decide alone on reversible, low-cost things"}`))
 	if err != nil || !strings.Contains(out, "created persona") {
 		t.Fatalf("create: out=%q err=%v", out, err)
+	}
+	// An unapproved facet is rejected by persona_define too.
+	out, err = tl.Execute(context.Background(), "u1", []byte(`{"op":"create","name":"Bogus","allowed_facets":["invented"],"style":"","autonomy":""}`))
+	if err != nil || !strings.Contains(out, "persona not created") || !strings.Contains(out, `"invented"`) {
+		t.Fatalf("unapproved persona_define: out=%q err=%v", out, err)
 	}
 	us, _ := a.userStore("u1")
 	all, _ := us.ListPersonas()
