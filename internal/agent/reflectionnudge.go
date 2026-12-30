@@ -34,13 +34,15 @@ import (
 //     highest-fidelity identification), and the marginal cost is a
 //     small judgment inside a turn the user already pays for.
 //   - Delivery B (idle sweep, the deadline): if the user sends no new
-//     turn within reflectionNudgeDelay, the periodic sweep takes the
-//     due stamps and appends them as checkin rows — a no-activity
-//     append (AppendSystemRow: an idle conversation must not light up
-//     as "recent activity", and the tab nudge is moot — the UI
-//     filters the row). The row rides the next turn whenever that
-//     comes; the reply snippet re-anchors the work if the context
-//     compacted in the meantime.
+//     turn within reflectionNudgeDelay, the periodic sweep wakes the
+//     conversation with a harness-triggered turn (the reflection
+//     wake — scheduleReflectionWake), whose start takes the stamp
+//     through the same announceTurnStart path as Delivery A. The
+//     sweep peeks without consuming, so a user returning first still
+//     wins the delivery; a wake that fails before its turn start
+//     retries on the next sweep tick. The stamp's "real work" bar
+//     counts user turns only, so the wake itself can never re-arm
+//     the nudge.
 //
 // Both paths take the same flag through the store's CAS (Take*), so a
 // double delivery is impossible. Everything is best-effort: a blip is
@@ -112,8 +114,8 @@ func personaCheckNeeded(toolNames []string) bool {
 	return false
 }
 
-func (a *Agent) maybeStampReflectionNudge(us *store.UserStore, conv *store.Conversation, reviewConv bool, turnToolCalls int, seq int, replyText string, toolNames []string) {
-	if conv.OwnerTaskID != nil || reviewConv || turnToolCalls < a.reflectionNudgeMin() {
+func (a *Agent) maybeStampReflectionNudge(us *store.UserStore, conv *store.Conversation, kind turnKind, reviewConv bool, turnToolCalls int, seq int, replyText string, toolNames []string) {
+	if kind != turnKindUser || conv.OwnerTaskID != nil || reviewConv || turnToolCalls < a.reflectionNudgeMin() {
 		return
 	}
 	p := reflectionNudgePayload{Seq: seq, At: nowUTC(), Calls: turnToolCalls, Reply: reflectionReplySnippet(replyText), PersonaCheck: personaCheckNeeded(toolNames)}
@@ -180,10 +182,10 @@ func (a *Agent) startReflectionSweep(ctx context.Context) {
 }
 
 // sweepReflectionNudges runs one idle pass over every user store (the
-// tick's pattern: read the users dir, open each store): take the
-// stamps that are due (deadline passed, the user hasn't returned since
-// the stamped turn — the store's TakeDueReflectionNudges is atomic)
-// and append them as checkin rows.
+// tick's pattern: read the users dir, open each store): for each stamp
+// that is due (deadline passed, the user hasn't returned since the
+// stamped turn), schedule a reflection wake. The peek does not consume
+// the stamp — the wake's turn start takes it through announceTurnStart.
 func (a *Agent) sweepReflectionNudges(ctx context.Context) {
 	entries, err := os.ReadDir(filepath.Join(a.dataDir, "users"))
 	if err != nil {
@@ -198,19 +200,13 @@ func (a *Agent) sweepReflectionNudges(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		due, err := us.TakeDueReflectionNudges(reflectionNudgeDelay)
+		due, err := us.DueReflectionNudges(reflectionNudgeDelay)
 		if err != nil {
 			log.Printf("reflection sweep %s: %v", handle, err)
 			continue
 		}
-		for convID, payload := range due {
-			var p reflectionNudgePayload
-			if err := json.Unmarshal([]byte(payload), &p); err != nil {
-				continue // corrupt stamp — drop it (a blip, never a wedge)
-			}
-			if err := us.AppendSystemRow(convID, roleCheckin, renderReflectionNudge(p, true)); err != nil {
-				log.Printf("reflection sweep %s/%s: %v", handle, convID, err)
-			}
+		for convID := range due {
+			a.tasks.scheduleReflectionWake(handle, convID)
 		}
 	}
 }

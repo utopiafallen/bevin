@@ -3556,6 +3556,20 @@ func (a *Agent) persistTurnFailure(us *store.UserStore, conv *store.Conversation
 	_, _ = us.AppendMessage(conv.ID, roleAssistant, "The reply failed: "+err.Error(), "", "", nil)
 }
 
+// turnKind is a turn's origin: the user's own message, a wake (an
+// agent message arrived, or the idle reflection sweep woke the
+// conversation), or a task-work opening. The reflection nudge's
+// "real work" bar counts user turns only — harness turns never stamp,
+// so reflection work can never re-arm itself.
+type turnKind int
+
+const (
+	turnKindUser turnKind = iota
+	turnKindWake
+	turnKindTask
+	turnKindReflectionWake
+)
+
 // Every conversation row persisted below goes through the user store's
 // AppendMessage, which fires the multi-device nudge (UserStore.AfterAppend,
 // wired to NotifyMessage in userStore) — a nudge is owed for ANY persisted
@@ -3656,8 +3670,17 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// and the geo tools can use the exact coordinates (the CHAT LOCATION
 	// SHARING section); its precise record additionally lands as a P20
 	// location row (no disk file — the store is the record, in the data dir).
-	wakeTrigger, isWake := wakeTriggerFromContext(ctx)
+	wakeTrigger, wakeKind, isWake := wakeTriggerFromContext(ctx)
 	isTaskTurn := taskWorkFromContext(ctx)
+	kind := turnKindUser
+	switch {
+	case isWake && wakeKind == wakeKindReflection:
+		kind = turnKindReflectionWake
+	case isWake:
+		kind = turnKindWake
+	case isTaskTurn:
+		kind = turnKindTask
+	}
 	if isWake {
 		// The WAKE turn (agent messaging v2, spec §5): the turn's content
 		// is the trigger — a harness injection, appended as a
@@ -4405,7 +4428,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// The reflection nudge's signal (the runaway stop ends the
 			// turn here — the stamp rides the reply row this branch
 			// just persisted).
-			a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text, turnToolNames)
+			a.maybeStampReflectionNudge(us, conv, kind, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text, turnToolNames)
 			persistedInLoop = true
 			break
 		}
@@ -4610,7 +4633,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// cleared the "real work" bar — stamp the conversation so the next
 	// turn start (or the idle sweep, if the user doesn't return within
 	// the deadline) rides the capture check.
-	a.maybeStampReflectionNudge(us, conv, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text, turnToolNames)
+	a.maybeStampReflectionNudge(us, conv, kind, reviewConv, turnToolCalls, assistantMsg.Seq, res.Text, turnToolNames)
 	// Post-compact: if the prompt (now including the reply) exceeds the
 	// budget, compact the older turns so the next call fits. Use the LARGER
 	// of the char/4 estimate (of the now-persisted reply) and the real

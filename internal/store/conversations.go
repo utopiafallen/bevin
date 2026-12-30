@@ -891,13 +891,13 @@ func (s *UserStore) TakeReflectionNudge(id string) (string, bool, error) {
 	return payload, true, nil
 }
 
-// TakeDueReflectionNudges returns the pending stamps whose deadline has
+// DueReflectionNudges returns the pending stamps whose deadline has
 // passed — at least delay old AND no user row after the stamped seq
 // (the user hasn't come back; their next turn start takes the flag
-// first) — and atomically clears them (the per-row take is the same
-// CAS as TakeReflectionNudge, so a turn that starts in the gap cannot
-// double-deliver). convID -> payload.
-func (s *UserStore) TakeDueReflectionNudges(delay time.Duration) (map[string]string, error) {
+// first) — WITHOUT consuming them: the caller schedules a reflection
+// wake, whose turn start takes the flag through TakeReflectionNudge.
+// convID -> payload.
+func (s *UserStore) DueReflectionNudges(delay time.Duration) (map[string]string, error) {
 	rows, err := s.db.Query(`SELECT id, reflection_nudge FROM conversations WHERE reflection_nudge != ''`)
 	if err != nil {
 		return nil, err
@@ -936,35 +936,27 @@ func (s *UserStore) TakeDueReflectionNudges(delay time.Duration) (map[string]str
 		if userSince {
 			continue
 		}
-		if payload, ok, err := s.TakeReflectionNudge(p.id); err == nil && ok {
-			out[p.id] = payload
-		}
+		out[p.id] = p.payload
 	}
 	return out, nil
 }
 
-// AppendSystemRow appends a harness-internal (UI-filtered) row WITHOUT
-// touching the conversation's last_activity_at and WITHOUT firing the
-// AfterAppend hook: the idle reflection sweep's nudge targets an IDLE
-// conversation — counting it as activity would make a dead conversation
-// show "recent activity", and the tab nudge is moot (the UI filters the
-// row anyway). The in-turn nudge paths use AppendMessage (their
-// activity bump is the user turn's own).
-func (s *UserStore) AppendSystemRow(convID, role, content string) error {
-	tx, err := s.db.Begin()
+// TakeDueReflectionNudges returns the due stamps (DueReflectionNudges)
+// and atomically clears them (the per-row take is the same CAS as
+// TakeReflectionNudge, so a turn that starts in the gap cannot
+// double-deliver). convID -> payload.
+func (s *UserStore) TakeDueReflectionNudges(delay time.Duration) (map[string]string, error) {
+	due, err := s.DueReflectionNudges(delay)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	var next int
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE conversation_id = ?`, convID).Scan(&next); err != nil {
-		return err
+	out := map[string]string{}
+	for id := range due {
+		if payload, ok, err := s.TakeReflectionNudge(id); err == nil && ok {
+			out[id] = payload
+		}
 	}
-	if _, err := tx.Exec(`INSERT INTO messages (conversation_id, role, content, seq, created_at) VALUES (?,?,?,?,?)`,
-		convID, role, content, next, nowUTC()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return out, nil
 }
 
 // SetConversationOwnerTask links a conversation to the task that owns it

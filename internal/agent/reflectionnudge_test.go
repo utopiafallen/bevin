@@ -155,19 +155,64 @@ func TestReflectionNudgeBelowThresholdNotStamped(t *testing.T) {
 	}
 }
 
-// TestReflectionNudgeIdleSweepDelivery — delivery B: the user never
-// returns within the deadline, so the sweep takes the due stamp and
-// appends the nudge as a checkin row — WITHOUT counting as activity
-// (the idle conversation must not light up as "recent activity"), and
-// the flag is consumed (one nudge per stamp).
-func TestReflectionNudgeIdleSweepDelivery(t *testing.T) {
-	a, _, _ := newTestAgent(t)
-	defer a.Close()
-	convID, us := newTestConversation(t, a, "u1")
-	if _, err := us.AppendMessage(convID, "user", "work", "", "", nil); err != nil {
+// TestReflectionNudgeHarnessTurnsDoNotStamp — the "real work" bar
+// counts user turns only: a wake turn (agent message) or a reflection
+// wake that clears the tool-call bar stamps nothing, so reflection
+// work can never re-arm the nudge.
+func TestReflectionNudgeHarnessTurnsDoNotStamp(t *testing.T) {
+	toolCall := []byte(reflToolCallBody)
+	srv, _ := recordedKVServer(t, func(n int) []byte {
+		if n <= 2 { // the wake turn's two tool calls
+			return toolCall
+		}
+		return reflFinalBody("wake work done")
+	})
+	a := reflNewAgent(t, srv.URL)
+	ctx := context.Background()
+	us, err := a.userStore("u1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := us.AppendMessage(convID, "assistant", "done the work", "", "", nil); err != nil {
+	conv, err := us.CreateConversation("wake conv", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Turn(withWakeTrigger(ctx, wakeKindAgentMsg, "agent message arrived"), "u1", conv.ID, "", nil, nil, 0); err != nil {
+		t.Fatalf("wake turn: %v", err)
+	}
+	if row, _ := us.GetConversation(conv.ID); row.ReflectionNudge != "" {
+		t.Fatalf("a wake turn (2 tool calls) stamped: %q", row.ReflectionNudge)
+	}
+	// Direct gate: a reflection-wake kind stamps nothing either.
+	a.maybeStampReflectionNudge(us, conv, turnKindReflectionWake, false, 9, 1, "done", []string{"exec"})
+	if row, _ := us.GetConversation(conv.ID); row.ReflectionNudge != "" {
+		t.Fatalf("a reflection-wake stamp attempt stuck: %q", row.ReflectionNudge)
+	}
+}
+
+// TestReflectionNudgeIdleSweepWakesConversation — delivery B: the user
+// never returns within the deadline, so the sweep wakes the
+// conversation with a reflection turn whose start takes the stamp
+// (the delayed form, with the re-read hint) — exactly one nudge per
+// stamp, and the wake turn itself stamps nothing.
+func TestReflectionNudgeIdleSweepWakesConversation(t *testing.T) {
+	srv, _ := recordedKVServer(t, func(n int) []byte {
+		return reflFinalBody("reflected")
+	})
+	a := reflNewAgent(t, srv.URL)
+	defer a.Close()
+	us, err := a.userStore("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := us.CreateConversation("idle conv", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(conv.ID, "user", "work", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := us.AppendMessage(conv.ID, "assistant", "done the work", "", "", nil); err != nil {
 		t.Fatal(err)
 	}
 	payload, _ := json.Marshal(reflectionNudgePayload{
@@ -176,36 +221,23 @@ func TestReflectionNudgeIdleSweepDelivery(t *testing.T) {
 		Calls: 9,
 		Reply: "done the work",
 	})
-	if err := us.SetConversationReflectionNudge(convID, string(payload)); err != nil {
-		t.Fatal(err)
-	}
-	before, err := us.GetConversation(convID)
-	if err != nil {
+	if err := us.SetConversationReflectionNudge(conv.ID, string(payload)); err != nil {
 		t.Fatal(err)
 	}
 	a.sweepReflectionNudges(context.Background())
-
-	row, err := us.GetConversation(convID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if row.ReflectionNudge != "" {
-		t.Fatalf("the sweep left the flag: %q", row.ReflectionNudge)
-	}
-	if row.LastActivityAt != before.LastActivityAt {
-		t.Fatalf("the sweep counted as activity (%q -> %q)", before.LastActivityAt, row.LastActivityAt)
-	}
-	lines := reflCheckins(t, us, convID)
-	if len(lines) != 1 {
-		t.Fatalf("sweep's REFLECTION NUDGE rows = %d, want 1 (delivery B)", len(lines))
-	}
-	// Past the deadline → the delayed form (re-read from history).
+	waitFor(t, func() bool { return len(reflCheckins(t, us, conv.ID)) == 1 }, "the reflection wake to deliver the nudge")
+	lines := reflCheckins(t, us, conv.ID)
 	if !strings.Contains(lines[0], "re-read it from the conversation's history") {
 		t.Fatalf("nudge line lacks the delayed re-read hint: %q", lines[0])
 	}
-	// A second pass finds nothing (the stamp is consumed).
+	if row, _ := us.GetConversation(conv.ID); row.ReflectionNudge != "" {
+		t.Fatalf("the wake left a stamp behind: %q", row.ReflectionNudge)
+	}
+	// A second pass finds nothing (the stamp is consumed) and the wake
+	// turn stamped nothing itself.
 	a.sweepReflectionNudges(context.Background())
-	if lines := reflCheckins(t, us, convID); len(lines) != 1 {
+	time.Sleep(300 * time.Millisecond)
+	if lines := reflCheckins(t, us, conv.ID); len(lines) != 1 {
 		t.Fatalf("second sweep duplicated the nudge: %d rows", len(lines))
 	}
 }
@@ -244,7 +276,7 @@ func TestReflectionNudgePersonaCheckOnlyForOutwardTurns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.maybeStampReflectionNudge(us, conv, false, 5, 1, "done", []string{"remember", "exec"})
+	a.maybeStampReflectionNudge(us, conv, turnKindUser, false, 5, 1, "done", []string{"remember", "exec"})
 	row, err := us.GetConversation(conv.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -256,7 +288,7 @@ func TestReflectionNudgePersonaCheckOnlyForOutwardTurns(t *testing.T) {
 	if p.PersonaCheck {
 		t.Fatalf("private turn stamped with persona_check: %+v", p)
 	}
-	a.maybeStampReflectionNudge(us, conv, false, 5, 1, "done", []string{"cron_define"})
+	a.maybeStampReflectionNudge(us, conv, turnKindUser, false, 5, 1, "done", []string{"cron_define"})
 	row, _ = us.GetConversation(conv.ID)
 	if err := json.Unmarshal([]byte(row.ReflectionNudge), &p); err != nil || !p.PersonaCheck {
 		t.Fatalf("job-creation turn must stamp persona_check: %+v err=%v", p, err)

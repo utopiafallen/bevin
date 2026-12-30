@@ -46,18 +46,38 @@ const wakeConcurrentCap = 4
 // fake user bubble would lie about who spoke).
 type wakeTriggerCtxKey struct{}
 
+// wakeKind distinguishes why a wake turn started: an agent message
+// arrived (spec §5), or the idle reflection sweep woke the
+// conversation to run its capture check. runTurn derives the turn's
+// turnKind from it.
+type wakeKind int
+
+const (
+	wakeKindAgentMsg wakeKind = iota
+	wakeKindReflection
+)
+
+type wakeTrigger struct {
+	kind    wakeKind
+	trigger string
+}
+
 // withWakeTrigger marks the turn as a wake turn carrying the trigger
 // text (the spec §5 wording, R1 + the user-may-be-away line when the
-// recipient is human-facing).
-func withWakeTrigger(ctx context.Context, trigger string) context.Context {
-	return context.WithValue(ctx, wakeTriggerCtxKey{}, trigger)
+// recipient is human-facing; the reflection sweep's wording for a
+// reflection wake).
+func withWakeTrigger(ctx context.Context, kind wakeKind, trigger string) context.Context {
+	return context.WithValue(ctx, wakeTriggerCtxKey{}, wakeTrigger{kind: kind, trigger: trigger})
 }
 
 // wakeTriggerFromContext reads the wake trigger ("" when the turn is
 // not a wake).
-func wakeTriggerFromContext(ctx context.Context) (string, bool) {
-	t, ok := ctx.Value(wakeTriggerCtxKey{}).(string)
-	return t, ok
+func wakeTriggerFromContext(ctx context.Context) (string, wakeKind, bool) {
+	t, ok := ctx.Value(wakeTriggerCtxKey{}).(wakeTrigger)
+	if !ok {
+		return "", 0, false
+	}
+	return t.trigger, t.kind, true
 }
 
 // The spec §5 trigger wording. The wake delivers its pending messages as
@@ -96,6 +116,10 @@ type wakeState struct {
 	// deferred wake (single-flight for the retry itself: one timer
 	// per conversation, re-armed only after it fires).
 	retrying map[string]bool
+	// reflection: convID -> a reflection wake is scheduled/running
+	// for this conversation (single-flight: the idle sweep re-peeks
+	// every tick, so a duplicate schedule must be a no-op).
+	reflection map[string]bool
 }
 
 // wakeRetryDelay is the re-check interval for deferrals that have no
@@ -104,7 +128,7 @@ type wakeState struct {
 var wakeRetryDelay = 30 * time.Second
 
 func newWakeState() *wakeState {
-	return &wakeState{inFlight: map[string]int{}, woken: map[string]bool{}, owed: map[string]bool{}, retrying: map[string]bool{}}
+	return &wakeState{inFlight: map[string]int{}, woken: map[string]bool{}, owed: map[string]bool{}, retrying: map[string]bool{}, reflection: map[string]bool{}}
 }
 
 // taskSystem gains the wake accounting (see newTaskSystem).
@@ -287,7 +311,7 @@ func (ts *taskSystem) runWake(handle, convID, stamp string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), taskRunDeadline)
 	defer cancel()
-	ctx = withWakeTrigger(ctx, trigger)
+	ctx = withWakeTrigger(ctx, wakeKindAgentMsg, trigger)
 	// The turn's userText is EMPTY: the wake branch of runTurn appends
 	// the trigger as a harness (roleCheckin) row instead of a user row.
 	// The error is swallowed ON PURPOSE: the wake's job is to give the
@@ -296,6 +320,56 @@ func (ts *taskSystem) runWake(handle, convID, stamp string) {
 	// goroutine — a return value would be dead code.
 	_, _, _ = a.Turn(ctx, handle, convID, "", nil, nil, 0)
 	_ = stamp
+}
+
+const reflectionWakeTrigger = "Idle reflection: the previous turn cleared the real-work bar and no new user turn arrived within an hour. This turn exists only to run the reflection check — the nudge rides the turn-start checkin row. Run the bounded capture/align check, then stop; do not continue the previous work."
+
+// scheduleReflectionWake starts the idle-reflection wake for a due
+// stamp (the reflection sweep's delivery B): a harness-triggered turn
+// whose start takes the stamp through announceTurnStart, exactly like
+// a user turn. Single-flight per conversation (a scheduled or running
+// reflection wake — or any other wake, or a running turn — suppresses
+// duplicates; the sweep re-peeks every tick, so a wake that fails
+// before its turn start retries on the next tick). The stamp itself
+// is NOT consumed here — the turn start takes it, so a user returning
+// first still wins the delivery.
+func (ts *taskSystem) scheduleReflectionWake(handle, convID string) {
+	ts.mu.Lock()
+	if ts.wakes.reflection[convID] || ts.wakes.woken[convID] || ts.a.isInflight(handle, convID) {
+		ts.mu.Unlock()
+		return
+	}
+	ts.wakes.reflection[convID] = true
+	ts.mu.Unlock()
+	go ts.runReflectionWake(handle, convID)
+}
+
+// runReflectionWake is the reflection wake's goroutine: a harness turn
+// on the conversation (empty userText, the trigger as a roleCheckin
+// row) bounded by taskRunDeadline, like runWake. The error is
+// swallowed ON PURPOSE: a failed wake leaves the stamp pending for the
+// next sweep tick, and no one is watching this goroutine.
+func (ts *taskSystem) runReflectionWake(handle, convID string) {
+	defer func() {
+		ts.mu.Lock()
+		delete(ts.wakes.reflection, convID)
+		ts.mu.Unlock()
+	}()
+	a := ts.a
+	us, err := a.userStore(handle)
+	if err != nil {
+		return
+	}
+	// A user turn that started after the sweep peeked may already have
+	// taken the stamp — then there is nothing to reflect on.
+	conv, gerr := us.GetConversation(convID)
+	if gerr != nil || conv.ReflectionNudge == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), taskRunDeadline)
+	defer cancel()
+	ctx = withWakeTrigger(ctx, wakeKindReflection, reflectionWakeTrigger)
+	_, _, _ = a.Turn(ctx, handle, convID, "", nil, nil, 0)
 }
 
 // wakeAfterTurn is the turn-end trigger (spec §5.2): called from the

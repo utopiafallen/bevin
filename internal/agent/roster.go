@@ -256,7 +256,7 @@ func (a *Agent) announceTurnStart(ctx context.Context, us *store.UserStore, hand
 	// next trigger (the deferral path) — a delivery row never fails the
 	// turn.
 	via := deliverViaTurn
-	if _, isWake := wakeTriggerFromContext(ctx); isWake {
+	if _, _, isWake := wakeTriggerFromContext(ctx); isWake {
 		via = deliverViaWake
 	}
 	for i := range pending {
