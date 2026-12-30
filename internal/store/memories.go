@@ -7,8 +7,15 @@ import (
 
 // Memory is a P5 row (a single learned fact; embedded + FTS5-indexed).
 type Memory struct {
-	ID           int64     `json:"id"`
-	Facet        string    `json:"facet"`
+	ID int64 `json:"id"`
+	// Facet is the legacy single-facet label, kept as the first
+	// element of Facets (the FTS index still keys on it). New writes
+	// go through Facets; Facet mirrors Facets[0] ("" when unfaceted).
+	Facet string `json:"facet"`
+	// Facets is the disclosure facet list (persona core Stage 1):
+	// <=3, JSON array in the store. Visibility is strict inclusion
+	// against the active persona snapshot.
+	Facets       []string  `json:"facets,omitempty"`
 	Statement    string    `json:"statement"`
 	Subject      *string   `json:"subject,omitempty"`
 	Confidence   float64   `json:"confidence"`
@@ -20,12 +27,23 @@ type Memory struct {
 	Embedding    []float32 `json:"-"`
 }
 
-const memCols = `id, facet, statement, subject, confidence, status, superseded_by, provenance, created_at, updated_at, embedding`
+const memCols = `id, facet, facets, statement, subject, confidence, status, superseded_by, provenance, created_at, updated_at, embedding`
 
 func scanMem(rs interface{ Scan(...any) error }, m *Memory) error {
 	var emb []byte
-	if err := rs.Scan(&m.ID, &m.Facet, &m.Statement, &m.Subject, &m.Confidence, &m.Status, &m.SupersededBy, &m.Provenance, &m.CreatedAt, &m.UpdatedAt, &emb); err != nil {
+	var facetsRaw string
+	if err := rs.Scan(&m.ID, &m.Facet, &facetsRaw, &m.Statement, &m.Subject, &m.Confidence, &m.Status, &m.SupersededBy, &m.Provenance, &m.CreatedAt, &m.UpdatedAt, &emb); err != nil {
 		return err
+	}
+	m.Facets = ParseFacetList(facetsRaw)
+	// Heal the two representations against each other: a legacy row
+	// whose facets list was never wrapped, or a facets write whose
+	// legacy mirror lagged.
+	if len(m.Facets) == 0 && m.Facet != "" {
+		m.Facets = []string{m.Facet}
+	}
+	if m.Facet == "" && len(m.Facets) > 0 {
+		m.Facet = m.Facets[0]
 	}
 	if len(emb) > 0 {
 		m.Embedding = blobEmbed(emb)
@@ -33,10 +51,31 @@ func scanMem(rs interface{ Scan(...any) error }, m *Memory) error {
 	return nil
 }
 
-// CreateMemory stores a fact. subject/provenance may be empty; emb may be nil.
+// CreateMemory stores a fact under a single facet. subject/provenance
+// may be empty; emb may be nil. The single facet wraps as a
+// 1-element facets list (persona core Stage 1 migration semantics).
 func (s *UserStore) CreateMemory(facet, statement string, subject *string, confidence float64, provenance string, emb []float32) (*Memory, error) {
+	var facets []string
+	if facet != "" {
+		facets = []string{facet}
+	}
+	return s.CreateMemoryWithFacets(facets, statement, subject, confidence, provenance, emb)
+}
+
+// CreateMemoryWithFacets stores a fact under a facet list (<=3,
+// validated). The legacy facet column mirrors the first facet for
+// the FTS index.
+func (s *UserStore) CreateMemoryWithFacets(facets []string, statement string, subject *string, confidence float64, provenance string, emb []float32) (*Memory, error) {
+	facets, err := ValidateFacetList(facets)
+	if err != nil {
+		return nil, err
+	}
 	if confidence <= 0 {
 		confidence = 1.0
+	}
+	legacy := ""
+	if len(facets) > 0 {
+		legacy = facets[0]
 	}
 	now := nowUTC()
 	var embCol any
@@ -44,14 +83,36 @@ func (s *UserStore) CreateMemory(facet, statement string, subject *string, confi
 		embCol = embedBlob(emb)
 	}
 	res, err := s.db.Exec(
-		`INSERT INTO memories (facet, statement, subject, confidence, status, provenance, created_at, updated_at, embedding)
-		 VALUES (?,?,?,?, 'active', ?,?,?,?)`,
-		facet, statement, subject, confidence, provenance, now, now, embCol)
+		`INSERT INTO memories (facet, facets, statement, subject, confidence, status, provenance, created_at, updated_at, embedding)
+		 VALUES (?,?,?, ?,?, 'active', ?,?,?,?)`,
+		legacy, MarshalFacetList(facets), statement, subject, confidence, provenance, now, now, embCol)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &Memory{ID: id, Facet: facet, Statement: statement, Subject: subject, Confidence: confidence, Status: "active", Provenance: provenance, CreatedAt: now, UpdatedAt: now, Embedding: emb}, nil
+	return &Memory{ID: id, Facet: legacy, Facets: facets, Statement: statement, Subject: subject, Confidence: confidence, Status: "active", Provenance: provenance, CreatedAt: now, UpdatedAt: now, Embedding: emb}, nil
+}
+
+// SetMemoryFacets replaces a memory's facet list (<=3, validated),
+// mirroring the first facet into the legacy column. The curation
+// task is the single writer of facet assignments (Section 8).
+func (s *UserStore) SetMemoryFacets(id int64, facets []string) error {
+	facets, err := ValidateFacetList(facets)
+	if err != nil {
+		return err
+	}
+	legacy := ""
+	if len(facets) > 0 {
+		legacy = facets[0]
+	}
+	res, err := s.db.Exec(`UPDATE memories SET facet = ?, facets = ?, updated_at = ? WHERE id = ?`, legacy, MarshalFacetList(facets), nowUTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *UserStore) GetMemory(id int64) (*Memory, error) {

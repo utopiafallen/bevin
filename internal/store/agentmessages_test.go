@@ -299,6 +299,20 @@ func TestMigrateV25AgentMessagingBackfill(t *testing.T) {
 	if _, err := us.db.Exec(`ALTER TABLE conversations DROP COLUMN kv_cache_purged_at`); err != nil {
 		t.Fatalf("dropping conversations.kv_cache_purged_at: %v", err)
 	}
+	// v37 (persona core) sits above v36 the same way (its CREATE
+	// TABLEs are idempotent): the rollback drops its columns or the
+	// re-open's v37 ALTERs hit duplicates.
+	for _, drop := range []string{
+		`ALTER TABLE memories DROP COLUMN facets`,
+		`ALTER TABLE profile DROP COLUMN facets`,
+		`ALTER TABLE workspaces DROP COLUMN tags`,
+		`ALTER TABLE conversations DROP COLUMN persona_id`,
+		`ALTER TABLE conversations DROP COLUMN persona_snapshot`,
+	} {
+		if _, err := us.db.Exec(drop); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The version table carries one row per APPLIED migration — drop
 	// the v25 row (the max becomes 24).
 	if _, err := us.db.Exec(`DELETE FROM schema_version WHERE version > 24`); err != nil {

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/utopiafallen/bevin/internal/profile"
-	"github.com/utopiafallen/bevin/internal/prompt"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/store"
 )
@@ -265,15 +264,10 @@ func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle
 	// written first, then the in-memory row mirrors it — the turn's rebuilt
 	// request (and the marker's "to" estimate below) must carry the fresh
 	// prompt, not the stale one this conv was created with.
-	ptxt, err := us.ProfileText()
-	if err != nil {
+	// Persona-filtered under the conversation's frozen snapshot:
+	// a gated profile entry must not re-enter at compaction.
+	if err := bakeFrozenPrompt(us, conv); err != nil {
 		return 0, 0, false, err
-	}
-	if fresh := prompt.SystemPrompt(ptxt); fresh != conv.FrozenSystemPrompt {
-		if err := us.SetFrozenSystemPrompt(conv.ID, fresh); err != nil {
-			return 0, 0, false, err
-		}
-		conv.FrozenSystemPrompt = fresh
 	}
 	// Re-render the skill block SNAPSHOT — this is the re-render point: the live re-read of the
 	// active set (AGENTS.md append included) is stored, so the "to"

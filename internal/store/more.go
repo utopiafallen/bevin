@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"sort"
 	"strings"
 	"time"
 )
@@ -336,24 +335,32 @@ func (s *UserStore) MaxSkillUpdatedAt() (int64, error) {
 // ---- P11 workspace ----
 
 type Workspace struct {
-	ID          string    `json:"id"`
-	Title       string    `json:"title"`
-	Description string    `json:"description"`
-	AgentNotes  string    `json:"agent_notes"`
-	CreatedAt   string    `json:"created_at"`
-	Size        int64     `json:"size"`
-	Status      string    `json:"status"`
-	FolderPath  string    `json:"folder_path"`
-	Embedding   []float32 `json:"-"`
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	AgentNotes  string `json:"agent_notes"`
+	CreatedAt   string `json:"created_at"`
+	Size        int64  `json:"size"`
+	Status      string `json:"status"`
+	FolderPath  string `json:"folder_path"`
+	// Tags: user-set disclosure tags (<=3, persona core Stage 1).
+	// The workspace-file search leg returns only workspaces whose
+	// tags are a subset of the active persona's allowed facets;
+	// untagged workspaces are core-only. Agent-created workspaces
+	// default untagged.
+	Tags      []string  `json:"tags,omitempty"`
+	Embedding []float32 `json:"-"`
 }
 
-const wsCols = `id, title, description, agent_notes, created_at, size, status, folder_path, embedding`
+const wsCols = `id, title, description, agent_notes, created_at, size, status, folder_path, embedding, tags`
 
 func scanWS(rs interface{ Scan(...any) error }, w *Workspace) error {
 	var emb []byte
-	if err := rs.Scan(&w.ID, &w.Title, &w.Description, &w.AgentNotes, &w.CreatedAt, &w.Size, &w.Status, &w.FolderPath, &emb); err != nil {
+	var tagsRaw string
+	if err := rs.Scan(&w.ID, &w.Title, &w.Description, &w.AgentNotes, &w.CreatedAt, &w.Size, &w.Status, &w.FolderPath, &emb, &tagsRaw); err != nil {
 		return err
 	}
+	w.Tags = ParseFacetList(tagsRaw)
 	if len(emb) > 0 {
 		w.Embedding = blobEmbed(emb)
 	}
@@ -420,6 +427,25 @@ func (s *UserStore) UpdateWorkspaceNotes(id, notes string) error {
 // into a not-found answer).
 func (s *UserStore) UpdateWorkspaceDescription(id, description string) error {
 	res, err := s.db.Exec(`UPDATE workspaces SET description = ? WHERE id = ?`, description, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetWorkspaceTags replaces a workspace's user-set tags (<=3,
+// validated). The disclosure gate on the workspace-file search leg
+// keys on these; setting tags is a user act (Stage 2 UI), not an
+// agent write.
+func (s *UserStore) SetWorkspaceTags(id string, tags []string) error {
+	tags, err := ValidateFacetList(tags)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`UPDATE workspaces SET tags = ? WHERE id = ?`, MarshalFacetList(tags), id)
 	if err != nil {
 		return err
 	}
@@ -824,6 +850,9 @@ type ProfileKV struct {
 	Value     string `json:"value"`
 	Source    string `json:"source"`
 	UpdatedAt string `json:"updated_at"`
+	// Facets: disclosure facet list (<=3, persona core Stage 1).
+	// Unfaceted KVs are hidden under every non-core persona.
+	Facets []string `json:"facets,omitempty"`
 }
 
 func (s *UserStore) SetProfile(key, value, source string) error {
@@ -835,6 +864,45 @@ func (s *UserStore) SetProfile(key, value, source string) error {
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value, source = excluded.source, updated_at = excluded.updated_at`,
 		key, value, source, nowUTC())
 	return err
+}
+
+// SetProfileFacets replaces a profile KV's facet list (<=3,
+// validated). Curation maintains it (Section 8); a value upsert via
+// SetProfile preserves the existing facets.
+func (s *UserStore) SetProfileFacets(key string, facets []string) error {
+	facets, err := ValidateFacetList(facets)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`UPDATE profile SET facets = ? WHERE key = ?`, MarshalFacetList(facets), key)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetProfileEntries returns every profile KV with its facets, in
+// key order (the persona-filtered bake's input).
+func (s *UserStore) GetProfileEntries() ([]ProfileKV, error) {
+	rows, err := s.db.Query(`SELECT key, value, source, updated_at, facets FROM profile ORDER BY key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProfileKV
+	for rows.Next() {
+		var kv ProfileKV
+		var facetsRaw string
+		if err := rows.Scan(&kv.Key, &kv.Value, &kv.Source, &kv.UpdatedAt, &facetsRaw); err != nil {
+			return nil, err
+		}
+		kv.Facets = ParseFacetList(facetsRaw)
+		out = append(out, kv)
+	}
+	return out, rows.Err()
 }
 
 func (s *UserStore) GetProfile() (map[string]string, error) {
@@ -854,26 +922,35 @@ func (s *UserStore) GetProfile() (map[string]string, error) {
 	return out, rows.Err()
 }
 
-// ProfileText assembles the profile into "key: value" lines (for injection
-// into the system prompt).
+// ProfileText assembles the profile into "key: value" lines (for
+// injection into the system prompt) — the core view: every entry.
 func (s *UserStore) ProfileText() (string, error) {
-	kv, err := s.GetProfile()
+	return s.ProfileTextForSnapshot(nil)
+}
+
+// ProfileTextForSnapshot assembles the profile filtered by a persona
+// snapshot (strict inclusion): a KV reaches the frozen prompt only
+// when its facet set is non-empty and a subset of the allowed
+// facets. Nil/core sees everything, including unfaceted KVs. This is
+// the persona-filtered bake used at conversation creation and at
+// compaction re-bake (buildRequestCore renders only the frozen
+// prompt, so the bake is the gate).
+func (s *UserStore) ProfileTextForSnapshot(snap *PersonaSnapshot) (string, error) {
+	entries, err := s.GetProfileEntries()
 	if err != nil {
 		return "", err
 	}
-	keys := make([]string, 0, len(kv))
-	for k := range kv {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	var b strings.Builder
-	for _, k := range keys {
-		if kv[k] == "" {
+	for _, kv := range entries {
+		if kv.Value == "" {
 			continue
 		}
-		b.WriteString(k)
+		if !FacetsVisible(kv.Facets, snap) {
+			continue
+		}
+		b.WriteString(kv.Key)
 		b.WriteString(": ")
-		b.WriteString(kv[k])
+		b.WriteString(kv.Value)
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n"), nil

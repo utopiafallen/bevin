@@ -733,6 +733,42 @@ ALTER TABLE tasks ADD COLUMN memory_end INTEGER;
 		version: 36,
 		up:      `ALTER TABLE conversations ADD COLUMN kv_cache_purged_at TEXT NOT NULL DEFAULT '';`,
 	},
+	{
+		// v37: persona core Stage 1 (persona-design-core.md Section 6).
+		// P27 personas + P28 facet vocabulary; Memory.Facet (single
+		// string) gains a facets JSON array (existing values wrap as
+		// 1-element lists — the legacy facet column is retained for
+		// the FTS index and mirrors the first facet); profile KVs
+		// gain facets; workspaces gain tags (<=3, user-set); every
+		// conversation gains persona_id + persona_snapshot, frozen at
+		// creation. Core is a built-in constant, not a row: the
+		// persona_id default 'core' + empty snapshot parse as core,
+		// so pre-v37 conversations keep seeing everything.
+		version: 37,
+		up: `
+CREATE TABLE IF NOT EXISTS personas (
+	id              TEXT PRIMARY KEY,
+	name            TEXT NOT NULL,
+	allowed_facets  TEXT NOT NULL DEFAULT '[]',
+	history_allowed INTEGER NOT NULL DEFAULT 0,
+	style           TEXT NOT NULL DEFAULT '',
+	autonomy        TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	updated_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS facets (
+	name       TEXT PRIMARY KEY,
+	created_at TEXT NOT NULL,
+	approved   INTEGER NOT NULL DEFAULT 0
+);
+ALTER TABLE memories ADD COLUMN facets TEXT NOT NULL DEFAULT '[]';
+UPDATE memories SET facets = '[' || json_quote(facet) || ']' WHERE facet <> '';
+ALTER TABLE profile ADD COLUMN facets TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE workspaces ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE conversations ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'core';
+ALTER TABLE conversations ADD COLUMN persona_snapshot TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

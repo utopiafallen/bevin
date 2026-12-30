@@ -93,7 +93,18 @@ func (a *Agent) execSearch(ctx context.Context, handle string, args json.RawMess
 	if limit > searchToolMaxTop {
 		limit = searchToolMaxTop
 	}
-	out, err := a.SearchAll(ctx, handle, q, p.Conversation, p.Workspace, limit)
+	// Persona gate: search under the ACTIVE conversation's frozen
+	// snapshot (fail-closed when it cannot be resolved — see
+	// personaSnapshotForConversation). The active conversation is
+	// its own history; every other leg is gated by the snapshot.
+	activeID := conversationFromContext(ctx)
+	var snap *store.PersonaSnapshot
+	if activeID != "" {
+		if us, uerr := a.userStore(handle); uerr == nil {
+			snap = personaSnapshotForConversation(us, activeID)
+		}
+	}
+	out, err := a.SearchAllWithPersona(ctx, handle, q, p.Conversation, p.Workspace, limit, snap, activeID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return "the conversation or workspace id does not exist — search again without that scope.", nil

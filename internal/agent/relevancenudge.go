@@ -151,6 +151,12 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	var loadedSkills map[string]bool
 	var wsSkills []wsSkillFile
 	var wsID, wsTitle string
+	// Persona gate (Stage 1): the nudge is a pre-search leak channel
+	// if it bypasses the disclosure filter. Resolve the conversation's
+	// frozen snapshot once; every history leg below is gated by it.
+	// An unresolvable conversation fails closed (history off, no
+	// facets) via personaSnapshotForConversation.
+	snap := personaSnapshotForConversation(us, convID)
 	if conv, err := us.GetConversation(convID); err == nil {
 		if keys := store.ParseSkillSet(conv.SkillSet); len(keys) > 0 {
 			loadedSkills = make(map[string]bool, len(keys))
@@ -207,65 +213,70 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	// THE CONVERSATION leg: this conversation's own points are excluded
 	// (its recent turns are already in context — a self-nudge would
 	// point at what the model just said).
-	if hits, err := vi.SearchFilterEx(ctx, handle, query, nudgeMaxHits*2, nil, map[string]string{"conversation_id": convID}); err == nil {
-		// The instrument's candidates (the leg's raw consideration
-		// set — every non-file point, pre-gate: the sub-floor rows are
-		// the floor's data, the nudge's 0.75/0.85 operating point's
-		// calibration input). File-chunk points carry no
-		// conversation_id — the file leg owns them (a mustNot exclusion
-		// can't express "kind != file", so the bogus conversation
-		// entries are dropped here).
-		convHits := make([]SearchHit, 0, len(hits))
-		for _, h := range hits {
-			if h.ConversationID == "" {
-				continue
-			}
-			convHits = append(convHits, h)
-		}
-		cands := make([]RankCandidate, len(convHits))
-		for i, h := range convHits {
-			cands[i] = RankCandidate{
-				Kind:    KindConversation,
-				Cosine:  h.Score,
-				Lexical: lexicalCoverage(query, h.Content),
-			}
-		}
-		ranked := a.rankSearchLeg(handle, RankLegConversation, query, threshold, cands)
-		swept := map[string]bool{}
-		for i := range ranked {
-			h := convHits[i]
-			// THE GATE: the floor gates the FUSED score (the
-			// KindConversation row maps the raw cosine onto the shared
-			// scale, the lexical channel adds the exact-term coverage
-			// — fused 0.75/0.85 is the operating point). The lookup
-			// stays passer-only (the pre-existing cost order), so a
-			// rare crash-window orphan below the floor may ride a log
-			// line un-swept — the instrument tolerates its rank noise.
-			if ranked[i].Fused < threshold {
-				continue
-			}
-			// The title lookup doubles as the ORPHAN check: a point
-			// whose conversation is gone (a deletion made before the
-			// delete-time sweep, or a crash in the commit→sweep window)
-			// must not feed a deleted conversation's text into the
-			// model's context — drop it, and sweep the residue so the
-			// collection converges.
-			c, cerr := us.GetConversation(h.ConversationID)
-			if cerr != nil {
-				if !swept[h.ConversationID] {
-					swept[h.ConversationID] = true
-					if serr := vi.DeleteConversationPoints(ctx, handle, h.ConversationID); serr != nil {
-						logVectorIndexError("sweep orphan points (nudge)", serr)
-					}
+	// Persona gate: every hit here is cross-conversation history
+	// (own points are excluded by the filter), so history off =
+	// no conversation leg.
+	if snap.HistoryOK() {
+		if hits, err := vi.SearchFilterEx(ctx, handle, query, nudgeMaxHits*2, nil, map[string]string{"conversation_id": convID}); err == nil {
+			// The instrument's candidates (the leg's raw consideration
+			// set — every non-file point, pre-gate: the sub-floor rows are
+			// the floor's data, the nudge's 0.75/0.85 operating point's
+			// calibration input). File-chunk points carry no
+			// conversation_id — the file leg owns them (a mustNot exclusion
+			// can't express "kind != file", so the bogus conversation
+			// entries are dropped here).
+			convHits := make([]SearchHit, 0, len(hits))
+			for _, h := range hits {
+				if h.ConversationID == "" {
+					continue
 				}
-				continue
+				convHits = append(convHits, h)
 			}
-			history = append(history, nudgeHit{
-				key:      fmt.Sprintf("msg:%s:%d", h.ConversationID, h.Seq),
-				identity: fmt.Sprintf("conversation %q (%s)", c.Title, h.Role),
-				text:     h.Content,
-				score:    ranked[i].Fused,
-			})
+			cands := make([]RankCandidate, len(convHits))
+			for i, h := range convHits {
+				cands[i] = RankCandidate{
+					Kind:    KindConversation,
+					Cosine:  h.Score,
+					Lexical: lexicalCoverage(query, h.Content),
+				}
+			}
+			ranked := a.rankSearchLeg(handle, RankLegConversation, query, threshold, cands)
+			swept := map[string]bool{}
+			for i := range ranked {
+				h := convHits[i]
+				// THE GATE: the floor gates the FUSED score (the
+				// KindConversation row maps the raw cosine onto the shared
+				// scale, the lexical channel adds the exact-term coverage
+				// — fused 0.75/0.85 is the operating point). The lookup
+				// stays passer-only (the pre-existing cost order), so a
+				// rare crash-window orphan below the floor may ride a log
+				// line un-swept — the instrument tolerates its rank noise.
+				if ranked[i].Fused < threshold {
+					continue
+				}
+				// The title lookup doubles as the ORPHAN check: a point
+				// whose conversation is gone (a deletion made before the
+				// delete-time sweep, or a crash in the commit→sweep window)
+				// must not feed a deleted conversation's text into the
+				// model's context — drop it, and sweep the residue so the
+				// collection converges.
+				c, cerr := us.GetConversation(h.ConversationID)
+				if cerr != nil {
+					if !swept[h.ConversationID] {
+						swept[h.ConversationID] = true
+						if serr := vi.DeleteConversationPoints(ctx, handle, h.ConversationID); serr != nil {
+							logVectorIndexError("sweep orphan points (nudge)", serr)
+						}
+					}
+					continue
+				}
+				history = append(history, nudgeHit{
+					key:      fmt.Sprintf("msg:%s:%d", h.ConversationID, h.Seq),
+					identity: fmt.Sprintf("conversation %q (%s)", c.Title, h.Role),
+					text:     h.Content,
+					score:    ranked[i].Fused,
+				})
+			}
 		}
 	}
 	// THE FILE leg: ingested doc chunks, all workspaces (the domain
@@ -299,6 +310,18 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 					continue
 				}
 				h := hits[i]
+				// Persona gate: the hit's workspace must pass the
+				// tag-subset rule (unknown workspace fails closed
+				// under non-core).
+				if h.WorkspaceID != "" && !(snap == nil || snap.IsCore()) {
+					// Non-core only: unknown workspace fails
+					// closed; core keeps the hit.
+					if ws, werr := us.GetWorkspace(h.WorkspaceID); werr != nil || !store.WorkspaceTagsVisible(ws.Tags, snap) {
+						continue
+					}
+				} else if h.WorkspaceID == "" && !(snap == nil || snap.IsCore()) {
+					continue
+				}
 				identity := "doc " + h.Path
 				if h.WorkspaceID != "" {
 					if ws, err := us.GetWorkspace(h.WorkspaceID); err == nil {
@@ -341,6 +364,11 @@ func (a *Agent) relevanceNudge(ctx context.Context, us *store.UserStore, handle,
 	if hasMem && qvec != nil {
 		if scored, _, err := a.rankMemoriesScored(ctx, us, query, "", nudgeMemCandidatePool, qvec); err == nil {
 			for _, s := range scored {
+				// Persona gate: strict inclusion on the memory's
+				// facets (unfaceted = hidden under non-core).
+				if !store.FacetsVisible(s.mem.Facets, snap) {
+					continue
+				}
 				if s.cosine < threshold {
 					continue
 				}

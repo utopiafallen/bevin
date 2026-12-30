@@ -1474,11 +1474,7 @@ func (a *Agent) newUserConversation(us *store.UserStore, handle, title, modelID,
 	// Freeze the system prompt at conversation start — the compaction path
 	// re-bakes it (summarize.go), so a deployed base-prompt change reaches
 	// old conversations at their next compaction.
-	ptxt, err := us.ProfileText()
-	if err != nil {
-		return nil, err
-	}
-	if err := us.SetFrozenSystemPrompt(c.ID, prompt.SystemPrompt(ptxt)); err != nil {
+	if err := bakeFrozenPrompt(us, c); err != nil {
 		return nil, err
 	}
 	if effort != "" {
@@ -1559,7 +1555,14 @@ func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originM
 	if err != nil {
 		return nil, 0, err
 	}
-	ptxt, err := us.ProfileText()
+	// Persona-filtered bake under the PARENT's frozen snapshot: the
+	// thread inherits the parent's persona (ForkConversation copies
+	// it), so its fresh prompt must be filtered the same way.
+	parent, err := us.GetConversation(parentID)
+	if err != nil {
+		return nil, 0, err
+	}
+	ptxt, err := us.ProfileTextForSnapshot(parent.Snapshot())
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1732,11 +1735,7 @@ func (a *Agent) Onboard(ctx context.Context, handle, modelID, welcome string) (s
 	}
 	// Same freeze as every conversation — the compaction path re-bakes it
 	// (summarize.go).
-	ptxt, err := us.ProfileText()
-	if err != nil {
-		return "", err
-	}
-	if err := us.SetFrozenSystemPrompt(c.ID, prompt.SystemPrompt(ptxt)); err != nil {
+	if err := bakeFrozenPrompt(us, c); err != nil {
 		return "", err
 	}
 	if welcome != "" {
@@ -2375,7 +2374,22 @@ type profileHit struct {
 // readers normalize with anySlice). The vector-index leg is best-effort (an
 // unconfigured index or a sidecar blip leaves the local sources intact);
 // a store failure is a real error.
+// SearchAll is the persona-unaware entry point (the search page):
+// it runs under the built-in core persona, which sees everything.
+// Model-facing callers use SearchAllWithPersona with the active
+// conversation's frozen snapshot.
 func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, workspaceID string, limit int) (map[string]any, error) {
+	return a.SearchAllWithPersona(ctx, handle, query, conversationID, workspaceID, limit, nil, "")
+}
+
+// SearchAllWithPersona is SearchAll post-filtered by a persona
+// snapshot (persona core Stage 1, Section 3): memory, profile,
+// history (cross-conversation) and workspace-file legs are filtered
+// at return by strict inclusion; nil snapshot = core. A history
+// hit is allowed only for the active conversation itself
+// (activeConversationID) — every other conversation leg is
+// cross-conversation history, gated by the snapshot's history flag.
+func (a *Agent) SearchAllWithPersona(ctx context.Context, handle, query, conversationID, workspaceID string, limit int, snap *store.PersonaSnapshot, activeConversationID string) (map[string]any, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -2389,14 +2403,20 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 		"vault":         []any{},
 	}
 	totals := map[string]int{}
-	if conversationID != "" {
-		if hits, total, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
+	// Persona gate: the conversation leg is cross-conversation history
+	// unless it scopes to the active conversation itself (its own
+	// transcript is the conversation). History off = no leg.
+	ownHistory := conversationID != "" && conversationID == activeConversationID
+	if ownHistory || snap.HistoryOK() {
+		if conversationID != "" {
+			if hits, total, err := a.SearchConversationsInConversation(ctx, handle, conversationID, query, limit); err == nil {
+				out["conversations"] = toAnySection(hits)
+				totals["conversations"] = total
+			}
+		} else if hits, total, err := a.SearchConversations(ctx, handle, query, limit); err == nil {
 			out["conversations"] = toAnySection(hits)
 			totals["conversations"] = total
 		}
-	} else if hits, total, err := a.SearchConversations(ctx, handle, query, limit); err == nil {
-		out["conversations"] = toAnySection(hits)
-		totals["conversations"] = total
 	}
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -2415,17 +2435,31 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// Best-effort like the conversation leg: a store failure here leaves
 	// the other sources intact.
 	if mems, memTotal, merr := a.rankMemories(ctx, us, query, conversationID, limit); merr == nil && mems != nil {
-		out["memories"] = toAnySection(mems)
-		totals["memories"] = memTotal
+		// Persona gate at return: strict inclusion on facets.
+		kept := make([]store.Memory, 0, len(mems))
+		for _, m := range mems {
+			if store.FacetsVisible(m.Facets, snap) {
+				kept = append(kept, m)
+			}
+		}
+		if snap == nil || snap.IsCore() {
+			totals["memories"] = memTotal
+		} else {
+			totals["memories"] = len(kept)
+		}
+		out["memories"] = toAnySection(kept)
 	}
-	kv, err := us.GetProfile()
+	entries, err := us.GetProfileEntries()
 	if err != nil {
 		return nil, err
 	}
 	var profileHits []profileHit
-	for k, v := range kv {
-		if strings.Contains(strings.ToLower(k), strings.ToLower(query)) || strings.Contains(strings.ToLower(v), strings.ToLower(query)) {
-			profileHits = append(profileHits, profileHit{k, v})
+	for _, kv := range entries {
+		if !store.FacetsVisible(kv.Facets, snap) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(kv.Key), strings.ToLower(query)) || strings.Contains(strings.ToLower(kv.Value), strings.ToLower(query)) {
+			profileHits = append(profileHits, profileHit{kv.Key, kv.Value})
 		}
 	}
 	// The profile has no ranking: sort by key so the section is
@@ -2438,16 +2472,21 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	}
 	out["profile"] = toAnySection(profileHits)
 	if workspaceID != "" {
-		if _, err := us.GetWorkspace(workspaceID); err != nil {
-			return nil, err
-		}
-		files, err := us.SearchWorkspaceFiles(workspaceID, query, limit)
+		ws, err := us.GetWorkspace(workspaceID)
 		if err != nil {
 			return nil, err
 		}
-		out["workspace"] = toAnySection(files)
-		if n, cerr := us.CountWorkspaceFiles(workspaceID, query); cerr == nil {
-			totals["workspace"] = n
+		// Persona gate: only workspaces whose tags are a subset of
+		// the allowed facets (untagged = core only).
+		if store.WorkspaceTagsVisible(ws.Tags, snap) {
+			files, err := us.SearchWorkspaceFiles(workspaceID, query, limit)
+			if err != nil {
+				return nil, err
+			}
+			out["workspace"] = toAnySection(files)
+			if n, cerr := us.CountWorkspaceFiles(workspaceID, query); cerr == nil {
+				totals["workspace"] = n
+			}
 		}
 	}
 	// THE FILE CONTENT leg:
@@ -2460,7 +2499,36 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	if vi := a.vectorIndex(); vi != nil {
 		if hits, err := vi.SearchFiles(ctx, handle, query, workspaceID, limit); err == nil && len(hits) > 0 {
 			a.rankFileLeg(handle, query, hits)
-			out["file_content"] = toAnySection(hits)
+			// Persona gate: each hit's workspace must pass the tag
+			// subset rule (a scoped workspaceID already gated above,
+			// but the global leg spans every workspace).
+			kept := hits[:0]
+			wsCache := map[string]*store.Workspace{}
+			for _, h := range hits {
+				if h.WorkspaceID == "" {
+					if snap == nil || snap.IsCore() {
+						kept = append(kept, h)
+					}
+					continue
+				}
+				w, ok := wsCache[h.WorkspaceID]
+				if !ok {
+					if gw, gerr := us.GetWorkspace(h.WorkspaceID); gerr == nil {
+						w = gw
+					}
+					wsCache[h.WorkspaceID] = w
+				}
+				if snap == nil || snap.IsCore() {
+					// Core sees everything, including hits whose
+					// workspace row is not in this store.
+					kept = append(kept, h)
+				} else if w != nil && store.WorkspaceTagsVisible(w.Tags, snap) {
+					kept = append(kept, h)
+				}
+			}
+			if len(kept) > 0 {
+				out["file_content"] = toAnySection(kept)
+			}
 		}
 	}
 	// THE WORKSPACES leg: title + description, hybrid (lexical + Go-side
@@ -2468,7 +2536,17 @@ func (a *Agent) SearchAll(ctx context.Context, handle, query, conversationID, wo
 	// global, like the profile: "does a workspace already cover this?"
 	// has no conversation/workspace scope of its own.
 	if wsHits := a.searchWorkspaces(ctx, us, query, limit); len(wsHits) > 0 {
-		out["workspaces"] = toAnySection(wsHits)
+		// Persona gate at return: same tag-subset rule as the
+		// workspace-file legs.
+		kept := make([]workspaceHit, 0, len(wsHits))
+		for _, h := range wsHits {
+			if store.WorkspaceTagsVisible(h.Workspace.Tags, snap) {
+				kept = append(kept, h)
+			}
+		}
+		if len(kept) > 0 {
+			out["workspaces"] = toAnySection(kept)
+		}
 	}
 	// THE VAULT leg: the stored credentials' name + label (the
 	// description), hybrid — the workspaces precedent (a handful of

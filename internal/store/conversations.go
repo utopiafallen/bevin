@@ -120,6 +120,15 @@ type Conversation struct {
 	ParentConversationID *string `json:"parent_conversation_id,omitempty"`
 	OriginMessageID      *int64  `json:"origin_message_id,omitempty"`
 	OriginSeq            int     `json:"origin_seq,omitempty"`
+
+	// PersonaID / PersonaSnapshot: the disclosure persona frozen at
+	// creation (persona core Stage 1, Section 6). PersonaSnapshot is
+	// the JSON resolution (allowed facets, history flag, style,
+	// autonomy, base+overlay, version) — parsed via Snapshot().
+	// 'core' + '' parse as the built-in core persona, so pre-v37
+	// rows keep seeing everything.
+	PersonaID       string `json:"persona_id"`
+	PersonaSnapshot string `json:"persona_snapshot"`
 }
 
 // ErrNotFound is returned when a row is missing.
@@ -130,22 +139,57 @@ var ErrNotFound = errors.New("not found")
 // workspace (the harness workspace is the default), never to none.
 var ErrEmptyWorkspaceID = errors.New("workspace_id must not be empty")
 
+// CreateConversation creates a conversation under the built-in core
+// persona (Stage 1 default: 1:1 interactive → core, Section 7).
+// Persona choice at creation is Stage 2; the snapshot is frozen here.
 func (s *UserStore) CreateConversation(title, activeModelID string) (*Conversation, error) {
+	snap := CoreSnapshot()
+	return s.CreateConversationWithPersona(title, activeModelID, &snap)
+}
+
+// CreateConversationWithPersona creates a conversation frozen under
+// the given snapshot (nil = core). The snapshot is serialized once,
+// at creation, and never re-read from the persona row.
+func (s *UserStore) CreateConversationWithPersona(title, activeModelID string, snap *PersonaSnapshot) (*Conversation, error) {
+	if snap == nil {
+		s := CoreSnapshot()
+		snap = &s
+	}
 	id := newID()
 	now := nowUTC()
 	_, err := s.db.Exec(
-		`INSERT INTO conversations (id, title, created_at, last_activity_at, state, active_model_id) VALUES (?,?,?,?, 'active', ?)`,
-		id, title, now, now, activeModelID)
+		`INSERT INTO conversations (id, title, created_at, last_activity_at, state, active_model_id, persona_id, persona_snapshot) VALUES (?,?,?,?, 'active', ?,?,?)`,
+		id, title, now, now, activeModelID, snap.PersonaID, MarshalSnapshot(*snap))
 	if err != nil {
 		return nil, err
 	}
-	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID}, nil
+	return &Conversation{ID: id, Title: title, CreatedAt: now, LastActivityAt: now, State: "active", ActiveModelID: activeModelID, PersonaID: snap.PersonaID, PersonaSnapshot: MarshalSnapshot(*snap)}, nil
 }
 
-const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at, parent_conversation_id, origin_message_id, origin_seq, reflection_nudge`
+// SetConversationPersona freezes a new persona resolution onto a
+// conversation. Stage 1 only stamps at creation; this exists for the
+// creation paths that resolve the snapshot after the row exists
+// (and for tests simulating a non-core creation). It is not a live
+// persona-switch API — a switch means a new conversation.
+func (s *UserStore) SetConversationPersona(id string, snap *PersonaSnapshot) error {
+	if snap == nil {
+		s := CoreSnapshot()
+		snap = &s
+	}
+	res, err := s.db.Exec(`UPDATE conversations SET persona_id = ?, persona_snapshot = ? WHERE id = ?`, snap.PersonaID, MarshalSnapshot(*snap), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const convCols = `id, title, created_at, last_activity_at, state, frozen_system_prompt, prompt_input_versions, owner_task_id, active_model_id, reasoning_effort, purpose, topic, purpose_updated_at, workspace_id, skill_set, skill_block, skill_block_agents_hash, archived_at, last_usage_tokens, purpose_turns, nudge_seen, last_wake_at, parent_conversation_id, origin_message_id, origin_seq, reflection_nudge, persona_id, persona_snapshot`
 
 func scanConv(rs interface{ Scan(...any) error }, c *Conversation) error {
-	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt, &c.ParentConversationID, &c.OriginMessageID, &c.OriginSeq, &c.ReflectionNudge)
+	return rs.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.LastActivityAt, &c.State, &c.FrozenSystemPrompt, &c.PromptInputVersions, &c.OwnerTaskID, &c.ActiveModelID, &c.ReasoningEffort, &c.Purpose, &c.Topic, &c.PurposeUpdatedAt, &c.WorkspaceID, &c.SkillSet, &c.SkillBlock, &c.SkillBlockAgentsHash, &c.ArchivedAt, &c.LastUsageTokens, &c.PurposeTurns, &c.NudgeSeen, &c.LastWakeAt, &c.ParentConversationID, &c.OriginMessageID, &c.OriginSeq, &c.ReflectionNudge, &c.PersonaID, &c.PersonaSnapshot)
 }
 
 func (s *UserStore) GetConversation(id string) (*Conversation, error) {
@@ -325,9 +369,11 @@ func (s *UserStore) ForkConversation(parentID string, originMessageID int64, tit
 	if effort != "" {
 		eff = effort
 	}
-	if _, err := tx.Exec(`INSERT INTO conversations (id, title, created_at, last_activity_at, state, frozen_system_prompt, active_model_id, reasoning_effort, workspace_id, skill_set, skill_block, skill_block_agents_hash, parent_conversation_id, origin_message_id, origin_seq)
-		VALUES (?,?,?,?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, title, now, now, systemPrompt, amID, eff, parent.WorkspaceID, parent.SkillSet, parent.SkillBlock, parent.SkillBlockAgentsHash, parentID, originMessageID, originSeq); err != nil {
+	// A thread inherits the parent's frozen persona snapshot: it is
+	// the same context, not a new activation.
+	if _, err := tx.Exec(`INSERT INTO conversations (id, title, created_at, last_activity_at, state, frozen_system_prompt, active_model_id, reasoning_effort, workspace_id, skill_set, skill_block, skill_block_agents_hash, parent_conversation_id, origin_message_id, origin_seq, persona_id, persona_snapshot)
+		VALUES (?,?,?,?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, title, now, now, systemPrompt, amID, eff, parent.WorkspaceID, parent.SkillSet, parent.SkillBlock, parent.SkillBlockAgentsHash, parentID, originMessageID, originSeq, parent.PersonaID, parent.PersonaSnapshot); err != nil {
 		return nil, 0, err
 	}
 	// The copied prefix: every parent row up to and including the origin
