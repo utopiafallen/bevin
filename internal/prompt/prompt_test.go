@@ -31,6 +31,28 @@ func TestCoreWorkOrientation(t *testing.T) {
 	}
 }
 
+// TestCoreIdentityTone pins the default tone/style: brand-consistent
+// (warm, calm, friendly; never cold/corporate, never loud) with
+// directness and concision retained, and a user-preferred tone — in
+// this conversation or in the profile — superseding the default.
+func TestCoreIdentityTone(t *testing.T) {
+	for _, want := range []string{
+		"warm, calm, and friendly",
+		"direct and concise",
+		"never cold or corporate",
+		"never loud",
+		"A tone or style the user prefers",
+		"supersedes this default",
+	} {
+		if !strings.Contains(coreIdentity, want) {
+			t.Errorf("coreIdentity missing %q — the brand-consistent default tone and its user-preference precedence must stay", want)
+		}
+	}
+	if !strings.Contains(Base, coreIdentity) {
+		t.Error("Base missing coreIdentity")
+	}
+}
+
 // TestCorePersona pins the Section 10 persona policy, assembled
 // immediately after coreIdentity: Bevin/user separation, creation-only
 // freezing, private-1:1 core default, multi-party and job defaults
