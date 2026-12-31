@@ -116,6 +116,13 @@ func (l *Llama) slotCount(ctx context.Context) int {
 // conversation's own cache first.
 const cacheHitThreshold = 0.8
 
+// seedRestoreRatio is the in-memory prefix match below which a new
+// conversation's request is worth restoring the shared prefix seed from
+// disk: above it the slot already holds enough of the request (typically
+// the same system prompt + tools from another conversation) that a disk
+// load would only clobber a better in-memory prefix.
+const seedRestoreRatio = 0.5
+
 // prepareSlotCache pins a conversation's turn to a slot and decides whether to
 // load the conversation's KV cache. It asks the server how much of the outgoing
 // request is already cached in the slot (checkRequestCacheHit); when that is
@@ -127,7 +134,7 @@ const cacheHitThreshold = 0.8
 // The evicted conversation's cache is NOT saved here: the release-save rule
 // already kept its file current through its last slot release (its last
 // turn's end or yield).
-func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChatRequest) int {
+func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChatRequest, model string) int {
 	if convID == "" {
 		return -1
 	}
@@ -144,7 +151,22 @@ func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChat
 	// well enough. Otherwise (stale/different conversation, or the check failed
 	// — fall back to the safe load) load the conversation's own cache.
 	if !ok || ratio <= cacheHitThreshold {
-		l.restoreSlotCache(ctx, slot, cacheFile(convID))
+		if err := l.restoreSlotCache(ctx, slot, cacheFile(convID)); err != nil {
+			// No conversation cache (a new conversation, or a server restart
+			// with a missing file): fall back to the shared prefix seed for
+			// this request's system prompt + tools, when the slot holds
+			// little of the request already — a decent in-memory prefix is
+			// at least as good as a disk load, so only restore the seed on a
+			// poor match. Restore-only: seed files are built pre-emptively
+			// by the agent's seed pass, never here. A missing seed is a safe
+			// no-op on the deployed fork (missing-file restore leaves the
+			// slot untouched) and the request proceeds cold.
+			if !ok || ratio <= seedRestoreRatio {
+				if hash, sok := seedKeyFor(ocr, model); sok {
+					_ = l.restoreSlotCache(ctx, slot, seedFile(hash))
+				}
+			}
+		}
 	}
 	return slot
 }
@@ -216,28 +238,37 @@ func (l *Llama) assignSlotLocked(sc *slotCache, convID string, numSlots int) int
 }
 
 // saveSlotCache saves a slot's KV cache to a file (POST /slots/{id}?action=save).
-// Best-effort: failures are logged, never fatal.
-func (l *Llama) saveSlotCache(ctx context.Context, slot int, filename string) {
-	_ = l.slotAction(ctx, "save", slot, map[string]any{"filename": filename}, "save", filename)
+// Best-effort: failures are logged; callers that must know (seed generation)
+// read the error, the release-save path ignores it.
+func (l *Llama) saveSlotCache(ctx context.Context, slot int, filename string) error {
+	return l.slotAction(ctx, "save", slot, map[string]any{"filename": filename}, "save", filename)
 }
 
 // restoreSlotCache restores a slot's KV cache from a file
 // (POST /slots/{id}?action=restore). Best-effort: a missing/mismatched file is
-// a non-fatal failure (the slot then starts with a cold cache).
-func (l *Llama) restoreSlotCache(ctx context.Context, slot int, filename string) {
-	_ = l.slotAction(ctx, "restore", slot, map[string]any{"filename": filename}, "restore", filename)
+// a non-fatal failure (the slot then starts with a cold cache). The error is
+// returned so prepareSlotCache can fall back to the prefix seed when the
+// conversation's own file is absent.
+func (l *Llama) restoreSlotCache(ctx context.Context, slot int, filename string) error {
+	return l.slotAction(ctx, "restore", slot, map[string]any{"filename": filename}, "restore", filename)
 }
 
-// deleteSlotCache deletes a conversation's on-disk KV cache file on the
-// server (POST /slots/{id}?action=delete). The fork's delete action is
+// deleteSlotCache deletes an on-disk KV cache file on the server
+// (POST /slots/{id}?action=delete). The fork's delete action is
 // SLOT-AGNOSTIC: it removes the named file and never touches any slot's
 // in-memory KV state, so any valid slot id serves as the address (slot 0
 // always exists). Best-effort: a server failure is logged, never fatal —
-// the caller that needs to know (the archive purge sweep) reads the
-// returned error and retries on a later tick.
-func (l *Llama) deleteSlotCache(ctx context.Context, slot int, convID string) error {
-	filename := cacheFile(convID)
+// the caller that needs to know (the archive purge sweep, the seed orphan
+// cleanup) reads the returned error and retries on a later tick.
+func (l *Llama) deleteSlotCache(ctx context.Context, slot int, filename string) error {
 	return l.slotAction(ctx, "delete", slot, map[string]any{"filename": filename}, "delete", filename)
+}
+
+// DeleteSeedCache deletes a prefix-seed file (cache_seed_<hash>.bin) on the
+// llama server at baseURL — the seed pass's orphan cleanup. Slot-agnostic
+// like the conversation delete; a missing file is a server-side no-op.
+func DeleteSeedCache(ctx context.Context, baseURL, apiKey, hash string) error {
+	return NewLlama(baseURL, apiKey).deleteSlotCache(ctx, 0, seedFile(hash))
 }
 
 // SaveConversationCache saves the conversation's pinned slot's KV cache to
@@ -298,7 +329,7 @@ func DeleteLlamaConversationCache(ctx context.Context, baseURL, convID, apiKey s
 		}
 	}
 	sc.mu.Unlock()
-	return NewLlama(baseURL, apiKey).deleteSlotCache(ctx, 0, convID)
+	return NewLlama(baseURL, apiKey).deleteSlotCache(ctx, 0, cacheFile(convID))
 }
 
 // slotAction issues a native slot API call at the server root:

@@ -48,6 +48,12 @@ type Agent struct {
 	// scheduler.go): each model's turns run up to its slot count, FIFO.
 	sched *Scheduler
 
+	// seedMu guards seedCancels: the in-flight prefix-seed passes,
+	// keyed by model ID (see kv_seed.go). A new RequestSeedPass
+	// cancels and replaces a pool's in-flight pass.
+	seedMu      sync.Mutex
+	seedCancels map[string]*seedCancel
+
 	// onQueueDelivery is the server-installed hook for a queued user
 	// message's delivery (the mid-loop injection, or an interactive
 	// turn's start delivery): the server broadcasts the "queue" nudge —
@@ -631,6 +637,9 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// sweep deletes caches that have stayed archived past the grace
 	// period). Same lifecycle as the other sweeps.
 	a.startArchiveKVCacheSweep(a.ingestCtx)
+	// Pre-emptive prefix-seed pass for llama providers (scheduler jobs
+	// per pool, never blocking startup).
+	a.RequestSeedPass()
 	// The provider health monitor (PROVIDER HEALTH — the periodic Models()
 	// probe pass; the live-call marks come from the turn loop). OPT-IN via
 	// WithHealthProbe (the server's wiring enables it; hand-built test
@@ -1025,6 +1034,9 @@ func (a *Agent) Reload(cfg *config.ServerConfig) error {
 			poked[x.PoolID] = true
 		}
 	}
+	// A config change can alter the llama set or the tool surface:
+	// re-run the prefix-seed pass (supersedes any in-flight pass).
+	a.RequestSeedPass()
 	return nil
 }
 

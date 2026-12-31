@@ -118,7 +118,11 @@ func (a *Agent) CreatePersona(handle, name string, allowedFacets []string, histo
 	if err != nil {
 		return nil, err
 	}
-	return us.CreatePersona(name, allowedFacets, historyAllowed, style, autonomy)
+	p, err := us.CreatePersona(name, allowedFacets, historyAllowed, style, autonomy)
+	if err == nil {
+		a.RequestSeedPass()
+	}
+	return p, err
 }
 
 // UpdatePersona edits a persona definition; existing conversations
@@ -129,7 +133,11 @@ func (a *Agent) UpdatePersona(handle, id, name string, allowedFacets []string, h
 	if err != nil {
 		return nil, err
 	}
-	return us.UpdatePersona(id, name, allowedFacets, historyAllowed, style, autonomy)
+	p, err := us.UpdatePersona(id, name, allowedFacets, historyAllowed, style, autonomy)
+	if err == nil {
+		a.RequestSeedPass()
+	}
+	return p, err
 }
 
 // ListFacets returns the full P28 facet vocabulary for the
