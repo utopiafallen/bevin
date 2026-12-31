@@ -41,13 +41,13 @@ func TestTurnStreamerLifecycle(t *testing.T) {
 	ts := newTurnStreamer()
 	const conv = "conv-1"
 
-	if _, _, _, _, ok := ts.attach(conv); ok {
+	if _, _, _, _, _, ok := ts.attach(conv); ok {
 		t.Fatal("attach before start: ok = true, want false")
 	}
 	ts.start(conv)
 
 	// The first viewer (the originating stream) sees the whole turn.
-	ch1, cancel1, r, x, ok := ts.attach(conv)
+	ch1, cancel1, r, x, _, ok := ts.attach(conv)
 	if !ok || r != "" || x != "" {
 		t.Fatalf("first attach = (ok=%v, %q, %q), want (true, \"\", \"\")", ok, r, x)
 	}
@@ -58,7 +58,7 @@ func TestTurnStreamerLifecycle(t *testing.T) {
 	ts.publish(conv, "message", map[string]any{"reasoning": " think", "delta": ""})
 	//...and a late viewer attaches: its snapshot carries exactly what
 	// the store does NOT have yet (the in-flight bubble).
-	ch2, cancel2, r2, x2, ok2 := ts.attach(conv)
+	ch2, cancel2, r2, x2, _, ok2 := ts.attach(conv)
 	if !ok2 || r2 != "let me think" || x2 != "" {
 		t.Fatalf("late attach snapshot = (ok=%v, %q, %q), want (true, \"let me think\", \"\")", ok2, r2, x2)
 	}
@@ -66,7 +66,7 @@ func TestTurnStreamerLifecycle(t *testing.T) {
 
 	// A tool call starts a fresh bubble: the snapshot is empty again.
 	ts.publish(conv, "tool", map[string]string{"name": "exec"})
-	if _, _, r3, x3, _ := ts.attach(conv); r3 != "" || x3 != "" {
+	if _, _, r3, x3, _, _ := ts.attach(conv); r3 != "" || x3 != "" {
 		t.Fatalf("snapshot after tool = (%q, %q), want empty (a fresh bubble)", r3, x3)
 	}
 
@@ -82,7 +82,7 @@ func TestTurnStreamerLifecycle(t *testing.T) {
 	}
 
 	// The turn is gone: attach refused, publish a no-op.
-	if _, _, _, _, ok := ts.attach(conv); ok {
+	if _, _, _, _, _, ok := ts.attach(conv); ok {
 		t.Fatal("attach after end: ok = true, want false")
 	}
 	ts.publish(conv, "message", map[string]any{"delta": "x"}) // must not panic
@@ -98,7 +98,7 @@ func TestTurnStreamerPreempt(t *testing.T) {
 	const conv = "conv-1"
 
 	ts.start(conv)
-	ch, cancel, _, _, ok := ts.attach(conv)
+	ch, cancel, _, _, _, ok := ts.attach(conv)
 	if !ok {
 		t.Fatal("attach: ok = false")
 	}
@@ -133,7 +133,7 @@ func TestTurnStreamerDropOldest(t *testing.T) {
 	const conv = "conv-1"
 
 	ts.start(conv)
-	ch, cancel, _, _, _ := ts.attach(conv)
+	ch, cancel, _, _, _, _ := ts.attach(conv)
 	defer cancel()
 
 	for i := 0; i < 40; i++ {

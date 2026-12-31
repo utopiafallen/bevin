@@ -190,6 +190,16 @@ type Chunk struct {
 	AssistantSeq *int
 	ReplyStart   bool
 
+	// ReplyToken: the row-identity key for the reply row this call
+	// produces (the assistant-row twin of ClientToken for user rows).
+	// Minted at ReplyStart — before the row persists — and stamped on
+	// the row's AppendMessage, so the UI binds its live bubble by token
+	// at render time and a sync pull adopts it by token instead of
+	// guessing from content/reasoning. Rides the "reply_start" event
+	// (the bubble's key), the "assistant"/"reply_seq" identity events
+	// (confirmation), and the re-attach snapshot.
+	ReplyToken string
+
 	// QueueRowID: the delivered queue row's identity (the interactive
 	// turn's head — the row the turn's user message was delivered FROM,
 	// nil for task/direct turns that carry no queue row). It rides the

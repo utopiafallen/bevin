@@ -39,6 +39,7 @@ type inflightTurn struct {
 	subs      map[chan turnEvent]struct{}
 	reasoning string // current bubble: accumulated reasoning
 	text      string // current bubble: accumulated content
+	token     string // current bubble: the ReplyStart-minted identity key
 }
 
 // turnEvent is one event on the fan-out (the same name/payload pairs the
@@ -80,17 +81,17 @@ func (t *turnStreamer) start(convID string) {
 // (the late joiner's catch-up). ok=false when no turn is in flight (the
 // endpoint answers 409 — the common case: the persisted history IS the
 // whole story).
-func (t *turnStreamer) attach(convID string) (<-chan turnEvent, func(), string, string, bool) {
+func (t *turnStreamer) attach(convID string) (<-chan turnEvent, func(), string, string, string, bool) {
 	t.mu.Lock()
 	it, ok := t.turns[convID]
 	t.mu.Unlock()
 	if !ok {
-		return nil, nil, "", "", false
+		return nil, nil, "", "", "", false
 	}
 	ch := make(chan turnEvent, turnStreamBuf)
 	it.mu.Lock()
 	it.subs[ch] = struct{}{}
-	reasoning, text := it.reasoning, it.text
+	reasoning, text, token := it.reasoning, it.text, it.token
 	it.mu.Unlock()
 	// The turn can END between the lookup and the subscribe: the terminal
 	// would then never reach this viewer (it was broadcast before we
@@ -103,14 +104,14 @@ func (t *turnStreamer) attach(convID string) (<-chan turnEvent, func(), string, 
 		it.mu.Lock()
 		delete(it.subs, ch)
 		it.mu.Unlock()
-		return nil, nil, "", "", false
+		return nil, nil, "", "", "", false
 	}
 	cancel := func() {
 		it.mu.Lock()
 		delete(it.subs, ch)
 		it.mu.Unlock()
 	}
-	return ch, cancel, reasoning, text, true
+	return ch, cancel, reasoning, text, token, true
 }
 
 // publish fans one event out to every attached viewer (the originating
@@ -133,7 +134,7 @@ func (t *turnStreamer) publish(convID, name string, payload any) {
 	// carrier row was persisted) or the "assistant" event (a tool-less
 	// mid-turn row was persisted). The client's rendering uses the same
 	// boundaries (the tool rows land, the model's next reply below them).
-	if name == "message" || name == "tool" || name == "assistant" {
+	if name == "message" || name == "tool" || name == "assistant" || name == "reply_start" {
 		it.mu.Lock()
 		switch name {
 		case "message":
@@ -145,8 +146,15 @@ func (t *turnStreamer) publish(convID, name string, payload any) {
 					it.text += d
 				}
 			}
+		case "reply_start":
+			// The fresh bubble's identity key (the next reply's row).
+			if p, ok := payload.(map[string]any); ok {
+				if tok, ok := p["token"].(string); ok {
+					it.token = tok
+				}
+			}
 		case "tool", "assistant":
-			it.reasoning, it.text = "", ""
+			it.reasoning, it.text, it.token = "", "", ""
 		}
 		it.mu.Unlock()
 	}
@@ -218,7 +226,7 @@ func (a *App) attachTurnStream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found"})
 		return
 	}
-	ch, cancel, reasoning, text, ok := a.turns.attach(id)
+	ch, cancel, reasoning, text, token, ok := a.turns.attach(id)
 	if !ok {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "no in-flight turn"})
 		return
@@ -249,7 +257,11 @@ func (a *App) attachTurnStream(w http.ResponseWriter, r *http.Request) {
 	// The snapshot ALWAYS goes (see the doc: the attach handshake — the
 	// client creates its thinking placeholder off it, even for an empty
 	// bubble).
-	if err := writeEvent("snapshot", map[string]any{"reasoning": reasoning, "text": text}); err != nil {
+	snap := map[string]any{"reasoning": reasoning, "text": text}
+	if token != "" {
+		snap["token"] = token // the in-flight bubble's identity key
+	}
+	if err := writeEvent("snapshot", snap); err != nil {
 		return
 	}
 	keepaliveStop := make(chan struct{})

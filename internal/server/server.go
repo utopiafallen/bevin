@@ -2015,6 +2015,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	// The final reply row's persisted seq (the ReplySeq chunk — captured
 	// like usage, not an event): the done payload's reply_seq.
 	var replySeq int
+	var replyToken string
 	// Turn timing for the perf stats the UI prints under the reply: total
 	// elapsed (start → stream end) + the time to the FIRST content delta
 	// (reasoning or text — the "thinking" phase counts; a model that thinks
@@ -2074,15 +2075,24 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// tool-less reply emits no tool event, so the row boundary has
 		// no other signal).
 		if c.AssistantSeq != nil {
-			emitEvent("assistant", map[string]any{"seq": *c.AssistantSeq})
+			ev := map[string]any{"seq": *c.AssistantSeq}
+			if c.ReplyToken != "" {
+				ev["token"] = c.ReplyToken // the row's identity key (ReplyStart minted it)
+			}
+			emitEvent("assistant", ev)
 			return nil
 		}
 		if c.ReplyStart {
-			emitEvent("reply_start", map[string]any{})
+			ev := map[string]any{}
+			if c.ReplyToken != "" {
+				ev["token"] = c.ReplyToken // the UI binds its fresh bubble by it
+			}
+			emitEvent("reply_start", ev)
 			return nil
 		}
 		if c.ReplySeq != nil {
 			replySeq = *c.ReplySeq
+			replyToken = c.ReplyToken
 		}
 		// (No up-front "client gone" skip: emitEvent publishes to the
 		// re-attach fan-out unconditionally — the live view must survive
@@ -2326,6 +2336,9 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		// AFTER the reply row, so it is not always reply_seq).
 		"reply_seq":  replySeq,
 		"newest_seq": newestSeq,
+	}
+	if replyToken != "" {
+		donePayload["token"] = replyToken // the final row's identity key
 	}
 	// The terminal for the re-attach fan-out (turnstream.go): every
 	// attached viewer — the tabs that re-attached mid-turn — sees done

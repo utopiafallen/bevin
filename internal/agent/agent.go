@@ -10,6 +10,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3590,6 +3592,18 @@ const (
 // and falls back to the char/4 estimate. A compaction failure is not fatal
 // (the reply is already persisted) — it is logged + the next turn retries.
 // Returns the reply text + the conversation id.
+// newReplyToken mints a reply row's identity token (the assistant-row
+// twin of the user send's client_token): random, unique per reply. The
+// UI binds its live bubble by it at ReplyStart and the sync pull adopts
+// the persisted row by it — no content or reasoning guessing.
+func newReplyToken() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b)
+}
+
 func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64, emit func(provider.Chunk) error) (string, string, error) {
 	// The conversation id rides the ctx for the memory tools'
 	// per-conversation state (remember's provenance) — harness plumbing,
@@ -3947,6 +3961,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	np := newNoProgress(a.npCfgFor(ctx))
 	stopped := false         // the turn ended on the no-progress confidence threshold
 	persistedInLoop := false // the reply row was persisted inside the loop (runaway)
+	// replyToken: the current model call's reply-row identity (minted at
+	// ReplyStart, stamped on the call's assistant AppendMessage, cleared
+	// once consumed). The UI binds its live bubble by it at render time.
+	replyToken := ""
 	for iter := 0; ; iter++ {
 		tools := wireTools
 		if np.stopped() {
@@ -4065,8 +4083,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			res, err = p.Chat(callCtx, apiName, req)
 		} else {
 			// Row identity: a new reply row begins (the UI's row-boundary
-			// signal — a tool-less reply emits no tool event).
-			if err := emit(provider.Chunk{ReplyStart: true}); err != nil {
+			// signal — a tool-less reply emits no tool event). Mint the
+			// row's identity token now, before the call runs: the UI
+			// binds its fresh bubble by it, and the persist below
+			// stamps it on the row.
+			replyToken = newReplyToken()
+			if err := emit(provider.Chunk{ReplyStart: true, ReplyToken: replyToken}); err != nil {
 				return conv.ID, "", err
 			}
 			res, err = p.Stream(callCtx, apiName, req, emit)
@@ -4329,15 +4351,16 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// another text-only reply is final.
 				continuationProbed++
 				res.Text = stripLeadingTranscriptTimestamp(res.Text)
-				midMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+				midMsg, err := us.AppendMessageWithClientToken(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID, replyToken)
 				if err != nil {
 					return conv.ID, "", err
 				}
 				if emit != nil {
-					if err := emit(provider.Chunk{AssistantSeq: &midMsg.Seq}); err != nil {
+					if err := emit(provider.Chunk{AssistantSeq: &midMsg.Seq, ReplyToken: replyToken}); err != nil {
 						return conv.ID, "", err
 					}
 				}
+				replyToken = ""
 				if _, err := us.AppendMessage(convID, roleCheckin, continuationCheckinText(np), "", "", nil); err != nil {
 					return conv.ID, "", err
 				}
@@ -4354,7 +4377,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// persisted after the loop.
 			stopped = false // the turn completes - it was not stopped
 			res.Text = stripLeadingTranscriptTimestamp(res.Text)
-			midMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+			midMsg, err := us.AppendMessageWithClientToken(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID, replyToken)
 			if err != nil {
 				return conv.ID, "", err
 			}
@@ -4362,10 +4385,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// queue-extended final answer) - the UI tags it with the seq so
 			// the delivered row that follows lands below it.
 			if emit != nil {
-				if err := emit(provider.Chunk{AssistantSeq: &midMsg.Seq}); err != nil {
+				if err := emit(provider.Chunk{AssistantSeq: &midMsg.Seq, ReplyToken: replyToken}); err != nil {
 					return conv.ID, "", err
 				}
 			}
+			replyToken = ""
 			if err := a.persistDeliveredHead(ctx, us, handle, convID, conv, head); err != nil {
 				a.persistTurnFailure(us, conv, err)
 				return conv.ID, "", err
@@ -4396,17 +4420,18 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// (wire-valid complete pairs — the model sees why they never ran, and
 			// the pair can never orphan).
 			res.Text = stripLeadingTranscriptTimestamp(res.Text) + stoppedNotice(np)
-			assistantMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+			assistantMsg, err := us.AppendMessageWithClientToken(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID, replyToken)
 			if err != nil {
 				return conv.ID, "", err
 			}
 			// Row identity: this row IS the turn's reply (the runaway
 			// stop ends the turn here) — the done payload's reply_seq.
 			if emit != nil {
-				if err := emit(provider.Chunk{ReplySeq: &assistantMsg.Seq}); err != nil {
+				if err := emit(provider.Chunk{ReplySeq: &assistantMsg.Seq, ReplyToken: replyToken}); err != nil {
 					return conv.ID, "", err
 				}
 			}
+			replyToken = ""
 			for _, tc := range res.ToolCalls {
 				if emit != nil {
 					if err := emit(provider.Chunk{ToolName: tc.Name, ToolIndex: &tc.Index, ToolSeq: &assistantMsg.Seq}); err != nil {
@@ -4439,7 +4464,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// RESULT back to the model (the self-healing signal), never a turn
 		// failure.
 		res.Text = stripLeadingTranscriptTimestamp(res.Text)
-		assistantMsg, err := us.AppendMessage(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+		assistantMsg, err := us.AppendMessageWithClientToken(convID, roleAssistant, res.Text, res.Reasoning, res.ReasoningSignature, &modelID, replyToken)
 		if err != nil {
 			return conv.ID, "", err
 		}
@@ -4453,10 +4478,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// Row identity: the carrier row IS the UI's live row — the UI tags it
 		// with the seq (the tool rows below carry it on their own).
 		if emit != nil {
-			if err := emit(provider.Chunk{AssistantSeq: &assistantMsg.Seq}); err != nil {
+			if err := emit(provider.Chunk{AssistantSeq: &assistantMsg.Seq, ReplyToken: replyToken}); err != nil {
 				return conv.ID, "", err
 			}
 		}
+		replyToken = ""
 		for ci, tc := range res.ToolCalls {
 			// The UI sees each issued call as an indicator row in the
 			// chat flow (one row per call; the next assistant reply
@@ -4631,7 +4657,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if reviewConv {
 		replyRole = roleSecurityReview
 	}
-	assistantMsg, err := us.AppendMessage(convID, replyRole, res.Text, res.Reasoning, res.ReasoningSignature, &modelID)
+	assistantMsg, err := us.AppendMessageWithClientToken(convID, replyRole, res.Text, res.Reasoning, res.ReasoningSignature, &modelID, replyToken)
 	if err != nil {
 		return conv.ID, "", err
 	}
@@ -4639,10 +4665,11 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// payload carries it (reply_seq) and the UI tags the bubble it was
 	// streaming (the view knows that element — no positional mapping).
 	if emit != nil {
-		if err := emit(provider.Chunk{ReplySeq: &assistantMsg.Seq}); err != nil {
+		if err := emit(provider.Chunk{ReplySeq: &assistantMsg.Seq, ReplyToken: replyToken}); err != nil {
 			return conv.ID, "", err
 		}
 	}
+	replyToken = ""
 	a.indexMessage(ctx, handle, assistantMsg, conv.Title)
 	// The reflection nudge's signal (the normal settle): the turn
 	// cleared the "real work" bar — stamp the conversation so the next
