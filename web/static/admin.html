@@ -545,7 +545,7 @@ function saveAuxModel() {
   const m = S.auxDraft;
   if (!m.base_url) { S.auxFormError = "Base URL is required."; render(); return; }
   if (!m.model_id) { S.auxFormError = "Pick a model — press Detect to list the provider's models."; render(); return; }
-  if (!(m.kinds || []).length) { S.auxFormError = "Pick at least one modality — an aux model with nothing to perceive is dead config."; render(); return; }
+  if (!(m.kinds || []).length) { S.auxFormError = "Pick at least one kind — an aux model with nothing to do is dead config."; render(); return; }
   // Execution slots: a whole number >= 1 (the server clamps to 1 anyway; the
   // form rejects invalid input so the error shows near the field). Skipped
   // while the aux shares a main model's pool — its own count is inert then.
@@ -592,26 +592,28 @@ function renderAuxForm() {
     getError: () => S.auxFormError,
     clearError: () => { S.auxFormError = null; }
   }));
-  // half B: perception model (mirror of the shared renderAuxPerception,
-  // bound to the draft instead of a stored aux entry)
-  const ph = el("div", { class: "config-half" }, el("h4", {}, "Perception model"));
+  // half B: aux model (mirror of the shared renderAuxPerception, bound to
+  // the draft instead of a stored aux entry)
+  const ph = el("div", { class: "config-half" }, el("h4", {}, "Aux model"));
   const sel = el("select", { id: "auxf_sel" });
   const allModels = m._models || [];
   if (!allModels.length) { sel.append(el("option", { value: "" }, "— press Detect —")); }
-  else { allModels.forEach(mm => { const mods = modalitiesFromModel(mm); const hint = mods.length ? "  (" + mods.join(", ") + ")" : ""; const o = el("option", { value: mm.ID }, mm.ID + hint); if (m.model_id === mm.ID) o.selected = true; sel.append(o); }); }
-  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x => x.ID === sel.value); const mods = modalitiesFromModel(mm); if (mods.length) m.kinds = mods; S.auxFormError = null; render(); });
+  else { allModels.forEach(mm => { const ks = kindsFromModel(mm); const hint = ks.length ? "  (" + ks.join(", ") + ")" : ""; const o = el("option", { value: mm.ID }, mm.ID + hint); if (m.model_id === mm.ID) o.selected = true; sel.append(o); }); }
+  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x => x.ID === sel.value); const ks = kindsFromModel(mm); if (ks.length) m.kinds = ks; S.auxFormError = null; render(); });
   const modWrap = el("div", { class: "modality-checks" });
-  ["vision", "audio", "video"].forEach(v => {
+  ["vision", "audio", "video", "image-generation", "image-edit"].forEach(v => {
     const cb = el("input", { type: "checkbox", id: "auxf_mod_" + v });
     if ((m.kinds || []).includes(v)) cb.checked = true;
     cb.addEventListener("change", () => { const s = new Set(m.kinds || []); if (cb.checked) s.add(v); else s.delete(v); m.kinds = [...s]; S.auxFormError = null; });
     modWrap.append(el("label", { class: "modality-check" }, cb, v));
   });
+  const licInp = el("input", { id: "auxf_license", value: m.license || "", placeholder: "e.g. Apache 2.0" });
+  licInp.addEventListener("input", () => { m.license = licInp.value; });
   ph.append(
     field("Model", sel),
-    field("Modalities (input)", modWrap),
-    el("p", { class: "field-help" }, "Which sense(s) this model perceives — pick one or more. Auto-filled from the model where the provider exposes them (llama-server does); set them manually otherwise. Its output is text."),
-    el("div", { class: "row" }, auxSlotsField("auxf_slots", m), profileField("auxf_prof", m, false, () => { S.auxFormError = null; }))
+    field("Kinds", modWrap),
+    el("p", { class: "field-help" }, "Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Kinds are auto-filled from the model where the provider exposes them (llama-server modalities; stable-diffusion.cpp image/edit capabilities); set them manually otherwise."),
+    el("div", { class: "row" }, field("License (optional)", licInp), auxSlotsField("auxf_slots", m), profileField("auxf_prof", m, false, () => { S.auxFormError = null; }))
   );
   f.append(ph);
   // the form's button row: Cancel (discards the draft — restoring the
@@ -638,7 +640,7 @@ function renderAuxList() {
       el("td", {}, el("span", { class: "kv" }, m.model_id || "—")),
       el("td", {}, String(shared ? (shared.slots || 1) : (m.slots || 1))),
       el("td", {}, shared
-        ? el("span", { title: "This aux model exactly matches a main model (same provider, base URL, and model id) — its perception requests share that model's execution slots with its conversations." }, "shares " + (shared.display_name || shared.model_id))
+        ? el("span", { title: "This aux model exactly matches a main model (same provider, base URL, and model id) — its requests share that model's execution slots with its conversations." }, "shares " + (shared.display_name || shared.model_id))
         : "own"),
       el("td", {}, m.profile || "general"),
       el("td", {}, el("div", { class: "row-actions" },
@@ -694,12 +696,12 @@ function renderModels() {
   cl.append(elP("The chat models users can switch between. List order is the order users see when choosing a model."));
   cl.append(renderModelList({removable:true}));
   m.append(cl);
-  // Aux perception models — a table like the main models (the setup wizard
-  // keeps the shared inline-card flow; the dashboard lists them compactly
-  // and edits them through the on-demand form above).
+  // Aux models — a table like the main models (the setup wizard keeps the
+  // shared inline-card flow; the dashboard lists them compactly and edits
+  // them through the on-demand form above).
   const ca = document.createElement("div"); ca.className = "card";
-  ca.innerHTML = "<h2>Aux perception models</h2>";
-  ca.append(elP("Vision / audio / video comprehension models — used mid-conversation to read a non-text asset. Hidden from users. Leave empty to skip."));
+  ca.innerHTML = "<h2>Aux models</h2>";
+  ca.append(elP("Perception and image models — vision / audio / video comprehension and image generation / editing, used mid-conversation. Hidden from users. Leave empty to skip."));
   ca.append(renderAuxList());
   m.append(ca);
   refreshScoreFills();

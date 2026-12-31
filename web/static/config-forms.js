@@ -182,18 +182,20 @@ function auxSlotsField(id, m){
 }
 function addAux(){ S.aux.push(freshAux()); render(); notifyConfigChanged("aux"); }
 function removeAux(i){ S.aux.splice(i,1); if(S.auxError) delete S.auxError[i]; render(); notifyConfigChanged("aux"); }
-// modalitiesFromModel — the input modalities a detected model exposes (one or
-// more of vision|audio|video), mapped from the probe's InputModalities. Returns
-// [] when the provider doesn't expose them (e.g. OpenAI) → the user sets them
-// manually. A single model may perceive several modalities (e.g. a VLM).
-function modalitiesFromModel(mm){ const inM=(mm.InputModalities||[]).map(s=>String(s).toLowerCase()); const out=[]; if(inM.includes("image")||inM.includes("vision")) out.push("vision"); if(inM.includes("audio")) out.push("audio"); if(inM.includes("video")) out.push("video"); return out; }
+// kindsFromModel — the aux kinds a detected model supports, from the
+// probe's modalities: input modalities (image/vision → vision, audio,
+// video) plus image output (stable-diffusion.cpp capabilities: "image" →
+// image-generation, "image-edit" when mask/ref-image inputs are
+// supported). Returns [] when the provider exposes neither → the user
+// sets the kinds manually.
+function kindsFromModel(mm){ const inM=(mm.InputModalities||[]).map(s=>String(s).toLowerCase()); const outM=(mm.OutputModalities||[]).map(s=>String(s).toLowerCase()); const out=[]; if(inM.includes("image")||inM.includes("vision")) out.push("vision"); if(inM.includes("audio")) out.push("audio"); if(inM.includes("video")) out.push("video"); if(outM.includes("image")) out.push("image-generation"); if(outM.includes("image-edit")) out.push("image-edit"); return out; }
 // applyAuxFields — apply the detected models to an AUX draft: pick the first
-// model that exposes a perception modality (else the first model) + set its
-// kinds (one or more) where the provider exposes them. No dedupe — the same
-// model may be used for several modalities.
-function applyAuxFields(m, models, i){ const pick=(models.find(mm=>modalitiesFromModel(mm).length) || models[0]); if(pick){ m.model_id=pick.ID; const mods=modalitiesFromModel(pick); if(mods.length) m.kinds=mods; } }
+// model that exposes any kind (else the first model) + set its kinds (one or
+// more) where the provider exposes them. No dedupe — the same model may be
+// used for several kinds.
+function applyAuxFields(m, models, i){ const pick=(models.find(mm=>kindsFromModel(mm).length) || models[0]); if(pick){ m.model_id=pick.ID; const mods=kindsFromModel(pick); if(mods.length) m.kinds=mods; } }
 // detectAux — probe the provider for aux model i, list its models, auto-pick a
-// perception model + its modality. Mirrors detectModel.
+// model + its kinds. Mirrors detectModel.
 async function detectAux(i){ const m=S.aux[i]; if(m._detecting) return; if(!m.base_url){ S.auxError=S.auxError||{}; S.auxError[i]="Enter the API base URL first."; render(); return; }
   // A new detect clears this card's prior detect error immediately (re-render
   // now) and disables the Detect button for the duration.
@@ -446,8 +448,8 @@ function renderAuxPerception(i){
   const sel = el("select", {id:"a_sel_"+i});
   const allModels = m._models || [];
   if(!allModels.length){ sel.append(el("option", {value:""}, "— press Detect —")); }
-  else { allModels.forEach(mm => { const mods = modalitiesFromModel(mm); const hint = mods.length ? "  ("+mods.join(", ")+")" : ""; const o = el("option", {value:mm.ID}, mm.ID + hint); if(m.model_id===mm.ID) o.selected=true; sel.append(o); }); }
-  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x=>x.ID===sel.value); const mods = modalitiesFromModel(mm); if(mods.length) m.kinds = mods; render(); });
+  else { allModels.forEach(mm => { const mods = kindsFromModel(mm); const hint = mods.length ? "  ("+mods.join(", ")+")" : ""; const o = el("option", {value:mm.ID}, mm.ID + hint); if(m.model_id===mm.ID) o.selected=true; sel.append(o); }); }
+  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x=>x.ID===sel.value); const mods = kindsFromModel(mm); if(mods.length) m.kinds = mods; render(); });
   const modWrap = el("div", {class:"modality-checks"});
   ["vision","audio","video","image-generation","image-edit"].forEach(v => {
     const cb = el("input", {type:"checkbox", id:"a_mod_"+i+"_"+v});
@@ -460,7 +462,7 @@ function renderAuxPerception(i){
   ph.append(
     field("Model", sel),
     field("Kinds", modWrap),
-    el("p",{class:"field-help"},"Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Input kinds are auto-filled from the model where the provider exposes them; set them manually otherwise."),
+    el("p",{class:"field-help"},"Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Kinds are auto-filled from the model where the provider exposes them (llama-server modalities; stable-diffusion.cpp image/edit capabilities); set them manually otherwise."),
     el("div",{class:"row"}, field("License (optional)", licInp), auxSlotsField("a_slots_"+i, m), profileField("a_prof_"+i, m, false, null))
   );
   return ph;

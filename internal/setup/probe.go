@@ -111,6 +111,7 @@ func probeEndpoint(ctx context.Context, baseURL, apiKey string) (*ProbeResult, e
 	for range cands {
 		out := <-outCh
 		if out.err == nil {
+			annotateSDCpp(ctx, out.res)
 			return out.res, nil
 		}
 		lastErr = out.err
@@ -119,6 +120,62 @@ func probeEndpoint(ctx context.Context, baseURL, apiKey string) (*ProbeResult, e
 		lastErr = fmt.Errorf("nothing to try")
 	}
 	return nil, lastErr
+}
+
+// sdClient is the short-timeout client for the optional sd.cpp capabilities
+// probe, so a server that answers /models but not /sdcpp/v1/capabilities
+// never delays the detect result.
+var sdClient = &http.Client{Timeout: 5 * time.Second}
+
+// annotateSDCpp best-effort annotates a successful probe with image
+// capabilities from a stable-diffusion.cpp server's
+// /sdcpp/v1/capabilities. sd.cpp's /models list is a bare OpenAI shape
+// (a single generic id, no modalities), so without this the Detect flow
+// can name the provider (openai) but not the image kinds. When the
+// capabilities report an img_gen mode, each model gains OutputModalities
+// "image" (and "image-edit" when mask/ref-image inputs are supported —
+// the /v1/images/edits inputs). Any failure leaves the probe result
+// untouched: the user still sets the kinds manually.
+func annotateSDCpp(ctx context.Context, res *ProbeResult) {
+	root := strings.TrimSuffix(res.BaseURL, "/v1")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/sdcpp/v1/capabilities", nil)
+	if err != nil {
+		return
+	}
+	resp, err := sdClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var caps struct {
+		SupportedModes []string `json:"supported_modes"`
+		Features       struct {
+			MaskImage bool `json:"mask_image"`
+			RefImages bool `json:"ref_images"`
+		} `json:"features"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&caps); err != nil {
+		return
+	}
+	imgGen := false
+	for _, m := range caps.SupportedModes {
+		if m == "img_gen" {
+			imgGen = true
+			break
+		}
+	}
+	if !imgGen {
+		return
+	}
+	for i := range res.Models {
+		res.Models[i].OutputModalities = []string{"image"}
+		if caps.Features.MaskImage || caps.Features.RefImages {
+			res.Models[i].OutputModalities = append(res.Models[i].OutputModalities, "image-edit")
+		}
+	}
 }
 
 // fetchProbe GETs a /models URL, sending auth headers for both OpenAI (Bearer)

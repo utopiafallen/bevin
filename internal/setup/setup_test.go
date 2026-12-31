@@ -810,6 +810,55 @@ func TestProbeReportsResolvedBase(t *testing.T) {
 	}
 }
 
+// TestProbeAnnotatesSDCppCapabilities — an OpenAI-shaped /models list
+// plus a /sdcpp/v1/capabilities reporting img_gen with mask/ref support
+// annotates the model with image + image-edit output modalities (the
+// Detect flow then auto-checks the image kinds for an sd.cpp aux).
+func TestProbeAnnotatesSDCppCapabilities(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"data":[{"id":"sd-cpp-local","object":"model","owned_by":"local"}]}`))
+	})
+	mux.HandleFunc("/sdcpp/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"current_mode":"img_gen","supported_modes":["img_gen"],"features":{"mask_image":true,"ref_images":true}}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	res, err := ProbeEndpoint(context.Background(), ts.URL+"/v1", "")
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if res.Provider != "openai" {
+		t.Fatalf("provider = %q, want openai", res.Provider)
+	}
+	if len(res.Models) != 1 || len(res.Models[0].OutputModalities) != 2 ||
+		res.Models[0].OutputModalities[0] != "image" || res.Models[0].OutputModalities[1] != "image-edit" {
+		t.Fatalf("OutputModalities = %+v, want [image image-edit]", res.Models)
+	}
+}
+
+// TestProbeLeavesModelsUnannotatedWithoutSDCpp — a plain OpenAI endpoint
+// (no /sdcpp/v1/capabilities) probes exactly as before: no output
+// modalities invented.
+func TestProbeLeavesModelsUnannotatedWithoutSDCpp(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"data":[{"id":"gpt-4o","object":"model"}]}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	res, err := ProbeEndpoint(context.Background(), ts.URL+"/v1", "")
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if len(res.Models) != 1 || len(res.Models[0].OutputModalities) != 0 {
+		t.Fatalf("OutputModalities = %+v, want none", res.Models)
+	}
+}
+
 // TestValidateModelsCanonicalizes — every save path funnels through
 // validateModels; a bare base must come out canonical there.
 func TestValidateModelsCanonicalizes(t *testing.T) {
