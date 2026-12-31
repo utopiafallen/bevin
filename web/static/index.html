@@ -1005,9 +1005,9 @@
                   <ul id="personaFacetsList" role="listbox" aria-label="Approved facets" hidden style="list-style:none; margin:0 0 .35rem; padding:0; border:1px solid var(--border); border-radius:8px; max-height:10rem; overflow:auto;"></ul>
                   <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">Pick from the approved facet vocabulary — you can't invent new facets here. Selected facets show as chips; remove a chip to drop it.</p>
                   <span id="personaHistoryLabel" style="display:block; margin-bottom:.3rem;">Cross-conversation history allowed</span>
-                  <div role="group" aria-labelledby="personaHistoryLabel" style="display:flex; gap:.4rem; margin-bottom:.25rem;">
-                    <button class="btn persona-history-btn" id="personaHistoryOffBtn" type="button" aria-pressed="true">Off</button>
-                    <button class="btn persona-history-btn" id="personaHistoryOnBtn" type="button" aria-pressed="false">On</button>
+                  <div class="persona-history" role="group" aria-labelledby="personaHistoryLabel">
+                    <button class="sel" id="personaHistoryOffBtn" type="button" aria-pressed="true">Off</button>
+                    <button id="personaHistoryOnBtn" type="button" aria-pressed="false">On</button>
                   </div>
                   <p class="muted" style="font-size:.85rem; margin:0 0 .5rem;">Default Off. On lets bevin use other conversations' history under this persona.</p>
                   <label for="personaStyleInput">Style / tone <span class="muted">(optional)</span></label>
@@ -9626,8 +9626,12 @@ if (threadPaneEl) {
     var personaFacetsSelected = [];
     function setPersonaHistory(on) {
       personaHistoryAllowed = !!on;
-      $("personaHistoryOnBtn").setAttribute("aria-pressed", personaHistoryAllowed ? "true" : "false");
-      $("personaHistoryOffBtn").setAttribute("aria-pressed", personaHistoryAllowed ? "false" : "true");
+      var onBtn = $("personaHistoryOnBtn");
+      var offBtn = $("personaHistoryOffBtn");
+      onBtn.setAttribute("aria-pressed", personaHistoryAllowed ? "true" : "false");
+      offBtn.setAttribute("aria-pressed", personaHistoryAllowed ? "false" : "true");
+      onBtn.classList.toggle("sel", personaHistoryAllowed);
+      offBtn.classList.toggle("sel", !personaHistoryAllowed);
     }
     function renderPersonaFacetChips() {
       var box = $("personaFacetsChips");

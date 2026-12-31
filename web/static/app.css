@@ -1259,7 +1259,15 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   border: 0; background: none; cursor: pointer; padding: 0 .15rem;
   font-size: 1rem; line-height: 1; color: var(--text-muted);
 }
-.persona-history-btn[aria-pressed="true"] { font-weight: 700; border-color: var(--text); }
+/* Cross-conversation history On/Off: a segmented control matching the
+   admin UI's .yesno (config-forms.css, not loaded by index.html), so
+   the styling is replicated here under the persona-scoped class. */
+.persona-history { display: flex; width: 100%; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; margin-bottom: .25rem; }
+.persona-history button { flex: 1; font: inherit; font-weight: 700; padding: .5rem; border: none; background: var(--surface); color: var(--text-muted); cursor: pointer; transition: background .15s; }
+.persona-history button + button { border-left: 1px solid var(--border); }
+.persona-history button.sel { background: var(--brand); color: var(--brand-contrast); }
+.persona-history button:not(.sel):hover { background: var(--surface-2); }
+.persona-history button:disabled { opacity: .5; cursor: not-allowed; }
 #wsCreateForm { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.4rem; }
 #wsCreateForm input { width: 100%; }
 .ws-create-err { font-size: 0.82rem; color: var(--danger); min-height: 0; }

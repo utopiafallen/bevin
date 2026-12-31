@@ -131,6 +131,8 @@ const facetList = () => document.getElementById("personaFacetsList");
 const facetChips = () => document.getElementById("personaFacetsChips");
 const setFilter = (v) => { facetsInput().value = v; facetsInput().dispatchEvent(new window.Event("input", { bubbles: true })); };
 const pressEnter = () => facetsInput().dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+// [Off, On] .sel state — exactly one button is selected at a time.
+const historySel = () => ["personaHistoryOffBtn", "personaHistoryOnBtn"].map((id) => document.getElementById(id).classList.contains("sel"));
 const chipNames = () => [...facetChips().children].map((c) => c.textContent.replace("×", "").trim());
 
 check("add button enabled", document.getElementById("addPersonaBtn").disabled, false);
@@ -144,6 +146,8 @@ check("editor opens", document.getElementById("personaEditor").hidden, false);
 check("focus lands on the Name input", document.activeElement.id, "personaNameInput");
 check("history defaults off (Off pressed)", document.getElementById("personaHistoryOffBtn").getAttribute("aria-pressed"), "true");
 check("history defaults off (On unpressed)", document.getElementById("personaHistoryOnBtn").getAttribute("aria-pressed"), "false");
+check("history defaults off (only Off selected)", historySel(), [true, false]);
+check("history control is a .persona-history segmented group", document.querySelector(".persona-history").contains(document.getElementById("personaHistoryOnBtn")) && document.querySelector(".persona-history").contains(document.getElementById("personaHistoryOffBtn")), true);
 check("style is marked optional with default-voice helper", document.getElementById("personaEditor").textContent.includes("leave empty for bevin's default voice"), true);
 await sleep(30);
 check("combobox lists approved facets", facetList().textContent.includes("work") && facetList().textContent.includes("family") && facetList().textContent.includes("calendar"), true);
@@ -177,6 +181,11 @@ check("removed facet can be re-selected", chipNames(), ["family", "home", "calen
 // Segmented control is keyboard-operable (native buttons).
 document.getElementById("personaHistoryOnBtn").click();
 check("On button presses On", [document.getElementById("personaHistoryOnBtn").getAttribute("aria-pressed"), document.getElementById("personaHistoryOffBtn").getAttribute("aria-pressed")], ["true", "false"]);
+check("On button selects only On", historySel(), [false, true]);
+document.getElementById("personaHistoryOffBtn").click();
+check("Off button selects only Off", historySel(), [true, false]);
+document.getElementById("personaHistoryOnBtn").click();
+check("re-pressing On selects only On again", historySel(), [false, true]);
 document.getElementById("personaNameInput").value = "Family";
 document.getElementById("personaStyleInput").value = "warm";
 document.getElementById("personaAutonomyInput").value = "decide alone on reversible things";
@@ -207,7 +216,9 @@ document.querySelector("#personaList button").click();
 check("edit prefills name", document.getElementById("personaNameInput").value, "Work");
 check("edit prefills facets as chips", chipNames(), ["work"]);
 check("edit prefills history off", document.getElementById("personaHistoryOffBtn").getAttribute("aria-pressed"), "true");
+check("edit prefills only Off selected", historySel(), [true, false]);
 document.getElementById("personaHistoryOnBtn").click();
+check("edit On click selects only On", historySel(), [false, true]);
 document.getElementById("personaSaveBtn").click();
 await sleep(50);
 check("edit PUTs to the persona id", [state.savedMethod, state.savedUrl], ["PUT", "/api/personas/p1"]);
