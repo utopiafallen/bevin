@@ -1627,10 +1627,24 @@ func TestTurnRecoverFromContextOverflow(t *testing.T) {
 	if a.isAutoDisabled(conv.ActiveModelID) {
 		t.Fatal("the model was auto-disabled — a context overflow is not an unavailable model")
 	}
-	// The retry happened: 3 provider calls (the failed call, the forced
-	// compaction's summarization, the successful retry).
-	if got := fp.callCount(); got != 3 {
-		t.Fatalf("provider calls = %d, want 3 (failed call + forced-compaction summary + retry)", got)
+	// The retry happened: the failed call, then one or more checkpoint
+	// folds (the compaction loops over windows sized against the
+	// budget — the exact window count depends on the prompt estimate,
+	// so assert the shape, not a count), then the successful retry.
+	calls := fp.allCalls()
+	if len(calls) < 3 {
+		t.Fatalf("provider calls = %d, want at least 3 (failed call + checkpoint fold + retry)", len(calls))
+	}
+	if isCheckpointRequest(calls[0]) || isSummarizeRequest(calls[0]) {
+		t.Fatalf("first call must be the failing chat call, got a meta-call")
+	}
+	if isCheckpointRequest(calls[len(calls)-1]) || isSummarizeRequest(calls[len(calls)-1]) {
+		t.Fatalf("last call must be the retried chat call, got a meta-call")
+	}
+	for i, c := range calls[1 : len(calls)-1] {
+		if !isCheckpointRequest(c) {
+			t.Fatalf("middle call %d must be a checkpoint fold, got a chat/summarize call", i+2)
+		}
 	}
 }
 
