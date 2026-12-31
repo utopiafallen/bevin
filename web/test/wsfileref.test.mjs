@@ -71,7 +71,9 @@ const state = {
     { name: "a.md", path: "x/a.md", dir: false, size: 5 },
     { name: "a.md", path: "y/a.md", dir: false, size: 6 }, // the ambiguous pair
     { name: "log.txt", path: "log.txt", dir: false, size: 10 },
-    { name: "thing.md", path: "thing.md", dir: true } // a directory with an extension: never a bare match
+    { name: "thing.md", path: "thing.md", dir: true }, // a directory with an extension: never a bare match
+    { name: "multi-party-chat-design.md", path: "multi-party-chat-design.md", dir: false, size: 45581 },
+    { name: "persona-design-core.md", path: "persona-design-core.md", dir: false, size: 13131 }
   ],
   resolveFetches: [], // every /files/resolve URL (the disk is the filter)
   byNameFetches: [], // every /files/by-name batch ({ wsId, names })
@@ -318,6 +320,34 @@ await sleep(40);
 check("cache: a repeat bare name links from cache", spans(cb).length, 1);
 check("cache: no second batch for a cached name", state.byNameFetches.length, cacheBefore);
 window.__setWsRefMetaReady(true);
+
+// Block-start references: a filename that opens a list item (or any
+// block) is preceded in the bubble's joined text by the PREVIOUS
+// block's last character — usually a period — which must not read as
+// a token continuation. The live bubble is BevinMD-rendered (several
+// text nodes across blocks), not one textContent blob.
+const renderedLinkify = async (mdText, wsId) => {
+  const b = document.createElement("div");
+  b.className = "bubble";
+  window.BevinMD.render(mdText, b, null, false);
+  document.body.appendChild(b);
+  window.__linkifyWsFileRefs(b, wsId);
+  await sleep(40); // the resolve fetches settle
+  return b;
+};
+const blockStartText =
+  "Agreed — updated both docs, not an automatic pick.\n\n" +
+  "- `multi-party-chat-design.md` §7.1 is now explicit.\n" +
+  "- I also updated `persona-design-core.md` §7 to match.\n\n" +
+  "The one open question is the Core confirmation default.";
+let rb = await renderedLinkify(blockStartText, ID);
+check("block-start: a filename opening a list item links (previous block ended in a period)",
+  spans(rb).map((s) => s.textContent).sort(),
+  ["multi-party-chat-design.md", "persona-design-core.md"]);
+rb = await renderedLinkify("see `multi-party-chat-design.md` and `persona-design-core.md` here", ID);
+check("block-start control: the same names mid-sentence link",
+  spans(rb).map((s) => s.textContent).sort(),
+  ["multi-party-chat-design.md", "persona-design-core.md"]);
 
 // The click: the document-delegated handler opens the preview modal
 // (the workspace panel is CLOSED — no file-browser navigation).

@@ -11394,23 +11394,52 @@ if (threadPaneEl) {
         .catch(function () { done(null); });
     }
 
+    // wsRefBlockKey: the nearest block-level ancestor of a text node —
+    // the reference frame for the joined-text separator below.
+    var WSREF_BLOCK_TAGS = { P: 1, LI: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, BLOCKQUOTE: 1, PRE: 1, DIV: 1, UL: 1, OL: 1, TABLE: 1, TR: 1, TD: 1, TH: 1, SECTION: 1, ARTICLE: 1, HEADER: 1, FOOTER: 1 };
+    function wsRefBlockKey(tn) {
+      var el = tn.parentNode;
+      while (el && el.nodeType === 1) {
+        if (WSREF_BLOCK_TAGS[el.tagName]) return el;
+        el = el.parentNode;
+      }
+      return null;
+    }
+
+    // wsRefTextNodes: the bubble's text nodes in document order, each
+    // with its [start, end) offset into the joined text — the ONE walk
+    // the candidate scan and the locator both use, so the offsets line
+    // up. A "\n" separator is inserted between text nodes from
+    // DIFFERENT block-level ancestors: a block boundary is a real token
+    // boundary (the previous block's last character — usually "." —
+    // must not suppress a candidate that opens a new block, e.g. a
+    // filename at the start of a list item). Text nodes inside <a> are
+    // excluded (a BevinMD http link's text is never a candidate).
+    function wsRefTextNodes(bubble) {
+      var doc = bubble.ownerDocument;
+      var nodes = [], parts = [], off = 0, prevBlock = null;
+      var walker = doc.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, null, false);
+      var tn;
+      while ((tn = walker.nextNode()) !== null) {
+        var pa = tn.parentNode;
+        if (pa && pa.closest && pa.closest("a")) continue;
+        var bk = wsRefBlockKey(tn);
+        if (bk && prevBlock && bk !== prevBlock) { parts.push("\n"); off++; }
+        if (bk) prevBlock = bk;
+        parts.push(tn.nodeValue);
+        nodes.push({ node: tn, start: off, end: off + (tn.nodeValue || "").length });
+        off += (tn.nodeValue || "").length;
+      }
+      return { text: parts.join(""), nodes: nodes };
+    }
+
     // wsFileRefLocate: the [start, len) range inside the bubble's text
     // nodes — a FRESH walk each call (an earlier wrap split nodes; the
     // concatenated text is stable, the candidate's offsets stand). The
     // range must sit in ONE text node (a reference split across inline
     // markup stays plain — conservative).
     function wsFileRefLocate(bubble, start, len) {
-      var doc = bubble.ownerDocument;
-      var nodes = [];
-      var off = 0;
-      var walker = doc.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, null, false);
-      var tn;
-      while ((tn = walker.nextNode()) !== null) {
-        var pa = tn.parentNode;
-        if (pa && pa.closest && pa.closest("a")) continue; // a BevinMD http link's text
-        nodes.push({ node: tn, start: off, end: off + (tn.nodeValue || "").length });
-        off += (tn.nodeValue || "").length;
-      }
+      var nodes = wsRefTextNodes(bubble).nodes;
       for (var i = 0; i < nodes.length; i++) {
         var m = nodes[i];
         if (start >= m.start && start + len <= m.end) {
@@ -11445,17 +11474,7 @@ if (threadPaneEl) {
       var doc = bubble.ownerDocument;
       // The candidate text: the bubble's text nodes in document order
       // (the SAME walk wsFileRefLocate does — the offsets line up).
-      var parts = [];
-      var off = 0;
-      var walker = doc.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, null, false);
-      var tn;
-      while ((tn = walker.nextNode()) !== null) {
-        var pa = tn.parentNode;
-        if (pa && pa.closest && pa.closest("a")) continue;
-        parts.push(tn.nodeValue);
-        off += (tn.nodeValue || "").length;
-      }
-      var cands = wsFileRefCandidates(parts.join(""));
+      var cands = wsFileRefCandidates(wsRefTextNodes(bubble).text);
       if (!cands.length) return;
       var linked = 0;
       for (var i = 0; i < cands.length; i++) {
