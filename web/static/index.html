@@ -2258,8 +2258,9 @@
       // persisted reply), the note retires with it (retireStreamErr) —
       // a "⚠ network error" beside a complete reply contradicts itself.
       if (streamRow) streamRow._streamErrEl = m;
+      var atBottom = pinScroll(chatScroll); // measure before the append grows the log
       chatLog.appendChild(m);
-      chatScroll.scrollTop = chatScroll.scrollHeight;
+      if (atBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
     }
     function retireStreamErr(row) {
       var e = row && row._streamErrEl;
@@ -2366,8 +2367,9 @@
       return row;
     }
     function addCompactionRow() {
+      var atBottom = pinScroll(chatScroll); // measure before the append grows the log
       var row = compactionMarkerRow(false, 0, 0);
-      chatScroll.scrollTop = chatScroll.scrollHeight;
+      if (atBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
       return row;
     }
     function appendCompactionReasoning(delta) {
@@ -3706,6 +3708,7 @@
       // pull rendered it) dedupes on the seq.
       if (evt === "agentmsg") {
         if (!p.seq || chatLog.querySelector('[data-seq="' + p.seq + '"]')) return false;
+        var amAtBottom = pinScroll(chatScroll); // measure before the insert grows the log
         var amRow = buildAgentMsgRow({
           seq: p.seq,
           content: p.content,
@@ -3728,7 +3731,7 @@
           var amFaded = chatLog.querySelector('[data-pending-am="' + p.id + '"]');
           if (amFaded) amFaded.remove();
         }
-        scrollChat();
+        if (amAtBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
         return false;
       }
       // Both paths have a bubble by the time events arrive: the send
@@ -3865,11 +3868,12 @@
           var dupRow = earlyRowForIndex(p.index); // stream-scoped: the wire index repeats across the turn's replies
           if (dupRow && dupRow.querySelector(".tool-chip.pending")) return; // a backend repeated the name fragment
         }
+        var tsAtBottom = pinScroll(chatScroll); // measure before the append grows the log
         if (!ss.asst) ss.asst = startAssistantMsg(); // the row that carries the call (bare — dropped when the call issues if nothing streamed)
         var startRow = addToolRow(p.name, false, false, null);
         if (typeof p.index === "number") startRow.setAttribute("data-idx", String(p.index));
         earlyToolRows.push(startRow); // the "tool" event adopts it from the registry
-        scrollChat();
+        if (tsAtBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
       } else if (evt === "tool") {
         // The batch's carrier row (the "assistant" persist event tags
         // it - see streamCarrierRow).
@@ -3970,11 +3974,12 @@
         if (flowEl && flowEl.classList.contains("msg-flow")) {
           applyFlowStatus(flowEl, p.phase);
         } else {
+          var flowAtBottom = pinScroll(chatScroll); // measure before the append grows the log
           var flowRow = buildFlowCard(p, null, p.phase);
           flowRow.setAttribute("data-seq", String(p.seq));
           flowRow.setAttribute("data-conv", convID || "");
           chatLog.appendChild(flowRow);
-          scrollChat();
+          if (flowAtBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
         }
       } else if (evt === "vault_flow") {
         // The credential-vault card (vault_set — the design log's
@@ -3988,11 +3993,12 @@
         if (vaultEl && vaultEl.classList.contains("msg-vault")) {
           applyVaultStatus(vaultEl, vaultCardFromRow(vaultEl), p.phase);
         } else {
+          var vaultAtBottom = pinScroll(chatScroll); // measure before the append grows the log
           var vaultRow = buildVaultCard(p, null, p.phase);
           vaultRow.setAttribute("data-seq", String(p.seq));
           vaultRow.setAttribute("data-conv", convID || "");
           chatLog.appendChild(vaultRow);
-          scrollChat();
+          if (vaultAtBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
         }
       } else if (evt === "queue_canceled") {
         // The row left the queue (a delete from any client) while the
@@ -4119,6 +4125,7 @@
     // the live stats (the snapshot is the past; the tok/s estimates
     // resume with the next live delta).
     function applyTurnSnapshot(p) {
+      var snapAtBottom = pinScroll(chatScroll); // measure before the retire/append below changes the log
       // The snapshot's row is the in-progress reply, started HERE: on a
       // re-attach after a dropped stream retire the dead local stream's
       // remnant(s) (the trailing UNtagged assistant rows) and start
@@ -4152,7 +4159,7 @@
         asst.t0 = performance.now();
         schedulePaint(asst);
       }
-      scrollChat();
+      if (snapAtBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
     }
 
     // Re-attaches the live view of an IN-FLIGHT turn — the fix for the
@@ -6131,10 +6138,20 @@
       return best.el;
     }
 
-    // Compute one desired order for the whole log: base groups by seq, then
-    // unmatched live overlays, then queued rows in queue order. No row-type
-    // or seq-value placement special cases are needed here.
-    function orderChatLog(log) {
+    // Compute one desired order for the whole log: base groups by seq,
+    // then queued rows in queue order. An untagged overlay (a live bubble,
+    // an error note, a stranded carrier whose adoption failed) keeps the
+    // position it already holds relative to the tagged rows: it anchors
+    // to the seq of the nearest tagged row ABOVE it (captured by the
+    // caller BEFORE the diff mutates the log — rows the diff appends
+    // would otherwise scramble the anchor) and sorts just below that
+    // group. An overlay with no tagged row above it was appended at the
+    // tail of a fresh log and stays there. The blanket "every overlay to
+    // the tail" rule moved an earlier turn's stranded thinking-only row
+    // below newer completed replies (the old-message-at-the-tail bug).
+    // The current stream's bubble is the one overlay that IS the tail:
+    // it stays last, before the queued rows.
+    function orderChatLog(log, anchors) {
       var groups = [], bySeq = {};
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
@@ -6143,18 +6160,30 @@
         bySeq[seq].els.push(el);
       });
       groups.sort(function (a, b) { return a.seq - b.seq; });
+      var items = []; // {key, rank, els} — rank breaks ties: groups before overlays
+      groups.forEach(function (g) { items.push({ key: g.seq, rank: 0, els: g.els }); });
       var overlays = [], queued = [];
+      var fallbackAnchor = null;
       Array.prototype.slice.call(log.children).forEach(function (el) {
-        if (el.getAttribute("data-seq") !== null) return;
-        if (el.classList.contains("msg-queued")) queued.push(el);
-        else overlays.push(el);
+        var seq = el.getAttribute("data-seq");
+        if (seq !== null) { fallbackAnchor = Number(seq); return; }
+        if (el.classList.contains("msg-queued")) { queued.push(el); return; }
+        var anchor = fallbackAnchor;
+        if (anchors && Object.prototype.hasOwnProperty.call(anchors, el)) anchor = anchors[el];
+        overlays.push({ el: el, anchor: anchor === null ? Infinity : anchor });
       });
+      var liveTail = [];
+      overlays.forEach(function (o) {
+        if (streamAsst && streamAsst.m === o.el) liveTail.push(o.el);
+        else items.push({ key: o.anchor, rank: 1, els: [o.el] });
+      });
+      items.sort(function (a, b) { return (a.key - b.key) || (a.rank - b.rank); });
       var orderedQueued = [];
       queuedEls.forEach(function (el) { if (queued.indexOf(el) !== -1) orderedQueued.push(el); });
       queued.forEach(function (el) { if (orderedQueued.indexOf(el) === -1) orderedQueued.push(el); });
       var desired = [];
-      groups.forEach(function (g) { desired = desired.concat(g.els); });
-      desired = desired.concat(overlays, orderedQueued);
+      items.forEach(function (it) { desired = desired.concat(it.els); });
+      desired = desired.concat(liveTail, orderedQueued);
       var current = Array.prototype.slice.call(log.children);
       var same = current.length === desired.length;
       if (same) {
@@ -6173,6 +6202,19 @@
       var oldTop = scrollEl.scrollTop;
       var oldHeight = scrollEl.scrollHeight;
       var wasAtBottom = pinScroll(scrollEl);
+      // Overlay anchors BEFORE any mutation: each untagged, non-queued
+      // element's nearest tagged row above it (null = none — appended at
+      // the tail of a fresh log). orderChatLog sorts by these; capturing
+      // after Phase 1/2 would anchor to rows this diff just appended.
+      var overlayAnchors = {};
+      (function () {
+        var lastSeq = null;
+        Array.prototype.slice.call(log.children).forEach(function (el) {
+          var seq = el.getAttribute("data-seq");
+          if (seq !== null) { lastSeq = Number(seq); return; }
+          if (!el.classList.contains("msg-queued")) overlayAnchors[el] = lastSeq;
+        });
+      })();
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
         if (seq === null) return;
@@ -6266,7 +6308,7 @@
       updates.forEach(function (item) { renderRowGroup(item.seq, item.m, log); });
 
       // Phase 3: impose one desired order on base groups and overlays.
-      orderChatLog(log);
+      orderChatLog(log, overlayAnchors);
       updates.forEach(function (item) {
         var fresh = log.querySelector('[data-seq="' + item.seq + '"]');
         if (fresh) restoreChatRowState(fresh, item.state);
