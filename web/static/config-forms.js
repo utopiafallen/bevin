@@ -428,48 +428,67 @@ function renderProviderHalf(prefix, draft, opts){
   return half;
 }
 
+// renderAuxCore — the ONE aux-model form core, shared by both hosts: the
+// setup wizard's inline cards (renderAuxCard, bound to a stored S.aux[i])
+// and the admin Models page's on-demand draft form (renderAuxForm, bound to
+// S.auxDraft). It renders half A (renderProviderHalf) + half B (the model
+// half below); each host supplies only its detect/clearBtn/error hooks and
+// its footer buttons (Remove for cards, Cancel/Save for the draft). The
+// two hosts used to carry separate copies of half B — a fix to one (image
+// kinds, license) silently missed the other.
+function renderAuxCore(prefix, m, opts){
+  const f = el("div", {});
+  f.append(renderProviderHalf(prefix, m, {
+    knownBases: allKnownBases(),
+    detect: opts.detect,
+    clearBtn: opts.clearBtn || null,
+    getError: opts.getError || null,
+    clearError: opts.clearError || null
+  }));
+  f.append(renderAuxModelHalf(prefix, m, opts.clearError || null));
+  return f;
+}
 function renderAuxCard(i){
   const m = S.aux[i];
   const wrap = el("div", {class:"aux-block"});
-  wrap.append(renderProviderHalf("af"+i, m, {
-    knownBases: allKnownBases(),
+  wrap.append(renderAuxCore("af"+i, m, {
     detect: () => detectAux(i),
     clearBtn: { label: "Clear", fn: () => { S.aux[i] = freshAux(); render(); } },
     getError: () => (S.auxError && S.auxError[i]) || null,
     clearError: () => { if(S.auxError) S.auxError[i] = null; }
   }));
-  wrap.append(renderAuxPerception(i));
   wrap.append(el("div",{class:"btns"}, el("button",{class:"ghost", onclick:"removeAux("+i+")"},"Remove this aux model")));
   return wrap;
 }
-function renderAuxPerception(i){
-  const m = S.aux[i];
+function renderAuxModelHalf(prefix, m, clearError){
   const ph = el("div", {class:"config-half"}, el("h4",{}, "Aux model"));
-  const sel = el("select", {id:"a_sel_"+i});
+  const sel = el("select", {id:prefix+"_sel"});
   const allModels = m._models || [];
   if(!allModels.length){ sel.append(el("option", {value:""}, "— press Detect —")); }
-  else { allModels.forEach(mm => { const mods = kindsFromModel(mm); const hint = mods.length ? "  ("+mods.join(", ")+")" : ""; const o = el("option", {value:mm.ID}, mm.ID + hint); if(m.model_id===mm.ID) o.selected=true; sel.append(o); }); }
-  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x=>x.ID===sel.value); const mods = kindsFromModel(mm); if(mods.length) m.kinds = mods; render(); });
+  else { allModels.forEach(mm => { const ks = kindsFromModel(mm); const hint = ks.length ? "  ("+ks.join(", ")+")" : ""; const o = el("option", {value:mm.ID}, mm.ID + hint); if(m.model_id===mm.ID) o.selected=true; sel.append(o); }); }
+  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x=>x.ID===sel.value); const ks = kindsFromModel(mm); if(ks.length) m.kinds = ks; if(clearError) clearError(); render(); });
   const modWrap = el("div", {class:"modality-checks"});
   ["vision","audio","video","image-generation","image-edit"].forEach(v => {
-    const cb = el("input", {type:"checkbox", id:"a_mod_"+i+"_"+v});
+    const cb = el("input", {type:"checkbox", id:prefix+"_mod_"+v});
     if((m.kinds||[]).includes(v)) cb.checked = true;
-    cb.addEventListener("change", () => { const s=new Set(m.kinds||[]); if(cb.checked) s.add(v); else s.delete(v); m.kinds=[...s]; });
+    cb.addEventListener("change", () => { const s=new Set(m.kinds||[]); if(cb.checked) s.add(v); else s.delete(v); m.kinds=[...s]; if(clearError) clearError(); });
     modWrap.append(el("label", {class:"modality-check"}, cb, v));
   });
-  const licInp = el("input", {id:"a_license_"+i, value:m.license||"", placeholder:"e.g. Apache 2.0"});
+  const licInp = el("input", {id:prefix+"_license", value:m.license||"", placeholder:"e.g. Apache 2.0"});
   licInp.addEventListener("input", () => { m.license = licInp.value; });
   ph.append(
     field("Model", sel),
     field("Kinds", modWrap),
     el("p",{class:"field-help"},"Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Kinds are auto-filled from the model where the provider exposes them (llama-server modalities; stable-diffusion.cpp image/edit capabilities); set them manually otherwise."),
-    el("div",{class:"row"}, field("License (optional)", licInp), auxSlotsField("a_slots_"+i, m), profileField("a_prof_"+i, m, false, null))
+    el("div",{class:"row"}, field("License (optional)", licInp), auxSlotsField(prefix+"_slots", m), profileField(prefix+"_prof", m, false, clearError || null))
   );
   return ph;
 }
 
 // renderAuxSection — the aux model cards + the Add button (no step heading:
-// the page provides it). Shared by the setup wizard and the admin models page.
+// the page provides it). Setup wizard only — the admin Models page lists
+// aux models in a table and edits them through renderAuxForm instead; both
+// render the same renderAuxCore.
 function renderAuxSection(){
   const d = el("div", {});
   if(!S.aux.length){ d.append(el("p", {class:"empty-list"},"No aux models yet — add one below.")); }

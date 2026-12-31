@@ -582,40 +582,15 @@ function removeModel(i) {
   notifyConfigChanged("models");
 }
 function renderAuxForm() {
-  const m = S.auxDraft, editing = S.auxEditingIndex !== -1;
+  const editing = S.auxEditingIndex !== -1;
   const f = el("div", {});
-  // half A: provider configuration (the shared block; the form's Cancel
-  // lives in the footer button row, not here)
-  f.append(renderProviderHalf("auxf", m, {
-    knownBases: allKnownBases(),
+  // The shared core (provider half + model half, bound to the draft);
+  // this host only supplies its detect/error hooks and the footer.
+  f.append(renderAuxCore("auxf", S.auxDraft, {
     detect: () => detectAuxDraft(),
     getError: () => S.auxFormError,
     clearError: () => { S.auxFormError = null; }
   }));
-  // half B: aux model (mirror of the shared renderAuxPerception, bound to
-  // the draft instead of a stored aux entry)
-  const ph = el("div", { class: "config-half" }, el("h4", {}, "Aux model"));
-  const sel = el("select", { id: "auxf_sel" });
-  const allModels = m._models || [];
-  if (!allModels.length) { sel.append(el("option", { value: "" }, "— press Detect —")); }
-  else { allModels.forEach(mm => { const ks = kindsFromModel(mm); const hint = ks.length ? "  (" + ks.join(", ") + ")" : ""; const o = el("option", { value: mm.ID }, mm.ID + hint); if (m.model_id === mm.ID) o.selected = true; sel.append(o); }); }
-  sel.addEventListener("change", () => { m.model_id = sel.value; const mm = allModels.find(x => x.ID === sel.value); const ks = kindsFromModel(mm); if (ks.length) m.kinds = ks; S.auxFormError = null; render(); });
-  const modWrap = el("div", { class: "modality-checks" });
-  ["vision", "audio", "video", "image-generation", "image-edit"].forEach(v => {
-    const cb = el("input", { type: "checkbox", id: "auxf_mod_" + v });
-    if ((m.kinds || []).includes(v)) cb.checked = true;
-    cb.addEventListener("change", () => { const s = new Set(m.kinds || []); if (cb.checked) s.add(v); else s.delete(v); m.kinds = [...s]; S.auxFormError = null; });
-    modWrap.append(el("label", { class: "modality-check" }, cb, v));
-  });
-  const licInp = el("input", { id: "auxf_license", value: m.license || "", placeholder: "e.g. Apache 2.0" });
-  licInp.addEventListener("input", () => { m.license = licInp.value; });
-  ph.append(
-    field("Model", sel),
-    field("Kinds", modWrap),
-    el("p", { class: "field-help" }, "Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Kinds are auto-filled from the model where the provider exposes them (llama-server modalities; stable-diffusion.cpp image/edit capabilities); set them manually otherwise."),
-    el("div", { class: "row" }, field("License (optional)", licInp), auxSlotsField("auxf_slots", m), profileField("auxf_prof", m, false, () => { S.auxFormError = null; }))
-  );
-  f.append(ph);
   // the form's button row: Cancel (discards the draft — restoring the
   // original row when editing — and closes the form) + the primary
   // (Add while adding, Save changes while editing)
