@@ -3834,6 +3834,7 @@
         if (asstRow && asstRow.m && p.seq && !asstRow.m.getAttribute("data-seq")) {
           asstRow.m.setAttribute("data-seq", String(p.seq));
         }
+        if (asstRow && asstRow.m && p.token) asstRow.m.setAttribute("data-kid", p.token);
       } else if (evt === "reply_start") {
         streamCarrierRow = null; // a new call: the next batch carries its own
         // A new reply row begins (the server's row-boundary signal — a
@@ -3848,6 +3849,11 @@
         } else if (!ss.asst) {
           ss.asst = startAssistantMsg();
         }
+        // The reply's identity key (minted server-side at this boundary,
+        // stamped on the row when it persists): the bubble binds by it
+        // at render time, so a sync pull adopts it by token instead of
+        // guessing from content/reasoning.
+        if (p.token && ss.asst && ss.asst.m) ss.asst.m.setAttribute("data-kid", p.token);
       } else if (evt === "tool_start") {
         // Early tool-call indicator (the provider's first fragment for
         // this call — the name is final, the arguments still stream):
@@ -4035,6 +4041,7 @@
         if (typeof p.reply_seq === "number" && ss.asst && ss.asst.m) {
           ss.asst.m.setAttribute("data-seq", String(p.reply_seq));
         }
+        if (p.token && ss.asst && ss.asst.m) ss.asst.m.setAttribute("data-kid", p.token);
         if (typeof p.newest_seq === "number") {
           if (p.newest_seq > (historyNewestSeq || 0)) historyNewestSeq = p.newest_seq;
           markConvSeen(); // the turn's rows are on screen: the watermark advances
@@ -4138,6 +4145,7 @@
         k.remove();
       }
       streamAsst = startAssistantMsg();
+      if (p.token) streamAsst.m.setAttribute("data-kid", p.token);
       streamReasoning = p.reasoning || "";
       var asst = streamAsst;
       if (p.reasoning) {
@@ -5382,6 +5390,7 @@
         var hasCalls = m.tool_calls && m.tool_calls.length > 0;
         if (m.content || m.reasoning || !hasCalls) {
           var a = startAssistantMsg();
+          if (m.client_token) a.m.setAttribute("data-kid", m.client_token);
           // Show the stored time, not "now" (this is history, not a live reply).
           var dts = new Date(m.created_at);
           if (!isNaN(dts)) {
@@ -6273,6 +6282,15 @@
           }
         }
         if (m.role === "assistant") {
+          // Token-first: the ReplyStart-minted key (data-kid on the live
+          // bubble, client_token on the persisted row) binds by identity —
+          // no content/reasoning guessing when the stream dropped.
+          var kidEl = m.client_token ? log.querySelector('.msg.msg-assistant[data-kid="' + m.client_token + '"]:not([data-seq])') : null;
+          if (kidEl) {
+            adoptReplyRow(kidEl, m);
+            kidEl._chatMsg = m;
+            return;
+          }
           var live = findLiveAssistantForMessage(m, seq === newestAssistantSeq);
           if (live) {
             adoptReplyRow(live, m);
@@ -6544,11 +6562,20 @@
             // authoritative reply when the two differed.
             var adopted = false;
             var adoptedEl = null; // the row this reply is adopted into — its dead-stream note retires with the heal
+            // Token-first: the ReplyStart-minted key binds by identity.
+            if (m.client_token) {
+              var kidHit = log.querySelector('.msg.msg-assistant[data-kid="' + m.client_token + '"]:not([data-seq])');
+              if (kidHit && !kidHit.querySelector(".error-text")) {
+                adoptReplyRow(kidHit, m);
+                adopted = true;
+                adoptedEl = kidHit;
+              }
+            }
             var lastUserIdx = -1;
             var lu = lastUserRow();
             if (lu) lastUserIdx = Array.prototype.indexOf.call(log.children, lu);
             var lastUntagged = null; // the turn's own reply bubble (the fallback adoptee)
-            for (var ai = log.children.length - 1; ai >= 0; ai--) {
+            for (var ai = adopted ? -1 : log.children.length - 1; ai >= 0; ai--) {
               var ael = log.children[ai];
               if (ael.className !== "msg msg-assistant" || ael.getAttribute("data-seq")) continue;
               if (ael.querySelector(".error-text")) continue; // an error note is not a reply

@@ -27,7 +27,7 @@ const md = fs.readFileSync(path.join(staticDir, "markdown.js"), "utf8");
 html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "</script>");
 html = html.replace(
   "    function handleStreamEvent(evt, p) {",
-  "    window.__hse = handleStreamEvent; window.__chatLog = chatLog; window.__chatScroll = chatScroll;\n    function handleStreamEvent(evt, p) {"
+  "    window.__hse = handleStreamEvent; window.__chatLog = chatLog; window.__chatScroll = chatScroll; window.__streamAsst = function () { return streamAsst; };\n    function handleStreamEvent(evt, p) {"
 );
 html = html.replace(
   "    function addErrorMsg(text, streamRow) {",
@@ -192,6 +192,37 @@ model.diffChatLog();
 check("queued chip stays last and the overlay keeps its anchor",
   Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq") || (el.classList.contains("msg-queued") ? "QUEUED" : "OVERLAY")),
   ["1", "OVERLAY", "2", "3", "QUEUED"]);
+
+// ---- 4. reply tokens bind live bubbles by identity ----
+evt("reply_start", { token: "tok-1" });
+check("reply_start tags the fresh bubble with its token", window.__streamAsst().m.getAttribute("data-kid"), "tok-1");
+
+// Token-first adoption: a stranded thinking-only bubble (partial trace,
+// no content — the heuristic adoption's miss) is adopted by token when
+// its persisted row arrives, instead of duplicating.
+log.innerHTML = "";
+mkTagged(1, "user", "one");
+const stranded = window.document.createElement("div");
+stranded.className = "msg msg-assistant";
+stranded.setAttribute("data-kid", "tok-9");
+stranded.innerHTML = '<div class="bubble"><span class="thinking">Thinking</span></div><details class="reasoning"><summary>thinking</summary><pre>partial trace</pre></details>';
+log.appendChild(stranded);
+model.applyChatSnapshot(4, [
+  { seq: 1, role: "user", content: "one" },
+  { seq: 2, role: "assistant", content: "full reply", reasoning: "full stored trace", client_token: "tok-9" }
+]);
+model.diffChatLog();
+check("token adoption renders exactly one seq 2 row", log.querySelectorAll('[data-seq="2"]').length, 1);
+check("token adoption consumes the stranded bubble (no untagged twin)", log.querySelectorAll(".msg.msg-assistant:not([data-seq])").length, 0);
+check("token adoption re-renders the persisted content into the bubble", (log.querySelector('[data-seq="2"]') || {}).textContent.includes("full reply"), true);
+
+// History renders stamp data-kid from client_token.
+log.innerHTML = "";
+model.applyChatSnapshot(5, [
+  { seq: 7, role: "assistant", content: "hist", client_token: "tok-h" }
+]);
+model.diffChatLog();
+check("history render stamps data-kid", !!log.querySelector('.msg.msg-assistant[data-kid="tok-h"][data-seq="7"]'), true);
 
 if (failures) {
   console.error(failures + " check(s) FAILED");
