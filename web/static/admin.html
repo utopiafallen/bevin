@@ -379,7 +379,7 @@ function poolRow(p) {
   let state = p.busy + "/" + p.slots + " slots";
   if (p.auto_disabled) state += " — unavailable (auto-disabled)";
   else if (!p.enabled) state += " — disabled";
-  if (p.auxes && p.auxes.length) state += " · perception: " + p.auxes.join(", ");
+  if (p.auxes && p.auxes.length) state += " · aux: " + p.auxes.join(", ");
   // Provider health chip: the probe's verdict (a separate concern from the
   // enabled / auto-disabled config state above; aux rows carry no probe
   // yet, so no chip on them). The tooltip carries the note + last check.
@@ -410,7 +410,7 @@ function poolRow(p) {
   ).join("");
   d.innerHTML =
     "<div class='pool-head'><span class='pool-name'>" + esc(p.display_name || p.id) + "</span>" +
-    "<span class='pool-prov'>" + esc(p.provider) + (p.aux ? " · perception" : "") + "</span>" +
+    "<span class='pool-prov'>" + esc(p.provider) + (p.aux ? " · aux" : "") + "</span>" +
     health +
     "<span class='pool-state'>" + esc(state) + "</span></div>" +
     url +
