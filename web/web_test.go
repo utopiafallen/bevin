@@ -1606,6 +1606,13 @@ func TestWsPreviewWiring(t *testing.T) {
 			t.Errorf("index.html missing the ws preview wiring: %s", want)
 		}
 	}
+	// The .btn pitfall: the Download anchor's author display rule
+	// beats the UA [hidden] rule, so the explicit guard is what
+	// makes the header download actually show and hide.
+	css := read("app.css")
+	if !bytes.Contains(css, []byte(`#wsPreviewDownload[hidden] { display: none; }`)) {
+		t.Errorf("app.css missing the #wsPreviewDownload[hidden] guard")
+	}
 }
 
 // TestWsFileRefLinksWiring pins the chat file-reference auto-links

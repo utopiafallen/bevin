@@ -1586,6 +1586,10 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   background: rgba(15, 12, 7, .82);
 }
 #wsPreviewModal[hidden] { display: none; }
+/* The header Download is a .btn anchor: its author display rule
+   beats the UA [hidden] rule (the .btn pitfall), so the explicit
+   guard is what makes open/close actually show and hide it. */
+#wsPreviewDownload[hidden] { display: none; }
 .ws-preview {
   display: flex; flex-direction: column;
   width: 94vw; max-width: 1100px; height: 92vh;
