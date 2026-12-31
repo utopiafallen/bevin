@@ -7278,6 +7278,7 @@
 // pins with a "N replies" separator below it.
 var threadPaneEl = $("threadPane");
 var threadView = null;        // view #2 — built lazily on the first thread open
+var knownVisionAvailable = false; // the last /api/models vision flag — applied to every view, including a pane built after loadModels ran
 var threadParentConv = null;  // the conversation the open thread forked from
 var threadDraft = null;       // the pane's DRAFT thread (a pill click opened it — no server row yet; the first send commits the fork)
 var threadCommitting = false; // a draft's first send is in flight (the fork is running)
@@ -7335,6 +7336,7 @@ function ensureThreadView() {
   // switcher — selecting a model in the pane re-scopes the THREAD (the
   // send path is view-local — the pane's convID, the pane's stream).
   threadView = makeChatView({ root: clone, convId: null, isThread: true });
+  threadView.setVisionAvailable(knownVisionAvailable); // a fresh view defaults vision off — inherit what loadModels already learned
   return threadView;
 }
 
@@ -8189,9 +8191,12 @@ if (threadPaneEl) {
         models = j.models || [];
         defaultModelID = j.default || "";
         // vision: a vision aux model is configured (the image_analyze tool
-        // is offered) — the composer's attachment affordances render from
-        // this (no vision = the attach button stays hidden).
-        mainView.setVisionAvailable(!!j.vision);
+        // is offered) — the composers' attachment affordances render from
+        // this. Every view needs it: the thread pane is a second
+        // makeChatView instance, and a fresh one defaults vision off.
+        knownVisionAvailable = !!j.vision;
+        mainView.setVisionAvailable(knownVisionAvailable);
+        if (threadView) threadView.setVisionAvailable(knownVisionAvailable);
       } catch (e) { /* model list is best-effort */ }
     }
 
