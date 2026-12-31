@@ -399,6 +399,78 @@ func TestMigrationV37WrapsLegacyFacet(t *testing.T) {
 	}
 }
 
+// TestMigrationV39BackfillsFacetVocabulary simulates a store at
+// v38 — memories/profile carry facets JSON (as v37 wrapped them)
+// but the facets table is empty except for one already-approved
+// row — and asserts v39 registers the distinct non-empty values
+// as unapproved vocabulary rows, preserving existing approvals.
+func TestMigrationV39BackfillsFacetVocabulary(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bevin.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Up to v38: v39 is the pending migration OpenUser applies.
+	if err := migrateSchema(raw, userSchema, userMigrations[:len(userMigrations)-1], "bevin.db"); err != nil {
+		t.Fatal(err)
+	}
+	insMem := `INSERT INTO memories (facet, statement, facets, subject, confidence, status, provenance, created_at, updated_at) VALUES (?, ?, ?, NULL, 1.0, 'active', 'test', 'x', 'x')`
+	if _, err := raw.Exec(insMem, "work", "the user works at Acme", `["work"," family ",""]`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(insMem, "home", "the user lives in Lisbon", `["home","work"]`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(insMem, "", "unfaceted fact", `[]`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO profile (key, value, source, updated_at, facets) VALUES ('city', 'Lisbon', 'learned', 'x', '["home","travel"]')`); err != nil {
+		t.Fatal(err)
+	}
+	// Already approved before v39: the backfill must not demote it.
+	if _, err := raw.Exec(`INSERT INTO facets (name, created_at, approved) VALUES ('work', 'x', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenUser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.ListFacets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"family": false, "home": false, "travel": false, "work": true}
+	if len(got) != len(want) {
+		t.Fatalf("backfilled facets = %+v, want %v", got, want)
+	}
+	for _, f := range got {
+		ap, ok := want[f.Name]
+		if !ok {
+			t.Fatalf("unexpected facet %q in backfill %+v", f.Name, got)
+		}
+		if f.Approved != ap {
+			t.Fatalf("facet %q approved = %v, want %v (all %+v)", f.Name, f.Approved, ap, got)
+		}
+	}
+	// Reopening applies nothing new and the backfill is stable.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := OpenUser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if got2, err := s2.ListFacets(); err != nil || len(got2) != len(want) {
+		t.Fatalf("reopened facets = %+v err=%v, want %d rows", got2, err, len(want))
+	}
+}
+
 func raw2Query(path string) error {
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {

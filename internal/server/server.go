@@ -2665,6 +2665,13 @@ func (a *App) createPersona(w http.ResponseWriter, r *http.Request) {
 	if req.HistoryAllowed != nil {
 		history = *req.HistoryAllowed
 	}
+	// Saving from the editor is an explicit user action: approve
+	// each selected facet first so pending vocabulary facets pass
+	// CreatePersona's approved-vocabulary check.
+	if err := a.ag.ApproveFacets(u.Handle, req.AllowedFacets); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	p, err := a.ag.CreatePersona(u.Handle, req.Name, req.AllowedFacets, history, req.Style, req.Autonomy)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -2673,12 +2680,13 @@ func (a *App) createPersona(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
 }
 
-// listFacets returns the approved facet vocabulary only (Section
-// 8a): the editor's combobox cannot offer — or accept — facets
-// the user has not approved.
+// listFacets returns the full facet vocabulary (Section 8a),
+// each row carrying its approved flag: unapproved facets are
+// listed as pending in the editor's combobox and approved when
+// the user saves a persona using them.
 func (a *App) listFacets(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
-	facets, err := a.ag.ListApprovedFacets(u.Handle)
+	facets, err := a.ag.ListFacets(u.Handle)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -2695,6 +2703,12 @@ func (a *App) updatePersona(w http.ResponseWriter, r *http.Request) {
 	history := false
 	if req.HistoryAllowed != nil {
 		history = *req.HistoryAllowed
+	}
+	// As on create: saving from the editor approves each selected
+	// facet before UpdatePersona's approved-vocabulary check.
+	if err := a.ag.ApproveFacets(u.Handle, req.AllowedFacets); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	p, err := a.ag.UpdatePersona(u.Handle, r.PathValue("id"), req.Name, req.AllowedFacets, history, req.Style, req.Autonomy)
 	if err != nil {

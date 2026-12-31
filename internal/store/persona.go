@@ -462,7 +462,7 @@ func (s *UserStore) ListFacets() ([]Facet, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Facet
+	out := []Facet{}
 	for rows.Next() {
 		var f Facet
 		var ap int
@@ -475,9 +475,9 @@ func (s *UserStore) ListFacets() ([]Facet, error) {
 	return out, rows.Err()
 }
 
-// ListApprovedFacets returns only the approved P28 vocabulary rows
-// (Section 8a: the editor's combobox and GET /api/facets see
-// approved facets only — unapproved rows stay fail-closed).
+// ListApprovedFacets returns only the approved P28 vocabulary rows.
+// (The editor's combobox and GET /api/facets use ListFacets: pending
+// facets are listed and selectable, and saving approves them.)
 func (s *UserStore) ListApprovedFacets() ([]Facet, error) {
 	rows, err := s.db.Query(`SELECT name, created_at, approved FROM facets WHERE approved = 1 ORDER BY name`)
 	if err != nil {

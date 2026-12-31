@@ -42,8 +42,9 @@ const fetchImpl = async (url, opts) => {
   if (method === "POST" && u === "/api/conversations") state.conversationPosts++;
   if (method === "POST" && u.includes("/messages")) state.messagePosts++;
   if (method === "GET" && u === "/api/facets") {
-    // Approved vocabulary only (Section 8a).
-    return json({ facets: [{ name: "calendar", approved: true }, { name: "family", approved: true }, { name: "home", approved: true }, { name: "work", approved: true }] });
+    // Full vocabulary, approved + pending (Section 8a): the editor
+    // lists pending facets and saving approves them server-side.
+    return json({ facets: [{ name: "calendar", approved: true }, { name: "family", approved: true }, { name: "home", approved: true }, { name: "work", approved: true }, { name: "travel", approved: false }] });
   }
   if (method === "GET" && u === "/api/me") {
     return json({ handle: "bob", display_name: "Bob", role: "user", default_model_id: "m2" });
@@ -151,6 +152,10 @@ check("history control is a .persona-history segmented group", document.querySel
 check("style is marked optional with default-voice helper", document.getElementById("personaEditor").textContent.includes("leave empty for bevin's default voice"), true);
 await sleep(30);
 check("combobox lists approved facets", facetList().textContent.includes("work") && facetList().textContent.includes("family") && facetList().textContent.includes("calendar"), true);
+check("combobox lists pending facets with a pending marker", facetList().textContent.includes("travel (pending)"), true);
+check("approved facets carry no pending marker", facetList().textContent.includes("work (pending)"), false);
+setFilter("trav");
+check("pending facet filter shows the marker", [...facetList().children].map((li) => li.textContent), ["travel (pending)"]);
 setFilter("fam");
 check("input filters the dropdown", [...facetList().children].map((li) => li.textContent), ["family"]);
 setFilter("");
@@ -178,6 +183,10 @@ check("chip removal drops the facet", chipNames(), ["family", "home", "calendar"
 setFilter("work");
 pressEnter();
 check("removed facet can be re-selected", chipNames(), ["family", "home", "calendar", "work"]);
+// Pending facets are selectable too (saving approves them server-side).
+setFilter("trav");
+[...facetList().children].find((li) => li.textContent === "travel (pending)")?.click();
+check("clicking a pending facet renders a chip", chipNames(), ["family", "home", "calendar", "work", "travel"]);
 // Segmented control is keyboard-operable (native buttons).
 document.getElementById("personaHistoryOnBtn").click();
 check("On button presses On", [document.getElementById("personaHistoryOnBtn").getAttribute("aria-pressed"), document.getElementById("personaHistoryOffBtn").getAttribute("aria-pressed")], ["true", "false"]);
@@ -192,7 +201,7 @@ document.getElementById("personaAutonomyInput").value = "decide alone on reversi
 document.getElementById("personaSaveBtn").click();
 await sleep(50);
 check("create POSTs to /api/personas", [state.savedMethod, state.savedUrl], ["POST", "/api/personas"]);
-check("create body asks only disclosure/style/autonomy", state.savedBody, { name: "Family", allowed_facets: ["family", "home", "calendar", "work"], history_allowed: true, style: "warm", autonomy: "decide alone on reversible things" });
+check("create body asks only disclosure/style/autonomy", state.savedBody, { name: "Family", allowed_facets: ["family", "home", "calendar", "work", "travel"], history_allowed: true, style: "warm", autonomy: "decide alone on reversible things" });
 check("successful save closes the modal", document.getElementById("personaEditor").hidden, true);
 
 // A failed save keeps the modal open with the error.
@@ -242,6 +251,14 @@ check("draft carries history", composer.value.includes("cross-conversation histo
 check("draft asks for an autonomy stakes descriptor", composer.value.includes("autonomy stakes descriptor"), true);
 check("draft gates persona_define on confirmation", composer.value.includes("persona_define") && composer.value.includes("only call persona_define after I confirm"), true);
 check("draft does not auto-send", [state.conversationPosts, state.messagePosts], [0, 0]);
+
+// Enter on an exact pending vocabulary match selects it, as with
+// approved facets (the pending suffix is display-only).
+document.getElementById("addPersonaBtn").click();
+await sleep(30);
+setFilter("travel");
+pressEnter();
+check("Enter on a pending facet selects it", chipNames(), ["travel"]);
 
 if (failures) {
   console.error(failures + " check(s) failed");

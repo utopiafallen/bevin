@@ -240,10 +240,26 @@ func TestPersonaEditorWiring(t *testing.T) {
 		`mainView.newChat();`,
 		`"/api/personas/" + encodeURIComponent(editingPersonaID) : "/api/personas"`,
 		`editingPersonaID ? "PUT" : "POST"`,
+		// Pending vocabulary facets are listed and selectable:
+		// unapproved entries get a "(pending)" suffix in the dropdown.
+		`entry.approved ? entry.name : entry.name + " (pending)"`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the persona editor wiring: %s", want)
 		}
+	}
+	// The editor modal is twice as wide as the generic confirm card.
+	cf, err := FS.Open("static/app.css")
+	if err != nil {
+		t.Fatalf("open app.css: %v", err)
+	}
+	defer cf.Close()
+	var cb bytes.Buffer
+	if _, err := io.Copy(&cb, cf); err != nil {
+		t.Fatalf("read app.css: %v", err)
+	}
+	if !bytes.Contains(cb.Bytes(), []byte(`#personaEditor .confirm-card { max-width: 60rem; }`)) {
+		t.Error("app.css missing the 60rem #personaEditor .confirm-card width")
 	}
 	if bytes.Contains(page, []byte(`id="addPersonaBtn" type="button" disabled`)) {
 		t.Error("the + Add persona button must not be disabled")

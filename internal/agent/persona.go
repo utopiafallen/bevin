@@ -132,14 +132,41 @@ func (a *Agent) UpdatePersona(handle, id, name string, allowedFacets []string, h
 	return us.UpdatePersona(id, name, allowedFacets, historyAllowed, style, autonomy)
 }
 
-// ListApprovedFacets returns the P28 approved facet vocabulary for
-// the editor's combobox (GET /api/facets, Section 8a).
-func (a *Agent) ListApprovedFacets(handle string) ([]store.Facet, error) {
+// ListFacets returns the full P28 facet vocabulary for the
+// editor's combobox (GET /api/facets, Section 8a), with each
+// facet's approved flag: unapproved facets are listed as pending
+// and become approved when the user saves a persona using them.
+func (a *Agent) ListFacets(handle string) ([]store.Facet, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
 		return nil, err
 	}
-	return us.ListApprovedFacets()
+	return us.ListFacets()
+}
+
+// ApproveFacets approves each named facet in the vocabulary,
+// registering it first if it is not there yet. This is the HTTP
+// editor's explicit-user-action approval path (POST/PUT
+// /api/personas): picking a facet and saving approves it. The
+// persona_define agent path deliberately does not call this — it
+// keeps rejecting unapproved facets.
+func (a *Agent) ApproveFacets(handle string, facets []string) error {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return err
+	}
+	for _, f := range facets {
+		if strings.TrimSpace(f) == "" {
+			continue
+		}
+		if _, err := us.EnsureFacet(f, false); err != nil {
+			return err
+		}
+		if err := us.ApproveFacet(f); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListPersonas returns the user's personas for the profile page.

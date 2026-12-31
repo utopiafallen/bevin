@@ -1456,10 +1456,14 @@ func TestPersonaEndpointsAndCreateWithPersona(t *testing.T) {
 	}
 }
 
-// TestFacetsEndpointAndUnapprovedPersonaRejection pins Section 8a:
-// GET /api/facets returns the approved vocabulary only, and POST/PUT
-// /api/personas reject facets outside it, naming the unapproved ones.
-func TestFacetsEndpointAndUnapprovedPersonaRejection(t *testing.T) {
+// TestFacetsEndpointListsPendingAndSaveApproves pins Section 8a:
+// GET /api/facets returns the full vocabulary with each facet's
+// approved flag (pending facets included), and POST/PUT
+// /api/personas approve the facets the user picked before
+// creating/updating — saving is the explicit approval. The
+// persona_define agent path keeps rejecting unapproved facets
+// (TestPersonaDefineTool).
+func TestFacetsEndpointListsPendingAndSaveApproves(t *testing.T) {
 	a, _ := reasoningModelApp(t)
 	us, err := a.ag.UserStoreFor("bob")
 	if err != nil {
@@ -1488,39 +1492,54 @@ func TestFacetsEndpointAndUnapprovedPersonaRejection(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil {
 		t.Fatal(err)
 	}
-	if len(listed.Facets) != 1 || listed.Facets[0].Name != "work" || !listed.Facets[0].Approved {
-		t.Fatalf("facets = %+v, want only approved work", listed.Facets)
+	// All three vocabulary facets are listed, approved flags intact
+	// (ListFacets orders by name: family, secret, work).
+	wantFacets := []struct {
+		name     string
+		approved bool
+	}{{"family", false}, {"secret", false}, {"work", true}}
+	if len(listed.Facets) != len(wantFacets) {
+		t.Fatalf("facets = %+v, want all %d vocabulary facets", listed.Facets, len(wantFacets))
 	}
-	// Unapproved facets are rejected on create, naming them.
+	for i, want := range wantFacets {
+		if listed.Facets[i].Name != want.name || listed.Facets[i].Approved != want.approved {
+			t.Fatalf("facets[%d] = %+v, want %s approved=%v (all %+v)", i, listed.Facets[i], want.name, want.approved, listed.Facets)
+		}
+	}
+	// Saving a pending facet approves it on create: family (pending)
+	// is picked, the create succeeds, and family is now approved.
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/personas", "tok-bob", map[string]any{
-		"name": "Work", "allowed_facets": []string{"work", "family", "invented"},
-	}))
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "family") || !strings.Contains(w.Body.String(), "invented") {
-		t.Fatalf("unapproved create code=%d body=%s, want 400 naming family and invented", w.Code, w.Body.String())
-	}
-	// Approved-only create succeeds; an unapproved update is rejected.
-	w = httptest.NewRecorder()
-	a.ServeHTTP(w, newRequestAs(http.MethodPost, "/api/personas", "tok-bob", map[string]any{
-		"name": "Work", "allowed_facets": []string{"work"},
+		"name": "Work", "allowed_facets": []string{"work", "family"},
 	}))
 	if w.Code != http.StatusOK {
-		t.Fatalf("approved create code=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("pending-facet create code=%d body=%s, want 200 (save approves)", w.Code, w.Body.String())
 	}
 	var created struct {
 		Persona struct {
-			ID string `json:"id"`
+			ID            string   `json:"id"`
+			AllowedFacets []string `json:"allowed_facets"`
 		} `json:"persona"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.Persona.ID == "" {
 		t.Fatalf("created = %+v err=%v", created, err)
 	}
+	if len(created.Persona.AllowedFacets) != 2 || created.Persona.AllowedFacets[0] != "work" || created.Persona.AllowedFacets[1] != "family" {
+		t.Fatalf("created facets = %v, want [work family]", created.Persona.AllowedFacets)
+	}
+	if f, err := us.GetFacet("family"); err != nil || !f.Approved {
+		t.Fatalf("family after save = %+v err=%v, want approved", f, err)
+	}
+	// Saving a pending facet approves it on update too: secret.
 	w = httptest.NewRecorder()
 	a.ServeHTTP(w, newRequestAs(http.MethodPut, "/api/personas/"+created.Persona.ID, "tok-bob", map[string]any{
 		"name": "Work", "allowed_facets": []string{"secret"},
 	}))
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "secret") {
-		t.Fatalf("unapproved update code=%d body=%s, want 400 naming secret", w.Code, w.Body.String())
+	if w.Code != http.StatusOK {
+		t.Fatalf("pending-facet update code=%d body=%s, want 200 (save approves)", w.Code, w.Body.String())
+	}
+	if f, err := us.GetFacet("secret"); err != nil || !f.Approved {
+		t.Fatalf("secret after update = %+v err=%v, want approved", f, err)
 	}
 }
 

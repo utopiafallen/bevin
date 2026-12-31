@@ -1248,7 +1248,7 @@ body:not(.page-chat) .thread-pane { display: none !important; }
    #wsCreateModal — .confirm-overlay's display:flex would otherwise
    override the UA [hidden] rule and keep the modal visible. */
 #personaEditor[hidden] { display: none; }
-#personaEditor .confirm-card { max-width: 30rem; }
+#personaEditor .confirm-card { max-width: 60rem; }
 #personaEditor .confirm-card input, #personaEditor .confirm-card textarea { width: 100%; }
 .persona-facet-chip {
   display: inline-flex; align-items: center; gap: .3rem;

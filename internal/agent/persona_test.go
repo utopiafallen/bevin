@@ -484,7 +484,23 @@ func TestPersonaDefineTool(t *testing.T) {
 	if err != nil || !strings.Contains(out, "created persona") {
 		t.Fatalf("create: out=%q err=%v", out, err)
 	}
-	// An unapproved facet is rejected by persona_define too.
+	// An unapproved facet is rejected by persona_define too — both
+	// an unknown name and a registered-but-pending one (unlike the
+	// HTTP editor, persona_define must not approve on save).
+	if us0, err := a.userStore("u1"); err == nil {
+		if _, err := us0.EnsureFacet("pendingfacet", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err = tl.Execute(context.Background(), "u1", []byte(`{"op":"create","name":"Pending","allowed_facets":["pendingfacet"],"style":"","autonomy":""}`))
+	if err != nil || !strings.Contains(out, "persona not created") || !strings.Contains(out, `"pendingfacet"`) {
+		t.Fatalf("pending persona_define: out=%q err=%v", out, err)
+	}
+	if us0, err := a.userStore("u1"); err == nil {
+		if f, err := us0.GetFacet("pendingfacet"); err != nil || f.Approved {
+			t.Fatalf("pendingfacet after rejected persona_define = %+v err=%v, want still unapproved", f, err)
+		}
+	}
 	out, err = tl.Execute(context.Background(), "u1", []byte(`{"op":"create","name":"Bogus","allowed_facets":["invented"],"style":"","autonomy":""}`))
 	if err != nil || !strings.Contains(out, "persona not created") || !strings.Contains(out, `"invented"`) {
 		t.Fatalf("unapproved persona_define: out=%q err=%v", out, err)

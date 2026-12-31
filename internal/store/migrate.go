@@ -795,6 +795,28 @@ CREATE TABLE IF NOT EXISTS persona_curation_proposals (
 ALTER TABLE tasks ADD COLUMN persona_snapshot TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		// v39: facet-vocabulary bootstrap. v37 wrapped legacy memory
+		// facet strings into memories.facets (and profile rows gained
+		// facets) without registering any of them in the P28 facets
+		// table, so the editor's combobox was empty for real users.
+		// Backfill the distinct non-empty values from memories.facets
+		// and profile.facets as unapproved vocabulary rows: picking
+		// one in the editor and saving is what approves it. INSERT OR
+		// IGNORE keeps already-registered rows (and their approval
+		// state) untouched, so re-running is a no-op.
+		version: 39,
+		up: `
+INSERT OR IGNORE INTO facets (name, created_at, approved)
+SELECT DISTINCT TRIM(json_each.value), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 0
+FROM memories, json_each(memories.facets)
+WHERE json_valid(memories.facets) AND typeof(json_each.value) = 'text' AND TRIM(json_each.value) <> '';
+INSERT OR IGNORE INTO facets (name, created_at, approved)
+SELECT DISTINCT TRIM(json_each.value), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 0
+FROM profile, json_each(profile.facets)
+WHERE json_valid(profile.facets) AND typeof(json_each.value) = 'text' AND TRIM(json_each.value) <> '';
+`,
+	},
 }
 var currentSchemaVersion = 1 + len(userMigrations)
 

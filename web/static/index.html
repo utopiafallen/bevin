@@ -9660,8 +9660,10 @@ if (threadPaneEl) {
     }
     // Persona editor state (Section 8a): history is a segmented
     // On/Off control (default Off), facets are chips chosen only
-    // from the approved vocabulary (GET /api/facets) — no free-form
-    // invention. A persona may enable any number of facets (the
+    // from the vocabulary (GET /api/facets) — no free-form
+    // invention. Unapproved vocabulary facets are listed as
+    // pending and approved when the user saves a persona using
+    // them. A persona may enable any number of facets (the
     // <=3 cap is on facets attached to entries, not here).
     var personaHistoryAllowed = false;
     var personaFacetVocab = [];
@@ -9700,18 +9702,18 @@ if (threadPaneEl) {
       var input = $("personaFacetsInput");
       var list = $("personaFacetsList");
       var q = input.value.trim().toLowerCase();
-      var options = personaFacetVocab.filter(function (name) {
-        return name.toLowerCase().indexOf(q) !== -1 && personaFacetsSelected.indexOf(name) === -1;
+      var options = personaFacetVocab.filter(function (entry) {
+        return entry.name.toLowerCase().indexOf(q) !== -1 && personaFacetsSelected.indexOf(entry.name) === -1;
       });
       list.innerHTML = "";
-      options.forEach(function (name) {
+      options.forEach(function (entry) {
         var item = document.createElement("li");
         item.setAttribute("role", "option");
         item.setAttribute("aria-selected", "false");
-        item.textContent = name;
+        item.textContent = entry.approved ? entry.name : entry.name + " (pending)";
         item.style.cssText = "padding:.35rem .5rem; cursor:pointer;";
-        item.addEventListener("mousedown", function (e) { e.preventDefault(); selectPersonaFacet(name); });
-        item.addEventListener("click", function () { selectPersonaFacet(name); });
+        item.addEventListener("mousedown", function (e) { e.preventDefault(); selectPersonaFacet(entry.name); });
+        item.addEventListener("click", function () { selectPersonaFacet(entry.name); });
         list.appendChild(item);
       });
       list.hidden = options.length === 0;
@@ -9730,8 +9732,8 @@ if (threadPaneEl) {
       var typed = $("personaFacetsInput").value.trim();
       if (!typed) return;
       var match = null;
-      personaFacetVocab.forEach(function (name) {
-        if (name.toLowerCase() === typed.toLowerCase()) match = name;
+      personaFacetVocab.forEach(function (entry) {
+        if (entry.name.toLowerCase() === typed.toLowerCase()) match = entry.name;
       });
       if (match) selectPersonaFacet(match);
     }
@@ -9740,7 +9742,9 @@ if (threadPaneEl) {
         var r = await fetch("/api/facets");
         if (!r.ok) return;
         var d = await r.json();
-        personaFacetVocab = (d.facets || []).map(function (f) { return typeof f === "string" ? f : f.name; }).filter(Boolean);
+        personaFacetVocab = (d.facets || []).map(function (f) {
+          return typeof f === "string" ? { name: f, approved: true } : { name: f.name, approved: !!f.approved };
+        }).filter(function (entry) { return entry.name; });
         renderPersonaFacetList();
       } catch (e) { /* the combobox stays empty until facets load */ }
     }
