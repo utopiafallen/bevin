@@ -173,9 +173,11 @@ func (a *Agent) checkpointWindowCall(ctx context.Context, conv *store.Conversati
 // to fold) — the callers that only care about the error ignore the
 // rest, and the compact_context tool reports the outcome honestly.
 // modelID is the CATALOG model p serves (the turn's current model — after
-// a failover, not necessarily the conversation's pin): the compaction call
-// runs on p, so its wire model name and its health-cancel registration
-// both follow it.
+// a failover, not necessarily the conversation's pin; for a thread's
+// first-message forced fold, the parent conversation's model, whose
+// warm prefix the fold borrows before the reply starts on the thread's
+// selected model): the compaction call runs on p, so its wire model
+// name and its health-cancel registration both follow it.
 func (a *Agent) compactIfNeeded(ctx context.Context, us *store.UserStore, handle string, conv *store.Conversation, p provider.Provider, modelID string, actualTokens int, prof profile.Profile, force bool, tools []provider.Tool, emit func(provider.Chunk) error) (int, int, bool, error) {
 	hist, err := us.ListMessages(conv.ID)
 	if err != nil {

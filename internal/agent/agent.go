@@ -1563,9 +1563,12 @@ func threadTitle(originContent string) string {
 // that one turn (over or under budget: the thread starts from lean
 // context by design), running the context checkpoint before the first
 // reply call so the first reply runs from lean (summary + verbatim
-// tail) context. The fold's "nothing older to fold" guard still applies:
-// a prefix at or below the profile's verbatim tail (KeepLastMessages) is
-// already lean and compacts nothing.
+// tail) context. The fold runs on the PARENT's model (the original
+// conversation's warm prefix cache), even when the fork pins a
+// different selected model; the first reply then starts on the
+// selected model. The fold's "nothing older to fold" guard still
+// applies: a prefix at or below the profile's verbatim tail
+// (KeepLastMessages) is already lean and compacts nothing.
 func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64, modelRef, effort string) (*store.Conversation, int, error) {
 	us, err := a.userStore(handle)
 	if err != nil {
@@ -3965,6 +3968,12 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// ReplyStart, stamped on the call's assistant AppendMessage, cleared
 	// once consumed). The UI binds its live bubble by it at render time.
 	replyToken := ""
+	// threadOriginalModelID: the parent conversation's model, resolved
+	// once when the thread's first-message force fires. The forced
+	// compaction runs on it (see below); "" = no distinct original
+	// model (same model, or the parent is gone/unreadable).
+	var threadOriginalModelID string
+	threadOriginalResolved := false
 	for iter := 0; ; iter++ {
 		tools := wireTools
 		if np.stopped() {
@@ -4042,7 +4051,32 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// tools = this iteration's wire list (nil on the no-progress
 			// stop): the checkpoint request must carry the SAME array —
 			// a different one invalidates the cached prefix.
-			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, trigger, prof, firstThreadMessage, tools, emit); cerr != nil {
+			// THREAD FIRST-MESSAGE MODEL: when the thread was forked
+			// with a different model selected, the forced fold runs on
+			// the ORIGINAL conversation's (parent's) model, not the
+			// selected one — the parent's prefix cache is warm there,
+			// so the checkpoint starts from a cache hit instead of a
+			// cold prefill on the new model. The reply below still
+			// runs on usedModelID (the selected model): only this
+			// compaction call borrows the parent's provider/profile/
+			// budget, and the summary row records the parent model as
+			// its producer. Unresolvable or unavailable parent model
+			// falls back to the selected model — the fold still runs.
+			compactP, compactModelID, compactProf := p, usedModelID, prof
+			if firstThreadMessage && !threadOriginalResolved {
+				threadOriginalResolved = true
+				if conv.ParentConversationID != nil {
+					if parent, perr := us.GetConversation(*conv.ParentConversationID); perr == nil && parent.ActiveModelID != "" && parent.ActiveModelID != usedModelID {
+						threadOriginalModelID = parent.ActiveModelID
+					}
+				}
+			}
+			if firstThreadMessage && threadOriginalModelID != "" {
+				if cp, okp := a.providerFor(threadOriginalModelID); okp {
+					compactP, compactModelID, compactProf = cp, threadOriginalModelID, a.profileFor(threadOriginalModelID)
+				}
+			}
+			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, compactP, compactModelID, trigger, compactProf, firstThreadMessage, tools, emit); cerr != nil {
 				a.persistTurnFailure(us, conv, cerr)
 				return conv.ID, "", cerr
 			}
