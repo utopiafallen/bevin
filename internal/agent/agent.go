@@ -1563,10 +1563,11 @@ func threadTitle(originContent string) string {
 // that one turn (over or under budget: the thread starts from lean
 // context by design), running the context checkpoint before the first
 // reply call so the first reply runs from lean (summary + verbatim
-// tail) context. The fold runs on the PARENT's model (the original
-// conversation's warm prefix cache), even when the fork pins a
-// different selected model; the first reply then starts on the
-// selected model. The fold's "nothing older to fold" guard still
+// tail) context. The fold runs on the parent's model that holds its
+// warm prefix cache (its KV holder pool when the parent was
+// re-routed, else its pin), even when the fork pins a different
+// selected model; the first reply then starts on the selected
+// model. The fold's "nothing older to fold" guard still
 // applies: a prefix at or below the profile's verbatim tail
 // (KeepLastMessages) is already lean and compacts nothing.
 func (a *Agent) ForkThread(ctx context.Context, handle, parentID string, originMessageID int64, modelRef, effort string) (*store.Conversation, int, error) {
@@ -4053,21 +4054,33 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// a different one invalidates the cached prefix.
 			// THREAD FIRST-MESSAGE MODEL: when the thread was forked
 			// with a different model selected, the forced fold runs on
-			// the ORIGINAL conversation's (parent's) model, not the
-			// selected one — the parent's prefix cache is warm there,
-			// so the checkpoint starts from a cache hit instead of a
-			// cold prefill on the new model. The reply below still
-			// runs on usedModelID (the selected model): only this
-			// compaction call borrows the parent's provider/profile/
-			// budget, and the summary row records the parent model as
-			// its producer. Unresolvable or unavailable parent model
-			// falls back to the selected model — the fold still runs.
+			// the ORIGINAL conversation's model, not the selected
+			// one — its prefix cache is warm there, so the checkpoint
+			// starts from a cache hit instead of a cold prefill on
+			// the new model. The parent's ActiveModelID is only its
+			// PIN: a re-route never repins it, it moves the
+			// conversation to a twin pool and records that backend
+			// as the KV holder. So resolve the parent through the
+			// same holder rule runScheduled uses (kvHolderPoolFor:
+			// the healthy twin serving the pin's upstream model on
+			// the parent's tracked KV backend), falling back to the
+			// pin when there is no distinct holder. The reply below
+			// still runs on usedModelID (the selected model): only
+			// this compaction call borrows the original model's
+			// provider/profile/budget, and the summary row records
+			// it as the producer. Unresolvable or unavailable
+			// original model falls back to the selected model — the
+			// fold still runs.
 			compactP, compactModelID, compactProf := p, usedModelID, prof
 			if firstThreadMessage && !threadOriginalResolved {
 				threadOriginalResolved = true
 				if conv.ParentConversationID != nil {
-					if parent, perr := us.GetConversation(*conv.ParentConversationID); perr == nil && parent.ActiveModelID != "" && parent.ActiveModelID != usedModelID {
-						threadOriginalModelID = parent.ActiveModelID
+					if parent, perr := us.GetConversation(*conv.ParentConversationID); perr == nil && parent.ActiveModelID != "" {
+						if holder := a.kvHolderPoolFor(handle, *conv.ParentConversationID, parent.ActiveModelID); holder != "" && holder != usedModelID {
+							threadOriginalModelID = holder
+						} else if parent.ActiveModelID != usedModelID {
+							threadOriginalModelID = parent.ActiveModelID
+						}
 					}
 				}
 			}
