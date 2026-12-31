@@ -83,6 +83,12 @@ type seedCancel struct {
 }
 
 func (a *Agent) startSeedPass(modelID string) {
+	// Skip a backend known to be down: queueing a pass for it only
+	// burns a scheduler slot on guaranteed failures. Unknown health
+	// (never probed) counts as available, as everywhere else.
+	if m, ok := a.llamaModel(modelID); !ok || !a.modelHealthyNow(m) {
+		return
+	}
 	a.seedMu.Lock()
 	if a.seedCancels == nil {
 		a.seedCancels = map[string]*seedCancel{}
@@ -130,6 +136,13 @@ func (a *Agent) runSeedPool(ctx context.Context, modelID string) {
 		m, ok := a.llamaModel(current)
 		if !ok {
 			log.Printf("bevin: seed pass (%s): no enabled llama model", current)
+			return
+		}
+		// Re-check health when the job actually runs (and after a
+		// yield re-grant): the backend may have gone down while the
+		// job waited for a slot.
+		if !a.modelHealthyNow(m) {
+			log.Printf("bevin: seed pass (%s): skipping unhealthy backend", current)
 			return
 		}
 		p, ok := a.providerFor(current)

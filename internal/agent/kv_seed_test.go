@@ -113,6 +113,56 @@ func TestDesiredSeedsDedupeByRenderedPrompt(t *testing.T) {
 	}
 }
 
+func TestSeedPassSkipsUnhealthyBackend(t *testing.T) {
+	stub := &seedServerStub{}
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	dir := t.TempDir()
+	cfg := &config.ServerConfig{
+		Version: config.ConfigVersion,
+		Auth:    config.Auth{Mode: "internal", SessionSecret: "test-secret"},
+		Models: []config.Model{
+			{ID: "m1", Provider: "llama", BaseURL: srv.URL, ModelID: "m1", DisplayName: "M", MaxContext: 1000, Slots: 1, Enabled: true},
+		},
+	}
+	a, err := New(cfg, dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer a.Close()
+	if _, err := a.userStore("u1"); err != nil {
+		t.Fatal(err)
+	}
+	a.setHealthState("m1", &modelHealth{checked: true, healthy: false, lastErr: "endpoint down"})
+
+	// Launch gate: no pass is started for a known-down backend.
+	// (New's startup pass may still be in flight; the gate must not
+	// replace it with a new one.)
+	a.seedMu.Lock()
+	before := a.seedCancels["m1"]
+	a.seedMu.Unlock()
+	a.startSeedPass("m1")
+	a.seedMu.Lock()
+	after := a.seedCancels["m1"]
+	a.seedMu.Unlock()
+	if after != before {
+		t.Fatal("seed pass started for an unhealthy backend")
+	}
+
+	// Run gate: a job that runs while the backend is down makes no
+	// calls. (Snapshot first: New's startup pass may already have run
+	// while health was still unknown.)
+	stub.mu.Lock()
+	beforeActs, beforeChats := len(stub.acts), stub.chats
+	stub.mu.Unlock()
+	a.runSeedPool(context.Background(), "m1")
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if len(stub.acts) != beforeActs || stub.chats != beforeChats {
+		t.Fatalf("unhealthy backend called by runSeedPool: acts %d->%d chats %d->%d", beforeActs, len(stub.acts), beforeChats, stub.chats)
+	}
+}
+
 func TestSeedPassBuildsManifestAndDeletesOrphans(t *testing.T) {
 	stub := &seedServerStub{}
 	srv := httptest.NewServer(stub)
