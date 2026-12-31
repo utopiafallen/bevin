@@ -21,7 +21,7 @@ const archiveKVCacheSweepInterval = 24 * time.Hour
 
 // A var (not a const) so tests can shrink the grace window and drive
 // the sweep directly.
-var archiveKVCacheGrace = 14 * 24 * time.Hour
+var archiveKVCacheGrace = 7 * 24 * time.Hour
 
 // startArchiveKVCacheSweep launches the periodic archive-purge sweep
 // (the Agent's background loops — the same shape as the ingest sweep).
