@@ -459,6 +459,18 @@ func (s *UserStore) ListPendingCurationProposals() ([]CurationProposal, error) {
 	return s.ListCurationProposals(ProposalStatusPending)
 }
 
+// CountPendingCurationProposals counts the pending-approval batch
+// (widening proposals awaiting the user) without materialising it:
+// the rail notification dot only needs the number.
+func (s *UserStore) CountPendingCurationProposals() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM persona_curation_proposals WHERE status = ?`, ProposalStatusPending).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // ApproveProposal applies a pending (widening) proposal — the
 // user's approval on the profile page is the widening gate.
 func (s *UserStore) ApproveProposal(id int64) (*CurationProposal, error) {

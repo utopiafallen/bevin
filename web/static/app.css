@@ -100,6 +100,7 @@ body { margin: 0; min-height: 0; overflow: hidden; }
   width: 100%;
 }
 .rail-user {
+  position: relative;
   display: grid; place-items: center;
   width: 2.9rem; height: 2.9rem;
   border: 1px solid transparent; border-radius: 50%;
@@ -107,6 +108,16 @@ body { margin: 0; min-height: 0; overflow: hidden; }
   cursor: pointer; transition: background 0.15s;
   overflow: hidden;
 }
+/* The pending-approval dot: kept inside the button's top-right
+   corner (overflow:hidden would clip anything outside), shown
+   only while widening curation proposals await the user. */
+.rail-user-dot {
+  position: absolute; top: 3px; right: 3px;
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--danger); border: 2px solid var(--surface);
+  pointer-events: none;
+}
+.rail-user-dot[hidden] { display: none; }
 .rail-user:hover { background: var(--brand-soft); }
 .rail-user.active { background: var(--brand-soft); border-color: var(--brand); }
 .rail-user-name { display: none; } /* the icon represents the user; the name lives in the tooltip */
@@ -1089,6 +1100,22 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   border-radius: var(--radius); padding: 0.3rem 0.9rem;
 }
 .persona-list { margin-bottom: 0.5rem; }
+/* Pending curation approvals: pending work, visually distinct
+   from the persona list — accent border + soft accent wash, with
+   the count in a badge (the same signal as the rail dot). */
+.persona-proposals-pending {
+  border: 2px solid var(--accent-strong);
+  background: var(--accent-soft);
+  border-radius: 12px;
+  padding: 0.6rem 0.7rem;
+  margin-bottom: 0.4rem;
+}
+.persona-proposals-heading { font-weight: 700; font-size: 0.85rem; margin-bottom: 0.3rem; }
+.persona-proposals-badge {
+  display: inline-block; min-width: 1.4rem; padding: 0 0.35rem;
+  border-radius: 999px; background: var(--accent-strong);
+  color: var(--surface); font-weight: 800; text-align: center;
+}
 
 /* The scrim: behind the mobile drawer. */
 .scrim { display: none; }

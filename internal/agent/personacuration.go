@@ -38,6 +38,17 @@ func (a *Agent) ListPendingCurationProposals(handle string) ([]store.CurationPro
 	return us.ListPendingCurationProposals()
 }
 
+// CountPendingCurationProposals returns how many widening
+// proposals await the user's approval — the rail notification
+// dot's count.
+func (a *Agent) CountPendingCurationProposals(handle string) (int, error) {
+	us, err := a.userStore(handle)
+	if err != nil {
+		return 0, err
+	}
+	return us.CountPendingCurationProposals()
+}
+
 // ApproveCurationProposal applies a pending widening proposal —
 // the user's approval is the widening gate.
 func (a *Agent) ApproveCurationProposal(handle string, id int64) (*store.CurationProposal, error) {

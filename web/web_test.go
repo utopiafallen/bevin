@@ -292,9 +292,74 @@ func TestPersonaProposalWiring(t *testing.T) {
 		`function decideProposal(id, verb)`,
 		`"/api/persona-proposals/" + encodeURIComponent(id) + "/" + verb`,
 		`renderPersonaProposals(d.proposals || []);`,
+		// The pending-work indicator: a distinct accent container
+		// with a count badge, not a plain list.
+		`container.className = "persona-proposals-pending";`,
+		`badge.className = "persona-proposals-badge";`,
+		`"Pending approvals — "`,
+		`" need your OK"`,
+		`await refreshPendingDot(); // the decision changed the pending count`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the curation proposal wiring: %s", want)
+		}
+	}
+}
+
+// TestProfilePendingDotWiring pins the rail notification dot for
+// pending persona approvals: the dot element on the profile
+// button, the count fetch, and every refresh trigger (auth via
+// setRailAuth, every showPage, the 60s poll, sign-out clearing).
+func TestProfilePendingDotWiring(t *testing.T) {
+	f, err := FS.Open("static/index.html")
+	if err != nil {
+		t.Fatalf("open index.html: %v", err)
+	}
+	defer f.Close()
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, f); err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	page := bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	for _, want := range []string{
+		`id="profilePendingDot"`,
+		`class="rail-user-dot"`,
+		`async function refreshPendingDot()`,
+		`fetch("/api/persona-proposals/count")`,
+		`btn.title = "Your profile — " + pending + " pending approvals";`,
+		`btn.setAttribute("aria-label", "Your profile — " + pending + " pending approvals");`,
+		`dot.hidden = pending === 0;`,
+		`if (in_) startPendingDotPolling();`,
+		`else { stopPendingDotPolling(); updatePendingDot(0); }`,
+		`pendingDotTimer = setInterval(function () { if (me) refreshPendingDot(); }, 60000);`,
+		`refreshPendingDot(); // the pending-approval dot tracks every page`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html missing the pending-approval dot wiring: %s", want)
+		}
+	}
+	// The dot's CSS: a small circle at the button's top-right corner.
+	cf, err := FS.Open("static/app.css")
+	if err != nil {
+		t.Fatalf("open app.css: %v", err)
+	}
+	defer cf.Close()
+	var cb bytes.Buffer
+	if _, err := io.Copy(&cb, cf); err != nil {
+		t.Fatalf("read app.css: %v", err)
+	}
+	for _, want := range []string{
+		`.rail-user-dot {`,
+		`position: absolute; top: 3px; right: 3px;`,
+		`background: var(--danger);`,
+		`.rail-user-dot[hidden] { display: none; }`,
+		`.persona-proposals-pending {`,
+		`border: 2px solid var(--accent-strong);`,
+		`background: var(--accent-soft);`,
+		`.persona-proposals-badge {`,
+	} {
+		if !bytes.Contains(cb.Bytes(), []byte(want)) {
+			t.Errorf("app.css missing the pending-approval dot styling: %s", want)
 		}
 	}
 }

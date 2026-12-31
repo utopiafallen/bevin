@@ -573,6 +573,9 @@ func (a *App) routes() {
 	// at filing time and never appear here).
 	mux.HandleFunc("POST /api/persona-proposals/{id}/approve", a.requireAuth(a.approveCurationProposal))
 	mux.HandleFunc("POST /api/persona-proposals/{id}/reject", a.requireAuth(a.rejectCurationProposal))
+	// The rail notification dot's count: how many pending (widening)
+	// proposals await the user, without fetching the whole batch.
+	mux.HandleFunc("GET /api/persona-proposals/count", a.requireAuth(a.countCurationProposals))
 
 	// The BEVIN NODE device surface (the user's paired machines): the
 	// pairing flow (pair-request under the session; pair is public — the
@@ -2738,6 +2741,20 @@ func parseProposalID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// countCurationProposals returns {pending: N} for the rail
+// notification dot: the pending (widening) proposals awaiting the
+// user. Narrowing proposals auto-apply at filing time and never
+// carry the pending status, so they are never counted.
+func (a *App) countCurationProposals(w http.ResponseWriter, r *http.Request) {
+	u := auth.UserFromContext(r.Context())
+	n, err := a.ag.CountPendingCurationProposals(u.Handle)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pending": n})
 }
 
 func (a *App) approveCurationProposal(w http.ResponseWriter, r *http.Request) {

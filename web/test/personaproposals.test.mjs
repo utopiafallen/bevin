@@ -101,7 +101,7 @@ window.__setMe({ handle: "bob", display_name: "Bob", role: "user", default_model
 await window.__loadProfilePage();
 
 const box = document.getElementById("personaProposals");
-check("pending batch heading renders", box.textContent.includes("Pending curation approvals"), true);
+check("pending batch heading renders", box.textContent.includes("Pending approvals — 2 need your OK"), true);
 check("assignment description renders", box.textContent.includes("memory #3 facets work → work, family"), true);
 check("merge description renders", box.textContent.includes("merge facet job → work"), true);
 

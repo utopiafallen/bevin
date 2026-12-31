@@ -137,6 +137,7 @@
         <button class="rail-user" id="profileBtn" type="button" hidden title="Your profile" aria-label="Your profile">
           <svg class="rail-user-ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"></circle><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"></path></svg>
           <span class="rail-user-name" id="userName"></span>
+          <span class="rail-user-dot" id="profilePendingDot" hidden aria-hidden="true"></span>
         </button>
         <button class="btn btn-ghost rail-logout" id="logoutBtn" type="button" hidden>Sign out</button>
       </div>
@@ -1081,12 +1082,51 @@
       return window.matchMedia("(max-width: 839px)").matches;
     }
     function closeNav() { document.body.classList.remove("nav-open"); }
+    // ---- the profile button's pending-approval dot: curation
+    // proposals only render on the profile page, so the rail button
+    // carries a dot (and a count in its title/aria-label) while any
+    // widening proposal awaits the user. Best-effort only: a failed
+    // count fetch hides the dot and never blocks the UI.
+    var pendingDotTimer = 0; // 60s poll while signed in (0 = off)
+    function updatePendingDot(n) {
+      var btn = $("profileBtn");
+      var dot = $("profilePendingDot");
+      if (!btn || !dot) return;
+      var pending = (typeof n === "number" && isFinite(n) && n > 0) ? Math.floor(n) : 0;
+      dot.hidden = pending === 0;
+      if (pending > 0) {
+        btn.title = "Your profile — " + pending + " pending approvals";
+        btn.setAttribute("aria-label", "Your profile — " + pending + " pending approvals");
+      } else {
+        btn.title = "Your profile";
+        btn.setAttribute("aria-label", "Your profile");
+      }
+    }
+    async function refreshPendingDot() {
+      try {
+        if (!me) { updatePendingDot(0); return; }
+        var r = await fetch("/api/persona-proposals/count");
+        if (!r.ok) { updatePendingDot(0); return; }
+        var d = await r.json();
+        updatePendingDot(d && typeof d.pending === "number" ? d.pending : 0);
+      } catch (e) { updatePendingDot(0); }
+    }
+    function stopPendingDotPolling() {
+      if (pendingDotTimer) { clearInterval(pendingDotTimer); pendingDotTimer = 0; }
+    }
+    function startPendingDotPolling() {
+      stopPendingDotPolling();
+      refreshPendingDot();
+      pendingDotTimer = setInterval(function () { if (me) refreshPendingDot(); }, 60000);
+    }
     function setRailAuth(in_) {
       // The function nav (chats, search, profile, user actions) only makes
       // sense once signed in — the signed-out state hides it (CSS).
       $("rail").classList.toggle("signed-out", !in_);
       $("profileBtn").hidden = !in_;
       $("logoutBtn").hidden = !in_;
+      if (in_) startPendingDotPolling();
+      else { stopPendingDotPolling(); updatePendingDot(0); }
     }
     function setPanel(open) {
       document.body.classList.toggle("panel-chats", !!open);
@@ -1205,6 +1245,7 @@
       if (name === "forensics" && forensicsConvId) loadForensics(forensicsConvId, forensicsFocusSeq);
       if (name === "forensics") forensicsFocusSeq = null;
       if (name === "chat") mainView.flushSync(); // a nudge arrived while off the page
+      refreshPendingDot(); // the pending-approval dot tracks every page
     }
     $("searchBtn").addEventListener("click", function () {
       if (!me) return;
@@ -9651,13 +9692,23 @@ if (threadPaneEl) {
       if (!box) return;
       box.innerHTML = "";
       if (!list || !list.length) return;
+      // Pending work, not a plain list: a distinct accent container
+      // (the same signal as the rail dot) with a count badge, so the
+      // user knows what the dot means. Empty renders nothing above.
+      var container = document.createElement("div");
+      container.className = "persona-proposals-pending";
       var h = document.createElement("div");
-      h.style.cssText = "font-weight:700; font-size:.85rem; margin-bottom:.3rem;";
-      h.textContent = "Pending curation approvals (widening — needs your OK)";
-      box.appendChild(h);
+      h.className = "persona-proposals-heading";
+      h.appendChild(document.createTextNode("Pending approvals — "));
+      var badge = document.createElement("span");
+      badge.className = "persona-proposals-badge";
+      badge.textContent = String(list.length);
+      h.appendChild(badge);
+      h.appendChild(document.createTextNode(" need your OK"));
+      container.appendChild(h);
       list.forEach(function (p) {
         var row = document.createElement("div");
-        row.style.cssText = "padding:.4rem .5rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; font-size:.92rem;";
+        row.style.cssText = "padding:.4rem .5rem; border:1px solid var(--border); border-radius:8px; margin-bottom:.4rem; font-size:.92rem; background:var(--surface);";
         row.textContent = describeProposal(p) + (p.payload && p.payload.reason ? " — " + p.payload.reason : "");
         var approveBtn = document.createElement("button");
         approveBtn.className = "btn";
@@ -9675,14 +9726,16 @@ if (threadPaneEl) {
         rejectBtn.addEventListener("click", function () { decideProposal(p.id, "reject"); });
         row.appendChild(approveBtn);
         row.appendChild(rejectBtn);
-        box.appendChild(row);
+        container.appendChild(row);
       });
+      box.appendChild(container);
     }
     async function decideProposal(id, verb) {
       try {
         var r = await fetch("/api/persona-proposals/" + encodeURIComponent(id) + "/" + verb, { method: "POST" });
         if (!r.ok) { var je = {}; try { je = await r.json(); } catch (e) {} throw new Error(je.error || ("HTTP " + r.status)); }
         await loadProfilePage();
+        await refreshPendingDot(); // the decision changed the pending count
       } catch (e) { /* the batch reloads on next profile open */ }
     }
     // Persona editor state (Section 8a): history is a segmented
