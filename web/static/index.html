@@ -5286,6 +5286,7 @@
     var historyLoading = false;  // a page load is in flight
     var historyLoadingOwner = null; // identifies the request that owns the loading flag
     var historyGeneration = 0;   // invalidates history work when the view is reset
+    var historyInitialConvID = null; // the conversation whose initial history load is in flight
     var noAutoScroll = false;    // suppress the per-message scroll-to-bottom (older-page prepend)
 
     function resetHistoryState() {
@@ -5751,7 +5752,9 @@
       if (!convID) return;
       var historyConvID = convID;
       var historyGenerationAtStart = historyGeneration;
+      historyInitialConvID = historyConvID;
       try {
+        try {
         var r = await fetch("/api/conversations/" + historyConvID + "/messages?limit=" + HISTORY_PAGE_SIZE);
         if (!r.ok) return;
         var d = await r.json();
@@ -5803,7 +5806,12 @@
         scrollChat();
         await pumpOlderMessages(historyConvID, historyGenerationAtStart);
         maybeShowThreadCoach(historyConvID, historyGenerationAtStart); // T3 — after the scroll settles, offer the one-time hint
-      } catch (e) { /* history is a convenience — never block the chat */ }
+        } catch (e) { /* history is a convenience — never block the chat */ }
+      } finally {
+        // A newer load may already own the marker (a switch mid-flight):
+        // only release it for the load that set it.
+        if (historyInitialConvID === historyConvID) historyInitialConvID = null;
+      }
     }
 
     // Load the next page of OLDER messages (the user scrolled up to the
@@ -5938,6 +5946,15 @@
         if (log.children[i].className === "msg msg-user") return log.children[i];
       }
       return null;
+    }
+    // A pending sync belongs to the conversation it was armed for: a switch
+    // drops it (the new conversation's loadHistory fetches fresh, and the
+    // old one must never sync into the new log).
+    function clearSyncState() {
+      syncPending = false;
+      syncFullPending = false;
+      syncFullConvID = null;
+      if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
     }
     function scheduleSync(full) {
       if (full) { syncFullPending = true; syncFullConvID = convID; }
@@ -6449,11 +6466,15 @@
       if (!syncReady()) { syncPending = true; return; }
       var wasAtBottom = chatAtBottom(80);
       if (!wasAtBottom) { syncPending = true; return; } // don't yank them to the bottom
-      var fullSync = syncFullPending && syncFullConvID === convID;
+      var syncConvID = convID;
+      // While the initial history load owns the render, a full (unbounded)
+      // pull would re-download and re-render the whole history on top of the
+      // paged load — degrade to a paged pull instead; the initial load
+      // already fetches the newest page fresh.
+      var fullSync = syncFullPending && syncFullConvID === syncConvID && historyInitialConvID !== syncConvID;
       syncPending = false;
       syncFullPending = false;
       syncFullConvID = null;
-      var syncConvID = convID;
       try {
         var syncURL = "/api/conversations/" + syncConvID + "/messages";
         if (!fullSync) syncURL += "?limit=" + HISTORY_PAGE_SIZE;
@@ -6764,6 +6785,7 @@
       chatLog.innerHTML = "";
       // A fresh conversation has no history: reset the lazy-load cursor.
       resetHistoryState();
+      clearSyncState(); // a pending sync belongs to the conversation being left
       pendingModelID = "";
       pendingWorkspaceID = ""; // the pre-create picks belong to the abandoned draft
       clearPendingImages(); // staged attachments belong to the conversation they were composed in
@@ -6849,6 +6871,9 @@
       // has-more carry over from the previous one otherwise — the scroll-up
       // would fetch the wrong conversation's older page).
       resetHistoryState();
+      // Drop any sync armed for the previous conversation before showPage
+      // flushes it into this one (loadHistory is the fresh fetch).
+      clearSyncState();
       if (!transcriptMode) showPage("chat");
       // The history render resolves BEFORE the in-flight re-attach:
       // the live bubble must land BELOW the persisted tail, not above
@@ -7220,12 +7245,7 @@
       addNote: addNote,
       scrollChat: scrollChat,
       flushSync: function () { if (syncPending || syncFullPending) doSync(); },
-      resetSync: function () {
-        syncPending = false;
-        syncFullPending = false;
-        syncFullConvID = null;
-        if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
-      },
+      resetSync: function () { clearSyncState(); },
       // ---- The thread-pane surface (the design log's CHAT THREADS): the
       // pane is view #2 (opts.isThread). A turn in the pane drives the
       // SAME compaction rows a turn would (the thread's first message

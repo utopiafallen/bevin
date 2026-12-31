@@ -27,15 +27,18 @@ vc.on("jsdomError", () => {});
 
 const historyResponses = {};
 const queueResponses = {};
+const messageFetchURLs = [];
 const fetchImpl = async (url) => {
   const u = String(url);
   if (u === "/api/me") return { ok: true, status: 200, json: async () => ({ handle: "tester", role: "admin" }) };
   if (u === "/api/conversations") return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
   if (u.startsWith("/api/models")) return { ok: true, status: 200, json: async () => ({ models: [] }) };
+  if (/^\/api\/conversations\/[^/?]+\/stream$/.test(u)) return { ok: false, status: 409, json: async () => ({}) };
   const msgMatch = u.match(/^\/api\/conversations\/([^/?]+)\/messages(?:\?|$)/);
   if (msgMatch) {
+    messageFetchURLs.push(u);
     const configured = historyResponses[msgMatch[1]];
-    const response = (typeof configured === "function" ? configured(u) : configured) || { messages: [], has_more: false, pending_agent_messages: [] };
+    const response = (await (typeof configured === "function" ? configured(u) : configured)) || { messages: [], has_more: false, pending_agent_messages: [] };
     return { ok: true, status: 200, json: async () => response };
   }
   if (u.includes("/queue")) {
@@ -1022,6 +1025,85 @@ await model.pumpOlderMessages();
 check("pump loads the next page when the reader is at the top", !!log.querySelector('[data-seq="29"]'), true);
 delete pumpScroll.scrollHeight;
 delete pumpScroll.clientHeight;
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
+// ---- switch: a full sync armed before the switch must not fire on the new conversation ----
+// A deletion nudge / reconnect catch-up can arm a full (unbounded) sync for
+// the conversation being left; opening the next one must drop that pending
+// sync and render only the paged initial history (the full pull is what
+// hitches on long conversations).
+historyResponses.swSwitch = (u) => u.includes("limit=") ? {
+  messages: [
+    { seq: 30, role: "user", content: "swSwitch newest page", created_at: "2026-12-24T00:00:00Z" },
+    { seq: 31, role: "assistant", content: "swSwitch newest page reply", created_at: "2026-12-24T00:00:00Z" }
+  ],
+  has_more: true, pending_agent_messages: [], state_version: 5
+} : {
+  messages: [
+    { seq: 28, role: "user", content: "swSwitch head", created_at: "2026-12-24T00:00:00Z" },
+    { seq: 29, role: "user", content: "swSwitch older", created_at: "2026-12-24T00:00:00Z" },
+    { seq: 30, role: "user", content: "swSwitch newest page", created_at: "2026-12-24T00:00:00Z" },
+    { seq: 31, role: "assistant", content: "swSwitch newest page reply", created_at: "2026-12-24T00:00:00Z" }
+  ],
+  has_more: false, pending_agent_messages: [], state_version: 5
+};
+messageFetchURLs.length = 0;
+window.mainView.setConvId("swSwitch");
+window.mainView.resetCursors();
+log.innerHTML = "";
+window.mainView.scheduleSync(true); // full sync armed for the conversation being left
+window.mainView.open("swSwitch"); // the switch itself
+await sleep(600);
+check("switch drops the pending full sync (no unbounded fetch)", messageFetchURLs.filter((u) => !u.includes("limit=")).length, 0);
+check("switch renders the newest page", !!log.querySelector('[data-seq="30"]'), true);
+check("switch does not render the full history head", !!log.querySelector('[data-seq="28"]'), false);
+check("switch keeps older pages available", model.historyState().hasMore, true);
+window.mainView.setConvId(null);
+window.mainView.resetCursors();
+
+// ---- full sync arriving while the initial history load is in flight ----
+// The full (unbounded) fetch must degrade to a paged one while loadHistory
+// owns the initial render; once the page lands, the newest page is on screen
+// and older pages stay lazy.
+let releaseSwRace;
+const swRaceGate = new Promise((resolve) => { releaseSwRace = resolve; });
+historyResponses.swRace = async (u) => {
+  if (u.includes("limit=")) {
+    await swRaceGate;
+    return {
+      messages: [
+        { seq: 30, role: "user", content: "swRace newest page", created_at: "2026-12-24T00:00:00Z" },
+        { seq: 31, role: "assistant", content: "swRace newest page reply", created_at: "2026-12-24T00:00:00Z" }
+      ],
+      has_more: true, pending_agent_messages: [], state_version: 9
+    };
+  }
+  return {
+    messages: [
+      { seq: 28, role: "user", content: "swRace head", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 29, role: "user", content: "swRace older", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 30, role: "user", content: "swRace newest page", created_at: "2026-12-24T00:00:00Z" },
+      { seq: 31, role: "assistant", content: "swRace newest page reply", created_at: "2026-12-24T00:00:00Z" }
+    ],
+    has_more: false, pending_agent_messages: [], state_version: 9
+  };
+};
+messageFetchURLs.length = 0;
+window.mainView.setConvId("swRace");
+window.mainView.resetCursors();
+log.innerHTML = "";
+const swRaceLoading = model.loadHistory();
+await sleep(50);
+window.mainView.scheduleSync(true); // a deletion / reconnect full sync lands mid-load
+await sleep(450);
+check("full sync degrades while loadHistory is in flight", messageFetchURLs.filter((u) => !u.includes("limit=")).length, 0);
+releaseSwRace();
+await swRaceLoading;
+await sleep(100);
+check("mid-load sync still renders the newest page", !!log.querySelector('[data-seq="30"]'), true);
+check("mid-load sync does not render the full history head", !!log.querySelector('[data-seq="28"]'), false);
+check("mid-load sync keeps older pages available", model.historyState().hasMore, true);
 window.mainView.setConvId(null);
 window.mainView.resetCursors();
 
