@@ -42,8 +42,9 @@
   <link rel="stylesheet" href="/brand.css">
   <link rel="stylesheet" href="/app.css">
   <script>
-    // Apply the saved theme (or the system preference — the default) before
-    // first paint, so the shell never flashes the wrong color scheme.
+    // Apply the saved theme (or the system preference — the default,
+    // when no light/dark is pinned) before first paint, so the shell
+    // never flashes the wrong color scheme.
     (function () {
       try {
         var t = localStorage.getItem("bevin-theme");
@@ -1058,21 +1059,53 @@
     function $(id) { return document.getElementById(id); }
 
     // ---- theme: the rail's toggle, defaulting to the system preference.
-    // A toggle click pins an explicit choice (persisted); until then the
-    // shell follows the OS theme, live.
+    // "system" (stored, or absent — the default) follows the OS theme,
+    // live; a stored light/dark pins an explicit choice. The toggle
+    // cycles system -> the opposite of the effective theme -> the other
+    // explicit theme -> system, so every click changes the appearance
+    // except the one that returns to following the system, and there is
+    // always a click back to the system default.
     (function () {
       var mql = window.matchMedia("(prefers-color-scheme: dark)");
+      function storedMode() {
+        try {
+          var t = localStorage.getItem("bevin-theme");
+          return (t === "light" || t === "dark" || t === "system") ? t : "system";
+        } catch (e) { return "system"; }
+      }
+      function effectiveTheme() {
+        var mode = storedMode();
+        return mode === "system" ? (mql.matches ? "dark" : "light") : mode;
+      }
+      function nextMode() {
+        var mode = storedMode();
+        if (mode === "system") return mql.matches ? "light" : "dark";
+        return mode === "light" ? "dark" : "system";
+      }
+      function applyTheme() {
+        root.setAttribute("data-theme", effectiveTheme());
+        var btn = $("themeToggle");
+        if (btn) {
+          var mode = storedMode();
+          var label = mode === "system" ? "system (" + effectiveTheme() + ")" : mode;
+          btn.title = "Theme: " + label + " — click for " + nextMode();
+          btn.setAttribute("aria-label", "Theme: " + label + " — click for " + nextMode());
+        }
+      }
       function followSystem() {
-        try { if (localStorage.getItem("bevin-theme")) return; } catch (e) {}
-        root.setAttribute("data-theme", mql.matches ? "dark" : "light");
+        if (storedMode() === "system") applyTheme();
       }
       if (mql.addEventListener) mql.addEventListener("change", followSystem);
       else if (mql.addListener) mql.addListener(followSystem);
       $("themeToggle").addEventListener("click", function () {
-        var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-        root.setAttribute("data-theme", next);
-        try { localStorage.setItem("bevin-theme", next); } catch (e) {}
+        var next = nextMode();
+        try {
+          if (next === "system") localStorage.removeItem("bevin-theme");
+          else localStorage.setItem("bevin-theme", next);
+        } catch (e) {}
+        applyTheme();
       });
+      applyTheme();
     })();
 
     // ---- shell: the rail + nested panel (desktop), the off-canvas drawer

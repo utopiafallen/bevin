@@ -22,6 +22,22 @@
     } catch (e) { document.documentElement.setAttribute("data-theme", "light"); }
   })();
 </script>
+<script>
+  // Follow the system theme live while no explicit light/dark is pinned
+  // (the pre-paint script above applied the initial theme).
+  (function () {
+    var mql = window.matchMedia("(prefers-color-scheme: dark)");
+    function followSystem() {
+      try {
+        var t = localStorage.getItem("bevin-theme");
+        if (t === "light" || t === "dark") return;
+      } catch (e) {}
+      document.documentElement.setAttribute("data-theme", mql.matches ? "dark" : "light");
+    }
+    if (mql.addEventListener) mql.addEventListener("change", followSystem);
+    else if (mql.addListener) mql.addListener(followSystem);
+  })();
+</script>
 <style>
   /* Page-local GEOMETRY only — every color comes from the brand.css tokens.
      .muted / .card / .btn / .btn-primary come from brand.css; the local

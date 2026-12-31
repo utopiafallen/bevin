@@ -12,6 +12,22 @@
     if(t!=="light"&&t!=="dark"){t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}
     document.documentElement.setAttribute("data-theme",t);}catch(e){document.documentElement.setAttribute("data-theme","light");}})();
 </script>
+<script>
+  // Follow the system theme live while no explicit light/dark is pinned
+  // (the pre-paint script above applied the initial theme).
+  (function () {
+    var mql = window.matchMedia("(prefers-color-scheme: dark)");
+    function followSystem() {
+      try {
+        var t = localStorage.getItem("bevin-theme");
+        if (t === "light" || t === "dark") return;
+      } catch (e) {}
+      document.documentElement.setAttribute("data-theme", mql.matches ? "dark" : "light");
+    }
+    if (mql.addEventListener) mql.addEventListener("change", followSystem);
+    else if (mql.addListener) mql.addListener(followSystem);
+  })();
+</script>
 <script src="/config-forms.js"></script>
 <style>
   /* page chrome for the first-time setup wizard (the shared form
@@ -537,12 +553,47 @@ document.getElementById("next").onclick=doNext;
 document.getElementById("back").onclick=doBack;
 document.getElementById("cancel").onclick=doCancel;
 document.getElementById("finalize").onclick=doFinalize;
-document.getElementById("themeToggle").addEventListener("click", function(){
+// Theme: system is the default (no pin, or a stored "system"); the
+// toggle cycles system -> the opposite of the effective theme -> the
+// other explicit theme -> system, so there is always a click back to
+// following the system (the same cycle as the chat UI's rail toggle).
+(function(){
   var root=document.documentElement;
-  var next = root.getAttribute("data-theme")==="dark" ? "light" : "dark";
-  root.setAttribute("data-theme",next);
-  try{localStorage.setItem("bevin-theme",next);}catch(e){}
-});
+  var mql=window.matchMedia("(prefers-color-scheme: dark)");
+  function storedMode(){
+    try{var t=localStorage.getItem("bevin-theme");
+      return (t==="light"||t==="dark"||t==="system")?t:"system";
+    }catch(e){return "system";}
+  }
+  function effectiveTheme(){
+    var mode=storedMode();
+    return mode==="system"?(mql.matches?"dark":"light"):mode;
+  }
+  function nextMode(){
+    var mode=storedMode();
+    if(mode==="system") return mql.matches?"light":"dark";
+    return mode==="light"?"dark":"system";
+  }
+  function applyTheme(){
+    root.setAttribute("data-theme",effectiveTheme());
+    var btn=document.getElementById("themeToggle");
+    if(btn){
+      var mode=storedMode();
+      var label=mode==="system"?"system ("+effectiveTheme()+")":mode;
+      btn.title="Theme: "+label+" — click for "+nextMode();
+      btn.setAttribute("aria-label","Theme: "+label+" — click for "+nextMode());
+    }
+  }
+  document.getElementById("themeToggle").addEventListener("click", function(){
+    var next=nextMode();
+    try{
+      if(next==="system") localStorage.removeItem("bevin-theme");
+      else localStorage.setItem("bevin-theme",next);
+    }catch(e){}
+    applyTheme();
+  });
+  applyTheme();
+})();
 render();
 // The model forms' profile selects render from the build's profile registry
 // (fetched once, then re-render so the selects show its options).

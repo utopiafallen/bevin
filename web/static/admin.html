@@ -1,11 +1,42 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bevin — admin</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/brand.css">
+<script>
+  // Apply the saved theme (or the system preference — the default, when
+  // no light/dark is pinned) before first paint, so the page never
+  // flashes the wrong color scheme (the brand.css convention — the same
+  // pre-paint script as index.html).
+  (function () {
+    try {
+      var t = localStorage.getItem("bevin-theme");
+      if (t !== "light" && t !== "dark") {
+        t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) { document.documentElement.setAttribute("data-theme", "light"); }
+  })();
+</script>
+<script>
+  // Follow the system theme live while no explicit light/dark is pinned
+  // (the pre-paint script above applied the initial theme).
+  (function () {
+    var mql = window.matchMedia("(prefers-color-scheme: dark)");
+    function followSystem() {
+      try {
+        var t = localStorage.getItem("bevin-theme");
+        if (t === "light" || t === "dark") return;
+      } catch (e) {}
+      document.documentElement.setAttribute("data-theme", mql.matches ? "dark" : "light");
+    }
+    if (mql.addEventListener) mql.addEventListener("change", followSystem);
+    else if (mql.addListener) mql.addListener(followSystem);
+  })();
+</script>
 <!-- The model/aux editor components are shared with the setup wizard; the
      Models page inlines them (see the editor state in the script below). -->
 <link rel="stylesheet" href="/config-forms.css">

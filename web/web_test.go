@@ -425,6 +425,60 @@ func TestJobTranscriptEscapeWiring(t *testing.T) {
 // main user page with `node --check` (the page is the only UI with
 // hand-maintained shell logic — the sidebar/drawer wiring — so a typo there
 // would break the whole page silently). Skipped where node is unavailable.
+// TestThemeFollowsSystemByDefault pins the system-theme default: every
+// brand.css page applies the system preference (prefers-color-scheme)
+// before first paint when no light/dark is pinned, and the chat UI and
+// the setup wizard follow it live while unpinned. The chat toggle is a
+// three-state cycle (system -> explicit -> explicit -> system) with a
+// click back to the default; admin.html must not hardcode a theme.
+// The jsdom suite (web/test/theme.test.mjs) proves the behavior.
+func TestThemeFollowsSystemByDefault(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	for _, name := range []string{"index.html", "admin.html", "disk.html"} {
+		page := read(name)
+		for _, want := range []string{
+			`localStorage.getItem("bevin-theme")`,
+			`matchMedia("(prefers-color-scheme: dark)")`,
+			`document.documentElement.setAttribute("data-theme", t)`,
+		} {
+			if !bytes.Contains(page, []byte(want)) {
+				t.Errorf("%s missing the system-theme pre-paint default: %s", name, want)
+			}
+		}
+	}
+	if bytes.Contains(read("admin.html"), []byte(`data-theme="light"`)) {
+		t.Error("admin.html hardcodes data-theme=\"light\" — it must follow the system theme by default")
+	}
+	// The chat UI and the disk page follow OS flips while unpinned.
+	for _, name := range []string{"index.html", "disk.html"} {
+		if !bytes.Contains(read(name), []byte(`mql.addEventListener("change", followSystem)`)) {
+			t.Errorf("%s missing the live system-theme listener", name)
+		}
+	}
+	chat := read("index.html")
+	for _, want := range []string{
+		`function storedMode()`,
+		`function nextMode()`,
+		`localStorage.removeItem("bevin-theme")`,
+	} {
+		if !bytes.Contains(chat, []byte(want)) {
+			t.Errorf("index.html missing the system-theme toggle cycle: %s", want)
+		}
+	}
+}
+
 func TestIndexInlineJSValid(t *testing.T) {
 	checkInlineJSValid(t, "index.html")
 }
