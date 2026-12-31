@@ -2,7 +2,7 @@
    the model/aux/email form fields, score sliders, yes-no toggles, the model
    card list (the aux list stays a table), and the button/status conventions.
    Loaded by the setup wizard and the admin config pages. */
-.row { display:flex; gap:.6rem; } .row > div { flex:1; }
+.row { display:flex; gap:.6rem; } .row > div { flex:1; } .row > .grow2 { flex:2; }
   .btns { display:flex; gap:.5rem; margin-top:1.2rem; flex-wrap:wrap; }
   .btns button { font:inherit; font-weight:700; cursor:pointer; padding:.55rem 1.05rem; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); color:var(--text); transition:background .15s; }
   .btns button:disabled { opacity:.45; cursor:not-allowed; }

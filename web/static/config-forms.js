@@ -176,9 +176,9 @@ function auxSlotsField(id, m){
   if(shared) slotsInp.setAttribute("disabled","");
   else slotsInp.addEventListener("input", () => { m.slots = slotsInp.value; });
   const help = shared
-    ? "This model EXACTLY matches main model \u201c" + (shared.display_name || shared.model_id) + "\u201d (same provider, base URL, and model id) — its perception requests share that model's execution slots with its conversations (" + (shared.slots || 1) + " slot" + ((shared.slots || 1)===1?"":"s") + "). This count is informational while the match holds."
-    : "How many perception requests of this model may run at the same time (1 = strictly one at a time). Extra requests wait their turn in a queue.";
-  return el("div", {}, el("label", {}, "Execution slots"), el("p", {class:"field-help"}, help), slotsInp);
+    ? "Matches main model \u201c" + (shared.display_name || shared.model_id) + "\u201d  — requests share its execution slots (" + (shared.slots || 1) + " slot" + ((shared.slots || 1)===1?"":"s") + "). Informational while the match holds."
+    : "Concurrent requests for this model (1 = one at a time). Extra requests queue.";
+  return el("div", {}, el("label", {}, "Execution slots"), slotsInp, el("p", {class:"field-help"}, help));
 }
 function addAux(){ S.aux.push(freshAux()); render(); notifyConfigChanged("aux"); }
 function removeAux(i){ S.aux.splice(i,1); if(S.auxError) delete S.auxError[i]; render(); notifyConfigChanged("aux"); }
@@ -480,7 +480,11 @@ function renderAuxModelHalf(prefix, m, clearError){
     field("Model", sel),
     field("Kinds", modWrap),
     el("p",{class:"field-help"},"Which job(s) this model does — pick one or more. Input kinds (vision/audio/video) return text descriptions; image-generation and image-edit produce images (openai provider only, e.g. a local stable-diffusion.cpp server). Kinds are auto-filled from the model where the provider exposes them (llama-server modalities; stable-diffusion.cpp image/edit capabilities); set them manually otherwise."),
-    el("div",{class:"row"}, field("License (optional)", licInp), auxSlotsField(prefix+"_slots", m), profileField(prefix+"_prof", m, false, clearError || null))
+    el("div",{class:"row"}, el("div",{class:"grow2"}, field("License (optional)", licInp)), auxSlotsField(prefix+"_slots", m)),
+    // Profile full-width below: its description is long, and in a third
+    // column it towered over the License/Slots row and stranded their
+    // controls at different heights.
+    profileField(prefix+"_prof", m, false, clearError || null)
   );
   return ph;
 }
