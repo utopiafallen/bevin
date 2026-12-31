@@ -32,15 +32,21 @@ func TestCoreWorkOrientation(t *testing.T) {
 }
 
 // TestCoreIdentityTone pins the default tone/style: brand-consistent
-// (warm, calm, friendly; never cold/corporate, never loud) with
-// directness and concision retained, and a user-preferred tone — in
-// this conversation or in the profile — superseding the default.
+// (warm, calm, friendly; welcoming and unhurried in framing, direct
+// and concise in substance) with behavioral anti-patterns, and a
+// user-preferred tone — in this conversation, in the profile, or in
+// the active persona — superseding the default.
 func TestCoreIdentityTone(t *testing.T) {
 	for _, want := range []string{
 		"warm, calm, and friendly",
-		"direct and concise",
-		"never cold or corporate",
-		"never loud",
+		"welcoming and unhurried in framing",
+		"direct and concise in substance",
+		"Lead with the answer in plain language",
+		"corporate jargon",
+		"sales copy",
+		"exclamation stacks",
+		"hedging that obscures the point",
+		"not less clear about them",
 		"A tone or style the user prefers",
 		"in the active persona",
 		"supersedes this default",
