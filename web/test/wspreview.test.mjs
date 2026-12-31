@@ -304,8 +304,13 @@ await clickRow("page.html");
 let hframe = document.querySelector("#wsPreviewBody iframe");
 check("flow: html iframe is sandboxed (opaque origin)", hframe && hframe.getAttribute("sandbox"), "allow-scripts allow-popups");
 check("flow: html iframe on the inline URL", hframe && ends(hframe.src, "path=page.html&inline=1"), true);
+// The header download: every preview (rendered or not) carries it.
+let hdrDl = document.getElementById("wsPreviewDownload");
+check("flow: the header download is shown for a rendered preview", hdrDl && !hdrDl.hidden, true);
+check("flow: the header download is the bare attachment URL", hdrDl && ends(hdrDl.getAttribute("href"), "path=page.html") && !hdrDl.getAttribute("href").includes("inline=1"), true);
 document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
 await sleep(10);
+check("flow: the header download hides on close", document.getElementById("wsPreviewDownload").hidden, true);
 
 // too large: the cap (no fetch of a 5MB text file).
 const fetchesBefore = state.rawFetches.length;

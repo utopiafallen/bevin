@@ -952,6 +952,7 @@
             <div class="ws-preview">
               <div class="ws-preview-head">
                 <span id="wsPreviewName" class="ws-preview-name"></span>
+                <a id="wsPreviewDownload" class="btn btn-ghost" href="#" hidden title="Download this file" aria-label="Download file">Download</a>
                 <button id="wsPreviewClose" class="btn btn-ghost" type="button" title="Close (Esc)" aria-label="Close file preview">&times;</button>
               </div>
               <div id="wsPreviewBody" class="ws-preview-body"></div>
@@ -11197,7 +11198,9 @@ if (threadPaneEl) {
     // stays out of static content), and <pre> for text. The raw
     // endpoint takes ?inline=1 for the iframe kinds (a bare attachment
     // disposition downloads instead of rendering); the row's download
-    // anchor stays a plain attachment. Text is fetched first, capped
+    // anchor stays a plain attachment, and the modal header carries
+    // its own Download for the open file — no trip to the file browser
+    // needed. Text is fetched first, capped
     // at 1MB — a 50MB log is a download, not a preview (markdown
     // carries the same cap, enforced server-side). One global
     // instance, OUTSIDE #chatCard
@@ -11346,6 +11349,11 @@ if (threadPaneEl) {
       }
       wsPreviewReturn = document.activeElement;
       $("wsPreviewName").textContent = f.name;
+      // The header download: the bare attachment URL (no inline=1 —
+      // a download, not a render), for every preview, rendered or not.
+      var dl = $("wsPreviewDownload");
+      dl.href = wsPreviewUrl(wsId, f.path, false);
+      dl.hidden = false;
       var bodyEl = $("wsPreviewBody");
       bodyEl.innerHTML = "";
       bodyEl.appendChild(buildWsPreview(wsId, f, text, note));
@@ -11362,6 +11370,7 @@ if (threadPaneEl) {
       $("wsPreviewModal").hidden = true;
       wsPreviewOpen = false;
       $("wsPreviewBody").innerHTML = ""; // the iframe (if any) stops loading
+      $("wsPreviewDownload").hidden = true;
       var ret = wsPreviewReturn;
       wsPreviewReturn = null;
       if (ret && ret.focus) { try { ret.focus(); } catch (e) {} }
@@ -11409,10 +11418,12 @@ if (threadPaneEl) {
     // wsFileRefCandidates(text) -> [{start, len, kind, wsId, path, raw}]
     // — the reference candidates in one text (the pure core, pinned in
     // web/test/wsfileref.test.mjs):
-    //   kind "abs"  — a container path that carries its own workspace
+    //   kind "abs"  — a path that carries its own workspace
     //                 id: [A-Za-z]:\data\workspaces\<24-hex>\<rel>
     //                 (Windows) or /data/workspaces/<24-hex>/<rel>
-    //                 (Linux) — self-resolving, no listing needed.
+    //                 (Linux), or the bare workspaces/<24-hex>/<rel>
+    //                 form (no data prefix) — self-resolving, no
+    //                 listing needed.
     //   kind "rel"  — a workspace-relative path with at least one
     //                 separator (internal/server/workspace.go).
     //   kind "bare" — a bare file name with an extension (the model
@@ -11440,7 +11451,11 @@ if (threadPaneEl) {
       // Pass 1: the container paths (the workspace id is IN the path).
       var ABS = [
         /[A-Za-z]:[\\/](?:[A-Za-z0-9_\-]+[\\/])*data[\\/]workspaces[\\/][a-f0-9]{24}(?:[\\/](?:\.)?[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9]{2,8})?)*[.,;:!?'")\]]?/g,
-        /\/data\/workspaces\/[a-f0-9]{24}(?:\/(?:\.)?[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9]{2,8})?)*[.,;:!?'")\]]?/g
+        /\/data\/workspaces\/[a-f0-9]{24}(?:\/(?:\.)?[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9]{2,8})?)*[.,;:!?'")\]]?/g,
+        // The bare workspaces/<id>/<rel> form (no data prefix): the
+        // same id, the same rel — prevOk keeps it from matching inside
+        // a longer token ("myworkspaces/...").
+        /workspaces[\\\/][a-f0-9]{24}(?:[\\\/](?:\.)?[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9]{2,8})?)*[.,;:!?'")\]]?/g
       ];
       for (var ai = 0; ai < ABS.length; ai++) {
         var are = ABS[ai];

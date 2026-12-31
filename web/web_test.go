@@ -1571,6 +1571,7 @@ func TestWsPreviewWiring(t *testing.T) {
 		`id="wsPreviewModal"`,
 		`id="wsPreviewName"`,
 		`id="wsPreviewBody"`,
+		`id="wsPreviewDownload"`,
 		`id="wsPreviewClose"`,
 		// The classification + URL + body builders.
 		`function wsPreviewKind(name) {`,
@@ -1590,6 +1591,9 @@ func TestWsPreviewWiring(t *testing.T) {
 		// The disposition switch: ?inline=1 (the preview's iframe kinds
 		// render in place; the row's download anchor stays attachment).
 		`url + "&inline=1"`,
+		// The header download: the open file's bare attachment URL.
+		`dl.href = wsPreviewUrl(wsId, f.path, false);`,
+		`dl.hidden = false;`,
 		// The row affordance: the name is the preview target.
 		`row.className = "ws-file-row file";`,
 		`pEl.title = "Preview " + f.name;`,
@@ -1639,6 +1643,9 @@ func TestWsFileRefLinksWiring(t *testing.T) {
 		`function wsFileRefLocate(bubble, start, len) {`,
 		`function linkifyWsFileRefs(bubble, wsId) {`,
 		`function wsRefInvalidate() {`,
+		// The bare workspaces/<24-hex>/<rel> form (no data prefix)
+		// is self-resolving, like the container paths.
+		`/workspaces[\\\/][a-f0-9]{24}`,
 		// The resolution: the stat endpoint for paths + the batched
 		// /files/by-name lookup for bare names (a candidate that
 		// misses stays plain text — a renamed/deleted file never 404s

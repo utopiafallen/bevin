@@ -180,6 +180,16 @@ check("cands: an absolute posix container path",
 check("cands: a 23-hex id is NOT a container path (no abs candidate)",
   cands("C:\\data\\workspaces\\aaaaaaaaaaaaaaaaaaaaaaa\\plan.md").filter((c) => c.kind === "abs").length,
   0);
+check("cands: a bare workspaces/<id>/ path (no data prefix) is self-resolving",
+  cands("see workspaces/" + ID + "/generated/room-ux-mockup.html now"),
+  [["abs", "generated/room-ux-mockup.html", ID]]);
+check("cands: a bare workspaces\\<id>\\ path with backslashes",
+  cands("workspaces\\" + ID + "\\generated\\room-ux-mockup.png"),
+  [["abs", "generated/room-ux-mockup.png", ID]]);
+check("cands: a bare workspaces/<id> with no file is not a candidate",
+  cands("workspaces/" + ID).filter((c) => c.kind === "abs").length, 0);
+check("cands: a 23-hex id in the bare workspaces form is not abs",
+  cands("workspaces/aaaaaaaaaaaaaaaaaaaaaaa/plan.md").filter((c) => c.kind === "abs").length, 0);
 check("cands: a drive path without a workspace id is not abs",
   cands("C:\\Users\\me\\plan.md").filter((c) => c.kind === "abs").length,
   0);
@@ -265,6 +275,14 @@ const fetches1 = state.resolveFetches.length;
 window.__linkifyWsFileRefs(b1, ID);
 await sleep(20);
 check("flow: re-scanning a settled bubble is a no-op", [spans(b1).length, state.resolveFetches.length], [2, fetches1]);
+
+// The bare workspaces/<id>/ form (the path shape a reply writes when
+// it names a file in another workspace) resolves against ITS OWN id,
+// not the conversation's workspace.
+b1 = await linkify("the mockup is at workspaces/" + ID + "/docs/plan.md", ID);
+check("flow: a bare workspaces/<id>/ path links", spans(b1).length, 1);
+check("flow: the bare-workspaces span carries the workspace-relative path",
+  spans(b1)[0] && spans(b1)[0].getAttribute("data-path"), "docs/plan.md");
 
 // The disk is the final filter (a URL tail that does not exist stays plain).
 b1 = await linkify("see https://example.com/a/plan.md here", ID);
