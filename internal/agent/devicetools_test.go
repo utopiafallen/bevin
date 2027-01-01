@@ -356,24 +356,24 @@ func TestDevicePull(t *testing.T) {
 	ctx := context.Background()
 
 	var got struct {
-		handle, device, src, dst string
+		handle, device, workspace, src, dst string
 	}
 	a.Node = deviceBridge(true, nil)
-	a.Node.PullFile = func(_ context.Context, handle, device, srcPath, dstPath string) (int64, error) {
+	a.Node.PullFile = func(_ context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
 		if device != "studio" {
 			return 0, fmt.Errorf("no device named %q (see the devices tool)", device)
 		}
 		got = struct {
-			handle, device, src, dst string
-		}{handle, device, srcPath, dstPath}
+			handle, device, workspace, src, dst string
+		}{handle, device, workspace, srcPath, dstPath}
 		return 12345, nil
 	}
-	out, err := a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"studio","source":"C:\\dest\\log.txt","destination":"C:\\data\\log.txt"}`))
+	out, err := a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"studio","workspace":"ws1","source":"x","destination":"log.txt"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.handle != "u1" || got.device != "studio" || got.src != `C:\dest\log.txt` || got.dst != `C:\data\log.txt` {
-		t.Fatalf("PullFile args = %+v, want the tool's source/destination intact", got)
+	if got.handle != "u1" || got.device != "studio" || got.workspace != "ws1" || got.src != "x" || got.dst != "log.txt" {
+		t.Fatalf("PullFile args = %+v, want the workspace + relative destination intact", got)
 	}
 	if !strings.Contains(out, "12345") || !strings.Contains(out, "studio") {
 		t.Fatalf("result = %q, want the byte count + device", out)
@@ -384,5 +384,95 @@ func TestDevicePull(t *testing.T) {
 	a.Node.PullFile = nil
 	if _, err := a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"studio","source":"x","destination":"y"}`)); err == nil {
 		t.Fatal("device_pull without PullFile wired must be a structured failure")
+	}
+}
+
+func TestDevicePullRequiresWorkspaceOrConversation(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	a.Node = deviceBridge(true, nil)
+	a.Node.PullFile = func(_ context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
+		return 1, nil
+	}
+	_, err := a.toolDevicePull(context.Background(), "u1", json.RawMessage(`{"device":"studio","source":"x","destination":"log.txt"}`))
+	if err == nil {
+		t.Fatal("device_pull without a workspace or conversation must fail")
+	}
+}
+
+func TestDevicePullRejectsHostAbsoluteDestination(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	a.Node = deviceBridge(true, nil)
+	a.Node.PullFile = func(_ context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
+		return 1, nil
+	}
+	for _, dst := range []string{`C:\host\log.txt`, "/srv/log.txt"} {
+		args := fmt.Sprintf(`{"device":"studio","workspace":"ws1","source":"x","destination":%q}`, dst)
+		if _, err := a.toolDevicePull(context.Background(), "u1", json.RawMessage(args)); err == nil {
+			t.Fatalf("device_pull accepted non-container absolute destination %q", dst)
+		}
+	}
+}
+
+func TestDevicePullDefaultsToCurrentWorkspace(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	convID, us := newTestConversation(t, a, "u1")
+	ws, err := us.CreateWorkspace("Pull WS", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := us.SetConversationWorkspace(convID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	var gotWorkspace, gotDst string
+	a.Node = deviceBridge(true, nil)
+	a.Node.PullFile = func(_ context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
+		gotWorkspace, gotDst = workspace, dstPath
+		return 1, nil
+	}
+	ctx := context.WithValue(context.Background(), ctxConversationKey, convID)
+	_, err = a.toolDevicePull(ctx, "u1", json.RawMessage(`{"device":"studio","source":"x","destination":"nested/log.txt"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWorkspace != ws.ID || gotDst != "nested/log.txt" {
+		t.Fatalf("PullFile workspace/destination = %q/%q, want %q/nested/log.txt", gotWorkspace, gotDst, ws.ID)
+	}
+}
+
+func TestDevicePullMapsContainerPath(t *testing.T) {
+	a, _, _ := newTestAgent(t)
+	defer a.Close()
+	_, us := newTestConversation(t, a, "u1")
+	ws, err := us.CreateWorkspace("Pull WS", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireContainerBackend(t, a)
+	var gotWorkspace, gotDst string
+	a.Node = deviceBridge(true, nil)
+	a.Node.PullFile = func(_ context.Context, handle, device, workspace, srcPath, dstPath string) (int64, error) {
+		gotWorkspace, gotDst = workspace, dstPath
+		return 1, nil
+	}
+	destination := cpath("/data/workspaces/" + ws.ID + "/nested/log.txt")
+	args := fmt.Sprintf(`{"device":"studio","source":"x","destination":%q}`, destination)
+	if _, err := a.toolDevicePull(context.Background(), "u1", json.RawMessage(args)); err != nil {
+		t.Fatal(err)
+	}
+	wantDst := a.serverPathForUserPath("u1", destination)
+	if gotWorkspace != "" || gotDst != wantDst {
+		t.Fatalf("PullFile workspace/destination = %q/%q, want empty/%q", gotWorkspace, gotDst, wantDst)
+	}
+	outside := cpath("/data/scratch/log.txt")
+	args = fmt.Sprintf(`{"device":"studio","source":"x","destination":%q}`, outside)
+	if _, err := a.toolDevicePull(context.Background(), "u1", json.RawMessage(args)); err != nil {
+		t.Fatal(err)
+	}
+	wantDst = a.serverPathForUserPath("u1", outside)
+	if gotWorkspace != "" || gotDst != wantDst {
+		t.Fatalf("PullFile workspace/destination = %q/%q, want empty/%q", gotWorkspace, gotDst, wantDst)
 	}
 }
