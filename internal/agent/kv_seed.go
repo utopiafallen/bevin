@@ -100,6 +100,7 @@ func (a *Agent) startSeedPass(modelID string) {
 	mine := &seedCancel{fn: cancel}
 	a.seedCancels[modelID] = mine
 	a.seedMu.Unlock()
+	log.Printf("bevin: seed pass queued for %s", modelID)
 	go func() {
 		defer func() {
 			a.seedMu.Lock()
@@ -126,8 +127,10 @@ func (a *Agent) runSeedPool(ctx context.Context, modelID string) {
 		return
 	}
 	if len(specs) == 0 {
+		log.Printf("bevin: seed pass (%s): no desired seeds", modelID)
 		return
 	}
+	log.Printf("bevin: seed pass (%s): seeding %d prefixes", modelID, len(specs))
 	current := modelID
 	for {
 		if err := ctx.Err(); err != nil {
@@ -185,6 +188,9 @@ func (a *Agent) runSeedPool(ctx context.Context, modelID string) {
 		if !moved {
 			if allOK {
 				a.deleteSeedOrphansConfirmed(m, confirmed)
+				log.Printf("bevin: seed pass (%s): done (%d seeds confirmed)", current, len(confirmed))
+			} else {
+				log.Printf("bevin: seed pass (%s): done with failures (%d of %d seeds confirmed)", current, len(confirmed), len(specs))
 			}
 			return
 		}
