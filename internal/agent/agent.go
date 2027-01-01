@@ -34,6 +34,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/qdrant"
 	"github.com/utopiafallen/bevin/internal/sandbox"
+	"github.com/utopiafallen/bevin/internal/serverlog"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -3627,7 +3628,20 @@ func newReplyToken() string {
 	return hex.EncodeToString(b)
 }
 
-func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64, emit func(provider.Chunk) error) (string, string, error) {
+func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, images []TurnImage, loc *TurnLocation, queueID int64, emit func(provider.Chunk) error) (convIDOut string, reply string, err error) {
+	// Turn timing (turntiming.go): one structured perf line per model
+	// call and one turn.done summary on every exit — the defer reads
+	// the named returns, so early returns are covered too. fallbackModel
+	// is the pin, used only when no model call ran.
+	tt := newTurnTiming()
+	fallbackModel := ""
+	defer func() {
+		status := "ok"
+		if err != nil {
+			status = "error"
+		}
+		tt.logDone(handle, convID, fallbackModel, status, err, len(reply))
+	}()
 	// The conversation id rides the ctx for the memory tools'
 	// per-conversation state (remember's provenance) — harness plumbing,
 	// see memorytools.go.
@@ -3645,6 +3659,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if err != nil {
 		return "", "", err
 	}
+	fallbackModel = conv.ActiveModelID
 	// The reflection nudge's count (REFLECTION NUDGE): the tool calls
 	// the turn issues — when the turn settles after clearing the "real
 	// work" bar, it stamps the conversation for the next turn start
@@ -3994,6 +4009,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// model (same model, or the parent is gone/unreadable).
 	var threadOriginalModelID string
 	threadOriginalResolved := false
+	tt.markSetup()
 	for iter := 0; ; iter++ {
 		tools := wireTools
 		if np.stopped() {
@@ -4012,6 +4028,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if np.stopped() {
 			stopped = true
 		}
+		buildStart := time.Now()
 		hist, err := us.ListMessages(convID)
 		if err != nil {
 			return conv.ID, "", err
@@ -4022,6 +4039,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		}
 		req, tokens := buildRequest(conv, hist, prof, tcMap, skillBlock)
 		req.Tools = tools
+		tt.addBuild(time.Since(buildStart))
 		// Pre-compact trigger: the LARGER of the char/4 estimate and the
 		// previous model call's real API-reported usage (lastUsage). The
 		// estimate undercounts dense content — web pages, JSON tool
@@ -4108,7 +4126,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 					compactP, compactModelID, compactProf = cp, threadOriginalModelID, a.profileFor(threadOriginalModelID)
 				}
 			}
-			if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, compactP, compactModelID, trigger, compactProf, firstThreadMessage, tools, emit); cerr != nil {
+			compactStart := time.Now()
+			_, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, compactP, compactModelID, trigger, compactProf, firstThreadMessage, tools, emit)
+			tt.addCompact(time.Since(compactStart))
+			if cerr != nil {
 				a.persistTurnFailure(us, conv, cerr)
 				return conv.ID, "", cerr
 			}
@@ -4116,6 +4137,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			// previous call's usage is no longer a bound on it; the next
 			// iteration's fresh estimate + usage take over.
 			lastUsage = 0
+			buildStart := time.Now()
 			hist, err = us.ListMessages(convID)
 			if err != nil {
 				return conv.ID, "", err
@@ -4126,6 +4148,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 			req, _ = buildRequest(conv, hist, prof, tcMap, skillBlock)
 			req.Tools = tools
+			tt.addBuild(time.Since(buildStart))
 		}
 		// Call the model (non-streaming or streaming). The wire request carries
 		// the provider-side model name, not the internal ID (they differ
@@ -4145,8 +4168,14 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			callCancel()
 			a.deregisterInflightCall(usedModelID, inflight)
 		}()
+		callStart := time.Now()
+		var firstDeltaAbs time.Duration
+		firstDeltaSet := false
 		if emit == nil {
 			res, err = p.Chat(callCtx, apiName, req)
+			// Non-streaming: the whole response arrives at once, so
+			// the first delta is the call's completion.
+			firstDeltaAbs, firstDeltaSet = time.Since(tt.start), true
 		} else {
 			// Row identity: a new reply row begins (the UI's row-boundary
 			// signal — a tool-less reply emits no tool event). Mint the
@@ -4157,8 +4186,21 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			if err := emit(provider.Chunk{ReplyStart: true, ReplyToken: replyToken}); err != nil {
 				return conv.ID, "", err
 			}
-			res, err = p.Stream(callCtx, apiName, req, emit)
+			// First-delta probe: stamp the first content chunk
+			// (text, reasoning, or a tool fragment) so the perf log
+			// can separate prefill/queue time from generation time.
+			timedEmit := func(c provider.Chunk) error {
+				if !firstDeltaSet && (c.TextDelta != "" || c.ReasoningDelta != "" || len(c.ToolCallDeltas) > 0) {
+					firstDeltaAbs, firstDeltaSet = time.Since(tt.start), true
+				}
+				return emit(c)
+			}
+			res, err = p.Stream(callCtx, apiName, req, timedEmit)
 		}
+		if !firstDeltaSet {
+			firstDeltaAbs = time.Since(tt.start)
+		}
+		tt.recordModelCall(handle, convID, iter, usedModelID, firstDeltaAbs, time.Since(callStart), res, err)
 		err = a.reexpressHealthCancel(err, usedModelID, inflight)
 		if err != nil {
 			if isModelUnavailable(err) {
@@ -4241,7 +4283,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// too, the error surfaces.
 				compactRetried = true
 				lastUsage = 0
-				if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, 0, prof, true, tools, emit); cerr != nil {
+				compactStart := time.Now()
+				_, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, 0, prof, true, tools, emit)
+				tt.addCompact(time.Since(compactStart))
+				if cerr != nil {
 					a.persistTurnFailure(us, conv, err)
 					return conv.ID, "", err
 				}
@@ -4571,7 +4616,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 				// Per-message call cap: the excess is recorded, not executed.
 				resultText, ok = fmt.Sprintf("not executed: this message requested more than %d tool calls — split the work across fewer calls per reply", maxToolCallsPerMessage), false
 			} else {
+				toolStart := time.Now()
 				resultText, ok = a.executeToolCall(ctx, handle, tc)
+				tt.recordTool(handle, convID, tc.Name, time.Since(toolStart), ok)
 			}
 			if cerr := us.CompleteToolCall(p7id, resultText, ok); cerr != nil {
 				return conv.ID, "", cerr
@@ -4767,7 +4814,10 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// request must carry the SAME array — a different one invalidates the
 	// cached prefix).
 	postTools := wireTools
-	if _, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, actualTokens, prof, false, postTools, emit); cerr != nil {
+	compactStart := time.Now()
+	_, _, _, cerr := a.compactIfNeeded(ctx, us, handle, conv, p, usedModelID, actualTokens, prof, false, postTools, emit)
+	tt.addCompact(time.Since(compactStart))
+	if cerr != nil {
 		log.Printf("compact after turn: %v", cerr)
 	}
 	return conv.ID, res.Text, nil
@@ -5157,20 +5207,46 @@ func (a *Agent) runScheduled(ctx context.Context, handle, convID, userText strin
 	// One turn of a conversation at a time (see lockTurn): a wake
 	// landing mid-turn waits here instead of running its loop
 	// concurrently with the running turn.
+	schedStart := time.Now()
 	unlockTurn := a.lockTurn(handle, convID)
+	lockWait := time.Since(schedStart)
 	defer unlockTurn()
 	var (
 		reply  string
 		retErr error
 	)
+	var grantedAt time.Time
 	// Queue on the KV-cache holder's pool when the conversation's last
 	// completed call ran elsewhere (a reroute/migration): the next
 	// prefill then loads the cache file instead of recomputing it on
 	// the pin's backend. "" = the pin (the scheduler's default).
+	submitStart := time.Now()
 	jerr := a.sched.Submit(ctx, JobInfo{Handle: handle, ConvID: convID, ModelID: conv.ActiveModelID, PreferredModelID: a.kvHolderPoolFor(handle, convID, conv.ActiveModelID)}, func(jobCtx context.Context) error {
+		grantedAt = time.Now()
 		_, reply, retErr = a.runTurn(jobCtx, handle, convID, userText, images, loc, queueID, emit)
 		return retErr
 	})
+	var queueWait, runDur time.Duration
+	if !grantedAt.IsZero() {
+		queueWait = grantedAt.Sub(submitStart)
+		runDur = time.Since(grantedAt)
+	}
+	status, perr := "ok", error(nil)
+	if retErr != nil {
+		status, perr = "error", retErr
+	} else if jerr != nil {
+		status, perr = "error", jerr
+	}
+	kv := []any{
+		"handle", handle, "conv", convID, "model", conv.ActiveModelID,
+		"total_ms", time.Since(schedStart).Milliseconds(),
+		"lock_wait_ms", lockWait.Milliseconds(), "queue_wait_ms", queueWait.Milliseconds(),
+		"run_ms", runDur.Milliseconds(), "status", status,
+	}
+	if perr != nil {
+		kv = append(kv, "err", perr.Error())
+	}
+	serverlog.Perf("turn.scheduled", kv...)
 	if jerr != nil {
 		// The context was canceled (queued or running): runTurn may have
 		// already returned the cause; prefer the explicit job error.

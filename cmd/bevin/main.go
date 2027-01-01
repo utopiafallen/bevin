@@ -25,6 +25,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/auth"
 	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/server"
+	"github.com/utopiafallen/bevin/internal/serverlog"
 	"github.com/utopiafallen/bevin/internal/setup"
 	"github.com/utopiafallen/bevin/internal/store"
 	"github.com/utopiafallen/bevin/web"
@@ -73,6 +74,16 @@ func main() {
 		if err != nil {
 			log.Fatalf("bevin: bad -data: %v", err)
 		}
+	}
+
+	// Persistent server log: one file per process start, timestamped
+	// in UTC under <dataDir>/logs, teeing the standard logger (console
+	// output unchanged). A failure here degrades to stderr-only
+	// logging with a loud warning — never a startup failure.
+	if lh, lerr := serverlog.Open(dataDir); lerr != nil {
+		log.Printf("bevin: server log file unavailable (%v) — logging to stderr only", lerr)
+	} else {
+		defer lh.Close()
 	}
 
 	srvStore, err := store.OpenServer(dataDir)

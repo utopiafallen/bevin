@@ -121,6 +121,11 @@
   .am-errors p { color:var(--danger); font-size:.82rem; margin:.25rem 0; }
   .users-frow { display:flex; gap:.6rem; flex-wrap:wrap; }
   .users-frow > div { flex:1; min-width:160px; }
+  /* Logs page: the viewer + its filter bar. */
+  .log-controls { display:flex; gap:.6rem; flex-wrap:wrap; align-items:end; margin:.4rem 0 1rem; }
+  .log-controls label { display:flex; flex-direction:column; gap:.25rem; font-size:.8rem; font-weight:700; }
+  .log-controls select, .log-controls input[type="text"] { font:inherit; padding:.35rem .5rem; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); color:var(--text); }
+  .logview { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:.78rem; line-height:1.5; white-space:pre-wrap; word-break:break-word; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius); padding:.8rem 1rem; max-height:60vh; overflow-y:auto; margin:0; }
 </style>
 </head>
 <body>
@@ -136,6 +141,7 @@
       <a href="#users" data-page="users"><span class="ic">☻</span>Users</a>
       <a href="#containers" data-page="containers"><span class="ic">▣</span>Containers</a>
       <a href="#server" data-page="server"><span class="ic">⚙</span>Server</a>
+      <a href="#logs" data-page="logs"><span class="ic">≡</span>Logs</a>
     </div>
     <div class="foot"><a href="#" id="signout">Sign out</a></div>
   </nav>
@@ -355,6 +361,7 @@ function render() {
     case "users": renderUsers(); loadUsers(); break;
     case "containers": renderContainers(); startPoll(loadContainers, 10000); break;
     case "server": renderServer(); loadStatus(); break;
+    case "logs": renderLogs(); startPoll(loadLogs, 5000); break;
     default: renderOverview(); startPoll(loadStatus, 2000);
   }
 }
@@ -1550,6 +1557,87 @@ async function restartAll(btn) {
   } catch (e) {
     msg("Restart failed: " + e.message, "err");
   } finally { btn.disabled = false; btn.textContent = "Restart all environments"; }
+}
+
+// ---- Logs (the persistent startup log files) ----
+// One file per process start under <dataDir>/logs (newest 10 kept);
+// the tail arrives categorized server-side, so the category filter
+// and the free-text search work client-side over the fetched tail.
+// Perf lines (turn/model/tool/http timings) are structured
+// key=value records — the same files feed offline analytics.
+let LOGS = null, LOG_LINES = null, LOG_FILE = "", LOG_CAT = "", LOG_Q = "", LOG_N = 200;
+const LOG_CATS = ["", "perf", "turn", "queue", "health", "auth", "admin", "node", "compact", "seed", "server", "error", "other"];
+
+function renderLogs() {
+  const m = document.getElementById("main");
+  m.innerHTML = "";
+  const h = document.createElement("h1"); h.textContent = "Logs"; m.append(h);
+  m.append(elP("Server log files — one per process start, newest 10 kept. The current file is written live; older files are the previous starts. Perf lines carry structured timings (queue wait, first delta, model and tool time)."));
+  const card = document.createElement("div"); card.className = "card";
+  const bar = document.createElement("div"); bar.className = "log-controls";
+  const mk = (label, el) => { const l = document.createElement("label"); l.textContent = label; l.append(el); bar.append(l); return el; };
+  const fileSel = document.createElement("select"); fileSel.id = "log_file";
+  mk("File", fileSel);
+  const nSel = document.createElement("select"); nSel.id = "log_n";
+  [100, 200, 500, 1000, 2000].forEach(n => { const o = document.createElement("option"); o.value = String(n); o.textContent = String(n) + " lines"; nSel.append(o); });
+  nSel.value = String(LOG_N);
+  mk("Show", nSel);
+  const catSel = document.createElement("select"); catSel.id = "log_cat";
+  LOG_CATS.forEach(cat => { const o = document.createElement("option"); o.value = cat; o.textContent = cat === "" ? "All categories" : cat; catSel.append(o); });
+  catSel.value = LOG_CAT;
+  mk("Category", catSel);
+  const q = document.createElement("input"); q.type = "text"; q.id = "log_q"; q.placeholder = "Filter text…"; q.value = LOG_Q;
+  mk("Search", q);
+  const refresh = document.createElement("button"); refresh.className = "btn"; refresh.textContent = "Refresh";
+  bar.append(refresh);
+  card.append(bar);
+  const info = document.createElement("p"); info.className = "muted"; info.id = "log_info"; card.append(info);
+  const pre = document.createElement("pre"); pre.className = "logview"; pre.id = "logview"; pre.textContent = "Loading…";
+  card.append(pre);
+  m.append(card);
+  fileSel.onchange = () => { LOG_FILE = fileSel.value; loadLogs(); };
+  nSel.onchange = () => { LOG_N = parseInt(nSel.value, 10) || 200; loadLogs(); };
+  catSel.onchange = () => { LOG_CAT = catSel.value; renderLogView(); };
+  q.oninput = () => { LOG_Q = q.value; renderLogView(); };
+  refresh.onclick = () => loadLogs();
+  if (LOGS) syncLogFileSel(); else loadLogs();
+}
+
+function syncLogFileSel() {
+  const fileSel = document.getElementById("log_file");
+  if (!fileSel || !LOGS) return;
+  const cur = fileSel.value;
+  fileSel.innerHTML = "";
+  (LOGS.files || []).forEach(f => { const o = document.createElement("option"); o.value = f.name; o.textContent = f.name + " (" + Math.round(f.size / 1024) + " KB)"; fileSel.append(o); });
+  if (!LOGS.files.length) { const o = document.createElement("option"); o.value = ""; o.textContent = "No log files"; fileSel.append(o); }
+  const keep = [cur, LOG_FILE].find(v => v && [...fileSel.options].some(o => o.value === v));
+  fileSel.value = keep || (LOGS.current ? LOGS.current.name : (fileSel.options[0] || {}).value || "");
+  if (fileSel.value) LOG_FILE = fileSel.value;
+}
+
+function renderLogView() {
+  const pre = document.getElementById("logview");
+  const info = document.getElementById("log_info");
+  if (!pre) return;
+  if (!LOG_LINES) { pre.textContent = "Loading…"; return; }
+  const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+  const needle = LOG_Q.trim().toLowerCase();
+  const shown = LOG_LINES.filter(l => (!LOG_CAT || l.category === LOG_CAT) && (!needle || l.line.toLowerCase().includes(needle)));
+  pre.textContent = shown.length ? shown.map(l => "[" + l.category + "] " + l.line).join("\n") : "No lines match.";
+  if (info) info.textContent = (LOG_FILE || "(no file)") + " — " + shown.length + " of " + LOG_LINES.length + " fetched lines" + (LOGS && LOGS.current && LOGS.current.name === LOG_FILE ? " (current file)" : "");
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+
+async function loadLogs() {
+  try { LOGS = await j("/admin/api/logs"); } catch (e) { return blocked(e); }
+  if (page() !== "logs") return;
+  syncLogFileSel();
+  if (!LOG_FILE) return;
+  try {
+    const d = await j("/admin/api/logs/" + encodeURIComponent(LOG_FILE) + "?lines=" + LOG_N);
+    LOG_LINES = d.lines || [];
+  } catch (e) { LOG_LINES = []; }
+  renderLogView();
 }
 
 function elP(txt) { const p = document.createElement("p"); p.className = "muted"; p.textContent = txt; return p; }

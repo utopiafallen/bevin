@@ -535,6 +535,41 @@ func TestAdminPoolVisibility(t *testing.T) {
 	}
 }
 
+// TestAdminLogsWiring pins the Logs page: the nav entry, the render
+// dispatch, the file/category/text filters, and the two admin API
+// endpoints the page reads. The server side is pinned in
+// internal/server (TestAdminLogsEndpoints) and internal/serverlog.
+func TestAdminLogsWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("admin.html")
+	for _, want := range []string{
+		`<a href="#logs" data-page="logs">`,
+		`case "logs": renderLogs(); startPoll(loadLogs, 5000); break;`,
+		`function renderLogs() {`,
+		`function loadLogs() {`,
+		`j("/admin/api/logs")`,
+		`"/admin/api/logs/" + encodeURIComponent(LOG_FILE) + "?lines=" + LOG_N`,
+		`const LOG_CATS = ["", "perf", "turn", "queue", "health", "auth", "admin", "node", "compact", "seed", "server", "error", "other"];`,
+		`(!LOG_CAT || l.category === LOG_CAT)`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("admin.html missing the Logs page wiring: %s", want)
+		}
+	}
+}
+
 // TestStreamRetryWiring pins the auto-retry for a DEAD turn stream (the
 // ERR_QUIC_PROTOCOL_ERROR class — the network kills the connection, not
 // the turn; the turn keeps running server-side and is persisted): when a

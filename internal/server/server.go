@@ -32,6 +32,7 @@ import (
 	"github.com/utopiafallen/bevin/internal/nodes"
 	"github.com/utopiafallen/bevin/internal/provider"
 	"github.com/utopiafallen/bevin/internal/sandbox"
+	"github.com/utopiafallen/bevin/internal/serverlog"
 	"github.com/utopiafallen/bevin/internal/setup"
 	"github.com/utopiafallen/bevin/internal/store"
 	"github.com/utopiafallen/bevin/web"
@@ -687,6 +688,10 @@ func (a *App) routes() {
 	// live on this page and are saved via the shared config endpoint.
 	mux.HandleFunc("GET /admin/api/containers", a.requireAdmin(a.adminContainers))
 	mux.HandleFunc("POST /admin/api/containers/restart", a.requireAdmin(a.adminContainersRestart))
+	// Server log viewer (admin role only): the retained startup log
+	// files + categorized tail reads for the dashboard's Logs page.
+	mux.HandleFunc("GET /admin/api/logs", a.requireAdmin(a.adminLogs))
+	mux.HandleFunc("GET /admin/api/logs/{name}", a.requireAdmin(a.adminLogTail))
 	if sub, err := fs.Sub(web.FS, "static"); err == nil {
 		mux.Handle("GET /", a.rootHandler(sub))
 	}
@@ -1764,6 +1769,7 @@ func (a *App) jobVerb(w http.ResponseWriter, r *http.Request,
 }
 
 func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
+	reqStart := time.Now()
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
 	var req struct {
@@ -1808,7 +1814,9 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// turn's input (the turn reads the queue's head at its start — an
 	// edit or delete that lands while the turn waits for its slot
 	// wins), and the queue state is the busy reply.
+	enqueueStart := time.Now()
 	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc, req.ClientToken)
+	enqueueDur := time.Since(enqueueStart)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1819,6 +1827,7 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 	// start). No hanging call: the queue state is the whole reply
 	// (the client renders the chip; the "queue" nudge moves it).
 	if a.ag.TurnPending(u.Handle, id) {
+		serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", false, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "status", "queued")
 		version, verr := a.ag.ConversationStateVersion(u.Handle, id)
 		if verr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
@@ -1840,13 +1849,16 @@ func (a *App) sendMessage(w http.ResponseWriter, r *http.Request) {
 			// The row left the queue (a delete from any client) while the
 			// turn waited for its slot — the turn carried no message; the
 			// queue state is the whole reply (the chips reconcile).
+			serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", false, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "status", "queued_canceled")
 			writeJSON(w, http.StatusOK, map[string]any{"queued_canceled": true, "queue": a.turnQueueRows(u.Handle, id)})
 			return
 		}
+		serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", false, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "status", "error", "err", err.Error())
 		log.Printf("turn: %v", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", false, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "reply_chars", len(reply), "status", "ok")
 	a.threadParentNudge(u.Handle, convID)
 	writeJSON(w, http.StatusOK, map[string]any{"conversation_id": convID, "reply": reply})
 }
@@ -1876,6 +1888,7 @@ var streamKeepalive = 15 * time.Second
 // and the browser's "Thinking…" view alive until the first token or the
 // done event.
 func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
+	reqStart := time.Now()
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
 	var req struct {
@@ -1921,12 +1934,15 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 	// with the queue state as PLAIN JSON, no hanging stream: the
 	// client's send flow reads the content type and renders the chip
 	// instead of opening an event stream).
+	enqueueStart := time.Now()
 	qrow, err := a.enqueueChatMessage(u.Handle, id, req.Message, images, loc, req.ClientToken)
+	enqueueDur := time.Since(enqueueStart)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	if a.ag.TurnPending(u.Handle, id) {
+		serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", true, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "status", "queued")
 		version, verr := a.ag.ConversationStateVersion(u.Handle, id)
 		if verr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": verr.Error()})
@@ -2280,10 +2296,12 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 			// turn waited for its slot — the turn carried no message: no
 			// reply, no push (nothing was said). The terminal tells the
 			// clients the queue state is the whole story.
+			serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", true, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "status", "queued_canceled")
 			a.turns.end(id, "done", map[string]any{"conversation_id": id, "queued_canceled": true, "queue": a.turnQueueRows(u.Handle, id)})
 			_ = writeEvent("queue_canceled", map[string]any{"queue": a.turnQueueRows(u.Handle, id)})
 			return
 		}
+		serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", true, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "ttft_ms", ttft.Milliseconds(), "status", "error", "err", err.Error())
 		log.Printf("turn (stream %s): %v", u.Handle, err)
 		// Unregister the turn for the re-attach fan-out FIRST: a viewer
 		// arriving after the turn is over must get the 409 (the
@@ -2301,6 +2319,7 @@ func (a *App) sendMessageStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	elapsed := time.Since(start)
+	serverlog.Perf("http.chat", "handle", u.Handle, "conv", id, "stream", true, "enqueue_ms", enqueueDur.Milliseconds(), "total_ms", time.Since(reqStart).Milliseconds(), "ttft_ms", ttft.Milliseconds(), "reply_chars", len(reply), "status", "ok")
 	var usage map[string]any
 	if lastUsage != nil {
 		usage = map[string]any{
