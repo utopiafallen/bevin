@@ -637,6 +637,8 @@ body:not(.page-chat) .thread-pane { display: none !important; }
   overflow-y: auto;
 }
 #attachPreview[hidden] { display: none; }
+.attach-icon { flex: none; color: var(--brand-strong); }
+.attach-icon svg { width: 1em; height: 1em; }
 /* The staged location chip (a location is a text value, not bytes: the
    preview row holds its coordinates + accuracy so the user sees exactly
    what will ride the next send). */

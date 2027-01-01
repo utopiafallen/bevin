@@ -347,29 +347,22 @@
             <div id="workspaceCard" class="model-card workspace-card" hidden>
               <div id="workspaceList" class="model-list workspace-list"></div>
             </div>
-            <!-- The attachment item picker (the attach button opens it):
-                 choose WHAT to attach — a general file, an image, or your precise location.
+            <!-- The attachment item picker: files or your precise location.
                  Staged items ride the NEXT send in the preview row above the
-                 composer (image thumbs + file/location chips); a message may
-                 carry several items of any kind at once. -->
+                 composer; a message may carry a mixed set of files. -->
             <div id="attachPicker" class="model-card attach-picker" hidden>
               <button type="button" class="model-row attach-pick-file" id="attachPickFile">
-                <span aria-hidden="true">📎</span>
-                <span class="m-name">File</span>
-              </button>
-              <button type="button" class="model-row attach-pick-image" id="attachPickImage">
-                <span aria-hidden="true">🖼️</span>
-                <span class="m-name">Image</span>
+                <span class="attach-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg></span>
+                <span class="m-name">Files</span>
               </button>
               <button type="button" class="model-row attach-pick-location" id="attachPickLocation">
-                <span aria-hidden="true">📍</span>
+                <span class="attach-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg></span>
                 <span class="m-name">My location</span>
               </button>
             </div>
             <form id="chat" class="chat-form">
               <!-- The attachment preview: the items staged for the NEXT
-                   send (image thumbnails + the location chip — hidden
-                   while there are none). ABOVE the input row on its OWN
+                   send (hidden while there are none). ABOVE the input row on its OWN
                    row (the chat-app convention; the same DOM order serves
                    desktop and mobile): items wrap horizontally, the strip
                    grows to two rows, then scrolls on its own. The file
@@ -387,14 +380,13 @@
               <div class="chat-input">
                 <textarea id="message" class="msg-input" rows="1" placeholder="Say something&hellip;" autocomplete="off"></textarea>
                 <div class="chat-actions">
-                  <button type="button" class="btn attach-btn" id="attachBtn" title="Attach files, an image, or share your location" aria-label="Attach files, an image, or share your location" aria-haspopup="true">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
+                  <button type="button" class="btn attach-btn" id="attachBtn" title="Attach files or share your location" aria-label="Attach files or share your location" aria-haspopup="true">
+                    <svg class="attach-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
                   </button>
                   <button class="btn btn-primary send-btn" id="sendBtn" type="submit">Send</button>
                 </div>
               </div>
             </form>
-            <input type="file" id="attachInput" class="attach-file" accept="image/*" multiple hidden>
             <input type="file" id="attachFileInput" class="attach-file-general" accept=".txt,.md,.doc,.jpg,.jpeg,.png,.gif,.webp,.avif,.bmp,.svg,.ico,.mp3,.m4a,.wav,.flac,.ogg,.mp4,.mkv,.mov,.pdf,.docx" multiple hidden>
           </section>
 
@@ -1964,11 +1956,9 @@
     var chatForm = root.querySelector(".chat-form");
     var messageEl = root.querySelector(".msg-input");
     var attachBtn = root.querySelector(".attach-btn");
-    var attachInput = root.querySelector(".attach-file");
     var attachFileInput = root.querySelector(".attach-file-general");
     var attachPickerEl = root.querySelector(".attach-picker");
     var attachPickFile = root.querySelector(".attach-pick-file");
-    var attachPickImage = root.querySelector(".attach-pick-image");
     var attachPickLocation = root.querySelector(".attach-pick-location");
     var attachPreview = root.querySelector(".attach-preview");
     var sendBtn = root.querySelector(".send-btn"); // the upload's send gate
@@ -3561,6 +3551,15 @@
       var ext = chatFileExt(f.name);
       return !!chatImageExts[ext] || !!chatGeneralFileExts[ext];
     }
+    function makeAttachIcon(kind) {
+      var span = document.createElement("span");
+      span.className = "attach-icon";
+      span.setAttribute("aria-hidden", "true");
+      span.innerHTML = kind === "location"
+        ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>'
+        : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>';
+      return span;
+    }
     //   file — the picked File (the upload's body; kept for retry)
     //   state — "deferred" (picked before a conversation existed — the
     //           send's create gives it a destination) | "uploading" |
@@ -3591,8 +3590,6 @@
       pendingFiles = [];
       imagesReading = 0;
       pendingLocation = null; // staging is per-send: location goes with it
-      var fi = attachInput;
-      if (fi) fi.value = "";
       var ffi = attachFileInput;
       if (ffi) ffi.value = "";
       renderAttachPreview();
@@ -3666,9 +3663,7 @@
         var st = f.state || "ready";
         if (st === "uploading") chip.classList.add("attach-busy");
         if (st === "failed") chip.classList.add("attach-failed");
-        var icon = document.createElement("span");
-        icon.textContent = "📎";
-        icon.setAttribute("aria-hidden", "true");
+        var icon = makeAttachIcon("file");
         chip.appendChild(icon);
         var txt = document.createElement("span");
         txt.className = "loc-text";
@@ -3704,13 +3699,11 @@
         chip.appendChild(x);
         p.appendChild(chip);
       });
-      // The staged location as a chip next to the image thumbs.
+      // The staged location chip.
       if (pendingLocation) {
         var chip = document.createElement("span");
         chip.className = "attach-loc";
-        var pin = document.createElement("span");
-        pin.textContent = "📍";
-        pin.setAttribute("aria-hidden", "true");
+        var pin = makeAttachIcon("location");
         var txt = document.createElement("span");
         txt.className = "loc-text";
         var ct = "your location — " + pendingLocation.lat.toFixed(5) + ", " + pendingLocation.lon.toFixed(5);
@@ -3750,7 +3743,17 @@
       }
     }
 
-    // Stage image files (the attach button, a paste, or a drag-and-drop).
+    function addFiles(list) {
+      var imageFiles = [];
+      var generalFiles = [];
+      Array.prototype.forEach.call(list || [], function (f) {
+        if (visionAvailable && chatIsImageFile(f)) imageFiles.push(f);
+        else generalFiles.push(f);
+      });
+      if (imageFiles.length) addImageFiles(imageFiles);
+      if (generalFiles.length) addGeneralFiles(generalFiles);
+    }
+
     // The client contract (the server enforces the same): image/* only,
     // at most 4 per message, at most 64 MiB each. A rejected file is a
     // transient note; the accepted ones still stage.
@@ -3820,15 +3823,8 @@
       });
     }
 
-    // The explicit upload (the image-path standard): the picked file
-    // lands in the conversation's active workspace's attachments/ dir
-    // BEFORE the message can carry it. The server owns the destination
-    // + the final name (a collision may suffix it — the display name
-    // follows), and the response is the NAME AUTHORITY: the message's
-    // marker and the perception tools address the image by its
-    // user_path, nothing else. A failure is a state on the entry (retry
-    // or remove — the send gate blocks the send), never a degraded
-    // send.
+    // The upload response is the name authority for the message marker and
+    // perception tools; failed uploads block send until retry or removal.
     function uploadAttachmentFile(im) {
       im.state = "uploading";
       im.error = "";
@@ -7090,21 +7086,16 @@
         addErrorMsg(msg);
       }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
     }
-    attachInput.addEventListener("change", function () {
-      addImageFiles(this.files);
-      this.value = ""; // the same file can be re-picked after a removal
-    });
     attachFileInput.addEventListener("change", function () {
-      addGeneralFiles(this.files);
+      addFiles(this.files);
       this.value = "";
     });
-    // Pasted images (a screenshot from the clipboard) stage like a pick.
     messageEl.addEventListener("paste", function (e) {
-      if (!visionAvailable || !e.clipboardData) return;
+      if (!e.clipboardData) return;
       var files = e.clipboardData.files;
       if (files && files.length) {
         e.preventDefault();
-        addImageFiles(files);
+        addFiles(files);
       }
     });
     // Drag-and-drop onto the composer card (preventing dragover is what
@@ -7295,12 +7286,11 @@
     // Opens the tab's nudge channel (once per sign-in; idempotent).
     messageEl.addEventListener("input", fitMsgInput);
 
-    // ---- Attachment items: the input surfaces (image | location) ----
-    // The attach button opens the ITEM PICKER (image or location) — the
+    // ---- Attachment items: files | location ----
+    // The attach button opens the picker — the
     // <input> lives OUTSIDE the form: an Enter in an in-form file input
     // would submit the message.
     attachBtn.addEventListener("click", function () {
-      attachPickImage.style.display = visionAvailable ? "" : "none"; // the image row needs a vision aux model
       attachPickerEl.hidden = !attachPickerEl.hidden;
     });
     // A click anywhere outside the button + picker closes it (the same
@@ -7314,10 +7304,6 @@
     attachPickFile.addEventListener("click", function () {
       attachPickerEl.hidden = true;
       attachFileInput.click();
-    });
-    attachPickImage.addEventListener("click", function () {
-      attachPickerEl.hidden = true;
-      attachInput.click();
     });
     attachPickLocation.addEventListener("click", function () {
       attachPickerEl.hidden = true;
@@ -7341,15 +7327,7 @@
       root.addEventListener("drop", function (e) {
         root.classList.remove("dragging");
         e.preventDefault();
-        var dropped = e.dataTransfer && e.dataTransfer.files;
-        var imageFiles = [];
-        var generalFiles = [];
-        Array.prototype.forEach.call(dropped || [], function (f) {
-          if (visionAvailable && chatIsImageFile(f)) imageFiles.push(f);
-          else generalFiles.push(f);
-        });
-        if (imageFiles.length) addImageFiles(imageFiles);
-        if (generalFiles.length) addGeneralFiles(generalFiles);
+        addFiles(e.dataTransfer && e.dataTransfer.files);
       });
     }
 

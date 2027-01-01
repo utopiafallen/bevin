@@ -1,24 +1,8 @@
-// The thread-pane vision gate (user report, 2026-12-31): images could
-// not be attached in the thread composer even though the main composer
-// offered them. Root cause: loadModels propagated the /api/models
-// `vision` flag only to mainView; the thread pane is a second
-// makeChatView instance, built lazily by ensureThreadView, whose own
-// visionAvailable stayed at its `false` default forever. The picker
-// hid its image row, and paste / drag-and-drop / addImageFiles all
-// early-returned on that flag. Location was unaffected (it is not
-// vision-gated). The fix caches the flag and applies it to both views,
-// in either order: loadModels before the pane exists, and a pane
-// built after loadModels already ran.
+// The unified Files picker is available in the main and thread composers
+// with or without vision. Mixed image/general-file routing is covered by
+// chatfiles.test.mjs.
 //
-// Harness: identical to threadpane.test.mjs (jsdom + a scriptable
-// fetch, the real index.html with markdown.js inlined).
-//
-// Run:
-//   cd web/test
-//   npm install
-//   node threadvision.test.mjs
-// Node >= 18. Exit code 0 = pass, 1 = a check failed, 2 = the page
-// script did not load.
+// Run: cd web/test && node threadvision.test.mjs
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -129,16 +113,14 @@ function check(label, actual, want) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Click a composer's attach button and report whether its picker
-// offers the image row (display !== "none" — the handler sets it
-// from the view's own visionAvailable).
-function imageRowOffered(root) {
+function filesRowOffered(root) {
   const btn = root.querySelector(".attach-btn");
-  const img = root.querySelector(".attach-pick-image");
-  if (!btn || !img) return "missing";
+  const files = root.querySelector(".attach-pick-file");
+  const image = root.querySelector(".attach-pick-image");
+  if (!btn || !files || image) return "missing";
   btn.click();
-  const offered = img.style.display !== "none";
-  btn.click(); // close the picker again
+  const offered = !root.querySelector(".attach-picker").hidden;
+  btn.click();
   return offered;
 }
 
@@ -163,8 +145,8 @@ console.log("scenario 1: loadModels first, then open the thread (the normal boot
 await window.__loadModels();
 window.openThreadPane("t", "p", 1, "thread");
 await sleep(80);
-check("main composer offers the image row", imageRowOffered(document.getElementById("chatCard")), true);
-check("thread composer offers the image row", imageRowOffered(document.getElementById("threadPaneBody")), true);
+check("main composer offers Files", filesRowOffered(document.getElementById("chatCard")), true);
+check("thread composer offers Files", filesRowOffered(document.getElementById("threadPaneBody")), true);
 
 console.log("scenario 2: pane built before loadModels lands (a fast first open)");
 window.closeThreadPane();
@@ -177,10 +159,10 @@ state.vision = false;
 await window.__loadModels();
 window.openThreadPane("t", "p", 1, "thread");
 await sleep(80);
-check("with vision off, the thread composer hides the image row", imageRowOffered(document.getElementById("threadPaneBody")), false);
+check("with vision off, the thread composer still offers Files", filesRowOffered(document.getElementById("threadPaneBody")), true);
 state.vision = true;
 await window.__loadModels();
-check("a later loadModels with vision on re-offers images in the open thread", imageRowOffered(document.getElementById("threadPaneBody")), true);
+check("with vision on, the thread composer still offers Files", filesRowOffered(document.getElementById("threadPaneBody")), true);
 
 console.log("");
 if (failures) {

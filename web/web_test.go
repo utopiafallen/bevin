@@ -1392,7 +1392,7 @@ func TestRowIdentityWiring(t *testing.T) {
 		`if (pid) m.setAttribute("data-pid", pid);`,
 		// The send's token generation + the POST body.
 		`var sendToken = (window.crypto && crypto.randomUUID)`,
-		`var payload = { message: text, client_token: sendToken };`,
+		`var payload = { message: baseText, client_token: sendToken };`,
 		// The "user" stream event's token-first binding (the positional
 		// lastUserRow is the fallback for a token-less server).
 		`if (p.client_token) uRow = chatLog.querySelector('[data-pid="' + p.client_token + '"]');`,
@@ -1928,18 +1928,22 @@ func TestChatImageUploadWiring(t *testing.T) {
 	for _, want := range []string{
 		// The explicit upload (multipart; the response's user_path is
 		// the name authority the message's marker composes from).
-		`function uploadImageFile(im) {`,
+		`function addFiles(list) {`,
+		`addFiles(this.files);`,
+		`function makeAttachIcon(kind) {`,
+		`function uploadAttachmentFile(im) {`,
 		`fd.append("file", im.file, im.name);`,
 		`fetch("/api/conversations/" + convID + "/attachments", { method: "POST", body: fd })`,
 		`im.userPath = f.user_path || "";`,
 		// A pick starts the upload when a conversation exists; a
 		// new-chat pick stays deferred until the send's create.
-		`if (convID) uploadImageFile(im).catch(function () {});`,
+		`if (convID) uploadAttachmentFile(im).catch(function () {});`,
 		// The send gate: an in-flight or failed upload blocks the send
 		// (the deferred pick does not — the send awaits it after the
 		// create).
 		`if (gs === "failed" || gs === "uploading") { gateState = gs; break; }`,
-		`var pendingUploads = sentImages.filter(function (im) { return (im.state || "ready") === "deferred"; });`,
+		`var pendingUploads = sentImages.filter(function (im) { return (im.state || "ready") === "deferred"; })`,
+		`.concat(sentFiles.filter(function (f) { return (f.state || "ready") === "deferred"; }));`,
 		// A failed deferred upload restores the composer's staging (the
 		// failed state rides along — retry or remove, then send).
 		`ue.upload = true;`,
@@ -1956,7 +1960,7 @@ func TestChatImageUploadWiring(t *testing.T) {
 		// pointer row's served address; base64 is the legacy fallback).
 		`var src = im.url || (im.data ? "data:" + (im.mime_type || "image/*") + ";base64," + im.data : null);`,
 		// The failed upload's retry lives in the composer's preview.
-		`ry.addEventListener("click", function () { uploadImageFile(im).catch(function () {}); });`,
+		`ry.addEventListener("click", function () { uploadAttachmentFile(im).catch(function () {}); });`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("index.html missing the image-upload wiring: %s", want)

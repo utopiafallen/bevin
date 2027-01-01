@@ -12,14 +12,19 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const staticDir = path.join(here, "..", "static");
 let html = readFileSync(path.join(staticDir, "index.html"), "utf8");
 const md = readFileSync(path.join(staticDir, "markdown.js"), "utf8");
+const appCss = readFileSync(path.join(staticDir, "app.css"), "utf8");
 html = html.replace('<script src="/markdown.js"></script>', "<script>" + md + "</script>");
 html = html.replace(
   "    async function sendChat() {",
   "    window.__sendChat = sendChat;\n    async function sendChat() {"
 );
 html = html.replace(
-  "    function addGeneralFiles(list) {",
-  "    window.__addGeneralFiles = addGeneralFiles;\n    window.__setGeneralFileMax = function (v) { chatGeneralFileMaxBytes = v; };\n    function addGeneralFiles(list) {"
+  "    async function loadModels() {",
+  "    window.__loadModels = loadModels;\n    async function loadModels() {"
+);
+html = html.replace(
+  "    function addFiles(list) {",
+  "    window.__addFiles = addFiles;\n    window.__setGeneralFileMax = function (v) { chatGeneralFileMaxBytes = v; };\n    function addFiles(list) {"
 );
 
 const jsdomErrors = [];
@@ -27,7 +32,7 @@ const vc = new VirtualConsole();
 vc.on("jsdomError", (e) => jsdomErrors.push(String((e && e.message) || e)));
 vc.on("error", (...a) => jsdomErrors.push(a.join(" ")));
 
-const state = { messages: { c: [] }, uploads: [], sends: [] };
+const state = { vision: false, messages: { c: [] }, uploads: [], sends: [] };
 const enc = new TextEncoder();
 function sseResponse() {
   const events = [
@@ -106,7 +111,7 @@ const fetchImpl = async (url, opts) => {
     return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ conversations: [{ id: "c", title: "Files" }] }), text: async () => "" };
   }
   if (u === "/api/models" || u.startsWith("/api/models?")) {
-    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ models: [], default: "", vision: false }), text: async () => "" };
+    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ models: [], default: "", vision: state.vision }), text: async () => "" };
   }
   return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}), text: async () => "" };
 };
@@ -131,7 +136,7 @@ const { window } = dom;
 const { document } = window;
 window.fetch = fetchImpl;
 
-for (const seam of ["__sendChat", "__addGeneralFiles", "__setGeneralFileMax"]) {
+for (const seam of ["__sendChat", "__addFiles", "__setGeneralFileMax", "__loadModels"]) {
   if (typeof window[seam] !== "function") {
     console.error("FATAL: the " + seam + " seam did not land");
     process.exit(2);
@@ -153,11 +158,15 @@ await sleep(80);
 console.log("general-file staging and send");
 const accept = document.getElementById("attachFileInput").getAttribute("accept") || "";
 check("the file input accepts documents and media", accept.indexOf(".pdf") >= 0 && accept.indexOf(".mp4") >= 0, true);
+check("the picker has one Files action and no separate Image action", document.querySelectorAll(".attach-pick-file").length === 1 && !document.querySelector(".attach-pick-image"), true);
+check("the picker uses SVG icons", document.querySelectorAll("#attachPicker .attach-icon svg").length === 2 && document.getElementById("attachPicker").textContent.indexOf("📎") < 0, true);
+check("attachment icons use the brand text token", appCss.indexOf(".attach-icon") >= 0 && appCss.indexOf("var(--brand-strong)") >= 0, true);
 
-window.__addGeneralFiles([new window.File(["hello"], "notes.txt", { type: "text/plain" })]);
+window.__addFiles([new window.File(["hello"], "notes.txt", { type: "text/plain" })]);
 await sleep(60);
 check("the general file uploaded", state.uploads.length, 1);
 check("the ready file chip names the upload", document.getElementById("attachPreview").textContent.indexOf("notes.txt") >= 0, true);
+check("the file chip uses the shared SVG icon", !!document.querySelector("#attachPreview .attach-file-chip .attach-icon svg"), true);
 
 document.getElementById("message").value = "read this";
 const sendP = window.__sendChat();
@@ -169,14 +178,14 @@ check("the send payload carries the file marker", state.sends.length === 1 && st
 check("the general file is not sent as a vision image", typeof state.sends[0].images, "undefined");
 
 console.log("validation and vision-independent image files");
-window.__addGeneralFiles([new window.File(["x"], "notes.bin", { type: "application/octet-stream" })]);
+window.__addFiles([new window.File(["x"], "notes.bin", { type: "application/octet-stream" })]);
 await sleep(30);
 check("an unsupported extension does not upload", state.uploads.length, 1);
-window.__addGeneralFiles([new window.File([new Uint8Array([137, 80, 78, 71])], "photo.png", { type: "image/png" })]);
+window.__addFiles([new window.File([new Uint8Array([137, 80, 78, 71])], "photo.png", { type: "image/png" })]);
 await sleep(60);
 check("an image can ride the general-file path without vision", state.uploads.length, 2);
 window.__setGeneralFileMax(4);
-window.__addGeneralFiles([new window.File(["12345"], "big.txt", { type: "text/plain" })]);
+window.__addFiles([new window.File(["12345"], "big.txt", { type: "text/plain" })]);
 await sleep(30);
 check("an over-limit general file does not upload", state.uploads.length, 2);
 window.__setGeneralFileMax(2 * 1024 * 1024 * 1024);
@@ -184,13 +193,30 @@ window.__setGeneralFileMax(2 * 1024 * 1024 * 1024);
 console.log("deferred pick in a new chat");
 window.mainView.newChat();
 await sleep(50);
-window.__addGeneralFiles([new window.File(["deferred"], "deferred.txt", { type: "text/plain" })]);
+window.__addFiles([new window.File(["deferred"], "deferred.txt", { type: "text/plain" })]);
 check("a pre-create pick waits for its destination", state.uploads.length, 2);
 document.getElementById("message").value = "deferred";
 await window.__sendChat();
 await sleep(80);
 check("the deferred upload lands after the conversation is created", state.uploads.length, 3);
 check("the deferred send payload carries the returned path", state.sends.length === 2 && state.sends[1].message, "deferred\n(1 file: C:/data/deferred.txt)");
+
+console.log("mixed files with vision");
+state.vision = true;
+await window.__loadModels();
+window.mainView.open("c");
+await sleep(80);
+window.__addFiles([
+  new window.File(["mixed text"], "notes2.txt", { type: "text/plain" }),
+  new window.File([new Uint8Array([137, 80, 78, 71])], "photo2.png", { type: "image/png" })
+]);
+await sleep(80);
+check("a mixed pick uploads both file kinds", state.uploads.length, 5);
+document.getElementById("message").value = "mixed";
+await window.__sendChat();
+await sleep(80);
+check("the mixed send carries the general-file marker", state.sends.length === 3 && state.sends[2].message, "mixed\n(1 file: C:/data/notes2.txt)");
+check("the mixed send carries the image path", JSON.stringify(state.sends[2].images), JSON.stringify([{ path: "C:/data/photo2.png" }]));
 
 console.log("");
 if (failures) {
