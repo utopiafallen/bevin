@@ -10,6 +10,7 @@ require (
 	github.com/yuin/goldmark v1.7.13
 	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
 	golang.org/x/crypto v0.58.0
+	golang.org/x/image v0.49.0
 	golang.org/x/net v0.60.0
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.61.1

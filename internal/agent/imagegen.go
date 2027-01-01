@@ -171,28 +171,56 @@ func (a *Agent) imageEdit(ctx context.Context, handle string, args json.RawMessa
 	paths := []string{e.Image}
 	paths = append(paths, e.Images...)
 	var imgs [][]byte
-	for _, p := range paths {
+	downscaled := false
+	primaryW, primaryH := 0, 0
+	for i, p := range paths {
 		img, reason := a.resolveTurnImage(ctx, handle, p)
 		if reason != "" {
 			return reason, nil
 		}
-		imgs = append(imgs, img.Data)
+		data := img.Data
+		if w, h, ok := imageDims(data); ok && (w > maxEditSide || h > maxEditSide) {
+			data = downscaleImage(data, maxEditSide, maxEditSide)
+			downscaled = true
+		}
+		if i == 0 {
+			if w, h, ok := imageDims(data); ok {
+				primaryW, primaryH = w, h
+			}
+		}
+		imgs = append(imgs, data)
 	}
+	effSize, clamped := clampEditSize(e.Size)
 	req := provider.ImageGenRequest{
-		Prompt: e.Prompt, Size: e.Size, N: e.N, OutputFormat: e.OutputFormat, Images: imgs,
+		Prompt: e.Prompt, Size: effSize, N: e.N, OutputFormat: e.OutputFormat, Images: imgs,
 	}
 	if strings.TrimSpace(e.Mask) != "" {
 		mask, reason := a.resolveTurnImage(ctx, handle, e.Mask)
 		if reason != "" {
 			return reason, nil
 		}
-		req.Mask = mask.Data
+		mdata := mask.Data
+		if primaryW > 0 && primaryH > 0 {
+			// The mask must align with the primary image as sent, so it
+			// is downscaled to the primary's post-cap dimensions.
+			if w, h, ok := imageDims(mdata); ok && (w != primaryW || h != primaryH) {
+				mdata = downscaleImage(mdata, primaryW, primaryH)
+			}
+		}
+		req.Mask = mdata
 	}
 	out, err := a.runImageGeneration(ctx, handle, aux, req)
 	if err != nil {
 		return "", err
 	}
-	return a.imageGenResultText(aux, out, e.Size), nil
+	note := ""
+	if downscaled {
+		note += " (inputs downscaled to ≤2048px on the longest side)"
+	}
+	if clamped {
+		note += fmt.Sprintf(" (output size clamped from %s to %s)", e.Size, effSize)
+	}
+	return a.imageGenResultText(aux, out, effSize) + note, nil
 }
 
 func (a *Agent) imageGenResultText(aux config.AuxModel, paths []string, size string) string {
