@@ -3500,11 +3500,16 @@ func (a *Agent) npCfgFor(ctx context.Context) npCfg {
 // (weights, decay, threshold) are the named internal defaults — the harness's
 // risk model, a design decision rather than a per-deployment dial. Zero/invalid
 // detection values are sanitized to the defaults by newNoProgress (a partial
-// config must not disable the detector).
+// config must not disable the detector). The Enabled toggle is read the same
+// fresh way, so an admin save applies from the next turn (and from the next
+// re-created accumulator mid-turn) without a restart.
 func (a *Agent) npCfg() npCfg {
 	d := defaultNPCfg()
+	a.cfgMu.Lock()
 	c := a.cfg.NoProgress
+	a.cfgMu.Unlock()
 	return npCfg{
+		Enabled:   c.IsEnabled(),
 		N:         c.RepeatN,
 		W:         c.Window,
 		K:         c.StateK,

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+
+	"github.com/utopiafallen/bevin/internal/config"
 )
 
 // npJSON marshals a value to the raw JSON args a tool call would carry.
@@ -247,6 +249,54 @@ func TestNoProgressCfgSanitize(t *testing.T) {
 	np3 := newNoProgress(npCfg{Decay: 1.5, W: 5}) // Decay >= 1 -> default
 	if np3.cfg.Decay != 0.7 {
 		t.Errorf("Decay >= 1 should fall back to 0.7, got %v", np3.cfg.Decay)
+	}
+}
+
+// Disabled (the admin toggle): the same repeat loop that stops an enabled
+// guard never stops or check-ins, and confidence stays 0 — but a
+// report_progress declaration is still committed, so the continuation
+// probe's trustedDone keeps working.
+func TestNoProgressDisabled(t *testing.T) {
+	cfg := defaultNPCfg()
+	cfg.Enabled = false
+	np := newNoProgress(cfg)
+	for iter := 0; iter < 20; iter++ {
+		np.observe("web_browser", npJSON(t, map[string]any{"command": "read", "selector": "s1"}), "same page", true)
+		if iter == 5 {
+			np.observe(reportProgressTool, npJSON(t, map[string]any{"percent": 100, "next_step": ""}), "noted 100%", true)
+		}
+		stop, checkin := np.settle(iter)
+		if stop {
+			t.Fatalf("disabled guard stopped at iter %d", iter)
+		}
+		if checkin {
+			t.Fatalf("disabled guard check-in at iter %d", iter)
+		}
+	}
+	if np.stopped() {
+		t.Fatal("disabled guard reports stopped")
+	}
+	if np.confidence() != 0 {
+		t.Fatalf("disabled guard confidence = %v, want 0", np.confidence())
+	}
+	if !np.trustedDone() {
+		t.Fatal("disabled guard should still commit declarations for trustedDone")
+	}
+}
+
+// npCfg maps the admin config's toggle (nil = enabled) into the detector
+// config, fresh each read.
+func TestNPCfgEnabledFromConfig(t *testing.T) {
+	a, cfg, _ := newTestAgent(t)
+	defer a.Close()
+	if !a.npCfg().Enabled {
+		t.Fatal("unset NoProgress.Enabled should map to enabled")
+	}
+	off := false
+	cfg.NoProgress = config.NoProgress{Enabled: &off, RepeatN: 3, Window: 6, StateK: 2}
+	got := a.npCfg()
+	if got.Enabled || got.N != 3 || got.W != 6 || got.K != 2 {
+		t.Fatalf("npCfg = %+v, want disabled N=3 W=6 K=2", got)
 	}
 }
 

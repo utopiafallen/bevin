@@ -244,6 +244,9 @@ func TestValidateNoProgress(t *testing.T) {
 	if c.NoProgress.RepeatN != 5 || c.NoProgress.Window != 10 || c.NoProgress.StateK != 5 {
 		t.Fatalf("defaults = %+v, want RepeatN=5 Window=10 StateK=5", c.NoProgress)
 	}
+	if !c.NoProgress.IsEnabled() {
+		t.Fatalf("missing enabled = off, want default-on")
+	}
 	// A partial section: the set field is kept, the rest default.
 	c2 := base(NoProgress{RepeatN: 8})
 	if err := c2.Validate(); err != nil {
@@ -253,12 +256,64 @@ func TestValidateNoProgress(t *testing.T) {
 		t.Fatalf("partial = %+v, want RepeatN=8 Window=10 StateK=5", c2.NoProgress)
 	}
 	// A fully explicit section is preserved.
-	c3 := base(NoProgress{RepeatN: 7, Window: 12, StateK: 3})
+	on := true
+	c3 := base(NoProgress{Enabled: &on, RepeatN: 7, Window: 12, StateK: 3})
 	if err := c3.Validate(); err != nil {
 		t.Fatalf("explicit no_progress: %v", err)
 	}
-	if c3.NoProgress != (NoProgress{RepeatN: 7, Window: 12, StateK: 3}) {
-		t.Fatalf("explicit = %+v, want unchanged", c3.NoProgress)
+	if c3.NoProgress.RepeatN != 7 || c3.NoProgress.Window != 12 || c3.NoProgress.StateK != 3 || !c3.NoProgress.IsEnabled() {
+		t.Fatalf("explicit = %+v, want unchanged + enabled", c3.NoProgress)
+	}
+	// An explicit false (the admin toggle off) survives Validate — only
+	// a MISSING enabled defaults on.
+	off := false
+	c4 := base(NoProgress{Enabled: &off})
+	if err := c4.Validate(); err != nil {
+		t.Fatalf("disabled no_progress: %v", err)
+	}
+	if c4.NoProgress.IsEnabled() {
+		t.Fatalf("explicit enabled=false was defaulted on: %+v", c4.NoProgress)
+	}
+}
+
+// TestNoProgressEnabledRoundTrip — enabled=false persists through
+// Save/Load (the TOML pointer), and a config with no enabled key at
+// all loads enabled.
+func TestNoProgressEnabledRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	off := false
+	cfg := &ServerConfig{
+		Models:     []Model{{Provider: "openai", BaseURL: "u", ModelID: "m"}},
+		Auth:       Auth{SessionSecret: "x"},
+		NoProgress: NoProgress{Enabled: &off, RepeatN: 7, Window: 12, StateK: 3},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.NoProgress.IsEnabled() || got.NoProgress.RepeatN != 7 {
+		t.Fatalf("round-trip = %+v, want enabled=false RepeatN=7", got.NoProgress)
+	}
+	// A config saved with no enabled key defaults on at Load.
+	cfg2 := &ServerConfig{
+		Models: []Model{{Provider: "openai", BaseURL: "u", ModelID: "m"}},
+		Auth:   Auth{SessionSecret: "x"},
+	}
+	if err := Save(dir, cfg2); err != nil {
+		t.Fatal(err)
+	}
+	got2, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got2.NoProgress.IsEnabled() {
+		t.Fatalf("absent enabled = off, want default-on: %+v", got2.NoProgress)
 	}
 }
 

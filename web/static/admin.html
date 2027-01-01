@@ -141,7 +141,7 @@
   </nav>
   <main class="main" id="main"></main>
 <script>
-let STATUS = null, SIDE = null, ME = null, USERS = null, OAUTH = null, OAUTH_ERR = null, OAUTH_HAS_SECRET = false, BASE_URI = "", TOOLS = null, EMAIL = null, EMAIL_ORIG = null, AGENT_EMAIL = null, AGENT_EMAIL_ORIG = null, AGENT_MAILBOXES = null;
+let STATUS = null, SIDE = null, ME = null, USERS = null, OAUTH = null, OAUTH_ERR = null, OAUTH_HAS_SECRET = false, BASE_URI = "", TOOLS = null, NOPROGRESS = null, EMAIL = null, EMAIL_ORIG = null, AGENT_EMAIL = null, AGENT_EMAIL_ORIG = null, AGENT_MAILBOXES = null;
 let pollTimer = null;
 
 async function j(url, opt) {
@@ -337,7 +337,7 @@ async function loadTools() {
   // The config read is the same endpoint every config page uses; this page
   // only consumes its tools area (the masked web_search settings + the
   // build's provider list).
-  try { TOOLS = (await j("/admin/api/config")).tools; } catch (e) { return blocked(e); }
+  try { const cfg = await j("/admin/api/config"); TOOLS = cfg.tools; NOPROGRESS = cfg.no_progress || {}; } catch (e) { return blocked(e); }
   if (page() === "tools") renderTools();
 }
 
@@ -1215,6 +1215,59 @@ function renderTools() {
   };
   g.append(gsave);
   m.append(g);
+
+  // No-progress guard — the stuck-detection guard for the tool loop. When
+  // enabled, bevin stops a turn whose tool calls stop changing the world
+  // (repeated calls / identical results) and asks for a progress check-in
+  // first. When disabled, turns run without that stop or check-in. The
+  // detection thresholds are tuned in server.toml ([no_progress]) and
+  // round-trip unchanged here.
+  const n = document.createElement("div");
+  n.className = "card";
+  n.innerHTML = "<h2>No-progress guard</h2>";
+  let npEnabled = NOPROGRESS ? NOPROGRESS.enabled !== false : true;
+  const nyesno = document.createElement("div");
+  nyesno.className = "yesno";
+  const nyes = document.createElement("button");
+  nyes.type = "button";
+  nyes.textContent = "Yes";
+  const nno = document.createElement("button");
+  nno.type = "button";
+  nno.textContent = "No";
+  const paintNPYesNo = () => {
+    nyes.classList.toggle("sel", npEnabled);
+    nno.classList.toggle("sel", !npEnabled);
+  };
+  nyes.onclick = () => { npEnabled = true; paintNPYesNo(); };
+  nno.onclick = () => { npEnabled = false; paintNPYesNo(); };
+  paintNPYesNo();
+  nyesno.append(nyes, nno);
+  const nl = document.createElement("label");
+  nl.textContent = "Enabled";
+  n.append(nl);
+  n.append(nyesno);
+  n.append(elP("When enabled, bevin stops a turn that repeats the same tool calls or keeps getting the same result without observable change, after asking for a progress check-in. When disabled, no such stop or check-in happens — a long or repetitive turn runs until the model answers. Applies from the next turn — no restart."));
+  const nsave = document.createElement("button");
+  nsave.className = "btn";
+  nsave.textContent = "Save";
+  nsave.onclick = async () => {
+    nsave.disabled = true;
+    try {
+      const r = await j("/admin/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ no_progress: {
+        enabled: npEnabled,
+        repeat_n: NOPROGRESS ? (NOPROGRESS.repeat_n || 5) : 5,
+        window: NOPROGRESS ? (NOPROGRESS.window || 10) : 10,
+        state_k: NOPROGRESS ? (NOPROGRESS.state_k || 5) : 5,
+      } }) });
+      await loadTools();
+      msg(r.reloaded ? "Saved — the guard applies from the next turn." : "Saved (the agent reload failed — restart bevin to apply).", r.reloaded ? "ok" : "err");
+    } catch (e) {
+      msg("Save failed: " + e.message, "err");
+      nsave.disabled = false;
+    }
+  };
+  n.append(nsave);
+  m.append(n);
 }
 
 function renderServer() {

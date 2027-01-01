@@ -254,7 +254,7 @@ func (m *Manager) FinalizeEdit(ctx context.Context) (*config.ServerConfig, error
 // derived embedder are preserved as-is and a model/email edit is a fast,
 // side-effect-free write. The caller hot-reloads the running agent with the
 // returned config (there is no in-memory wizard state involved).
-func (m *Manager) CommitEdit(models *[]config.Model, aux *[]config.AuxModel, email *config.Email, oauth *config.OAuth, serverBase *string, sandbox *config.Sandbox, tools *config.Tools, push *config.Push, agentMail *config.AgentMail) (*config.ServerConfig, error) {
+func (m *Manager) CommitEdit(models *[]config.Model, aux *[]config.AuxModel, email *config.Email, oauth *config.OAuth, serverBase *string, sandbox *config.Sandbox, tools *config.Tools, push *config.Push, agentMail *config.AgentMail, noProgress *config.NoProgress) (*config.ServerConfig, error) {
 	cfg, err := config.Load(m.dataDir)
 	if err != nil {
 		return nil, err
@@ -301,6 +301,9 @@ func (m *Manager) CommitEdit(models *[]config.Model, aux *[]config.AuxModel, ema
 	}
 	if agentMail != nil {
 		cfg.AgentMail = *agentMail // Validate() → AgentMail.Normalize: defaults + checks
+	}
+	if noProgress != nil {
+		cfg.NoProgress = *noProgress // Validate() defaults the detection params; Enabled is preserved as sent
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err

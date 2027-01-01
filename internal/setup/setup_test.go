@@ -414,7 +414,7 @@ func TestCommitEdit(t *testing.T) {
 		{ID: "m1", Provider: "openai", BaseURL: "https://api.openai.com/v1", APIKey: "sk-x", ModelID: "gpt-4o", DisplayName: "GPT-4o", MaxContext: 128000, Slots: 0, Enabled: true}, // slots 0 -> clamped to 1
 		{ID: "m2", Provider: "openai", BaseURL: "https://api.openai.com/v1", APIKey: "sk-x", ModelID: "gpt-4o-mini", DisplayName: "GPT-4o mini", MaxContext: 128000, Slots: 2, Enabled: true},
 	}
-	got, err := m.CommitEdit(&newModels, nil, nil, nil, nil, nil, nil, nil, nil)
+	got, err := m.CommitEdit(&newModels, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestCommitEdit(t *testing.T) {
 	}
 	// A save with NO areas is not a valid save (the caller rejects it), but an
 	// all-nil CommitEdit is a no-op write of the current config.
-	same, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	same, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +455,7 @@ func TestCommitEdit(t *testing.T) {
 	}
 	// An invalid model catalog is rejected and does NOT clobber the saved one.
 	bad := []config.Model{{ID: "mX", Provider: "openai", BaseURL: "https://api.openai.com/v1", APIKey: "sk-x", ModelID: "x", Enabled: false}} // none enabled
-	if _, err := m.CommitEdit(&bad, nil, nil, nil, nil, nil, nil, nil, nil); err == nil {
+	if _, err := m.CommitEdit(&bad, nil, nil, nil, nil, nil, nil, nil, nil, nil); err == nil {
 		t.Fatal("expected error for a model catalog with no enabled model")
 	}
 	after, err := config.Load(m.dataDir)
@@ -1003,6 +1003,41 @@ func TestProfilesEndpoint(t *testing.T) {
 }
 
 // TestCommitEditTools — the tools area saves like the other areas: the
+// TestCommitEditNoProgress — saving only the no-progress area replaces
+// it (including an explicit enabled=false), every other area survives,
+// and a nil noProgress leaves the saved area untouched.
+func TestCommitEditNoProgress(t *testing.T) {
+	m, _, dir := newTestSetup(t)
+	validAnswers(m)
+	finalizePrep(t, dir, true)
+	if _, err := m.Finalize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	np := &config.NoProgress{Enabled: &off, RepeatN: 7, Window: 12, StateK: 3}
+	got, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, nil, nil, nil, np)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.NoProgress.IsEnabled() || got.NoProgress.RepeatN != 7 || got.NoProgress.Window != 12 || got.NoProgress.StateK != 3 {
+		t.Fatalf("no-progress save did not take: %+v", got.NoProgress)
+	}
+	reloaded, err := config.Load(m.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.NoProgress.IsEnabled() {
+		t.Fatalf("disabled no-progress did not persist: %+v", reloaded.NoProgress)
+	}
+	same, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.NoProgress.IsEnabled() {
+		t.Fatal("an all-nil save clobbered the disabled no-progress area")
+	}
+}
+
 // given area replaces the saved one, every other area (email, session
 // secret, sidecars) survives unchanged, and a rejected area does not
 // clobber the saved one.
@@ -1016,7 +1051,7 @@ func TestCommitEditTools(t *testing.T) {
 	}
 	// Save ONLY tools: web_search enabled + key set.
 	tools := &config.Tools{WebSearch: config.WebSearch{Enabled: true, Provider: "exa", APIKey: "exa-123"}}
-	got, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, tools, nil, nil)
+	got, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, tools, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1035,7 +1070,7 @@ func TestCommitEditTools(t *testing.T) {
 		t.Fatalf("the tools save did not persist: %+v", reloaded.Tools.WebSearch)
 	}
 	// An all-nil save leaves tools untouched (the tools arg is nil).
-	same, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	same, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1044,7 +1079,7 @@ func TestCommitEditTools(t *testing.T) {
 	}
 	// An invalid tools area is rejected + does not clobber the saved one.
 	bad := &config.Tools{WebSearch: config.WebSearch{Enabled: true}} // no provider, no key
-	if _, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, bad, nil, nil); err == nil {
+	if _, err := m.CommitEdit(nil, nil, nil, nil, nil, nil, bad, nil, nil, nil); err == nil {
 		t.Fatal("an enabled web_search without a provider/key must be rejected")
 	}
 	after, err := config.Load(m.dataDir)

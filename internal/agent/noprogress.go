@@ -77,6 +77,11 @@ type npRec struct {
 // (promote to config later if needed). Deliberately SIMPLE and LINEAR (not a
 // multivariate non-linear risk model) so it is easy to reason about and debug.
 type npCfg struct {
+	// Enabled: the admin runtime toggle. When false the guard never
+	// accumulates confidence, never check-ins, and never stops a turn —
+	// but settle still commits report_progress declarations, so the
+	// continuation probe's trustedDone tracking keeps working.
+	Enabled   bool
 	N         int // L0: the same (action-tool + args) >= N times in the window fires
 	W         int // sliding window size, in action calls (must be >= N and >= K)
 	K         int // L1: the last K action calls all returning the same result fires
@@ -95,7 +100,8 @@ type npCfg struct {
 // confidence that decays away, not escalate); N 5, W 10, K 5. Tune live.
 func defaultNPCfg() npCfg {
 	return npCfg{
-		N: 5, W: 10, K: 5,
+		Enabled: true,
+		N:       5, W: 10, K: 5,
 		WL0: 0.25, WL1: 0.25,
 		WDecl: 0.2, WDecline: 0.1, WMiss: 0.1,
 		Decay: 0.7, Threshold: 0.9,
@@ -105,7 +111,7 @@ func defaultNPCfg() npCfg {
 // newNoProgress builds fresh per-turn state. Zero/invalid config fields fall
 // back to the defaults (a partial admin config must not disable the detector);
 // N and K are clamped to W (a threshold larger than the window could never
-// fire).
+// fire). Enabled is NOT sanitized: an explicit false is the admin toggle.
 func newNoProgress(cfg npCfg) *noProgress {
 	d := defaultNPCfg()
 	if cfg.N <= 0 {
@@ -162,7 +168,7 @@ const envPtyWaitTool = "env_pty_wait"
 // stopped reports whether the confidence has crossed the threshold — the
 // trigger for the forced text-only final call (the design's hard stop).
 func (np *noProgress) stopped() bool {
-	return np.conf >= np.cfg.Threshold
+	return np.cfg.Enabled && np.conf >= np.cfg.Threshold
 }
 
 // trustedDone reports whether the model's most recent committed
@@ -282,6 +288,13 @@ func (np *noProgress) settle(iter int) (stop, checkin bool) {
 	}
 	np.declaredThisIter = -1
 	np.pendingNextStep = ""
+
+	// Disabled (the admin toggle): the declaration above is still
+	// committed, but no confidence accumulates and no check-in or stop
+	// ever issues — the turn runs on the model's own judgement alone.
+	if !np.cfg.Enabled {
+		return false, false
+	}
 
 	// Accumulate the deterministic layers + the progress signal.
 	if l0 {

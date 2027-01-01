@@ -168,6 +168,11 @@ func (w WebSearch) Configured() bool {
 // agent package (a design decision, not a per-deployment dial — see the design
 // log's no-progress section).
 type NoProgress struct {
+	// Enabled: the guard's on/off switch (the admin runtime toggle). A
+	// pointer so an explicit false survives Validate: nil (missing) =
+	// enabled, the historical default — a partial or missing
+	// [no_progress] section must not silently switch the guard off.
+	Enabled *bool `toml:"enabled" json:"enabled"`
 	// RepeatN: the same ACTION tool+args repeated this many times IN A ROW
 	// fires L0 (the repeat detector). Default 5 (0 = default).
 	RepeatN int `toml:"repeat_n" json:"repeat_n"`
@@ -180,6 +185,12 @@ type NoProgress struct {
 	// (the no-state-change detector — "acted, but the world didn't change").
 	// Default 5 (0 = default).
 	StateK int `toml:"state_k" json:"state_k"`
+}
+
+// IsEnabled reports whether the guard is on: nil (unset) = enabled, the
+// historical default; only an explicit false switches it off.
+func (n NoProgress) IsEnabled() bool {
+	return n.Enabled == nil || *n.Enabled
 }
 
 // Sandbox is the per-user execution environment (server.toml [sandbox]):
@@ -661,6 +672,10 @@ func (c *ServerConfig) Validate() error {
 	// [no_progress] section must not disable the detector. (The confidence
 	// params are not config — they live in the agent package as named
 	// constants.)
+	if c.NoProgress.Enabled == nil {
+		enabled := true
+		c.NoProgress.Enabled = &enabled
+	}
 	if c.NoProgress.RepeatN <= 0 {
 		c.NoProgress.RepeatN = 5
 	}

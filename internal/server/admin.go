@@ -237,6 +237,15 @@ func (a *App) adminConfig(w http.ResponseWriter, r *http.Request) {
 		// registry and geo_providers the build's maps-provider registry
 		// (the UI's select sources — like the profile registry, the UI
 		// never hardcodes the lists).
+		// The no-progress guard toggle (the Tools page's guard card).
+		// Detection params ride along so the card round-trips them
+		// unchanged — the admin tunes them in server.toml.
+		"no_progress": map[string]any{
+			"enabled":  cfg.NoProgress.IsEnabled(),
+			"repeat_n": cfg.NoProgress.RepeatN,
+			"window":   cfg.NoProgress.Window,
+			"state_k":  cfg.NoProgress.StateK,
+		},
 		"tools": map[string]any{
 			"web_search": map[string]any{
 				"enabled":     cfg.Tools.WebSearch.Enabled,
@@ -280,7 +289,7 @@ func maskedAux(aux []config.AuxModel) []config.AuxModel {
 }
 
 // adminConfigSave saves a config-area edit from the admin config pages (a
-// subset of {models, aux, email, oauth, sandbox, tools, push, agent_mail};
+// subset of {models, aux, email, oauth, sandbox, tools, push, agent_mail, no_progress};
 // a missing key is unchanged) + hot-reloads the running agent so the
 // change applies without a restart. A blank email password / OAuth client
 // secret / web_search API key / agent-mail API key / model or aux API key
@@ -296,6 +305,7 @@ func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 		Tools     *config.Tools      `json:"tools"`
 		Push      *config.Push       `json:"push"`
 		AgentMail *config.AgentMail  `json:"agent_mail"`
+		NoProgress *config.NoProgress `json:"no_progress"`
 		Server    *struct {
 			BaseURI *string `json:"base_uri"`
 		} `json:"server"`
@@ -308,7 +318,7 @@ func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 	if p.Server != nil {
 		serverBase = p.Server.BaseURI // nil = area present but no key = no change
 	}
-	if p.Models == nil && p.Aux == nil && p.Email == nil && p.OAuth == nil && p.Sandbox == nil && p.Tools == nil && p.Push == nil && p.AgentMail == nil && serverBase == nil {
+	if p.Models == nil && p.Aux == nil && p.Email == nil && p.OAuth == nil && p.Sandbox == nil && p.Tools == nil && p.Push == nil && p.AgentMail == nil && p.NoProgress == nil && serverBase == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nothing to save"})
 		return
 	}
@@ -379,7 +389,7 @@ func (a *App) adminConfigSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	oldSandbox := a.liveCfg().Sandbox
-	cfg, err := a.edit.CommitEdit(p.Models, p.Aux, p.Email, p.OAuth, serverBase, p.Sandbox, p.Tools, p.Push, p.AgentMail)
+	cfg, err := a.edit.CommitEdit(p.Models, p.Aux, p.Email, p.OAuth, serverBase, p.Sandbox, p.Tools, p.Push, p.AgentMail, p.NoProgress)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -417,7 +427,7 @@ func (a *App) adminPushKeys(w http.ResponseWriter, r *http.Request) {
 	cfg, err := a.edit.CommitEdit(nil, nil, nil, nil, nil, nil, nil, &config.Push{
 		VAPIDPublic:  pub,
 		VAPIDPrivate: priv,
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
