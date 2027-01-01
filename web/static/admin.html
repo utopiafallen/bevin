@@ -193,8 +193,40 @@ async function loadStatus() {
   // straight onto #server) would otherwise sit on its "Loading…" forever —
   // the status is a fast in-memory GET, so there is nothing to spin on,
   // just a missed re-render.
-  if (page() === "overview") renderOverview();
+  if (page() === "overview") { renderOverview(); loadTiming(); }
   else if (page() === "server") renderServer();
+}
+
+let TIMING = null;
+function fmtMs(ms) { return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms"; }
+async function loadTiming() {
+  try { TIMING = await j("/admin/api/timing"); } catch (_) { return; } // keep the last render on a hiccup
+  if (page() === "overview") renderTiming();
+}
+function renderTiming() {
+  const card = document.getElementById("timingCard");
+  if (!card) return;
+  card.innerHTML = "<h2>Turn timing</h2>";
+  if (!TIMING || !TIMING.turns) { card.append(elP("No turn timing recorded yet — the current log file has no completed turns.")); return; }
+  const rows = [
+    ["Total", TIMING.total_ms], ["Queue wait", TIMING.queue_wait_ms],
+    ["First delta", TIMING.first_delta_ms], ["Model", TIMING.model_ms],
+    ["Tools", TIMING.tool_ms], ["Compaction", TIMING.compact_ms],
+  ];
+  const t = document.createElement("table"); t.className = "q";
+  t.innerHTML = "<tr><th>Phase</th><th>Turns</th><th>Avg</th><th>p95</th><th>Max</th></tr>" +
+    rows.map(r => "<tr><td>" + esc(r[0]) + "</td><td>" + r[1].count + "</td><td>" + fmtMs(r[1].avg) + "</td><td>" + fmtMs(r[1].p95) + "</td><td>" + fmtMs(r[1].max) + "</td></tr>").join("");
+  card.append(t);
+  card.append(elP("Model calls: " + TIMING.model_calls + " — avg first delta " + fmtMs(TIMING.model_first_delta_ms.avg) + ", avg total " + fmtMs(TIMING.model_call_ms.avg) + ". Window: " + TIMING.lines_scanned + " log lines in " + TIMING.file + "."));
+  if (TIMING.recent && TIMING.recent.length) {
+    const rt = document.createElement("table"); rt.className = "q";
+    rt.innerHTML = "<tr><th>When</th><th>User</th><th>Model</th><th>Total</th><th>Queue wait</th><th>First delta</th><th>Status</th></tr>" +
+      TIMING.recent.map(r => "<tr><td>" + esc(locTime(r.ts)) + "</td><td>" + esc(r.handle) + "</td><td>" + esc(r.model) + "</td><td>" + fmtMs(r.total_ms) + "</td><td>" + fmtMs(r.queue_wait_ms) + "</td><td>" + fmtMs(r.first_delta_ms) + "</td><td><span class='badge " + (r.status === "ok" ? "ok" : "bad") + "'>" + esc(r.status) + "</span></td></tr>").join("");
+    card.append(rt);
+  }
+  if (TIMING.slow_tools && TIMING.slow_tools.length) {
+    card.append(elP("Slow tools (>5s): " + TIMING.slow_tools.map(s => s.name + " " + fmtMs(s.total_ms)).join(", ") + "."));
+  }
 }
 async function loadSide() {
   try { SIDE = await j("/admin/api/sidecars"); } catch (e) { return blocked(e); }
@@ -387,6 +419,13 @@ function renderOverview() {
   if (!STATUS.pools.length) pools.append(elP("No models configured."));
   STATUS.pools.forEach(p => pools.append(poolRow(p)));
   m.append(pools);
+  // Turn timing (aggregated from the current log file's perf lines;
+  // loadTiming fills it in — the poll refreshes it with the status).
+  const timing = document.createElement("div");
+  timing.className = "card"; timing.id = "timingCard";
+  timing.innerHTML = "<h2>Turn timing</h2>";
+  timing.append(elP("Loading…"));
+  m.append(timing);
   // Queue.
   const q = document.createElement("div");
   q.className = "card";

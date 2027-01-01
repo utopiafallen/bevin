@@ -692,6 +692,9 @@ func (a *App) routes() {
 	// files + categorized tail reads for the dashboard's Logs page.
 	mux.HandleFunc("GET /admin/api/logs", a.requireAdmin(a.adminLogs))
 	mux.HandleFunc("GET /admin/api/logs/{name}", a.requireAdmin(a.adminLogTail))
+	// Overview timing card: phase aggregates over the current log
+	// file's perf lines.
+	mux.HandleFunc("GET /admin/api/timing", a.requireAdmin(a.adminTiming))
 	if sub, err := fs.Sub(web.FS, "static"); err == nil {
 		mux.Handle("GET /", a.rootHandler(sub))
 	}

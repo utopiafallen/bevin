@@ -570,6 +570,40 @@ func TestAdminLogsWiring(t *testing.T) {
 	}
 }
 
+// TestAdminTimingWiring pins the Overview's turn-timing card: the
+// card slot in renderOverview, the poll-driven loadTiming, and the
+// phase/recent tables built from /admin/api/timing. The server side
+// is pinned in internal/server (TestAdminTimingEndpoint) and
+// internal/serverlog (TestTimingSummaryReadsCurrentFile).
+func TestAdminTimingWiring(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		f, err := FS.Open("static/" + name)
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		defer f.Close()
+		var b bytes.Buffer
+		if _, err := io.Copy(&b, f); err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return bytes.ReplaceAll(b.Bytes(), []byte("\r\n"), []byte("\n"))
+	}
+	page := read("admin.html")
+	for _, want := range []string{
+		`timing.className = "card"; timing.id = "timingCard";`,
+		`if (page() === "overview") { renderOverview(); loadTiming(); }`,
+		`TIMING = await j("/admin/api/timing");`,
+		`function renderTiming() {`,
+		`TIMING.queue_wait_ms`, `TIMING.first_delta_ms`, `TIMING.model_ms`,
+		`TIMING.recent.map(r =>`,
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("admin.html missing the Overview timing wiring: %s", want)
+		}
+	}
+}
+
 // TestStreamRetryWiring pins the auto-retry for a DEAD turn stream (the
 // ERR_QUIC_PROTOCOL_ERROR class — the network kills the connection, not
 // the turn; the turn keeps running server-side and is persisted): when a

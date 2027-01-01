@@ -180,15 +180,7 @@ func Tail(name string, n int) ([]Line, error) {
 		return nil, err
 	}
 	defer f.Close()
-	var data []byte
-	if fi.Size() > maxTailBytes {
-		// Read only the tail window; a partial first line is dropped
-		// by the split below (it is the line straddling the window).
-		if _, err := f.Seek(-maxTailBytes, io.SeekEnd); err != nil {
-			return nil, err
-		}
-	}
-	data, err = io.ReadAll(f)
+	data, err := tailBytes(f, fi.Size())
 	if err != nil {
 		return nil, err
 	}
