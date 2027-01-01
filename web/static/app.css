@@ -653,6 +653,8 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 .attach-loc .loc-text {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.attach-file-chip.attach-busy .loc-text { color: var(--brand); }
+.attach-file-chip.attach-failed .loc-text { color: var(--danger); }
 /* The location chip in a user bubble (the stored preview, like
    .msg-attach: live while the session is open, restored from the P20
    location row on history reload). */

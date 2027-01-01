@@ -26,7 +26,7 @@ import (
 // always-active invariant: an unpointed conversation's upload lands in
 // the seeded bevin workspace.
 func TestChatAttachmentUpload(t *testing.T) {
-	a, _, srv, _, _ := visionAuxApp(t)
+	a, cfg, srv, _, _ := visionAuxApp(t)
 
 	mkConv := func(tok string) string {
 		t.Helper()
@@ -157,7 +157,7 @@ func TestChatAttachmentUpload(t *testing.T) {
 
 	// 4. The caps and the kind: over the 64 MiB limit is a 413, non-image
 	// bytes a 400 (even under an image extension — the sniff decides),
-	// a non-image extension a 400.
+	// and an extension outside the chat allowlist a 400.
 	over := make([]byte, maxImageBytes+1)
 	w = upload("tok-bob", convID, "big.png", over)
 	if w.Code != http.StatusRequestEntityTooLarge {
@@ -170,9 +170,9 @@ func TestChatAttachmentUpload(t *testing.T) {
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "not an image") {
 		t.Fatalf("non-image bytes code = %d body=%s", w.Code, w.Body.String())
 	}
-	w = upload("tok-bob", convID, "notes.txt", pngAttachment)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "only image files") {
-		t.Fatalf("non-image extension code = %d body=%s", w.Code, w.Body.String())
+	w = upload("tok-bob", convID, "notes.bin", pngAttachment)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "unsupported file type") {
+		t.Fatalf("unsupported extension code = %d body=%s", w.Code, w.Body.String())
 	}
 
 	// 5. Owner scoping: a foreign user's conversation is a 404 (the
@@ -229,4 +229,69 @@ func TestChatAttachmentUpload(t *testing.T) {
 	if _, err := os.Stat(defDisk); err != nil {
 		t.Fatalf("the default upload did not land in the bevin workspace: %v", err)
 	}
+
+	// 7. General files use the same destination and name authority, with
+	// streaming metadata (a text document and a binary document both land).
+	for _, tc := range []struct {
+		name string
+		data []byte
+		mime string
+	}{
+		{"notes.txt", []byte("hello workspace"), "text/plain"},
+		{"report.pdf", []byte("%PDF-1.4 fake bytes"), "application/pdf"},
+	} {
+		w = upload("tok-bob", convID, tc.name, tc.data)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("general upload %s code = %d body=%s", tc.name, w.Code, w.Body.String())
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &attResp)
+		if attResp.File.Name != tc.name || attResp.File.Path != "attachments/"+tc.name || !strings.HasPrefix(attResp.File.Mime, tc.mime) {
+			t.Fatalf("general upload %s response = %+v, want name/path/%s", tc.name, attResp.File, tc.mime)
+		}
+		got, err := os.ReadFile(filepath.Join(a.dataDir, "users", "bob", "workspaces", wsID, "attachments", tc.name))
+		if err != nil || !bytes.Equal(got, tc.data) {
+			t.Fatalf("general upload %s disk bytes = %q, err=%v", tc.name, got, err)
+		}
+	}
+
+	// 8. Empty general files are rejected without leaving a temp file.
+	w = upload("tok-bob", convID, "empty.txt", nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "empty") {
+		t.Fatalf("empty general upload code = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(a.dataDir, "users", "bob", "workspaces", wsID, "attachments", "empty.txt.upload")); !os.IsNotExist(err) {
+		t.Fatal("the empty upload left a temp file")
+	}
+
+	// 9. The general per-file cap is enforced mid-stream and removes the
+	// partial file (the test shrinks the shared workspace-upload cap).
+	oldMax := wsMaxUploadBytes
+	wsMaxUploadBytes = 8
+	defer func() { wsMaxUploadBytes = oldMax }()
+	w = upload("tok-bob", convID, "big.txt", []byte("123456789"))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-limit general upload code = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(a.dataDir, "users", "bob", "workspaces", wsID, "attachments", "big.txt.upload")); !os.IsNotExist(err) {
+		t.Fatal("the over-limit general upload left a temp file")
+	}
+	wsMaxUploadBytes = oldMax
+
+	// 10. The workspace budget is also enforced mid-stream: four bytes of
+	// headroom let a larger general upload start, then stop it with a 413.
+	_, currentTotal, err := walkWorkspace(filepath.Join(a.dataDir, "users", "bob", "workspaces", wsID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWorkspaceMax := cfg.MaxWorkspaceSize
+	cfg.MaxWorkspaceSize = currentTotal + 4
+	defer func() { cfg.MaxWorkspaceSize = oldWorkspaceMax }()
+	w = upload("tok-bob", convID, "budget.txt", []byte("12345678"))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-budget general upload code = %d body=%s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(a.dataDir, "users", "bob", "workspaces", wsID, "attachments", "budget.txt.upload")); !os.IsNotExist(err) {
+		t.Fatal("the over-budget general upload left a temp file")
+	}
+	cfg.MaxWorkspaceSize = oldWorkspaceMax
 }

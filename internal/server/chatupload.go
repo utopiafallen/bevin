@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/utopiafallen/bevin/internal/agent"
 	"github.com/utopiafallen/bevin/internal/auth"
+	"github.com/utopiafallen/bevin/internal/config"
 	"github.com/utopiafallen/bevin/internal/store"
 )
 
@@ -41,7 +43,22 @@ type chatAttachment struct {
 var (
 	errChatImageExt  = errors.New("only image files are accepted (png jpg jpeg gif webp avif bmp svg ico)")
 	errChatImageKind = errors.New("the file is not an image")
+	errChatFileExt   = errors.New("unsupported file type (txt md doc jpg jpeg png gif webp avif bmp svg ico mp3 m4a wav flac ogg mp4 mkv mov pdf docx)")
+	errChatFileLarge = errors.New("file over the chat attachment size limit")
 )
+
+// chatFileName is the server-owned name authority shared by image and
+// general-file uploads: a bare, Windows-safe basename with no client path.
+func chatFileName(origName string) (string, error) {
+	name := path.Base(filepath.ToSlash(origName))
+	if name == "" || name == "." || name == ".." {
+		return "", errors.New("the file has no name")
+	}
+	if err := windowsPathOK(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
 
 // saveChatImage lands chat-image bytes in the workspace's attachments/
 // dir. The server owns the destination and the name: the original name
@@ -59,15 +76,8 @@ func (a *App) saveChatImage(u *store.User, us *store.UserStore, wsID, origName s
 	if err != nil {
 		return nil, err
 	}
-	// ToSlash first: on windows the raw name may carry backslashes, and
-	// path.Base (the slash package) must see a slash path — Clean alone
-	// normalizes to backslashes there and Base would keep the leading
-	// separator in the name.
-	name := path.Base(filepath.ToSlash(origName))
-	if name == "" || name == "." || name == ".." {
-		return nil, errors.New("the file has no name")
-	}
-	if err := windowsPathOK(name); err != nil {
+	name, err := chatFileName(origName)
+	if err != nil {
 		return nil, err
 	}
 	if !agent.IsChatImageExt(name) {
@@ -121,6 +131,127 @@ func (a *App) saveChatImage(u *store.User, us *store.UserStore, wsID, origName s
 	}, nil
 }
 
+// saveChatFile lands a non-image chat attachment by streaming it into the
+// workspace's attachments/ dir. Image extensions stay on saveChatImage (the
+// perception path needs content sniffing and the 64 MiB turn cap); every
+// other allowlisted workspace type uses this streaming path, capped by the
+// same per-file and per-workspace budgets as the workspace upload API.
+func (a *App) saveChatFile(u *store.User, us *store.UserStore, wsID, origName string, src io.Reader) (*chatAttachment, error) {
+	ws, err := us.GetWorkspace(wsID)
+	if err != nil {
+		return nil, err
+	}
+	name, err := chatFileName(origName)
+	if err != nil {
+		return nil, err
+	}
+	if agent.IsChatImageExt(name) || agent.ClassifyFileType(name) == agent.FileUnknown {
+		return nil, errChatFileExt
+	}
+	dir := filepath.Join(ws.FolderPath, "attachments")
+	final, err := uniqueNameInDir(dir, name)
+	if err != nil {
+		log.Printf("chat file upload stat: %v", err)
+		return nil, err
+	}
+	target := filepath.Join(dir, final)
+	if err := resolveInside(ws.FolderPath, target); err != nil {
+		return nil, err
+	}
+	_, currentTotal, err := walkWorkspace(ws.FolderPath)
+	if err != nil {
+		log.Printf("chat file upload walk: %v", err)
+		return nil, err
+	}
+	maxSize := a.liveCfg().MaxWorkspaceSize
+	if maxSize <= 0 {
+		maxSize = config.DefaultMaxWorkspaceSize
+	}
+	if currentTotal >= maxSize {
+		return nil, errUploadBudgetExceeded
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("chat file upload mkdir: %v", err)
+		return nil, err
+	}
+	tmp := target + ".upload"
+	out, err := os.Create(tmp)
+	if err != nil {
+		log.Printf("chat file upload create: %v", err)
+		return nil, err
+	}
+	hasher := sha256.New()
+	capW := &uploadCapWriter{w: out, limit: maxSize - currentTotal}
+	mw := io.MultiWriter(capW, hasher)
+	br := bufio.NewReader(io.LimitReader(src, wsMaxUploadBytes+1))
+	head, peekErr := br.Peek(512)
+	if peekErr != nil && peekErr != io.EOF {
+		out.Close()
+		os.Remove(tmp)
+		log.Printf("chat file upload read: %v", peekErr)
+		return nil, peekErr
+	}
+	mimeDet := http.DetectContentType(head)
+	written, copyErr := io.Copy(mw, br)
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(tmp)
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		os.Remove(tmp)
+		log.Printf("chat file upload close: %v", closeErr)
+		return nil, closeErr
+	}
+	if written > wsMaxUploadBytes {
+		os.Remove(tmp)
+		return nil, errChatFileLarge
+	}
+	if written == 0 {
+		os.Remove(tmp)
+		return nil, errors.New("the file is empty")
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		os.Remove(tmp)
+		log.Printf("chat file upload rename: %v", err)
+		return nil, err
+	}
+	rel := "attachments/" + final
+	kind := agent.ClassifyFileType(final).RowKind()
+	if _, err := us.AddWorkspaceFile(wsID, final, rel, mimeDet, written, hex.EncodeToString(hasher.Sum(nil)), "user", kind, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		log.Printf("chat file upload metadata: %v", err) // the file is on disk; metadata is best-effort
+	}
+	refreshWorkspaceSize(us, ws)
+	return &chatAttachment{
+		Name:     final,
+		Path:     rel,
+		UserPath: a.ag.UserPathForServerPath(u.Handle, target),
+		Size:     written,
+		Mime:     mimeDet,
+	}, nil
+}
+
+// writeChatUploadError maps validation failures to 400, capacity failures to
+// 413, and unexpected filesystem failures to 500. The endpoint validates the
+// name and extension before calling either save path, so the known validation
+// errors here are the content and type checks themselves.
+func writeChatUploadError(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		code = http.StatusNotFound
+	case errors.Is(err, errUploadBudgetExceeded), errors.Is(err, errChatFileLarge):
+		code = http.StatusRequestEntityTooLarge
+	case errors.Is(err, errChatFileExt), errors.Is(err, errChatImageExt), errors.Is(err, errChatImageKind):
+		code = http.StatusBadRequest
+	default:
+		if strings.Contains(err.Error(), "the file is empty") || strings.Contains(err.Error(), "the file has no name") {
+			code = http.StatusBadRequest
+		}
+	}
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
 // uniqueNameInDir returns the given name when it is free at dir,
 // otherwise a collision suffix before the extension (shot.png →
 // shot-1.png → shot-2.png). The check is a plain stat: whatever exists
@@ -146,16 +277,17 @@ func uniqueNameInDir(dir, name string) (string, error) {
 }
 
 // uploadChatAttachment is POST /api/conversations/{id}/attachments — the
-// chat UI's explicit workspace upload. The picked image goes to the
+// chat UI's explicit workspace upload. The picked file goes to the
 // conversation's ACTIVE workspace's attachments/ dir BEFORE the message
 // can be sent (the UI gates send on every upload finishing — a failure
-// surfaces with retry, never as a degraded message). Auth is the
-// conversation's owner (the per-handle store: a foreign conversation id
-// is a 404, the messages route's scoping). The server owns the
-// destination and the name; the response's file.user_path is the name
-// authority the message's marker is composed from. The unadvertised
-// base64 message fallback lands its images through saveChatImage at
-// build time — the same landing, so the marker composition is one path.
+// surfaces with retry, never as a degraded message). Images keep the
+// perception path's content check + 64 MiB cap; the other allowlisted
+// workspace types stream through saveChatFile under the workspace upload
+// budgets. Auth is the conversation's owner (the per-handle store: a
+// foreign conversation id is a 404). The server owns the destination and
+// the name; the response's file.user_path is the name authority the
+// message's marker is composed from. The unadvertised base64 message
+// fallback lands its images through saveChatImage at build time.
 func (a *App) uploadChatAttachment(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
@@ -180,37 +312,41 @@ func (a *App) uploadChatAttachment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "no active workspace for this conversation"})
 		return
 	}
-	if r.ContentLength > maxImageBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("image over the size limit (max %d MiB)", maxImageBytes>>20)})
-		return
-	}
 	f, fh, err := r.FormFile("file")
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing file field (multipart form: file)"})
 		return
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
+	name, err := chatFileName(fh.Filename)
 	if err != nil {
-		log.Printf("chat upload read: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if len(data) > maxImageBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("image over the size limit (max %d MiB)", maxImageBytes>>20)})
-		return
-	}
-	if len(data) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the file is empty"})
-		return
-	}
-	att, err := a.saveChatImage(u, us, wsID, fh.Filename, data)
-	if err != nil {
-		code := http.StatusBadRequest
-		if errors.Is(err, store.ErrNotFound) {
-			code = http.StatusNotFound
+	var att *chatAttachment
+	if agent.IsChatImageExt(name) {
+		data, readErr := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
+		if readErr != nil {
+			log.Printf("chat upload read: %v", readErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
 		}
-		writeJSON(w, code, map[string]string{"error": err.Error()})
+		if len(data) > maxImageBytes {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("image over the size limit (max %d MiB)", maxImageBytes>>20)})
+			return
+		}
+		if len(data) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the file is empty"})
+			return
+		}
+		att, err = a.saveChatImage(u, us, wsID, name, data)
+	} else if agent.ClassifyFileType(name) != agent.FileUnknown {
+		att, err = a.saveChatFile(u, us, wsID, name, f)
+	} else {
+		err = errChatFileExt
+	}
+	if err != nil {
+		writeChatUploadError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"file": att})

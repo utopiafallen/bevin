@@ -348,11 +348,15 @@
               <div id="workspaceList" class="model-list workspace-list"></div>
             </div>
             <!-- The attachment item picker (the attach button opens it):
-                 choose WHAT to attach — an image, or your precise location.
+                 choose WHAT to attach — a general file, an image, or your precise location.
                  Staged items ride the NEXT send in the preview row above the
-                 composer (image thumbs + a location chip); a message may
-                 carry several items of either kind at once. -->
+                 composer (image thumbs + file/location chips); a message may
+                 carry several items of any kind at once. -->
             <div id="attachPicker" class="model-card attach-picker" hidden>
+              <button type="button" class="model-row attach-pick-file" id="attachPickFile">
+                <span aria-hidden="true">📎</span>
+                <span class="m-name">File</span>
+              </button>
               <button type="button" class="model-row attach-pick-image" id="attachPickImage">
                 <span aria-hidden="true">🖼️</span>
                 <span class="m-name">Image</span>
@@ -383,7 +387,7 @@
               <div class="chat-input">
                 <textarea id="message" class="msg-input" rows="1" placeholder="Say something&hellip;" autocomplete="off"></textarea>
                 <div class="chat-actions">
-                  <button type="button" class="btn attach-btn" id="attachBtn" title="Attach an image or share your location" aria-label="Attach an image or share your location" aria-haspopup="true">
+                  <button type="button" class="btn attach-btn" id="attachBtn" title="Attach files, an image, or share your location" aria-label="Attach files, an image, or share your location" aria-haspopup="true">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
                   </button>
                   <button class="btn btn-primary send-btn" id="sendBtn" type="submit">Send</button>
@@ -391,6 +395,7 @@
               </div>
             </form>
             <input type="file" id="attachInput" class="attach-file" accept="image/*" multiple hidden>
+            <input type="file" id="attachFileInput" class="attach-file-general" accept=".txt,.md,.doc,.jpg,.jpeg,.png,.gif,.webp,.avif,.bmp,.svg,.ico,.mp3,.m4a,.wav,.flac,.ogg,.mp4,.mkv,.mov,.pdf,.docx" multiple hidden>
           </section>
 
           <!-- The dedicated search page: searches everything bevin has on
@@ -1960,7 +1965,9 @@
     var messageEl = root.querySelector(".msg-input");
     var attachBtn = root.querySelector(".attach-btn");
     var attachInput = root.querySelector(".attach-file");
+    var attachFileInput = root.querySelector(".attach-file-general");
     var attachPickerEl = root.querySelector(".attach-picker");
+    var attachPickFile = root.querySelector(".attach-pick-file");
     var attachPickImage = root.querySelector(".attach-pick-image");
     var attachPickLocation = root.querySelector(".attach-pick-location");
     var attachPreview = root.querySelector(".attach-preview");
@@ -3535,6 +3542,25 @@
     }
     var visionAvailable = false;
     var pendingImages = []; // [{name, mime, dataURL, file, state, userPath, error}]
+    var pendingFiles = [];  // general files: {name, mime, file, state, userPath, error}
+    var chatGeneralFileMaxBytes = 2 * 1024 * 1024 * 1024; // matches wsMaxUploadBytes
+    var chatImageExts = { png: true, jpg: true, jpeg: true, gif: true, webp: true, avif: true, bmp: true, svg: true, ico: true };
+    var chatGeneralFileExts = {
+      txt: true, md: true, doc: true, mp3: true, m4a: true, wav: true,
+      flac: true, ogg: true, mp4: true, mkv: true, mov: true, pdf: true, docx: true
+    };
+    function chatFileExt(name) {
+      var m = /\.([^.]+)$/.exec(String(name || ""));
+      return m ? m[1].toLowerCase() : "";
+    }
+    function chatIsImageFile(f) {
+      return !!f && (/^image\//.test(f.type || "") || !!chatImageExts[chatFileExt(f.name)]);
+    }
+    function chatIsGeneralFile(f) {
+      if (!f) return false;
+      var ext = chatFileExt(f.name);
+      return !!chatImageExts[ext] || !!chatGeneralFileExts[ext];
+    }
     //   file — the picked File (the upload's body; kept for retry)
     //   state — "deferred" (picked before a conversation existed — the
     //           send's create gives it a destination) | "uploading" |
@@ -3550,26 +3576,32 @@
     }
     function setVisionAvailable(v) {
       visionAvailable = !!v;
-      // The attach button ALWAYS shows now (it offers image OR location);
-      // vision availability gates the picker's image row, not the button.
-      // Without a vision aux model there are no images to keep staged.
-      if (!visionAvailable && pendingImages.length) clearPendingImages();
+      // The attach button ALWAYS shows now (it offers files, images, or
+      // location); vision availability gates only the image picker's row.
+      // General files stay staged when the vision flag changes.
+      if (!visionAvailable && pendingImages.length) {
+        pendingImages = [];
+        imagesReading = 0;
+      }
       renderAttachPreview();
     }
 
     function clearPendingImages() {
       pendingImages = [];
+      pendingFiles = [];
       imagesReading = 0;
       pendingLocation = null; // staging is per-send: location goes with it
       var fi = attachInput;
       if (fi) fi.value = "";
+      var ffi = attachFileInput;
+      if (ffi) ffi.value = "";
       renderAttachPreview();
     }
 
     function renderAttachPreview() {
       var p = attachPreview;
       if (!p) return;
-      p.hidden = pendingImages.length === 0 && !pendingLocation;
+      p.hidden = pendingImages.length === 0 && pendingFiles.length === 0 && !pendingLocation;
       p.innerHTML = "";
       pendingImages.forEach(function (im, i) {
         var t = document.createElement("div");
@@ -3610,7 +3642,7 @@
           ry.title = "Retry upload";
           ry.setAttribute("aria-label", "Retry upload");
           ry.textContent = "↻";
-          ry.addEventListener("click", function () { uploadImageFile(im).catch(function () {}); });
+          ry.addEventListener("click", function () { uploadAttachmentFile(im).catch(function () {}); });
           t.appendChild(ry);
         }
         var x = document.createElement("button");
@@ -3625,6 +3657,52 @@
         });
         t.appendChild(x);
         p.appendChild(t);
+      });
+      // General files ride as compact chips (no local byte preview is
+      // needed: the upload response's user_path is the message reference).
+      pendingFiles.forEach(function (f, i) {
+        var chip = document.createElement("span");
+        chip.className = "attach-loc attach-file-chip";
+        var st = f.state || "ready";
+        if (st === "uploading") chip.classList.add("attach-busy");
+        if (st === "failed") chip.classList.add("attach-failed");
+        var icon = document.createElement("span");
+        icon.textContent = "📎";
+        icon.setAttribute("aria-hidden", "true");
+        chip.appendChild(icon);
+        var txt = document.createElement("span");
+        txt.className = "loc-text";
+        if (st === "uploading") {
+          txt.textContent = (f.name || "file") + " — uploading…";
+        } else if (st === "failed") {
+          txt.textContent = (f.name || "file") + " — upload failed";
+          txt.title = f.error || "the upload failed";
+        } else {
+          txt.textContent = f.name || "file";
+        }
+        chip.appendChild(txt);
+        if (st === "failed") {
+          var ry = document.createElement("button");
+          ry.type = "button";
+          ry.className = "attach-x attach-retry";
+          ry.title = "Retry upload";
+          ry.setAttribute("aria-label", "Retry upload");
+          ry.textContent = "↻";
+          ry.addEventListener("click", function () { uploadAttachmentFile(f).catch(function () {}); });
+          chip.appendChild(ry);
+        }
+        var x = document.createElement("button");
+        x.type = "button";
+        x.className = "attach-x";
+        x.title = "Remove";
+        x.setAttribute("aria-label", "Remove attachment");
+        x.textContent = "×";
+        x.addEventListener("click", function () {
+          pendingFiles.splice(i, 1);
+          renderAttachPreview();
+        });
+        chip.appendChild(x);
+        p.appendChild(chip);
       });
       // The staged location as a chip next to the image thumbs.
       if (pendingLocation) {
@@ -3664,6 +3742,10 @@
           var gs = pendingImages[gi].state || "ready";
           if (gs === "uploading" || gs === "failed") { gateBlocked = true; break; }
         }
+        for (var gf = 0; !gateBlocked && gf < pendingFiles.length; gf++) {
+          var gfs = pendingFiles[gf].state || "ready";
+          if (gfs === "uploading" || gfs === "failed") { gateBlocked = true; }
+        }
         sendBtn.disabled = gateBlocked;
       }
     }
@@ -3702,13 +3784,39 @@
           var im = { name: f.name || "image", mime: f.type || "image/png", dataURL: reader.result, file: f, state: "deferred", userPath: "", error: "" };
           pendingImages.push(im);
           renderAttachPreview();
-          if (convID) uploadImageFile(im).catch(function () {}); // the entry's state + the preview carry the result
+          if (convID) uploadAttachmentFile(im).catch(function () {}); // the entry's state + the preview carry the result
         };
         reader.onerror = function () {
           imagesReading--;
           addErrorMsg("⚠ Could not read " + f.name + ".");
         };
         reader.readAsDataURL(f);
+      });
+    }
+
+    // Stage general files (the File picker or a drop). Unlike images, these
+    // need no local dataURL: the file is uploaded to the active workspace and
+    // the message carries the returned user_path in a file marker. Image
+    // extensions remain valid here too — choosing File instead of Image sends
+    // them as workspace files, without requiring a vision aux model.
+    function addGeneralFiles(list) {
+      var files = [];
+      Array.prototype.forEach.call(list || [], function (f) { files.push(f); });
+      files.forEach(function (f) {
+        if (!chatIsGeneralFile(f)) {
+          addErrorMsg("⚠ Unsupported file type" + (f ? " (" + f.name + ")" : "") + ".");
+          return;
+        }
+        var image = chatIsImageFile(f);
+        var max = image ? 64 * 1024 * 1024 : chatGeneralFileMaxBytes;
+        if ((f.size || 0) > max) {
+          addErrorMsg("⚠ " + f.name + (image ? " is over the 64 MiB image limit." : " is over the chat file size limit."));
+          return;
+        }
+        var entry = { name: f.name || "file", mime: f.type || "", file: f, state: "deferred", userPath: "", error: "" };
+        pendingFiles.push(entry);
+        renderAttachPreview();
+        if (convID) uploadAttachmentFile(entry).catch(function () {});
       });
     }
 
@@ -3721,7 +3829,7 @@
     // user_path, nothing else. A failure is a state on the entry (retry
     // or remove — the send gate blocks the send), never a degraded
     // send.
-    function uploadImageFile(im) {
+    function uploadAttachmentFile(im) {
       im.state = "uploading";
       im.error = "";
       renderAttachPreview();
@@ -3734,6 +3842,9 @@
             if (!r.ok) throw new Error((j && j.error) || ("the upload failed (HTTP " + r.status + ")"));
             var f = j.file || {};
             im.userPath = f.user_path || "";
+            im.path = f.path || "";
+            im.mime = f.mime || im.mime || "";
+            im.size = typeof f.size === "number" ? f.size : im.size;
             im.name = f.name || im.name; // the server-assigned final name
             im.state = "ready";
           });
@@ -3760,6 +3871,22 @@
       var refs = [];
       for (var i = 0; i < imgs.length; i++) refs.push(imgs[i].userPath || imgs[i].name);
       return refs.length === 1 ? "(1 image: " + refs[0] + ")" : "(" + refs.length + " images: " + refs.join(", ") + ")";
+    }
+    // General files have no P20 row or turn-image payload: their workspace
+    // path is carried in the message text itself, so the server, queue, and
+    // history all preserve the same reference without a schema change.
+    function attachedFileMarker(files) {
+      var refs = [];
+      for (var i = 0; i < files.length; i++) refs.push(files[i].userPath || files[i].name);
+      return refs.length === 1 ? "(1 file: " + refs[0] + ")" : "(" + refs.length + " files: " + refs.join(", ") + ")";
+    }
+    function chatTextWithFiles(text, files) {
+      var base = text || "";
+      if (files && files.length) {
+        var marker = attachedFileMarker(files);
+        base = base ? base + "\n" + marker : marker;
+      }
+      return base;
     }
     function handleStreamEvent(evt, p) {
       // Getter/setter alias onto the module bubble state, so this
@@ -4872,9 +4999,10 @@
       if (isThreadView && threadCommitting) return;
       var input = messageEl;
       var text = input.value.trim();
-      var images = pendingImages; // the staged attachments (vision only)
+      var images = pendingImages; // the staged vision attachments
+      var files = pendingFiles;   // the staged general files
       var loc = pendingLocation;  // the staged shared location
-      if (!text && !images.length && !loc) return;
+      if (!text && !images.length && !files.length && !loc) return;
       // The upload's send gate (the image-path standard): the message
       // carries each attachment's PATH — the upload's user_path — so a
       // send is impossible while one is in flight, and a failed upload
@@ -4886,6 +5014,10 @@
       for (var gi = 0; gi < images.length; gi++) {
         var gs = images[gi].state || "ready";
         if (gs === "failed" || gs === "uploading") { gateState = gs; break; }
+      }
+      for (var gf = 0; !gateState && gf < files.length; gf++) {
+        var gfs = files[gf].state || "ready";
+        if (gfs === "failed" || gfs === "uploading") { gateState = gfs; }
       }
       if (gateState) {
         addErrorMsg(gateState === "failed"
@@ -4899,10 +5031,11 @@
       if (!chatLog) return;
       input.value = "";
       fitMsgInput(); // back to one line (a programmatic clear fires no input event)
-      // A snapshot of the send's images: the composer's staging clears
+      // A snapshot of the send's attachments: the composer's staging clears
       // now (the send either takes them or restores them), and the
       // request body is built from this copy.
       var sentImages = images.slice();
+      var sentFiles = files.slice();
       var sentLocation = loc ? { lat: loc.lat, lon: loc.lon, accuracy: loc.accuracy } : null;
       clearPendingImages();
       // userText + the optimistic row it renders are composed AFTER the
@@ -4975,6 +5108,7 @@
               input.value = text;
               fitMsgInput();
               pendingImages = sentImages;
+              pendingFiles = sentFiles;
               pendingLocation = sentLocation;
               renderAttachPreview();
               var obs = chatLog.querySelectorAll(".msg-user");
@@ -4993,8 +5127,9 @@
           // marker — a file path, or the coordinates — is too long for
           // the conversation list).
           var firstLine = text.split("\n")[0];
-          if (!text && sentImages.length) firstLine = "Image shared";
-          if (!text && sentLocation && !sentImages.length) firstLine = "Location shared";
+          if (!text && sentFiles.length) firstLine = sentFiles.length === 1 ? "File shared" : "Files shared";
+          if (!text && !sentFiles.length && sentImages.length) firstLine = "Image shared";
+          if (!text && !sentFiles.length && !sentImages.length && sentLocation) firstLine = "Location shared";
           var title = firstLine.length > 40 ? firstLine.slice(0, 40) + "…" : firstLine;
           var effortSel = effortSelectEl;
           var cr = await fetch("/api/conversations", {
@@ -5031,10 +5166,11 @@
         // carry their paths (a failure is the composer's failed state —
         // the catch restores the staging with retry, and the send never
         // degrades).
-        var pendingUploads = sentImages.filter(function (im) { return (im.state || "ready") === "deferred"; });
+        var pendingUploads = sentImages.filter(function (im) { return (im.state || "ready") === "deferred"; })
+          .concat(sentFiles.filter(function (f) { return (f.state || "ready") === "deferred"; }));
         if (pendingUploads.length) {
           await Promise.all(pendingUploads.map(function (im) {
-            return uploadImageFile(im).catch(function (err) {
+            return uploadAttachmentFile(im).catch(function (err) {
               var ue = new Error("attachment " + (im.name || "image") + " did not upload: " + ((err && err.message) || "the upload failed"));
               ue.upload = true; // the catch restores the composer's staging
               throw ue;
@@ -5049,9 +5185,10 @@
         // user_path; the bytes are never persisted, the file is the
         // workspace's), and a shared location appends its marker line
         // (the marker text IS the record — the coordinates are the
-        // content). The PAYLOAD carries the raw text — the server bakes
-        // these markers from the attachments it resolves.
-        userText = text || "";
+        // content). The PAYLOAD carries the text with general-file markers —
+        // the server bakes the image + location markers from what it resolves.
+        var baseText = chatTextWithFiles(text, sentFiles);
+        userText = baseText;
         if (sentImages.length) userText = userText ? userText + "\n" + attachedMarker(sentImages) : attachedMarker(sentImages);
         if (sentLocation) userText = userText ? userText + "\n" + locationMarkerText(sentLocation) : locationMarkerText(sentLocation);
         // The optimistic user row renders as soon as the send's input is
@@ -5083,14 +5220,14 @@
         // AbortController is what openConversation / startNewChat / showPage
         // abort when the user leaves this conversation.
         var ac = new AbortController();
-        // The payload: the RAW text ("" for an image-only send — the
-        // server bakes the image + location markers from what it
-        // resolves) + the landed images by PATH (each upload response's
+        // The payload: the text with any general-file markers (the server
+        // bakes the image + location markers from what it resolves) + the
+        // landed images by PATH (each upload response's
         // user_path — the name authority; the bytes never ride the
         // message, the file is the workspace's) + this send's client
         // token (the row-identity bind — the server persists it on the
         // queued + user rows and echoes it on the "user" event).
-        var payload = { message: text, client_token: sendToken };
+        var payload = { message: baseText, client_token: sendToken };
         if (sentImages.length) {
           payload.images = sentImages.map(function (im) {
             return { path: im.userPath };
@@ -5209,6 +5346,7 @@
         // until it does) and the text. Nothing was sent.
         if (err && err.upload) {
           pendingImages = sentImages;
+          pendingFiles = sentFiles;
           input.value = text;
           fitMsgInput();
           renderAttachPreview();
@@ -6956,6 +7094,10 @@
       addImageFiles(this.files);
       this.value = ""; // the same file can be re-picked after a removal
     });
+    attachFileInput.addEventListener("change", function () {
+      addGeneralFiles(this.files);
+      this.value = "";
+    });
     // Pasted images (a screenshot from the clipboard) stage like a pick.
     messageEl.addEventListener("paste", function (e) {
       if (!visionAvailable || !e.clipboardData) return;
@@ -7169,6 +7311,10 @@
       if (t && t.closest && (t.closest(".attach-picker") || t.closest(".attach-btn"))) return;
       attachPickerEl.hidden = true;
     });
+    attachPickFile.addEventListener("click", function () {
+      attachPickerEl.hidden = true;
+      attachFileInput.click();
+    });
     attachPickImage.addEventListener("click", function () {
       attachPickerEl.hidden = true;
       attachInput.click();
@@ -7184,7 +7330,6 @@
     if (root) {
       ["dragenter", "dragover"].forEach(function (ev) {
         root.addEventListener(ev, function (e) {
-          if (!visionAvailable) return;
           e.preventDefault();
           root.classList.add("dragging");
         });
@@ -7195,9 +7340,16 @@
       });
       root.addEventListener("drop", function (e) {
         root.classList.remove("dragging");
-        if (!visionAvailable) return;
         e.preventDefault();
-        addImageFiles(e.dataTransfer && e.dataTransfer.files);
+        var dropped = e.dataTransfer && e.dataTransfer.files;
+        var imageFiles = [];
+        var generalFiles = [];
+        Array.prototype.forEach.call(dropped || [], function (f) {
+          if (visionAvailable && chatIsImageFile(f)) imageFiles.push(f);
+          else generalFiles.push(f);
+        });
+        if (imageFiles.length) addImageFiles(imageFiles);
+        if (generalFiles.length) addGeneralFiles(generalFiles);
       });
     }
 
