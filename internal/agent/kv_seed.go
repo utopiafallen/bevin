@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,30 @@ type seedManifest struct {
 type seedPassState struct {
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
+}
+
+// seedPassInterval is the periodic re-run cadence for the seed pass.
+// Triggers (startup, Reload, persona changes) miss drift that has no
+// hook — profile edits via set_profile, tool-surface changes from
+// node pairing or aux config — so the periodic pass re-enumerates
+// and rebuilds whatever drifted, and re-runs orphan cleanup.
+var seedPassInterval = time.Hour
+
+// startSeedPassLoop runs the seed pass periodically until ctx is
+// canceled (the Agent's ingest lifecycle).
+func (a *Agent) startSeedPassLoop(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(seedPassInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				a.RequestSeedPass()
+			}
+		}
+	}()
 }
 
 // RequestSeedPass (re)starts the seed pass for every enabled llama
@@ -188,13 +213,25 @@ func (a *Agent) runSeedPool(ctx context.Context, modelID string) {
 		if !moved {
 			if allOK {
 				a.deleteSeedOrphansConfirmed(m, confirmed)
-				log.Printf("bevin: seed pass (%s): done (%d seeds confirmed)", current, len(confirmed))
+				log.Printf("bevin: seed pass (%s): done (%d seeds confirmed: %s)", current, len(confirmed), seedHashList(confirmed))
 			} else {
-				log.Printf("bevin: seed pass (%s): done with failures (%d of %d seeds confirmed)", current, len(confirmed), len(specs))
+				log.Printf("bevin: seed pass (%s): done with failures (%d of %d seeds confirmed: %s)", current, len(confirmed), len(specs), seedHashList(confirmed))
 			}
 			return
 		}
 	}
+}
+
+// seedHashList renders a confirmed-hash set deterministically for
+// the done log, so a later restore failure can be checked against
+// what the pass actually confirmed.
+func seedHashList(confirmed map[string]bool) string {
+	hashes := make([]string, 0, len(confirmed))
+	for h := range confirmed {
+		hashes = append(hashes, h)
+	}
+	sort.Strings(hashes)
+	return strings.Join(hashes, ", ")
 }
 
 func (a *Agent) llamaModel(id string) (config.Model, bool) {

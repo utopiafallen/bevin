@@ -638,8 +638,10 @@ func New(cfg *config.ServerConfig, dataDir string, opts ...Option) (*Agent, erro
 	// period). Same lifecycle as the other sweeps.
 	a.startArchiveKVCacheSweep(a.ingestCtx)
 	// Pre-emptive prefix-seed pass for llama providers (scheduler jobs
-	// per pool, never blocking startup).
+	// per pool, never blocking startup), re-run periodically to catch
+	// drift that has no trigger (profile edits, tool-surface changes).
 	a.RequestSeedPass()
+	a.startSeedPassLoop(a.ingestCtx)
 	// The provider health monitor (PROVIDER HEALTH — the periodic Models()
 	// probe pass; the live-call marks come from the turn loop). OPT-IN via
 	// WithHealthProbe (the server's wiring enables it; hand-built test
