@@ -268,7 +268,8 @@ function check(label, actual, want) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const mainLog = () => document.getElementById("chatLog");
 const paneLog = () => document.getElementById("threadPane").querySelector(".chat-log");
-const queuedCount = (log) => log.querySelectorAll(".msg-queued").length;
+// Queued rows live in the composer strip, never the log.
+const queuedCount = () => document.getElementById("queueStrip").querySelectorAll(".msg-queued").length;
 const userRows = (log) => Array.prototype.slice.call(log.querySelectorAll(".msg-user"));
 const paneChip = () => {
   const l = document.getElementById("threadPane").querySelector(".model-chip-btn .m-name");
@@ -298,7 +299,7 @@ check("the history landed (2 rows)", mainLog().children.length, 2);
 state.queue.c = [{ id: 91, content: "elsewhere", images: [], location: null, held: false }];
 await window.__renderQueuedRows();
 check("no stream: the queued row renders", queuedCount(mainLog()), 1);
-check("...at the tail, above nothing (history stays ordered)", mainLog().lastElementChild.classList.contains("msg-queued"), true);
+check("...in the strip, with the history untouched in the log", document.getElementById("queueStrip").querySelector(".msg-queued") !== null && !mainLog().querySelector(".msg-queued"), true);
 // Back to the real flow: the queue is empty until THIS send's row
 // lands in it (the server enqueues before answering, then nudges).
 state.queue.c = [];
@@ -347,8 +348,8 @@ state.queue.d = [{ id: 95, content: "d queued", images: [], location: null, held
 console.log("scenario 2: opening with a non-empty queue keeps the history");
 window.mainView.open("d");
 await sleep(80);
-check("the history rendered alongside the queued row", userRows(mainLog()).length, 2);
-check("the queued row sits at the tail", mainLog().lastElementChild.classList.contains("msg-queued"), true);
+check("the history rendered alongside the queued row", userRows(mainLog()).length, 1);
+check("the queued row sits in the strip", queuedCount(), 1);
 check("the history row keeps its tag", !!mainLog().querySelector('[data-seq="1"]'), true);
 
 // ---- scenario 3: the draft commit pins the pane's model pick.
@@ -420,7 +421,7 @@ document.getElementById("message").value = "two";
 pressEnter();
 await sleep(40);
 check("the mid-turn send renders as the queued row", queuedCount(mainLog()), 1);
-check("...at the tail", mainLog().lastElementChild.classList.contains("msg-queued"), true);
+check("...in the strip", document.getElementById("queueStrip").querySelector(".msg-queued") !== null, true);
 
 // The batch tail delivers it (seq 3). HOLD the messages fetch: the
 // pull's placement runs only when the fetch resolves, and the turn

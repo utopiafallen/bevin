@@ -213,9 +213,9 @@ check("closing the card hides it and resets the expansion", [mCard.hidden, mWsLi
 // The composer's DOM shape (shared with desktop): the preview row, then
 // the input row (textarea + actions as the row's two children).
 const mForm = doc.getElementById("chat");
-check("the form's children: the preview, then the input row",
+check("the form's children: the queue strip, the preview, then the input row",
   Array.prototype.map.call(mForm.children, (c) => c.id || c.className),
-  ["attachPreview", "chat-input"]);
+  ["queueStrip", "attachPreview", "chat-input"]);
 const mInput = mForm.querySelector(".chat-input");
 check("the input row carries the textarea + the actions",
   [mInput.children[0].tagName, mInput.children[1].className],

@@ -149,19 +149,21 @@ check("diff keeps base row seq 2", !!log.querySelector('[data-seq="2"]'), true);
 check("diff still preserves the overlay chip", log.querySelectorAll(".msg-queued").length, 1);
 check("diff still preserves the live bubble", !!log.querySelector(".msg.msg-assistant:not([data-seq])"), true);
 
-// ---- promotion: overlay rows reuse their element when the base row arrives ----
+// ---- delivery: a strip row retires and the log row renders fresh ----
+const stripEl = window.document.getElementById("queueStrip");
 log.innerHTML = "";
+stripEl.innerHTML = "";
 const chip2 = window.document.createElement("div");
 chip2.className = "msg msg-user msg-queued";
 chip2.setAttribute("data-qid", "55");
 chip2.setAttribute("data-pid", "tok1");
-log.appendChild(chip2);
+stripEl.appendChild(chip2);
 
 model.applyChatSnapshot(10, [{ seq: 5, role: "user", content: "promoted", client_token: "tok1" }]);
 model.diffChatLog();
-check("promotion tags the chip with the base seq", chip2.getAttribute("data-seq"), "5");
-check("promotion drops the queued class", chip2.classList.contains("msg-queued"), false);
-check("promotion does not duplicate the base row", log.querySelectorAll('[data-seq="5"]').length, 1);
+check("delivery retires the strip row", chip2.isConnected, false);
+check("delivery renders exactly one log row with the base seq", log.querySelectorAll('[data-seq="5"]').length, 1);
+check("the delivered row is a plain user row (no queued class)", log.querySelector('[data-seq="5"]').classList.contains("msg-queued"), false);
 
 const opt = window.document.createElement("div");
 opt.className = "msg msg-user";
@@ -237,15 +239,15 @@ const chip3 = window.document.createElement("div");
 chip3.className = "msg msg-user msg-queued";
 chip3.setAttribute("data-qid", "77");
 chip3.setAttribute("data-pid", "tok-77");
-log.appendChild(chip3);
+stripEl.appendChild(chip3);
 model.applyChatSnapshot(32, [
   { seq: 1, role: "user", content: "existing" },
   { seq: 5, role: "user", content: "promoted five", client_token: "tok-77" }
 ]);
 model.diffChatLog();
-const promoted = log.querySelector('[data-pid="tok-77"]');
-check("promotion keeps the chip element", !!promoted, true);
-check("promotion tags the wire seq", promoted && promoted.getAttribute("data-seq"), "5");
+check("delivery retires the strip row (no in-place promotion)", chip3.isConnected, false);
+const promoted = log.querySelector('[data-seq="5"]');
+check("delivery renders the log row with the wire seq", !!promoted, true);
 const orderAfterPromotion = Array.prototype.map.call(log.querySelectorAll("[data-seq]"), function (el) { return el.getAttribute("data-seq"); });
 check("promotion lands in seq order", orderAfterPromotion.join(","), "1,5");
 
@@ -382,12 +384,12 @@ window.mainView.setConvId(null);
 window.mainView.setConvId("c8");
 log.innerHTML = "";
 model.renderQueuedRows([{ id: 1, content: "new queue row", images: [], location: null, held: false }], 10);
-check("a versioned queue snapshot renders", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("new queue row"), true);
+check("a versioned queue snapshot renders", stripEl.querySelectorAll(".msg-queued").length === 1 && stripEl.querySelector(".msg-queued").textContent.includes("new queue row"), true);
 model.renderQueuedRows([{ id: 2, content: "stale queue row", images: [], location: null, held: false }], 9);
-check("an older queue snapshot is discarded", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("new queue row"), true);
+check("an older queue snapshot is discarded", stripEl.querySelectorAll(".msg-queued").length === 1 && stripEl.querySelector(".msg-queued").textContent.includes("new queue row"), true);
 window.mainView.setConvId("c9");
 model.renderQueuedRows([{ id: 3, content: "c9 queue row", images: [], location: null, held: false }], 1);
-check("the queue version gate resets across conversations", log.querySelectorAll(".msg-queued").length === 1 && log.querySelector(".msg-queued").textContent.includes("c9 queue row"), true);
+check("the queue version gate resets across conversations", stripEl.querySelectorAll(".msg-queued").length === 1 && stripEl.querySelector(".msg-queued").textContent.includes("c9 queue row"), true);
 window.mainView.setConvId(null);
 
 // ---- paged diffs preserve rows the page does not own ----
@@ -802,14 +804,14 @@ model.applyChatSnapshot(1, [
   { seq: 4, role: "assistant", content: "new answer" }
 ], false);
 model.diffChatLog();
-check("tokenless mismatch does not leave a duplicate queued row", log.querySelectorAll(".msg-queued").length, 0);
+check("tokenless mismatch does not leave a duplicate queued row", stripEl.querySelectorAll(".msg-queued").length, 0);
 check("tokenless mismatch preserves seq order", Array.from(log.querySelectorAll("[data-seq]")).map((el) => el.getAttribute("data-seq")).join(","), "1,2,3,4");
 
 window.mainView.setConvId("orderMissingPid");
 window.mainView.resetCursors();
 log.innerHTML = "";
 model.renderQueuedRows([{ id: 43, content: "queued image", client_token: "", images: [{ name: "x.png", url: "/x.png" }], location: null, held: false }], 1);
-log.querySelector('[data-qid="43"]').removeAttribute("data-pid");
+stripEl.querySelector('[data-qid="43"]').removeAttribute("data-pid");
 model.applyChatSnapshot(1, [
   { seq: 1, role: "user", content: "old user" },
   { seq: 2, role: "assistant", content: "old answer" },
@@ -817,7 +819,7 @@ model.applyChatSnapshot(1, [
   { seq: 4, role: "assistant", content: "new answer" }
 ], false);
 model.diffChatLog();
-check("missing chip token does not leave a duplicate queued row", log.querySelectorAll(".msg-queued").length, 0);
+check("missing chip token does not leave a duplicate queued row", stripEl.querySelectorAll(".msg-queued").length, 0);
 check("missing chip token preserves seq order", Array.from(log.querySelectorAll("[data-seq]")).map((el) => el.getAttribute("data-seq")).join(","), "1,2,3,4");
 window.mainView.setConvId(null);
 window.mainView.resetCursors();
@@ -827,9 +829,9 @@ window.mainView.resetCursors();
 log.innerHTML = "";
 model.renderQueuedRows([{ id: 51, content: "new queue row", client_token: "tok51", images: [], location: null, held: false }], 2);
 model.renderQueuedRows([{ id: 52, content: "stale queue row", client_token: "tok52", images: [], location: null, held: false }], 1);
-check("older queue snapshot is ignored", log.querySelectorAll(".msg-queued").length, 1);
-check("newer queue row remains", !!log.querySelector('[data-qid="51"]'), true);
-check("older queue row is absent", !log.querySelector('[data-qid="52"]'), true);
+check("older queue snapshot is ignored", stripEl.querySelectorAll(".msg-queued").length, 1);
+check("newer queue row remains", !!stripEl.querySelector('[data-qid="51"]'), true);
+check("older queue row is absent", !stripEl.querySelector('[data-qid="52"]'), true);
 
 window.mainView.setConvId("orderOverlays");
 window.mainView.resetCursors();
@@ -850,7 +852,7 @@ model.applyChatSnapshot(1, [
   { seq: 5, role: "assistant", content: "new answer" }
 ], false);
 model.diffChatLog();
-check("multiple queued rows adopt by token", log.querySelectorAll(".msg-queued").length, 0);
+check("multiple queued rows adopt by token", stripEl.querySelectorAll(".msg-queued").length, 0);
 check("multiple queued rows preserve seq order", Array.from(log.querySelectorAll("[data-seq]")).map((el) => el.getAttribute("data-seq")).join(","), "1,2,3,4,5");
 check("unmatched live overlay remains after base rows", log.lastElementChild === liveOverlay, true);
 
@@ -872,9 +874,9 @@ await sleep(20);
 staleFetch.resolve({ queue: [{ id: 51, content: "stale queue row", client_token: "tok51", images: [], location: null, held: false }], state_version: 1 });
 await staleLoad;
 await sleep(20);
-check("out-of-order queue fetch keeps fresh row", !!log.querySelector('[data-qid="52"]'), true);
-check("out-of-order queue fetch rejects stale row", !log.querySelector('[data-qid="51"]'), true);
-check("out-of-order queue fetch leaves one chip", log.querySelectorAll(".msg-queued").length, 1);
+check("out-of-order queue fetch keeps fresh row", !!stripEl.querySelector('[data-qid="52"]'), true);
+check("out-of-order queue fetch rejects stale row", !stripEl.querySelector('[data-qid="51"]'), true);
+check("out-of-order queue fetch leaves one chip", stripEl.querySelectorAll(".msg-queued").length, 1);
 window.mainView.setConvId(null);
 window.mainView.resetCursors();
 

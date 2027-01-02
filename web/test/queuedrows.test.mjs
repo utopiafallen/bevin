@@ -1,19 +1,17 @@
-// The in-log queued rows (the user message queue, P27 — the 2026-12-08
-// rework of the first build's chip strip; user: "the queued message list
-// should be the same width as the composer input ... queued messages
-// should be rendered in the chat UI, not a hidden user steering message"):
+// The queue strip (the user message queue, P27 — rendered above the
+// composer, NOT in the chat log: queued rows are not transcript rows,
+// no seq and no /messages presence, so the log's ordering machinery
+// never sees them):
 //  1. A send made while a turn is pending/running renders the row in the
-//     log's tail as a user-message row in its queued state (dashed
-//     bubble, the "queued" state in the head) — NOT an optimistic
-//     .msg-user row (the message is not a message yet) — and the send
-//     button stays usable (the finally re-enables it).
-//  2. The TAIL INVARIANT: the queued rows are the log's last children.
-//     The view's appendChild/insertBefore wrappers re-append them after
-//     every top-level append, so a mid-turn tool row (or any row) lands
-//     ABOVE them, never below.
-//  3. The delivery swap: a "queue" nudge re-renders the rows (the
-//     delivered row drops), and the in-stream pull (doSync is gated while
-//     a local stream owns the tail) renders the persisted row now — the
+//     strip as a user-message row in its queued state (dashed bubble,
+//     the "queued" state in the head) — NOT an optimistic .msg-user row
+//     (the message is not a message yet) — and the send button stays
+//     usable (the finally re-enables it).
+//  2. Log appends never touch the strip: rows keep queue order in the
+//     strip regardless of what lands in the log.
+//  3. Delivery: a "queue" nudge re-renders the strip (the delivered row
+//     drops), and the in-stream pull (doSync is gated while a local
+//     stream owns the tail) renders the persisted log row now — the
 //     delivery is not invisible until the turn ends.
 //
 // Harness: identical to uifixes.test.mjs (jsdom + a scriptable fetch,
@@ -169,8 +167,8 @@ function check(label, actual, want) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = document.getElementById("chatLog");
-const queuedRows = () => [...log.querySelectorAll(".msg-queued")];
-const lastChildIs = (el) => log.lastElementChild === el;
+const strip = document.getElementById("queueStrip");
+const queuedRows = () => [...strip.querySelectorAll(".msg-queued")];
 
 // Let the boot's own fetches settle against the stub before the scenarios.
 await sleep(50);
@@ -189,7 +187,7 @@ await sleep(80);
 check("the history rows landed", log.querySelectorAll(".msg").length, 2);
 check("nothing is queued yet", queuedRows().length, 0);
 
-console.log("scenario 1: a send while the turn is busy renders the queued row in the log's tail");
+console.log("scenario 1: a send while the turn is busy renders the queued row in the strip");
 state.busy = true;
 state.queue = [{ id: 11, content: "steer left", images: [], location: null, held: false }];
 document.getElementById("message").value = "steer left";
@@ -198,25 +196,27 @@ await sleep(30);
 const q1 = queuedRows();
 check("one queued row rendered", q1.length, 1);
 check("the queued row carries the sent text", q1.length ? q1[0].textContent.includes("steer left") : null, true);
-check("the queued row is at the log's tail", q1.length ? lastChildIs(q1[0]) : null, true);
+check("the queued row is in the strip, not the log", q1.length ? q1[0].parentNode === strip : null, true);
+check("the log holds no queued rows", log.querySelectorAll(".msg-queued").length, 0);
+check("the strip is visible", strip.hidden, false);
 check("no optimistic .msg-user row (the message is not a message yet)",
   [...log.querySelectorAll(".msg-user")].filter((el) => !el.classList.contains("msg-queued") && !el.getAttribute("data-seq")).length, 0);
 check("the send button is usable again (the queue absorbs mid-turn sends)",
   document.getElementById("sendBtn").disabled, false);
 check("the composer was consumed", document.getElementById("message").value, "");
 
-console.log("scenario 2: the tail invariant — mid-turn appends land ABOVE the queued rows");
+console.log("scenario 2: log appends never touch the strip");
 const toolRow = document.createElement("div");
 toolRow.className = "msg msg-tool";
 log.appendChild(toolRow); // e.g. a tool indicator row landing while the turn runs
-check("an appended tool row goes above the queued row", lastChildIs(q1[0]), true);
+check("the appended tool row lands in the log, the strip row stays put", q1[0].parentNode === strip && log.lastElementChild === toolRow, true);
 const midRow = document.createElement("div");
 midRow.className = "msg msg-assistant";
 log.insertBefore(midRow, log.children[1]); // an insert mid-log
-check("a mid-log insert keeps the queued row at the tail", lastChildIs(q1[0]), true);
-check("the log order is history, mid row, history, tool row, queued row",
-  [log.children[1].className, log.children[2].className, log.children[3].className, log.children[4].className],
-  ["msg msg-assistant", "msg msg-assistant", "msg msg-tool", "msg msg-user msg-queued"]);
+check("a mid-log insert leaves the strip alone", q1[0].parentNode === strip, true);
+check("the log order is history, mid row, history, tool row (no queued rows)",
+  [log.children[1].className, log.children[2].className, log.children[3].className],
+  ["msg msg-assistant", "msg msg-assistant", "msg msg-tool"]);
 
 console.log("scenario 3: the delivery swap — the nudge re-render drops the row, the in-stream pull renders the persisted one");
 // The turn's boundary delivers the head: the queue empties (the nudge
@@ -251,7 +251,7 @@ await window.__renderQueuedRows();
 const q2 = queuedRows();
 check("the newly enqueued row rendered", q2.length, 1);
 check("it carries the new text", q2.length ? q2[0].textContent.includes("next up") : null, true);
-check("it is at the tail (after the delivered row)", q2.length ? lastChildIs(q2[0]) : null, true);
+check("it is in the strip", q2.length ? q2[0].parentNode === strip : null, true);
 
 console.log("scenario 5: the inline edit — the row becomes the composer");
 // The full-width contract (user: "the composer should stretch the full
@@ -295,7 +295,7 @@ el7.querySelector("textarea.msg-queued-edit").dispatchEvent(
   new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
 );
 await sleep(50);
-check("the old editor element left the log (the re-render rebuilt the rows)", el7.isConnected, false);
+check("the old editor element left the strip (the re-render rebuilt the rows)", el7.isConnected, false);
 check("the re-rendered row has no editor marker", queuedRows()[0].classList.contains("msg-queued-editing"), false);
 check("the hold was released on abandon", state.lastHold, false);
 
@@ -361,15 +361,7 @@ await sleep(50);
 check("the hold was released against the OLD conversation", [state.lastHoldConv, state.lastHold], ["c", false]);
 check("no editor survived into the new conversation", !!document.querySelector(".msg-queued-edit"), false);
 
-console.log("scenario 12: multiple queued rows keep queue order in the log");
-// The tail-invariant wrapper (chatLog.appendChild) re-appends the queued
-// elements after every append. With SEVERAL rows the pre-fix re-append
-// order scrambled them: the new node was appended BEFORE the re-appends,
-// and each re-append moves to the end — 3 rows landed 3,1,2 (functionally
-// latent: the in-stream pull disambiguates rows by content, so delivery
-// still worked — but the rows visibly rendered out of order). The fix:
-// re-append ALL queued elements unconditionally in array order (stable),
-// so the log's tail is always queue order.
+console.log("scenario 12: multiple queued rows keep queue order in the strip");
 state.queueC2 = [
   { id: 41, content: "first", images: [], location: null, held: false },
   { id: 42, content: "second", images: [], location: null, held: false },
@@ -381,11 +373,11 @@ check("three queued rows rendered", q12.length, 3);
 check("the DOM order is queue order (41,42,43)",
   q12.map((el) => el.getAttribute("data-qid")),
   ["41", "42", "43"]);
-// An interposed append (a mid-turn tool row) keeps them in order below it.
+// A log append (a mid-turn tool row) does not disturb the strip.
 const toolRow12 = document.createElement("div");
 toolRow12.className = "msg msg-tool";
 log.appendChild(toolRow12);
-check("after an interposed append the rows are still 41,42,43 below it",
+check("after a log append the strip order is still 41,42,43",
   queuedRows().map((el) => el.getAttribute("data-qid")),
   ["41", "42", "43"]);
 

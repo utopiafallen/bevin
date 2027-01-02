@@ -1317,7 +1317,7 @@ func TestStreamDropRepairWiring(t *testing.T) {
 		`} else if (evt === "assistant") {`,
 		`} else if (evt === "reply_start") {`,
 		`function findQueuedRowFor(m) {`,
-		`function solidifyQueuedRow(el, m) {`,
+		`function retireQueuedEl(el) {`,
 		`view.pullNewUserRows().then(function () { view.renderQueuedRows(); });`,
 		// The thinking block syncs to the persisted trace — COLLAPSED
 		// (the row is done, not thinking) — the history-row look.
@@ -1433,9 +1433,10 @@ func TestQueueDupWiring(t *testing.T) {
 	for _, want := range []string{
 		// The pull's live re-check (the race fix itself).
 		`if (chatLog.querySelector('[data-seq="' + m.seq + '"]')) return;`,
-		// The swap's timestamp creation (the chip never had a .when).
-		`// persisted time the way a fresh load would render it.`,
-		`var wd = new Date(m.created_at);`,
+		// Delivery retires the strip row; the log row renders fresh by
+		// seq (no in-place promotion of the queued row).
+		`var stripEl = findQueuedRowFor(m);`,
+		`function retireQueuedEl(el) {`,
 		// doSync's same-seq user-row prune (the self-heal).
 		`// FIRST row carrying the seq is the record, its same-seq`,
 		`for (var ti = 0; ti < seqList.length; ti++) {`,

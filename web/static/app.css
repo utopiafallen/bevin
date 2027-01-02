@@ -1818,12 +1818,19 @@ body:not(.page-chat) .thread-pane { display: none !important; }
 .audit-review-action { font-size: .8rem; padding: .18rem .6rem; }
 .audit-review-action:disabled { opacity: .7; }
 
-/* ---- The queued rows in the log (the user message queue, P27): the
-   user-message rows in their queued state, rendered at the log's tail
-   (the newest entries) — message-width like every other row, the dashed
-   bubble marking the not-yet-delivered state (the solid bubble with the
-   timestamp arrives at delivery). Class-scoped: the thread pane's clone
-   renders its own rows. */
+/* ---- The queue strip (the user message queue, P27): pending sends,
+   rendered above the composer instead of in the chat log — they are
+   not transcript rows (no seq, no /messages presence), and delivery
+   materializes a real log row by seq. Rows keep the user-message
+   shape, the dashed bubble marking the not-yet-delivered state. */
+.queue-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+}
+.queue-strip[hidden] { display: none; }
+.queue-strip .msg { margin: 0; }
 .msg-queued .bubble {
   border: 1px dashed var(--border);
   border-bottom-right-radius: 6px;

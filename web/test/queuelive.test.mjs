@@ -255,7 +255,8 @@ async function scenarioC() {
   w.document.getElementById("message").value = "two";
   w.document.getElementById("message").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   await sleep(60);
-  check("C: the queued row is at the tail, below the streaming reply", layout(log), ["user@1", "assistant*", "queued*"]);
+  check("C: the log holds only the streaming reply (no queued row in the log)", layout(log), ["user@1", "assistant*"]);
+  check("C: the queued row is in the strip", w.document.getElementById("queueStrip").querySelectorAll(".msg-queued").length, 1);
   // The boundary: call one is the TOOL CARRIER - it issued a tool
   // (the chip row lands, tagged with the carrier's seq), then the
   // carrier row persists ("assistant" event), then "two" is

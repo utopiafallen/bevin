@@ -361,6 +361,12 @@
               </button>
             </div>
             <form id="chat" class="chat-form">
+              <!-- The queue strip: the user message queue's rows (P27) —
+                   pending sends, rendered above the composer instead of
+                   in the chat log (they are not transcript rows: no seq,
+                   no /messages presence). Delivery materializes a real
+                   log row by seq and the strip row simply leaves. -->
+              <div id="queueStrip" class="queue-strip" hidden></div>
               <!-- The attachment preview: the items staged for the NEXT
                    send (hidden while there are none). ABOVE the input row on its OWN
                    row (the chat-app convention; the same DOM order serves
@@ -1961,18 +1967,17 @@
     var attachPickFile = root.querySelector(".attach-pick-file");
     var attachPickLocation = root.querySelector(".attach-pick-location");
     var attachPreview = root.querySelector(".attach-preview");
+    var queueStrip = root.querySelector(".queue-strip"); // the pending sends (P27) — above the composer, never in the log
     var sendBtn = root.querySelector(".send-btn"); // the upload's send gate
-    // The queued rows (the user message queue, P27) render in the log as
-    // user-message rows in their queued state (the render section below).
-    // They are the log's LAST children (the newest entries): every
-    // top-level append/insert therefore re-appends them after — the
-    // invariant is structural, not a reposition remembered at every
-    // render site. (Appends INTO a row — the stream's bubble, the attach
-    // grid — target the row's elements, never chatLog.)
-    var queuedEls = []; // this view's current .msg-queued rows
+    // The queued rows (the user message queue, P27) render in the queue
+    // strip above the composer (the render section below), never in the
+    // chat log: they are not transcript rows (no seq, no /messages
+    // presence), so the log's ordering machinery never sees them.
+    // Delivery materializes a real log row by seq; the strip row leaves.
+    var queuedEls = []; // this view's current .msg-queued rows (strip children)
     var queueRows = []; // the last rendered queue (the raw rows — the
-                        // in-place swap's content match; the DOM alone
-                        // carries rendered, not verbatim, text)
+                        // delivery match's content fallback; the DOM
+                        // alone carries rendered, not verbatim, text)
     // Queue rows this view's streams' "user" events tagged as DELIVERED
     // (qid -> true). The server rides the delivered head's queue id on
     // the event (queue_row): the enqueue's /queue snapshot, taken while
@@ -1984,28 +1989,6 @@
     // is permanently filterable out of a snapshot — the set only grows
     // (one entry per interactive turn, no reset needed).
     var deliveredQueueIds = {};
-    var _qAppendChild = chatLog.appendChild.bind(chatLog);
-    var _qInsertBefore = chatLog.insertBefore.bind(chatLog);
-    chatLog.appendChild = function (node) {
-      _qAppendChild(node);
-      // Re-append ALL queued elements (the new node included) in array
-      // order: a stable re-append leaves the log's tail in queue order.
-      // Skipping `node` scrambled several rows (3 rows landed 3,1,2 —
-      // each re-append moves to the end, and the new node had already
-      // landed ahead of them).
-      for (var qi = 0; qi < queuedEls.length; qi++) {
-        if (queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
-      }
-      return node;
-    };
-    chatLog.insertBefore = function (node, ref) {
-      _qInsertBefore(node, ref);
-      // Same stable re-append as appendChild (queue order at the tail).
-      for (var qi = 0; qi < queuedEls.length; qi++) {
-        if (queuedEls[qi].parentNode === chatLog) _qAppendChild(queuedEls[qi]);
-      }
-      return node;
-    };
     var modelChipEl = root.querySelector(".model-chip-btn");
     var modelCardEl = root.querySelector(".model-picker-card");
     var modelFilterEl = modelCardEl.querySelector(".model-filter");
@@ -3991,33 +3974,20 @@
         if (p.client_token) uRow = chatLog.querySelector('[data-pid="' + p.client_token + '"]');
         if (!uRow) uRow = lastUserRow();
         if (uRow && !uRow.getAttribute("data-seq")) {
-          if (uRow.classList.contains("msg-queued")) {
-            // The bound row is a queued chip: promote it in place rather
-            // than leaving a tagged chip that a later queue re-render
-            // would remove.
-            solidifyQueuedRow(uRow, { seq: p.seq });
-          } else {
-            uRow.setAttribute("data-seq", String(p.seq));
-            clearUnconfirmed(uRow); // a late confirmation undoes the "send failed" mark
-          }
+          uRow.setAttribute("data-seq", String(p.seq));
+          clearUnconfirmed(uRow); // a late confirmation undoes the "send failed" mark
         }
-        // The delivered head's queue identity (the queued-row dedupe):
-        // retire a queued twin already on screen for that id (a
-        // pre-headers nudge rendered it beside the untagged optimistic
-        // row — the guard's streamingConvs condition was not yet true),
-        // and remember the id so a snapshot taken before the delivered
-        // mark (in flight when the turn started) filters the head out
-        // of its apply instead of rendering it again (renderQueuedRows).
-        // Only remove a DIFFERENT element: if qTwin is uRow itself it was
-        // just promoted above and must stay on screen.
+        // The delivered head's queue identity (the strip dedupe): retire
+        // the strip row for that id (a pre-headers nudge rendered it
+        // beside the untagged optimistic row — the guard's streamingConvs
+        // condition was not yet true), and remember the id so a snapshot
+        // taken before the delivered mark (in flight when the turn
+        // started) filters the head out of its apply instead of
+        // rendering it again (renderQueuedRows).
         if (typeof p.queue_row === "number") {
           deliveredQueueIds[String(p.queue_row)] = true;
-          var qTwin = chatLog.querySelector('.msg-queued[data-qid="' + p.queue_row + '"]');
-          if (qTwin && qTwin !== uRow) {
-            var qti = queuedEls.indexOf(qTwin);
-            if (qti !== -1) queuedEls.splice(qti, 1);
-            qTwin.remove();
-          }
+          var qTwin = queueStrip.querySelector('.msg-queued[data-qid="' + p.queue_row + '"]');
+          if (qTwin) retireQueuedEl(qTwin);
         }
       } else if (evt === "assistant") {
         // Row identity: an in-progress assistant row was persisted
@@ -4621,7 +4591,6 @@
         }).catch(function () {});
       }
       if (optimisticRow && !optimisticRow.getAttribute("data-seq")) optimisticRow.remove();
-      var wasAtBottom = pinScroll(chatScroll);
       var editing = queueEditRow;
       queueRows = rows; // the last rendered queue (the swap's match data)
       // The live editor state (value + caret + focus) BEFORE the rebuild
@@ -4687,7 +4656,7 @@
       shown.forEach(function (row) {
         var el = queuedRowEl(row);
         queuedEls.push(el);
-        chatLog.appendChild(el); // the wrapper keeps the tail invariant
+        queueStrip.appendChild(el);
         if (keepEdit && row.id === keepEdit.id) {
           paintQueueEdit(keepEdit, el, el.querySelector(".bubble"),
             editState ? editState.value : (keepEdit.content || ""),
@@ -4698,10 +4667,7 @@
               : { focus: true, selectAll: true });
         }
       });
-      // Scroll only when rows actually appeared (not an edit re-render)
-      // and the user was following the tail: a queue nudge from another
-      // client must not yank a reader mid-history back to the bottom.
-      if (shown.length && wasAtBottom && !noAutoScroll) scrollChat();
+      queueStrip.hidden = !shown.length; // the strip is composer chrome, not log content — no scroll follows it
       return undefined;
     }
 
@@ -4827,8 +4793,17 @@
     // comparison uses the last rendered queue (queueRows — the raw
     // content) — a rendered bubble is not verbatim (markdown rewrites
     // the text).
+    // A strip row leaves the queue (delivered — its log row renders by
+    // seq — or deleted): out of the strip and out of renderQueuedRows'
+    // ownership.
+    function retireQueuedEl(el) {
+      var qi = queuedEls.indexOf(el);
+      if (qi !== -1) queuedEls.splice(qi, 1);
+      if (el.parentNode) el.remove();
+      queueStrip.hidden = !queuedEls.length;
+    }
     function findQueuedRowFor(m) {
-      var qEls = chatLog.querySelectorAll(".msg-queued");
+      var qEls = queueStrip.querySelectorAll(".msg-queued");
       // Identity first: the chip carries the send's client token
       // (data-pid) and the delivered row carries it back (client_token)
       // — an unambiguous bind where the content match below is not (an
@@ -4859,38 +4834,6 @@
         return qEls[q];
       }
       return null;
-    }
-
-    // Turn a queued row into its delivered message row IN PLACE (the
-    // delivery persisted its content verbatim): tag it, drop the queued
-    // styling and affordances. The row keeps its position (the log tail
-    // — where the delivered row belongs) and its rendered text/images.
-    function solidifyQueuedRow(el, m) {
-      el.classList.remove("msg-queued", "msg-queued-held");
-      // Out of the queue re-render's ownership: the next re-render
-      // removes every queuedEls member — a swapped row must not be one.
-      var qi2 = queuedEls.indexOf(el);
-      if (qi2 !== -1) queuedEls.splice(qi2, 1);
-      var st = el.querySelector(".msg-queued-state");
-      if (st && st.parentNode) st.parentNode.removeChild(st);
-      var btns = el.querySelectorAll(".msg-queued-btn");
-      for (var b = 0; b < btns.length; b++) btns[b].parentNode.removeChild(btns[b]);
-      if (m.created_at) {
-        el.setAttribute("data-ts", m.created_at);
-        // The chip never had a .when (a queued row has no persisted
-        // time) — the swap creates it, so the delivered row shows its
-        // persisted time the way a fresh load would render it.
-        var when = document.createElement("span");
-        when.className = "when";
-        var wd = new Date(m.created_at);
-        when.textContent = fmtWhen(wd);
-        when.title = wd.toUTCString(); // full UTC on hover
-        var who = el.querySelector(".who");
-        var head = el.querySelector(".msg-head");
-        if (who && who.parentNode) who.parentNode.insertBefore(when, who.nextSibling);
-        else if (head) head.appendChild(when);
-      }
-      el.setAttribute("data-seq", String(m.seq));
     }
 
     // In-stream pull of the recent USER rows (a delivery's row is newer
@@ -4934,21 +4877,12 @@
           // (the row adopted in place after the pull's .then would
           // otherwise be rendered a second time).
           if (chatLog.querySelector('[data-seq="' + m.seq + '"]')) return;
-          var swapEl = findQueuedRowFor(m);
-          if (swapEl) {
-            // In-place swap: the row's queued row is on screen - no
-            // remove + re-render (the node keeps its text and images).
-            solidifyQueuedRow(swapEl, m);
-            // The swap keeps the row's QUEUED position, which is "the
-            // tail" (queued rows are always the log's last children) -
-            // not its wire position: a reply row created after the
-            // delivery (the extended reply's row) already sits below it.
-            // Walk it to the wire position, same rule as a pulled row
-            // (a no-op when nothing settled newer than it is below it).
-            placePulledUserRow(m.seq, [swapEl]);
-            onScreen[String(m.seq)] = true;
-            pulled++;
-            return;
+          var stripEl = findQueuedRowFor(m);
+          if (stripEl) {
+            // The strip row is the send's pending render — the delivered
+            // row now materializes in the log by seq (below), not by
+            // promoting the strip row in place.
+            retireQueuedEl(stripEl);
           }
           // Identity-first adoption: the row's client token (the send's
           // data-pid) names the exact optimistic row — no positional
@@ -5821,21 +5755,12 @@
         tk.appendChild(tkBubble);
         log.appendChild(tk);
       }
-      // Tag every element this row added (a message may add several — the
-      // bubble + tool rows) with the persisted seq. The appendChild
-      // wrapper pins the queue chips to the log's TAIL (re-appending them
-      // after every element this row added), so this row's elements sit
-      // just BEFORE the chip run and the blind [before..tail] range
-      // would tag the chips instead (a queue row must never wear a seq —
-      // the queue layer places it) and miss the real rows: the pulled
-      // row then sat untagged at the queue area, "stuck in the queue",
-      // until a later sync adopted it. Start before the chip run and
-      // skip any chip that sneaks in.
+      // Tag every element this row added (a message may add several —
+      // the bubble + tool rows) with the persisted seq. Queued rows
+      // never enter the log (the composer strip owns them), so the
+      // [before..tail] range is exactly this row's elements.
       if (typeof m.seq === "number") {
-        var kq = 0;
-        while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
-        for (var t = before - kq; t < log.children.length - kq; t++) {
-          if (String(log.children[t].className).indexOf("msg-queued") !== -1) continue;
+        for (var t = before; t < log.children.length; t++) {
           log.children[t].setAttribute("data-seq", String(m.seq));
         }
       }
@@ -6385,7 +6310,8 @@
     // the tail" rule moved an earlier turn's stranded thinking-only row
     // below newer completed replies (the old-message-at-the-tail bug).
     // The current stream's bubble is the one overlay that IS the tail:
-    // it stays last, before the queued rows.
+    // it stays last. (Queued rows never enter the log — the composer
+    // strip owns them.)
     function orderChatLog(log, anchors) {
       var groups = [], bySeq = {};
       Array.prototype.slice.call(log.children).forEach(function (el) {
@@ -6397,12 +6323,11 @@
       groups.sort(function (a, b) { return a.seq - b.seq; });
       var items = []; // {key, rank, els} — rank breaks ties: groups before overlays
       groups.forEach(function (g) { items.push({ key: g.seq, rank: 0, els: g.els }); });
-      var overlays = [], queued = [];
+      var overlays = [];
       var fallbackAnchor = null;
       Array.prototype.slice.call(log.children).forEach(function (el) {
         var seq = el.getAttribute("data-seq");
         if (seq !== null) { fallbackAnchor = Number(seq); return; }
-        if (el.classList.contains("msg-queued")) { queued.push(el); return; }
         var anchor = fallbackAnchor;
         if (anchors && Object.prototype.hasOwnProperty.call(anchors, el)) anchor = anchors[el];
         overlays.push({ el: el, anchor: anchor === null ? Infinity : anchor });
@@ -6413,12 +6338,9 @@
         else items.push({ key: o.anchor, rank: 1, els: [o.el] });
       });
       items.sort(function (a, b) { return (a.key - b.key) || (a.rank - b.rank); });
-      var orderedQueued = [];
-      queuedEls.forEach(function (el) { if (queued.indexOf(el) !== -1) orderedQueued.push(el); });
-      queued.forEach(function (el) { if (orderedQueued.indexOf(el) === -1) orderedQueued.push(el); });
       var desired = [];
       items.forEach(function (it) { desired = desired.concat(it.els); });
-      desired = desired.concat(liveTail, orderedQueued);
+      desired = desired.concat(liveTail);
       var current = Array.prototype.slice.call(log.children);
       var same = current.length === desired.length;
       if (same) {
@@ -6437,17 +6359,17 @@
       var oldTop = scrollEl.scrollTop;
       var oldHeight = scrollEl.scrollHeight;
       var wasAtBottom = pinScroll(scrollEl);
-      // Overlay anchors BEFORE any mutation: each untagged, non-queued
-      // element's nearest tagged row above it (null = none — appended at
-      // the tail of a fresh log). orderChatLog sorts by these; capturing
-      // after Phase 1/2 would anchor to rows this diff just appended.
+      // Overlay anchors BEFORE any mutation: each untagged element's
+      // nearest tagged row above it (null = none — appended at the tail
+      // of a fresh log). orderChatLog sorts by these; capturing after
+      // Phase 1/2 would anchor to rows this diff just appended.
       var overlayAnchors = {};
       (function () {
         var lastSeq = null;
         Array.prototype.slice.call(log.children).forEach(function (el) {
           var seq = el.getAttribute("data-seq");
           if (seq !== null) { lastSeq = Number(seq); return; }
-          if (!el.classList.contains("msg-queued")) overlayAnchors[el] = lastSeq;
+          overlayAnchors[el] = lastSeq;
         });
       })();
       Array.prototype.slice.call(log.children).forEach(function (el) {
@@ -6489,23 +6411,21 @@
         }
         if (m.client_token) {
           var pidEl = log.querySelector('[data-pid="' + m.client_token + '"]');
-          if (!pidEl && m.client_token.indexOf("queue-") === 0) {
-            pidEl = log.querySelector('.msg-queued[data-qid="' + m.client_token.slice(6) + '"]');
-          }
           if (pidEl && !pidEl.getAttribute("data-seq")) {
-            if (pidEl.classList.contains("msg-queued")) solidifyQueuedRow(pidEl, m);
-            else { pidEl.setAttribute("data-seq", String(seq)); clearUnconfirmed(pidEl); }
+            pidEl.setAttribute("data-seq", String(seq)); clearUnconfirmed(pidEl);
             pidEl._chatMsg = m;
             return;
+          }
+          // Delivered from the queue: the strip row leaves and the log
+          // row renders fresh below (pending) — no in-place promotion.
+          if (m.client_token.indexOf("queue-") === 0) {
+            var stripHit = queueStrip.querySelector('.msg-queued[data-qid="' + m.client_token.slice(6) + '"]');
+            if (stripHit) retireQueuedEl(stripHit);
           }
         }
         if (m.role === "user") {
           var queued = findQueuedRowFor(m);
-          if (queued) {
-            solidifyQueuedRow(queued, m);
-            queued._chatMsg = m;
-            return;
-          }
+          if (queued) retireQueuedEl(queued); // delivered: render fresh below
         }
         if (m.role === "assistant") {
           // Token-first: the ReplyStart-minted key (data-kid on the live
@@ -6576,11 +6496,8 @@
     function renderRowGroup(seq, m, log) {
       var before = log.children.length;
       renderHistoryMessage(m);
-      var kq = 0;
-      while (kq < log.children.length && String(log.children[log.children.length - 1 - kq].className).indexOf("msg-queued") !== -1) kq++;
       var group = [];
-      for (var t = before - kq; t < log.children.length - kq; t++) {
-        if (String(log.children[t].className).indexOf("msg-queued") !== -1) continue;
+      for (var t = before; t < log.children.length; t++) {
         log.children[t].setAttribute("data-seq", String(seq));
         log.children[t]._chatMsg = m;
         group.push(log.children[t]);
@@ -6742,17 +6659,10 @@
             return;
           }
           if (m.role === "user") {
-            // In-place swap: the row's queued row is on screen (a
-            // delivery this tab missed live) - tag it where it stands
-            // (the delivery persisted its content verbatim), then walk
-            // it to its wire position (the queued position is the tail,
-            // not the wire position - see the in-stream pull).
-            var swapEl = findQueuedRowFor(m);
-            if (swapEl) {
-              solidifyQueuedRow(swapEl, m);
-              placePulledUserRow(m.seq, [swapEl]);
-              return;
-            }
+            // Delivered from the queue: the strip row leaves and the log
+            // row renders fresh by seq (below) — no in-place promotion.
+            var stripEl2 = findQueuedRowFor(m);
+            if (stripEl2) retireQueuedEl(stripEl2);
             // Identity-first adoption: the row's client token (the send's
             // data-pid) names the exact optimistic row (no positional
             // guess — the bind that raced before).
@@ -6915,6 +6825,7 @@
       resetSkillsPop(); // no conversation → no active set; the icon waits for the next open
       queuedEls.forEach(function (el) { el.remove(); });
       queuedEls = []; // a new conversation has no queue
+      queueStrip.hidden = true;
       try { localStorage.removeItem("bevin-conv"); } catch (e) {}
       chatLog.innerHTML = "";
       // A fresh conversation has no history: reset the lazy-load cursor.

@@ -171,7 +171,7 @@ check("stranded overlay stays between seq 1 and seq 2, not at the tail",
 check("stranded overlay is still untagged (not adopted, not dropped)",
   log.querySelectorAll(".msg.msg-assistant:not([data-seq])").length, 1);
 
-// ---- 3. queued rows still land last on a diff ----
+// ---- 3. a queued row in the strip is untouched by a diff ----
 log.innerHTML = "";
 mkTagged(1, "user", "one");
 const tailOverlay = window.document.createElement("div");
@@ -182,16 +182,16 @@ mkTagged(2, "assistant", "two");
 const chip = window.document.createElement("div");
 chip.className = "msg msg-user msg-queued";
 chip.setAttribute("data-qid", "99");
-log.appendChild(chip);
+window.document.getElementById("queueStrip").appendChild(chip);
 model.applyChatSnapshot(3, [
   { seq: 1, role: "user", content: "one" },
   { seq: 2, role: "assistant", content: "two" },
   { seq: 3, role: "assistant", content: "three" }
 ]);
 model.diffChatLog();
-check("queued chip stays last and the overlay keeps its anchor",
-  Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq") || (el.classList.contains("msg-queued") ? "QUEUED" : "OVERLAY")),
-  ["1", "OVERLAY", "2", "3", "QUEUED"]);
+check("the overlay keeps its anchor and the strip row is untouched",
+  [Array.prototype.map.call(log.children, (el) => el.getAttribute("data-seq") || "OVERLAY").join(","), chip.parentNode === window.document.getElementById("queueStrip")],
+  ["1,OVERLAY,2,3", true]);
 
 // ---- 4. reply tokens bind live bubbles by identity ----
 evt("reply_start", { token: "tok-1" });

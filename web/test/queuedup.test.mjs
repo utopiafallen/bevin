@@ -233,7 +233,8 @@ function check(label, actual, want) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const mainLog = () => document.getElementById("chatLog");
-const queuedCount = (log) => log.querySelectorAll(".msg-queued").length;
+// Queued rows live in the composer strip, never the log.
+const queuedCount = () => document.getElementById("queueStrip").querySelectorAll(".msg-queued").length;
 const pressEnter = () =>
   document.getElementById("message").dispatchEvent(
     new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })

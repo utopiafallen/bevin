@@ -278,7 +278,8 @@ function check(label, actual, want) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const mainLog = () => document.getElementById("chatLog");
-const queuedCount = (log) => log.querySelectorAll(".msg-queued").length;
+// Queued rows live in the composer strip, never the log.
+const queuedCount = () => document.getElementById("queueStrip").querySelectorAll(".msg-queued").length;
 const pressEnter = () =>
   document.getElementById("message").dispatchEvent(
     new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
@@ -332,7 +333,7 @@ document.getElementById("message").value = "two";
 pressEnter();
 await sleep(40);
 check("the mid-turn send renders as the queued row", queuedCount(mainLog()), 1);
-const queuedNode = mainLog().querySelector(".msg-queued");
+const queuedNode = document.getElementById("queueStrip").querySelector(".msg-queued");
 
 // The final answer is NOT final (the queue is not empty): the answer's
 // row is persisted (seq 2) — the "assistant" event tags it...
@@ -354,9 +355,10 @@ state.messages.c1 = [
 fireQueue("c1");
 await sleep(80);
 
-check("the delivered row is the SAME node (the in-place swap)", mainLog().querySelector('[data-seq="3"]'), queuedNode);
-check("...and it is no longer a queued row", queuedNode.classList.contains("msg-queued"), false);
-check("the queued affordances are gone", queuedNode.querySelectorAll(".msg-queued-btn").length, 0);
+check("the strip row left on delivery (the log row renders fresh by seq)", queuedNode.isConnected, false);
+const deliveredNode = mainLog().querySelector('[data-seq="3"]');
+check("the delivered row is a fresh log row, not the strip node", !!deliveredNode && deliveredNode !== queuedNode, true);
+check("...and it is a plain user row (no queued state)", deliveredNode ? deliveredNode.classList.contains("msg-queued") : null, false);
 check("no queued rows remain", queuedCount(mainLog()), 0);
 check("the row sits at the tail (below the finished answer)", layout(), ["user@1", "assistant@2", "user@3"]);
 

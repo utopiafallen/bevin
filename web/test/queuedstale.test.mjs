@@ -286,10 +286,10 @@ async function scenarioE() {
   // stream owns the tail: the guard's streamingConvs condition fails —
   // the queued row lands beside the optimistic row (the state the
   // report's screenshot shows; the fix retires it at delivery).
-  check("E: the queued twin lands beside the untagged row", layout(log), ["user*", "queued*"]);
+  check("E: the queued twin lands in the strip, beside the untagged log row", [layout(log), w.document.getElementById("queueStrip").querySelectorAll(".msg-queued").length], [["user*"], 1]);
   releaseStreamPost();
   await sleep(30);
-  check("E: the Thinking row lands above the queued tail", layout(log), ["user*", "assistant*", "queued*"]);
+  check("E: the Thinking row lands in the log, the queued row stays in the strip", [layout(log), w.document.getElementById("queueStrip").querySelectorAll(".msg-queued").length], [["user*", "assistant*"], 1]);
   // Turn start: persist + tag + mark + the delivery nudge.
   env.messages.push({ seq: 0, role: "user", content: "hello E", created_at: "2026-12-15T20:00:15Z" });
   env.queue = [];
