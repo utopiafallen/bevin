@@ -337,7 +337,7 @@ func wireTurnMessages(msgs []store.Message, tcMap map[int64][]store.ToolCall, in
 		}
 		out = append(out, pm)
 		for _, tc := range complete {
-			out = append(out, provider.Message{Role: provider.RoleTool, Text: tc.Result, ToolCallID: wireToolCallID(tc)})
+			out = append(out, provider.Message{Role: provider.RoleTool, Text: tc.Result, ToolCallID: wireToolCallID(tc), ToolName: tc.Tool})
 		}
 	}
 	return out

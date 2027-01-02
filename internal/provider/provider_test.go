@@ -838,6 +838,28 @@ func TestLlamaStreamToolCalls(t *testing.T) {
 // TestOAIStreamNoToolsUnchanged: a stream WITHOUT tool calls must produce
 // exactly the pre-tools shape (nil ToolCalls — not an empty slice, not a
 // phantom call).
+// TestToolMessageCarriesName pins the tool result's name on the OAI
+// wire: chat templates (e.g. Glimmer's) resolve a tool result's label
+// from the message's name, and without it they rescan the whole
+// history per tool message.
+func TestToolMessageCarriesName(t *testing.T) {
+	om, err := encodeOAIMessage(Message{Role: RoleTool, Text: "the page says hello", ToolCallID: "tc1", ToolName: "web_search"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(om)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["tool_call_id"] != "tc1" || got["name"] != "web_search" {
+		t.Fatalf("wire tool message = %s, want tool_call_id tc1 + name web_search", b)
+	}
+}
+
 func TestOAIStreamNoToolsUnchanged(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

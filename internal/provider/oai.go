@@ -47,6 +47,7 @@ type oaiMessage struct {
 	ReasoningContent string          `json:"reasoning_content,omitempty"` // assistant: the model's own thinking trace from this turn (replayed for continuity; absent when the model didn't think)
 	ToolCalls        []oaiToolCall   `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Name             string          `json:"name,omitempty"` // RoleTool: the tool's name
 }
 
 type oaiTool struct {
@@ -178,6 +179,7 @@ func encodeOAIMessage(m Message, videoOK bool) (oaiMessage, error) {
 	}
 	if m.Role == RoleTool {
 		om.ToolCallID = m.ToolCallID
+		om.Name = m.ToolName
 	}
 
 	parts := m.Parts

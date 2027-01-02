@@ -84,6 +84,7 @@ type Message struct {
 	ReasoningSignature string        // RoleAssistant: the per-turn signature of the trace (Anthropic extended thinking — replay is invalid without it); empty for APIs without signatures
 	ToolCalls          []ToolCall    // RoleAssistant: tool calls the model requested
 	ToolCallID         string        // RoleTool: which tool call this result answers
+	ToolName           string        // RoleTool: the tool's name (templates use it to label tool results without rescanning history)
 }
 
 // Usage reports token accounting. PromptMS/PredictedMS and
