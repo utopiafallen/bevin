@@ -595,6 +595,12 @@ func TestAdminTimingWiring(t *testing.T) {
 		`if (page() === "overview") { renderOverview(); loadTiming(); }`,
 		`TIMING = await j("/admin/api/timing");`,
 		`function renderTiming() {`,
+		// Flicker fix: render from the cache on the poll rebuild, and
+		// skip the DOM update when the aggregates are unchanged.
+		`if (TIMING) renderTimingInto(timing);`,
+		`function renderTimingInto(card) {`,
+		`const key = JSON.stringify(TIMING);`,
+		`if (key === lastTimingKey) return;`,
 		`TIMING.queue_wait_ms`, `TIMING.first_delta_ms`, `TIMING.model_ms`,
 		`TIMING.recent.map(r =>`,
 	} {

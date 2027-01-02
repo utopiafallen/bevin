@@ -197,15 +197,26 @@ async function loadStatus() {
   else if (page() === "server") renderServer();
 }
 
-let TIMING = null;
+let TIMING = null, lastTimingKey = "";
 function fmtMs(ms) { return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms"; }
 async function loadTiming() {
   try { TIMING = await j("/admin/api/timing"); } catch (_) { return; } // keep the last render on a hiccup
+  // Skip the DOM update when the aggregates are unchanged — the poll
+  // runs every 2s and most polls see the same turns, so re-rendering
+  // only on change is what keeps the card from flickering.
+  const key = JSON.stringify(TIMING);
+  if (key === lastTimingKey) return;
+  lastTimingKey = key;
   if (page() === "overview") renderTiming();
 }
 function renderTiming() {
   const card = document.getElementById("timingCard");
-  if (!card) return;
+  if (card) renderTimingInto(card);
+}
+// renderTimingInto renders the card from the cached TIMING (called
+// synchronously by renderOverview, so a poll rebuild never flashes a
+// "Loading…" placeholder once the first fetch has landed).
+function renderTimingInto(card) {
   card.innerHTML = "<h2>Turn timing</h2>";
   if (!TIMING || !TIMING.turns) { card.append(elP("No turn timing recorded yet — the current log file has no completed turns.")); return; }
   const rows = [
@@ -423,8 +434,10 @@ function renderOverview() {
   // loadTiming fills it in — the poll refreshes it with the status).
   const timing = document.createElement("div");
   timing.className = "card"; timing.id = "timingCard";
-  timing.innerHTML = "<h2>Turn timing</h2>";
-  timing.append(elP("Loading…"));
+  // Render from the cache when we have one (no placeholder flash on
+  // the 2s poll rebuild); only the first visit waits on the fetch.
+  if (TIMING) renderTimingInto(timing);
+  else { timing.innerHTML = "<h2>Turn timing</h2>"; timing.append(elP("Loading…")); }
   m.append(timing);
   // Queue.
   const q = document.createElement("div");
