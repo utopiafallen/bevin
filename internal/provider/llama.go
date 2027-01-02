@@ -139,7 +139,7 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 			if res.Usage == nil {
 				res.Usage = &Usage{}
 			}
-			res.Usage.PromptMS, res.Usage.PredictedMS = chunk.Timings.PromptMS, chunk.Timings.PredictedMS
+			res.Usage.PromptMS, res.Usage.PredictedMS = int64(chunk.Timings.PromptMS), int64(chunk.Timings.PredictedMS)
 			res.Usage.PromptN, res.Usage.PredictedN = chunk.Timings.PromptN, chunk.Timings.PredictedN
 		}
 		res.Text += c.TextDelta

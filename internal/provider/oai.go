@@ -96,12 +96,14 @@ type oaiUsage struct {
 
 // oaiTimings is llama.cpp's per-completion timing report (the final
 // chunk / non-streaming response). prompt_* is prefill, predicted_*
-// is decode; OpenAI-proper never sends it.
+// is decode; OpenAI-proper never sends it. The millisecond fields
+// arrive as JSON floats (e.g. 4389.903), so they decode as float64
+// and are truncated into Usage's int64 fields.
 type oaiTimings struct {
-	PromptMS    int64 `json:"prompt_ms"`
-	PredictedMS int64 `json:"predicted_ms"`
-	PromptN     int   `json:"prompt_n"`
-	PredictedN  int   `json:"predicted_n"`
+	PromptMS    float64 `json:"prompt_ms"`
+	PredictedMS float64 `json:"predicted_ms"`
+	PromptN     int     `json:"prompt_n"`
+	PredictedN  int     `json:"predicted_n"`
 }
 
 type oaiChatResponse struct {
@@ -418,7 +420,7 @@ func decodeOAIResult(cr oaiChatResponse) *Result {
 		if res.Usage == nil {
 			res.Usage = &Usage{}
 		}
-		res.Usage.PromptMS, res.Usage.PredictedMS = cr.Timings.PromptMS, cr.Timings.PredictedMS
+		res.Usage.PromptMS, res.Usage.PredictedMS = int64(cr.Timings.PromptMS), int64(cr.Timings.PredictedMS)
 		res.Usage.PromptN, res.Usage.PredictedN = cr.Timings.PromptN, cr.Timings.PredictedN
 	}
 	return res
