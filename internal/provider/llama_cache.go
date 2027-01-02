@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/utopiafallen/bevin/internal/serverlog"
 )
 
 // cacheFile returns the on-disk KV-cache filename for a conversation —
@@ -146,12 +148,25 @@ func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChat
 	sc.mu.Unlock()
 
 	// How much of the outgoing request is already cached in this slot?
+	// The perf lines below are the restore decision's audit trail: a
+	// restore on every call (the 40s first deltas) is only diagnosable
+	// from the ratio / ok inputs, so both are logged every time.
+	checkStart := time.Now()
 	ratio, ok := l.checkRequestCacheHit(ctx, slot, ocr)
+	checkMS := time.Since(checkStart).Milliseconds()
+	serverlog.Perf("kv.check", "conv", convID, "slot", slot, "ratio", ratio, "ok", ok, "check_ms", checkMS)
 	// Reuse the slot's current cache only when it already matches this request
 	// well enough. Otherwise (stale/different conversation, or the check failed
 	// — fall back to the safe load) load the conversation's own cache.
 	if !ok || ratio <= cacheHitThreshold {
-		if err := l.restoreSlotCache(ctx, slot, cacheFile(convID)); err != nil {
+		reason := "ratio_below_threshold"
+		if !ok {
+			reason = "check_failed"
+		}
+		restoreStart := time.Now()
+		err := l.restoreSlotCache(ctx, slot, cacheFile(convID))
+		serverlog.Perf("kv.restore", "conv", convID, "slot", slot, "kind", "conversation", "reason", reason, "total_ms", time.Since(restoreStart).Milliseconds(), "ok", err == nil)
+		if err != nil {
 			// No conversation cache (a new conversation, or a server restart
 			// with a missing file): fall back to the shared prefix seed for
 			// this request's system prompt + tools, when the slot holds
@@ -163,7 +178,9 @@ func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChat
 			// slot untouched) and the request proceeds cold.
 			if !ok || ratio <= seedRestoreRatio {
 				if hash, sok := seedKeyFor(ocr, model); sok {
-					_ = l.restoreSlotCache(ctx, slot, seedFile(hash))
+					seedStart := time.Now()
+					serr := l.restoreSlotCache(ctx, slot, seedFile(hash))
+					serverlog.Perf("kv.restore", "conv", convID, "slot", slot, "kind", "seed", "reason", reason, "total_ms", time.Since(seedStart).Milliseconds(), "ok", serr == nil)
 				}
 			}
 		}
@@ -294,7 +311,9 @@ func (l *Llama) SaveConversationCache(ctx context.Context, convID string) {
 	if !pinned {
 		return
 	}
-	l.saveSlotCache(ctx, slot, cacheFile(convID))
+	saveStart := time.Now()
+	err := l.saveSlotCache(ctx, slot, cacheFile(convID))
+	serverlog.Perf("kv.save", "conv", convID, "slot", slot, "total_ms", time.Since(saveStart).Milliseconds(), "ok", err == nil)
 }
 
 // DeleteLlamaConversationCache deletes a conversation's on-disk KV cache on

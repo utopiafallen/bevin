@@ -80,12 +80,12 @@ func (t *turnTiming) recordModelCall(handle, convID string, iter int, model stri
 	}
 	kv := []any{
 		"handle", handle, "conv", convID, "iter", iter, "model", model,
-		"first_delta_ms", firstDeltaAbs.Milliseconds(), "total_ms", total.Milliseconds(),
-		"decode_ms", decodeMS.Milliseconds(), "status", status,
+		"first_delta_ms", firstDeltaAbs.Milliseconds(), "prefill_ms", firstDeltaInCall.Milliseconds(),
+		"total_ms", total.Milliseconds(), "decode_ms", decodeMS.Milliseconds(), "status", status,
 	}
 	if res != nil && res.Usage != nil {
 		kv = append(kv, "prompt_tokens", res.Usage.PromptTokens, "completion_tokens", res.Usage.CompletionTokens)
-		if decodeMS > 0 && res.Usage.CompletionTokens > 0 {
+		if decodeMS.Milliseconds() > 0 && res.Usage.CompletionTokens > 0 {
 			kv = append(kv, "tok_per_sec", res.Usage.CompletionTokens*1000/int(decodeMS.Milliseconds()))
 		}
 		// The backend's own prefill/decode timings (llama.cpp only).

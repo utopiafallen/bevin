@@ -607,6 +607,8 @@ func TestAdminTimingWiring(t *testing.T) {
 		`const key = JSON.stringify(TIMING);`,
 		`if (key === lastTimingKey) return;`,
 		`TIMING.queue_wait_ms`, `TIMING.first_delta_ms`, `TIMING.model_ms`,
+		`TIMING.prefill_ms`, `TIMING.decode_ms`, `TIMING.tok_per_sec`,
+		`TIMING.store_ms`, `TIMING.kv_hit_rate`, `TIMING.kv_restore_ms`,
 		`TIMING.recent.map(r =>`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {

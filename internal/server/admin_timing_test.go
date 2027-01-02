@@ -20,8 +20,10 @@ func TestAdminTimingEndpoint(t *testing.T) {
 		t.Fatalf("serverlog.Open: %v", err)
 	}
 	defer h.Close()
-	serverlog.Perf("turn.done", "handle", "u1", "conv", "c1", "model", "m1", "total_ms", 1000, "queue_wait_ms", 100, "first_delta_ms", 300, "model_ms", 800, "tool_ms", 50, "compact_ms", 10, "status", "ok")
-	serverlog.Perf("turn.done", "handle", "u2", "conv", "c2", "model", "m1", "total_ms", 3000, "queue_wait_ms", 2000, "first_delta_ms", 900, "model_ms", 2500, "tool_ms", 400, "compact_ms", 0, "status", "ok")
+	serverlog.Perf("turn.scheduled", "handle", "u1", "conv", "c1", "model", "m1", "total_ms", 1000, "lock_wait_ms", 0, "queue_wait_ms", 100, "run_ms", 900, "status", "ok")
+	serverlog.Perf("turn.done", "handle", "u1", "conv", "c1", "model", "m1", "total_ms", 1000, "first_delta_ms", 300, "model_ms", 800, "tool_ms", 50, "compact_ms", 10, "status", "ok")
+	serverlog.Perf("turn.scheduled", "handle", "u2", "conv", "c2", "model", "m1", "total_ms", 3000, "lock_wait_ms", 0, "queue_wait_ms", 2000, "run_ms", 1000, "status", "ok")
+	serverlog.Perf("turn.done", "handle", "u2", "conv", "c2", "model", "m1", "total_ms", 3000, "first_delta_ms", 900, "model_ms", 2500, "tool_ms", 400, "compact_ms", 0, "status", "ok")
 
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, newRequest(http.MethodGet, "/admin/api/timing", nil))

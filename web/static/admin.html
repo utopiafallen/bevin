@@ -220,15 +220,20 @@ function renderTimingInto(card) {
   card.innerHTML = "<h2>Turn timing</h2>";
   if (!TIMING || !TIMING.turns) { card.append(elP("No turn timing recorded yet — the current log file has no completed turns.")); return; }
   const rows = [
-    ["Total", TIMING.total_ms], ["Queue wait", TIMING.queue_wait_ms],
-    ["First delta", TIMING.first_delta_ms], ["Model", TIMING.model_ms],
+    ["Total", TIMING.total_ms], ["Setup", TIMING.setup_ms],
+    ["Queue wait", TIMING.queue_wait_ms], ["Lock wait", TIMING.lock_wait_ms],
+    ["First delta", TIMING.first_delta_ms], ["Prefill", TIMING.prefill_ms],
+    ["Decode", TIMING.decode_ms], ["Model", TIMING.model_ms],
     ["Tools", TIMING.tool_ms], ["Compaction", TIMING.compact_ms],
   ];
   const t = document.createElement("table"); t.className = "q";
   t.innerHTML = "<tr><th>Phase</th><th>Turns</th><th>Avg</th><th>p95</th><th>Max</th></tr>" +
     rows.map(r => "<tr><td>" + esc(r[0]) + "</td><td>" + r[1].count + "</td><td>" + fmtMs(r[1].avg) + "</td><td>" + fmtMs(r[1].p95) + "</td><td>" + fmtMs(r[1].max) + "</td></tr>").join("");
   card.append(t);
-  card.append(elP("Model calls: " + TIMING.model_calls + " — avg first delta " + fmtMs(TIMING.model_first_delta_ms.avg) + ", avg total " + fmtMs(TIMING.model_call_ms.avg) + ". Window: " + TIMING.lines_scanned + " log lines in " + TIMING.file + "."));
+  card.append(elP("Setup detail (avg): store " + fmtMs(TIMING.store_ms.avg) + ", queue " + fmtMs(TIMING.queue_ms.avg) + ", persist " + fmtMs(TIMING.persist_ms.avg) + ", skill " + fmtMs(TIMING.skill_ms.avg) + "."));
+  card.append(elP("Model calls: " + TIMING.model_calls + " — avg prefill " + fmtMs(TIMING.prefill_ms.avg) + ", avg decode " + fmtMs(TIMING.decode_ms.avg) + ", avg " + TIMING.tok_per_sec.avg + " tok/s" +
+    (TIMING.prompt_ms.count ? ", backend prompt " + fmtMs(TIMING.prompt_ms.avg) + " / predicted " + fmtMs(TIMING.predicted_ms.avg) : "") + "."));
+  card.append(elP("KV cache: " + TIMING.kv_checks + " hit checks, " + Math.round(TIMING.kv_hit_rate * 100) + "% reused the slot cache, " + TIMING.kv_restores + " restores (avg " + fmtMs(TIMING.kv_restore_ms.avg) + "). Window: " + TIMING.lines_scanned + " log lines in " + TIMING.file + "."));
   if (TIMING.recent && TIMING.recent.length) {
     const rt = document.createElement("table"); rt.className = "q";
     rt.innerHTML = "<tr><th>When</th><th>User</th><th>Model</th><th>Total</th><th>Queue wait</th><th>First delta</th><th>Status</th></tr>" +

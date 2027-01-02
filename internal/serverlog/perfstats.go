@@ -21,16 +21,31 @@ type TimingStats struct {
 	LinesScanned int          `json:"lines_scanned"`
 	Turns        int          `json:"turns"` // turn.done lines in the window
 	Total        Stat         `json:"total_ms"`
-	QueueWait    Stat         `json:"queue_wait_ms"`
+	Setup        Stat         `json:"setup_ms"`
+	Store        Stat         `json:"store_ms"`
+	Queue        Stat         `json:"queue_ms"`
+	Persist      Stat         `json:"persist_ms"`
+	Skill        Stat         `json:"skill_ms"`
+	LockWait     Stat         `json:"lock_wait_ms"` // turn.scheduled
+	QueueWait    Stat         `json:"queue_wait_ms"` // turn.scheduled
 	FirstDelta   Stat         `json:"first_delta_ms"`
 	Model        Stat         `json:"model_ms"`
 	Tool         Stat         `json:"tool_ms"`
 	Compact      Stat         `json:"compact_ms"`
 	ModelCalls   int          `json:"model_calls"`
 	ModelCall    Stat         `json:"model_call_ms"`
-	ModelFirst   Stat         `json:"model_first_delta_ms"`
-	SlowTools    []SlowTool   `json:"slow_tools"` // last 5 tool.slow lines, oldest first
-	Recent       []RecentTurn `json:"recent"`     // last 8 turn.done lines, newest first
+	Prefill      Stat         `json:"prefill_ms"` // model.call, call-relative first delta
+	Decode       Stat         `json:"decode_ms"`  // model.call
+	TokPerSec    Stat         `json:"tok_per_sec"`
+	PromptMS     Stat         `json:"prompt_ms"`     // backend prefill (llama.cpp)
+	PredictedMS  Stat         `json:"predicted_ms"`  // backend decode (llama.cpp)
+	KVChecks     int          `json:"kv_checks"`
+	KVCheck      Stat         `json:"kv_check_ms"`
+	KVRestores   int          `json:"kv_restores"`
+	KVRestore    Stat         `json:"kv_restore_ms"`
+	KVHitRate    float64      `json:"kv_hit_rate"` // fraction of kv.check reusing the slot cache
+	SlowTools    []SlowTool   `json:"slow_tools"`  // last 5 tool.slow lines, oldest first
+	Recent       []RecentTurn `json:"recent"`      // last 8 turn.done lines, newest first
 }
 
 type Stat struct {
@@ -82,10 +97,15 @@ func TimingSummary() (TimingStats, error) {
 	}
 	raw := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	vals := map[string][]int64{
-		"total_ms": {}, "queue_wait_ms": {}, "first_delta_ms": {},
+		"total_ms": {}, "setup_ms": {}, "store_ms": {}, "queue_ms": {},
+		"persist_ms": {}, "skill_ms": {}, "first_delta_ms": {},
 		"model_ms": {}, "tool_ms": {}, "compact_ms": {},
-		"model_call_ms": {}, "model_first_delta_ms": {},
+		"lock_wait_ms": {}, "queue_wait_ms": {},
+		"model_call_ms": {}, "prefill_ms": {}, "decode_ms": {},
+		"tok_per_sec": {}, "prompt_ms": {}, "predicted_ms": {},
+		"kv_check_ms": {}, "kv_restore_ms": {},
 	}
+	kvHits := 0
 	for _, line := range raw {
 		if line == "" {
 			continue
@@ -97,9 +117,15 @@ func TimingSummary() (TimingStats, error) {
 		}
 		fields := parsePerfFields(msg)
 		switch fields["event"] {
+		case "turn.scheduled":
+			for _, k := range []string{"lock_wait_ms", "queue_wait_ms"} {
+				if v, ok := intField(fields, k); ok {
+					vals[k] = append(vals[k], v)
+				}
+			}
 		case "turn.done":
 			sum.Turns++
-			for _, k := range []string{"total_ms", "queue_wait_ms", "first_delta_ms", "model_ms", "tool_ms", "compact_ms"} {
+			for _, k := range []string{"total_ms", "setup_ms", "store_ms", "queue_ms", "persist_ms", "skill_ms", "first_delta_ms", "model_ms", "tool_ms", "compact_ms"} {
 				if v, ok := intField(fields, k); ok {
 					vals[k] = append(vals[k], v)
 				}
@@ -111,11 +137,32 @@ func TimingSummary() (TimingStats, error) {
 			})
 		case "model.call":
 			sum.ModelCalls++
+			for _, k := range []string{"prefill_ms", "decode_ms", "tok_per_sec", "prompt_ms", "predicted_ms"} {
+				if v, ok := intField(fields, k); ok {
+					vals[k] = append(vals[k], v)
+				}
+			}
+			// The call's total aggregates under its own key, not the
+			// turn's total_ms.
 			if v, ok := intField(fields, "total_ms"); ok {
 				vals["model_call_ms"] = append(vals["model_call_ms"], v)
 			}
-			if v, ok := intField(fields, "first_delta_ms"); ok {
-				vals["model_first_delta_ms"] = append(vals["model_first_delta_ms"], v)
+		case "kv.check":
+			sum.KVChecks++
+			if v, ok := intField(fields, "check_ms"); ok {
+				vals["kv_check_ms"] = append(vals["kv_check_ms"], v)
+			}
+			// A hit reuses the slot's in-memory cache (no restore) —
+			// the provider's cacheHitThreshold (0.8).
+			if fields["ok"] == "true" {
+				if r, err := strconv.ParseFloat(fields["ratio"], 64); err == nil && r > 0.8 {
+					kvHits++
+				}
+			}
+		case "kv.restore":
+			sum.KVRestores++
+			if v, ok := intField(fields, "total_ms"); ok {
+				vals["kv_restore_ms"] = append(vals["kv_restore_ms"], v)
 			}
 		case "tool.slow":
 			sum.SlowTools = append(sum.SlowTools, SlowTool{
@@ -125,13 +172,28 @@ func TimingSummary() (TimingStats, error) {
 		}
 	}
 	sum.Total = summarize(vals["total_ms"])
+	sum.Setup = summarize(vals["setup_ms"])
+	sum.Store = summarize(vals["store_ms"])
+	sum.Queue = summarize(vals["queue_ms"])
+	sum.Persist = summarize(vals["persist_ms"])
+	sum.Skill = summarize(vals["skill_ms"])
+	sum.LockWait = summarize(vals["lock_wait_ms"])
 	sum.QueueWait = summarize(vals["queue_wait_ms"])
 	sum.FirstDelta = summarize(vals["first_delta_ms"])
 	sum.Model = summarize(vals["model_ms"])
 	sum.Tool = summarize(vals["tool_ms"])
 	sum.Compact = summarize(vals["compact_ms"])
 	sum.ModelCall = summarize(vals["model_call_ms"])
-	sum.ModelFirst = summarize(vals["model_first_delta_ms"])
+	sum.Prefill = summarize(vals["prefill_ms"])
+	sum.Decode = summarize(vals["decode_ms"])
+	sum.TokPerSec = summarize(vals["tok_per_sec"])
+	sum.PromptMS = summarize(vals["prompt_ms"])
+	sum.PredictedMS = summarize(vals["predicted_ms"])
+	sum.KVCheck = summarize(vals["kv_check_ms"])
+	sum.KVRestore = summarize(vals["kv_restore_ms"])
+	if sum.KVChecks > 0 {
+		sum.KVHitRate = float64(kvHits) / float64(sum.KVChecks)
+	}
 	if len(sum.SlowTools) > 5 {
 		sum.SlowTools = sum.SlowTools[len(sum.SlowTools)-5:]
 	}

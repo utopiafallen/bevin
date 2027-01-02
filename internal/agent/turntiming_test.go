@@ -40,7 +40,7 @@ func TestTurnTimingAccumulatesAndLogsDone(t *testing.T) {
 	tt.logDone("u1", "c1", "pin-model", "ok", nil, 42)
 
 	got := buf.String()
-	if !strings.Contains(got, "perf event=model.call handle=u1 conv=c1 iter=0 model=m1 first_delta_ms=40 total_ms=90 decode_ms=50 status=ok prompt_tokens=10 completion_tokens=5 tok_per_sec=100 prompt_ms=30 predicted_ms=50 prompt_n=10 predicted_n=5") {
+	if !strings.Contains(got, "perf event=model.call handle=u1 conv=c1 iter=0 model=m1 first_delta_ms=40 prefill_ms=40 total_ms=90 decode_ms=50 status=ok prompt_tokens=10 completion_tokens=5 tok_per_sec=100 prompt_ms=30 predicted_ms=50 prompt_n=10 predicted_n=5") {
 		t.Fatalf("missing model.call line:\n%s", got)
 	}
 	if !strings.Contains(got, "perf event=tool.slow handle=u1 conv=c1 name=exec total_ms=6000 ok=true") {
