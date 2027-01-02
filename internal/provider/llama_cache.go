@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -144,6 +145,11 @@ func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChat
 	numSlots := l.slotCount(ctx)
 	sc.mu.Lock()
 	slot := l.assignSlotLocked(sc, convID, numSlots)
+	// Was this slot last served by THIS conversation? Its in-memory KV
+	// is then this conversation's own state from the previous call —
+	// the next request extends it (history is append-only), so on a
+	// failed check it is the safe fallback (see below).
+	slotWasOurs := sc.slotLast[slot] == convID
 	sc.slotLast[slot] = convID
 	sc.mu.Unlock()
 
@@ -152,9 +158,20 @@ func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChat
 	// restore on every call (the 40s first deltas) is only diagnosable
 	// from the ratio / ok inputs, so both are logged every time.
 	checkStart := time.Now()
-	ratio, ok := l.checkRequestCacheHit(ctx, slot, ocr)
+	ratio, ok, checkReason := l.checkRequestCacheHit(ctx, slot, ocr)
 	checkMS := time.Since(checkStart).Milliseconds()
-	serverlog.Perf("kv.check", "conv", convID, "slot", slot, "ratio", ratio, "ok", ok, "check_ms", checkMS)
+	serverlog.Perf("kv.check", "conv", convID, "slot", slot, "ratio", ratio, "ok", ok, "reason", checkReason, "check_ms", checkMS)
+	// A failed check (the render can exceed its 10s budget on a long
+	// conversation) with this conversation's own slot state in memory:
+	// trust the in-memory cache instead of restoring from disk. A
+	// stale prefix only costs prefill — llama.cpp re-prefills the
+	// mismatched suffix — never correctness, and the disk restore
+	// (seconds) plus cold prefill is exactly the slow path this
+	// avoids. Only a DIFFERENT conversation's slot state (or no
+	// prior state) falls back to the disk load below.
+	if !ok && slotWasOurs {
+		return slot
+	}
 	// Reuse the slot's current cache only when it already matches this request
 	// well enough. Otherwise (stale/different conversation, or the check failed
 	// — fall back to the safe load) load the conversation's own cache.
@@ -193,40 +210,46 @@ func (l *Llama) prepareSlotCache(ctx context.Context, convID string, ocr oaiChat
 // /slots/{slot}?action=cache-hit). The server renders the request exactly as a
 // chat completion and reports the fraction (n_match/n_total) already cached —
 // the same prefix match llama.cpp uses to pick a slot for a request.
-// Best-effort: it returns (0, false) on any failure (a server without the
-// action, a network error, or a malformed response) so the caller falls back to
-// loading the conversation's cache.
-func (l *Llama) checkRequestCacheHit(ctx context.Context, slot int, ocr oaiChatRequest) (float64, bool) {
+// Best-effort: it returns (0, false, reason) on any failure (a server without
+// the action, a network error, or a malformed response) so the caller falls
+// back to loading the conversation's cache. The 10s budget bounds the
+// critical-path wait; the server-side render of a very long request can
+// exceed it, which the caller treats as a failed check (reason "timeout").
+func (l *Llama) checkRequestCacheHit(ctx context.Context, slot int, ocr oaiChatRequest) (float64, bool, string) {
 	body, err := json.Marshal(ocr)
 	if err != nil {
-		return 0, false
+		return 0, false, "error"
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, fmt.Sprintf("%s/slots/%d?action=cache-hit", l.serverRoot(), slot), strings.NewReader(string(body)))
 	if err != nil {
-		return 0, false
+		return 0, false, "error"
 	}
 	req.Header.Set("Content-Type", "application/json")
 	l.authorize(req)
 	resp, err := l.HTTP.Do(req)
 	if err != nil {
+		reason := "error"
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(cctx.Err(), context.DeadlineExceeded) {
+			reason = "timeout"
+		}
 		log.Printf("bevin: llama cache-hit check failed (slot %d): %v", slot, err)
-		return 0, false
+		return 0, false, reason
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		log.Printf("bevin: llama cache-hit check failed (slot %d): status %d", slot, resp.StatusCode)
-		return 0, false
+		return 0, false, "error"
 	}
 	var out struct {
 		Ratio float64 `json:"ratio"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		log.Printf("bevin: llama cache-hit check failed (slot %d): bad response: %v", slot, err)
-		return 0, false
+		return 0, false, "error"
 	}
-	return out.Ratio, true
+	return out.Ratio, true, "ok"
 }
 
 // assignSlotLocked returns a conversation's slot, assigning one if needed.
