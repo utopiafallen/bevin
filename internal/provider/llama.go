@@ -133,6 +133,15 @@ func (l *Llama) Stream(ctx context.Context, model string, req ChatRequest, emit 
 			c.Usage = &Usage{PromptTokens: chunk.Usage.PromptTokens, CompletionTokens: chunk.Usage.CompletionTokens, TotalTokens: chunk.Usage.TotalTokens}
 			res.Usage = c.Usage
 		}
+		if chunk.Timings != nil {
+			// llama.cpp's prefill/decode timings ride the final chunk;
+			// fold them into the usage record the perf log reads.
+			if res.Usage == nil {
+				res.Usage = &Usage{}
+			}
+			res.Usage.PromptMS, res.Usage.PredictedMS = chunk.Timings.PromptMS, chunk.Timings.PredictedMS
+			res.Usage.PromptN, res.Usage.PredictedN = chunk.Timings.PromptN, chunk.Timings.PredictedN
+		}
 		res.Text += c.TextDelta
 		res.Reasoning += c.ReasoningDelta
 		if c.StopReason != "" {

@@ -20,7 +20,8 @@ type oaiStreamChunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *oaiUsage `json:"usage"`
+	Usage   *oaiUsage   `json:"usage"`
+	Timings *oaiTimings `json:"timings"`
 }
 
 // oaiStreamToolCall is one delta.tool_calls entry. A tool call's id + name

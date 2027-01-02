@@ -3651,6 +3651,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// context…" indicator through it (see ctxEmitKey; nil for
 	// non-streaming turns, where there is no viewer).
 	ctx = context.WithValue(ctx, ctxEmitKey, emit)
+	storeStart := time.Now()
 	us, err := a.userStore(handle)
 	if err != nil {
 		return "", "", err
@@ -3659,6 +3660,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	if err != nil {
 		return "", "", err
 	}
+	tt.storeMS = time.Since(storeStart)
 	fallbackModel = conv.ActiveModelID
 	// The reflection nudge's count (REFLECTION NUDGE): the tool calls
 	// the turn issues — when the turn settles after clearing the "real
@@ -3677,7 +3679,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		// delete that landed while the turn waited for its slot wins)
 		// so the turn's image set and the user-row persistence both
 		// see the row's images.
+		queueStart := time.Now()
 		head, qerr := us.PeekQueuedUserMessage(convID)
+		tt.queueMS = time.Since(queueStart)
 		if qerr != nil {
 			return conv.ID, "", qerr
 		}
@@ -3701,7 +3705,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// message list (the SKILL SYSTEM section's re-injection — see
 	// activeSkillBlock for the placement: after the compaction message,
 	// never the prefix-cached system prompt).
+	skillStart := time.Now()
 	skillBlock := a.activeSkillBlock(us, handle, convID)
+	tt.skillMS = time.Since(skillStart)
 	p, ok := a.providerFor(conv.ActiveModelID)
 	if !ok {
 		return conv.ID, "", fmt.Errorf("no enabled provider for active model %q", conv.ActiveModelID)
@@ -3723,6 +3729,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 	// and the geo tools can use the exact coordinates (the CHAT LOCATION
 	// SHARING section); its precise record additionally lands as a P20
 	// location row (no disk file — the store is the record, in the data dir).
+	persistStart := time.Now()
 	wakeTrigger, wakeKind, isWake := wakeTriggerFromContext(ctx)
 	isTaskTurn := taskWorkFromContext(ctx)
 	kind := turnKindUser
@@ -3834,6 +3841,7 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 			}
 		}
 	}
+	tt.persistMS = time.Since(persistStart)
 	// Turn-start awareness (concurrent-instances, layers 2+4): this
 	// conversation is in-flight for the turn's duration (its siblings'
 	// rosters show it as running), and the roster delta + the queued
@@ -4200,7 +4208,9 @@ func (a *Agent) runTurn(ctx context.Context, handle, convID, userText string, im
 		if !firstDeltaSet {
 			firstDeltaAbs = time.Since(tt.start)
 		}
-		tt.recordModelCall(handle, convID, iter, usedModelID, firstDeltaAbs, time.Since(callStart), res, err)
+		// Call-relative first delta: the turn-relative stamp minus the
+		// call's offset from the turn start (decode_ms = total - this).
+		tt.recordModelCall(handle, convID, iter, usedModelID, firstDeltaAbs, firstDeltaAbs-callStart.Sub(tt.start), time.Since(callStart), res, err)
 		err = a.reexpressHealthCancel(err, usedModelID, inflight)
 		if err != nil {
 			if isModelUnavailable(err) {

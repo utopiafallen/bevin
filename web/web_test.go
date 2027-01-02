@@ -558,11 +558,16 @@ func TestAdminLogsWiring(t *testing.T) {
 		`<a href="#logs" data-page="logs">`,
 		`case "logs": renderLogs(); startPoll(loadLogs, 5000); break;`,
 		`function renderLogs() {`,
-		`function loadLogs() {`,
+		`function loadLogs(force) {`,
 		`j("/admin/api/logs")`,
 		`"/admin/api/logs/" + encodeURIComponent(LOG_FILE) + "?lines=" + LOG_N`,
 		`const LOG_CATS = ["", "perf", "turn", "queue", "health", "auth", "admin", "node", "compact", "seed", "server", "error", "other"];`,
 		`(!LOG_CAT || l.category === LOG_CAT)`,
+		// Copy stability: unchanged polls never redraw the <pre>, and
+		// Pause freezes auto-refresh for copying.
+		`if (LOG_PAUSED && !force) return;`,
+		`if (key === lastLogKey && !force) return;`,
+		`pauseBtn.id = "log_pause";`,
 	} {
 		if !bytes.Contains(page, []byte(want)) {
 			t.Errorf("admin.html missing the Logs page wiring: %s", want)

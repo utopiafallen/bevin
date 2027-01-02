@@ -94,6 +94,16 @@ type oaiUsage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
+// oaiTimings is llama.cpp's per-completion timing report (the final
+// chunk / non-streaming response). prompt_* is prefill, predicted_*
+// is decode; OpenAI-proper never sends it.
+type oaiTimings struct {
+	PromptMS    int64 `json:"prompt_ms"`
+	PredictedMS int64 `json:"predicted_ms"`
+	PromptN     int   `json:"prompt_n"`
+	PredictedN  int   `json:"predicted_n"`
+}
+
 type oaiChatResponse struct {
 	Choices []struct {
 		Message struct {
@@ -104,7 +114,8 @@ type oaiChatResponse struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *oaiUsage `json:"usage"`
+	Usage   *oaiUsage   `json:"usage"`
+	Timings *oaiTimings `json:"timings"`
 }
 
 // mediaURL returns a URL for a Media (using the URL directly, or a data: URL
@@ -402,6 +413,13 @@ func decodeOAIResult(cr oaiChatResponse) *Result {
 			CompletionTokens: cr.Usage.CompletionTokens,
 			TotalTokens:      cr.Usage.TotalTokens,
 		}
+	}
+	if cr.Timings != nil {
+		if res.Usage == nil {
+			res.Usage = &Usage{}
+		}
+		res.Usage.PromptMS, res.Usage.PredictedMS = cr.Timings.PromptMS, cr.Timings.PredictedMS
+		res.Usage.PromptN, res.Usage.PredictedN = cr.Timings.PromptN, cr.Timings.PredictedN
 	}
 	return res
 }

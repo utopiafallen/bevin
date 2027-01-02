@@ -20,6 +20,10 @@ type turnTiming struct {
 	start time.Time
 
 	setup         time.Duration // entry → the tool loop's first iteration
+	storeMS       time.Duration // setup: user store open + conversation load
+	queueMS       time.Duration // setup: queue-head delivery (interactive turns)
+	persistMS     time.Duration // setup: user row persistence + emit
+	skillMS       time.Duration // setup: active-skill block resolution
 	build         time.Duration // history loads + request builds
 	model         time.Duration // model calls, summed
 	tool          time.Duration // tool execution, summed
@@ -51,10 +55,12 @@ func (t *turnTiming) addTool(d time.Duration)    { t.tool += d; t.toolCalls++ }
 // recordModelCall logs one model call (perf event=model.call) and
 // folds it into the turn totals. firstDeltaAbs is the turn-relative
 // time of the call's first content delta (text, reasoning, or tool
-// fragment); for a non-streaming call it is the call's completion
-// time, since the whole response arrives at once. res may be nil on
-// error.
-func (t *turnTiming) recordModelCall(handle, convID string, iter int, model string, firstDeltaAbs, total time.Duration, res *provider.Result, err error) {
+// fragment); firstDeltaInCall is the same instant relative to the
+// call start, so decode_ms (total - firstDeltaInCall) separates
+// prefill/queue time from generation time. For a non-streaming call
+// both are the call's completion time, since the whole response
+// arrives at once. res may be nil on error.
+func (t *turnTiming) recordModelCall(handle, convID string, iter int, model string, firstDeltaAbs, firstDeltaInCall, total time.Duration, res *provider.Result, err error) {
 	t.iterations = iter + 1
 	t.modelCalls++
 	t.modelName = model
@@ -68,13 +74,25 @@ func (t *turnTiming) recordModelCall(handle, convID string, iter int, model stri
 		status = "error"
 		perr = err.Error()
 	}
+	decodeMS := total - firstDeltaInCall
+	if decodeMS < 0 {
+		decodeMS = 0
+	}
 	kv := []any{
 		"handle", handle, "conv", convID, "iter", iter, "model", model,
 		"first_delta_ms", firstDeltaAbs.Milliseconds(), "total_ms", total.Milliseconds(),
-		"status", status,
+		"decode_ms", decodeMS.Milliseconds(), "status", status,
 	}
 	if res != nil && res.Usage != nil {
 		kv = append(kv, "prompt_tokens", res.Usage.PromptTokens, "completion_tokens", res.Usage.CompletionTokens)
+		if decodeMS > 0 && res.Usage.CompletionTokens > 0 {
+			kv = append(kv, "tok_per_sec", res.Usage.CompletionTokens*1000/int(decodeMS.Milliseconds()))
+		}
+		// The backend's own prefill/decode timings (llama.cpp only).
+		if res.Usage.PromptMS > 0 || res.Usage.PredictedMS > 0 {
+			kv = append(kv, "prompt_ms", res.Usage.PromptMS, "predicted_ms", res.Usage.PredictedMS,
+				"prompt_n", res.Usage.PromptN, "predicted_n", res.Usage.PredictedN)
+		}
 	}
 	if perr != nil {
 		kv = append(kv, "err", perr)
@@ -111,7 +129,10 @@ func (t *turnTiming) logDone(handle, convID, fallbackModel, status string, err e
 	kv := []any{
 		"handle", handle, "conv", convID, "model", model,
 		"total_ms", time.Since(t.start).Milliseconds(),
-		"setup_ms", t.setup.Milliseconds(), "build_ms", t.build.Milliseconds(),
+		"setup_ms", t.setup.Milliseconds(),
+		"store_ms", t.storeMS.Milliseconds(), "queue_ms", t.queueMS.Milliseconds(),
+		"persist_ms", t.persistMS.Milliseconds(), "skill_ms", t.skillMS.Milliseconds(),
+		"build_ms", t.build.Milliseconds(),
 		"model_ms", t.model.Milliseconds(), "tool_ms", t.tool.Milliseconds(),
 		"compact_ms", t.compact.Milliseconds(), "first_delta_ms", firstDelta,
 		"iterations", t.iterations, "model_calls", t.modelCalls, "tool_calls", t.toolCalls,

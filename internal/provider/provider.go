@@ -86,11 +86,18 @@ type Message struct {
 	ToolCallID         string        // RoleTool: which tool call this result answers
 }
 
-// Usage reports token accounting.
+// Usage reports token accounting. PromptMS/PredictedMS and
+// PromptN/PredictedN are the backend's own prefill/decode timings
+// (llama.cpp's `timings` object on the final chunk); they are zero
+// for APIs that do not report them.
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
+	PromptMS         int64
+	PredictedMS      int64
+	PromptN          int
+	PredictedN       int
 }
 
 // ChatRequest is a provider-neutral completion request.

@@ -1617,7 +1617,7 @@ async function restartAll(btn) {
 // and the free-text search work client-side over the fetched tail.
 // Perf lines (turn/model/tool/http timings) are structured
 // key=value records — the same files feed offline analytics.
-let LOGS = null, LOG_LINES = null, LOG_FILE = "", LOG_CAT = "", LOG_Q = "", LOG_N = 200;
+let LOGS = null, LOG_LINES = null, LOG_FILE = "", LOG_CAT = "", LOG_Q = "", LOG_N = 200, LOG_PAUSED = false, lastLogKey = "";
 const LOG_CATS = ["", "perf", "turn", "queue", "health", "auth", "admin", "node", "compact", "seed", "server", "error", "other"];
 
 function renderLogs() {
@@ -1642,16 +1642,21 @@ function renderLogs() {
   mk("Search", q);
   const refresh = document.createElement("button"); refresh.className = "btn"; refresh.textContent = "Refresh";
   bar.append(refresh);
+  // Pause freezes the auto-refresh so a selected passage stays put
+  // while it is copied; Refresh still fetches on demand.
+  const pauseBtn = document.createElement("button"); pauseBtn.className = "btn"; pauseBtn.id = "log_pause"; pauseBtn.textContent = LOG_PAUSED ? "Resume" : "Pause";
+  bar.append(pauseBtn);
   card.append(bar);
   const info = document.createElement("p"); info.className = "muted"; info.id = "log_info"; card.append(info);
   const pre = document.createElement("pre"); pre.className = "logview"; pre.id = "logview"; pre.textContent = "Loading…";
   card.append(pre);
   m.append(card);
-  fileSel.onchange = () => { LOG_FILE = fileSel.value; loadLogs(); };
-  nSel.onchange = () => { LOG_N = parseInt(nSel.value, 10) || 200; loadLogs(); };
+  fileSel.onchange = () => { LOG_FILE = fileSel.value; lastLogKey = ""; loadLogs(true); };
+  nSel.onchange = () => { LOG_N = parseInt(nSel.value, 10) || 200; lastLogKey = ""; loadLogs(true); };
   catSel.onchange = () => { LOG_CAT = catSel.value; renderLogView(); };
   q.oninput = () => { LOG_Q = q.value; renderLogView(); };
-  refresh.onclick = () => loadLogs();
+  refresh.onclick = () => loadLogs(true);
+  pauseBtn.onclick = () => { LOG_PAUSED = !LOG_PAUSED; pauseBtn.textContent = LOG_PAUSED ? "Resume" : "Pause"; if (!LOG_PAUSED) loadLogs(true); };
   if (LOGS) syncLogFileSel(); else loadLogs();
 }
 
@@ -1680,7 +1685,8 @@ function renderLogView() {
   if (atBottom) pre.scrollTop = pre.scrollHeight;
 }
 
-async function loadLogs() {
+async function loadLogs(force) {
+  if (LOG_PAUSED && !force) return; // paused for copying: leave the DOM untouched
   try { LOGS = await j("/admin/api/logs"); } catch (e) { return blocked(e); }
   if (page() !== "logs") return;
   syncLogFileSel();
@@ -1689,6 +1695,12 @@ async function loadLogs() {
     const d = await j("/admin/api/logs/" + encodeURIComponent(LOG_FILE) + "?lines=" + LOG_N);
     LOG_LINES = d.lines || [];
   } catch (e) { LOG_LINES = []; }
+  // Skip the re-render when the fetched lines are unchanged: replacing
+  // the <pre> text on every poll destroys any text selection in
+  // progress. Only a new line (or a forced fetch) redraws.
+  const key = JSON.stringify(LOG_LINES);
+  if (key === lastLogKey && !force) return;
+  lastLogKey = key;
   renderLogView();
 }
 

@@ -32,14 +32,15 @@ func TestTurnTimingAccumulatesAndLogsDone(t *testing.T) {
 	tt.markSetup()
 	tt.addBuild(11 * time.Millisecond)
 	tt.addCompact(22 * time.Millisecond)
-	tt.recordModelCall("u1", "c1", 0, "m1", 40*time.Millisecond, 90*time.Millisecond,
-		&provider.Result{Usage: &provider.Usage{PromptTokens: 10, CompletionTokens: 5}}, nil)
+	tt.storeMS, tt.queueMS, tt.persistMS, tt.skillMS = 7*time.Millisecond, 3*time.Millisecond, 9*time.Millisecond, 5*time.Millisecond
+	tt.recordModelCall("u1", "c1", 0, "m1", 40*time.Millisecond, 40*time.Millisecond, 90*time.Millisecond,
+		&provider.Result{Usage: &provider.Usage{PromptTokens: 10, CompletionTokens: 5, PromptMS: 30, PredictedMS: 50, PromptN: 10, PredictedN: 5}}, nil)
 	tt.recordTool("u1", "c1", "exec", 6*time.Second, true) // slow: own line
 	tt.recordTool("u1", "c1", "remember", 3*time.Millisecond, true)
 	tt.logDone("u1", "c1", "pin-model", "ok", nil, 42)
 
 	got := buf.String()
-	if !strings.Contains(got, "perf event=model.call handle=u1 conv=c1 iter=0 model=m1 first_delta_ms=40 total_ms=90 status=ok prompt_tokens=10 completion_tokens=5") {
+	if !strings.Contains(got, "perf event=model.call handle=u1 conv=c1 iter=0 model=m1 first_delta_ms=40 total_ms=90 decode_ms=50 status=ok prompt_tokens=10 completion_tokens=5 tok_per_sec=100 prompt_ms=30 predicted_ms=50 prompt_n=10 predicted_n=5") {
 		t.Fatalf("missing model.call line:\n%s", got)
 	}
 	if !strings.Contains(got, "perf event=tool.slow handle=u1 conv=c1 name=exec total_ms=6000 ok=true") {
@@ -57,6 +58,7 @@ func TestTurnTimingAccumulatesAndLogsDone(t *testing.T) {
 	}
 	for _, want := range []string{
 		"event=turn.done", "model=m1", "build_ms=11", "compact_ms=22",
+		"store_ms=7", "queue_ms=3", "persist_ms=9", "skill_ms=5",
 		"tool_ms=6003", "first_delta_ms=40", "iterations=1", "model_calls=1",
 		"tool_calls=2", "reply_chars=42", "status=ok",
 	} {
@@ -104,7 +106,8 @@ func TestTurnEmitsPerfLines(t *testing.T) {
 		"perf event=model.call handle=u1 conv=" + convID + " iter=0 model=m1",
 		"first_delta_ms=", "total_ms=",
 		"perf event=turn.done handle=u1 conv=" + convID + " model=m1",
-		"setup_ms=", "build_ms=", "model_ms=", "tool_ms=", "compact_ms=",
+		"setup_ms=", "store_ms=", "queue_ms=", "persist_ms=", "skill_ms=",
+		"build_ms=", "model_ms=", "tool_ms=", "compact_ms=",
 		"iterations=1", "model_calls=1", "status=ok",
 	} {
 		if !strings.Contains(got, want) {
